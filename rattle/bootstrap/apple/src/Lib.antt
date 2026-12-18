@@ -1,15 +1,18 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- The Apple bootstrap has no system call table. AnTT checks the bytes at
--- the entry of a closed executable or at a C symbol in a relocatable object.
+-- the entry of a closed executable or at a C symbol before or after linking.
 
 pub mod Arm64
 pub mod Word
 pub mod Scalar
+pub mod Dyld
 pub mod MachO
-from Arm64 use Finished, Returns, State, evaluate, return_code, return_code_correct, sound, words
-from MachO use Destination, File, device, entry_code, mac, object_code, simulator
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Arm64 use
+    Finished, Returns, Runs, State, evaluate, return_code, return_code_correct, sound, words
+from MachO use
+    Artifact, Destination, File, byte_at, device, entry_offset, export_offset, mac, simulator
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from RattleBehavior.Behavior use Allows, HangingCalls, exited, has_returned
 from RattleBehavior.Budget use RuntimeConfig
@@ -21,7 +24,7 @@ from RattleDenotation.Tables use builds_tables
 from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
 from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
 from RattleIntegers.Integer use pos
-from RattleLanguage.Options use all, bind
+from RattleLanguage.Options use all, bind, traverse
 from RattleLanguage.Syntax use Function, IntTy, int, u64, u8
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use scalar
@@ -123,16 +126,18 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
     pub fits : status < 256
     pub permitted : MayEnd program main (returned (int u8 (pos status))) []
     pub code : List ℕ
-    pub entry : entry_code destination file ≡ some code
-    pub returns : Returns code status
+    pub offset : ℕ
+    pub entry : entry_offset destination file ≡ some offset
+    pub returns : Returns (byte_at file) offset code status
 
   pub verified : (file : File) (status : ℕ)
       → program.declarations.target ≡ apple_arm64
       → run main ≡ some (returned (int u8 (pos status)), [])
       → status < 256
-      → entry_code destination file ≡ some (return_code status)
+      → (offset : ℕ) → entry_offset destination file ≡ some offset
+      → traverse (byte_at file) (count_from offset 8) ≡ some (return_code status)
       → ImplementsMain file
-  verified file status target ran small linked = record {
+  verified file status target ran small offset found read = record {
     target = target;
     valid_target = subst⁻¹ IsValidTarget target valid;
     status = status;
@@ -140,8 +145,9 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
     permitted =
         by_running program (no_scripts program) main [] (returned (int u8 (pos status)), []) ran;
     code = return_code status;
-    entry = linked;
-    returns = return_code_correct status small;
+    offset = offset;
+    entry = found;
+    returns = return_code_correct (byte_at file) offset status small read;
   }
 
   pub meets_claim {κ μ} : {file : File} (compiled : ImplementsMain file) (claim : Claim {κ, μ})
@@ -192,13 +198,16 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   Extended u8 initial = words false initial 0 < 256
   Extended _ _ = Unit
 
-  pub record ImplementsExport (ty : IntTy) (name : Text) (file : File) : Type 0 where
+  pub record ImplementsExport (artifact : Artifact) (ty : IntTy) (name : Text) (file : File)
+      : Type 0 where
     pub target : program.declarations.target ≡ apple_arm64
     pub function : Function
     pub defined : program.functions mir.0 ≡ some function
     pub signature : export_type function ≡ some ty
     pub code : List ℕ
-    pub symbol : object_code destination name file ≡ some code
+    pub offset : ℕ
+    pub symbol : export_offset artifact destination name file (length code) ≡ some offset
+    pub read : traverse (byte_at file) (count_from offset (length code)) ≡ some code
     pub bytes : all (λ b. ltb b 256) code ≡ true
     pub correct : (initial : State)
         → Extended ty initial
@@ -258,23 +267,58 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
         pure_end program (no_scripts program) call (int ty (pos it.0)) memory (builds_tables f) boot
           it.3)
 
-  pub verified_object : (ty : IntTy) (name : Text) (file : File) (code : List ℕ)
+  pub verified_object :
+      (artifact : Artifact) (ty : IntTy) (name : Text) (file : File) (code : List ℕ)
       → program.declarations.target ≡ apple_arm64
-      → object_code destination name file ≡ some code
+      → (offset : ℕ) → export_offset artifact destination name file (length code) ≡ some offset
+      → traverse (byte_at file) (count_from offset (length code)) ≡ some code
       → all (λ b. ltb b 256) code ≡ true
       → (f : Function) → program.functions mir.0 ≡ some f
       → export_type f ≡ some ty
       → Check f ty code
-      → ImplementsExport ty name file
-  verified_object ty name file code target found bytes f defined signature proof = record {
-    target = target;
-    function = f;
-    defined = defined;
-    signature = signature;
-    code = code;
-    symbol = found;
-    bytes = bytes;
-    correct = λ initial extended _ _ _ _.
-        let it = justify f ty code proof initial extended in
-        (it.0, it.1, sound (eqb_IntTy ty u64) code initial it.0 it.2, it.3);
-  }
+      → ImplementsExport artifact ty name file
+  verified_object artifact ty name file code target offset found read bytes f defined signature
+        proof =
+      record {
+        target = target;
+        function = f;
+        defined = defined;
+        signature = signature;
+        code = code;
+        offset = offset;
+        symbol = found;
+        read = read;
+        bytes = bytes;
+        correct = λ initial extended _ _ _ _.
+            let it = justify f ty code proof initial extended in
+            (it.0, it.1, sound (eqb_IntTy ty u64) code initial it.0 it.2, it.3);
+      }
+
+  -- The caller enters at the dyld export, relative to the actual load address.
+  -- Instruction fetches now read the final executable directly.
+  pub linked_call :
+      {ty : IntTy} {name : Text} {file : File} (it : ImplementsExport Artifact.linked ty name file)
+      (base : ℕ) (initial : State)
+      → initial.pc ≡ base + it.offset
+      → Extended ty initial
+      → initial.pc % 4 ≡ 0
+      → initial.pc + length it.code ≤ 2 ^ 64
+      → initial.x 30 % 4 ≡ 0
+      → initial.x 30 < 2 ^ 64
+      → (n : ℕ) × (n < 2 ^ width ty)
+        × (finished : Finished (eqb_IntTy ty u64) it.code initial n) × Runs
+            (eqb_IntTy ty u64)
+            (byte_at file)
+            base initial
+            (record initial { pc = initial.x 30; x = finished.x })
+        × MayEnd program
+            (invoke it.function ty (words (eqb_IntTy ty u64) initial))
+            (returned (int ty (pos n)))
+            []
+  linked_call {file} it base initial entry extended aligned fits link valid_link =
+      let (n, small, finished, allowed) =
+        it.correct initial extended aligned fits link valid_link in
+      let offset : initial.pc - base ≡ it.offset = omega only entry in
+      (n, small, finished,
+        finished.ran (byte_at file) base (omega only entry) aligned fits (rw offset it.read),
+        allowed)

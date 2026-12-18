@@ -80,6 +80,7 @@ for destination in macos ios ios-simulator; do
   done
   xcrun --sdk "$sdk" clang -arch arm64 -Wall -Wextra -Werror -O2 \
     "$work/caller.c" "${objects[@]}" -o "$work/$destination-caller"
+  ./build.sh --verify --linked "$destination" "$work/pair.rt" "$work/$destination-caller"
 done
 
 expect_exit() {
@@ -127,6 +128,12 @@ reject 'got std.Option.none' ios "$work/other.rt" "$work/refused"
 reject 'TypeMismatch: in' --verify --object ios "$work/export.rt" "$work/ios-simulator-export.o"
 sed 's/scramble/other/' "$work/export.rt" > "$work/other.rt"
 reject 'TypeMismatch: in' --verify --object macos "$work/other.rt" "$work/macos-export.o"
+reject 'TypeMismatch: in' --verify --linked macos "$work/other.rt" "$work/macos-caller"
+reject 'TypeMismatch: in' --verify --linked ios "$work/pair.rt" "$work/ios-simulator-caller"
+reject 'TypeMismatch: in' --verify --linked macos "$work/pair.rt" "$work/macos-pair.o"
+# Same export name, different instructions.
+sed 's/0xfedcba9876543210/0x0123456789abcdef/' "$work/pair.rt" > "$work/other.rt"
+reject 'TypeMismatch: in' --verify --linked macos "$work/other.rt" "$work/macos-caller"
 # One fault at 255 is enough to reject the whole export.
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { x + 1 }' > "$work/other.rt"
 reject 'false ≡ true' --object macos "$work/other.rt" "$work/refused"

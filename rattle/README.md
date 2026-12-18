@@ -78,6 +78,18 @@ Use the same type for every parameter and the result. For example, `fn mix64(x: 
 
 The [object check](bootstrap/apple/src/Lib.antt) looks up the exported symbol and checks its ARM64 instructions against MIR for every input. For bytes, it enumerates all 256 values. For words, AnTT checks a [symbolic proof](bootstrap/apple/src/Word.antt) over all incoming register values. The build fails if the compiler cannot prove that each operation is defined. For example, `x + 1` overflows at the largest input, while `(x >> 1) + 1` fits. The proof search can also reject valid programs. Use `--verify --object` to repeat the check on an existing object.
 
+### Checking an export after linking
+
+Pass the executable inside the app bundle, using the same destination and source you used for the object.
+
+```sh
+bootstrap/apple/build.sh --verify --linked ios build/scramble.rt build/Example.app/Example
+```
+
+The [Mach-O reader](bootstrap/apple/src/MachO.antt) follows the [dyld export trie](bootstrap/apple/src/Dyld.antt) to `_scramble` and checks that the function starts there and fits inside executable `__TEXT,__text`. The `linked_call` theorem checks instruction fetches from that file at the caller's load address. It covers a call that enters at that export. It doesn't establish which function an arbitrary caller invokes.
+
+This check accepts thin arm64 executables with a regular, strong export and `LC_FUNCTION_STARTS`. Keep the function exported when linking. Binaries with hidden or stripped exports, encrypted code, or data embedded in the instruction stream are unsupported.
+
 ### Running a closed program
 
 A standalone program has a `fn main() -> u8` and no library dependencies.
@@ -99,7 +111,7 @@ The [reference front end](reference/README.md) lowers the file to MIR. The [MIR 
 
 ### What the checks assume
 
-Both proofs start at the MIR printed by `antt nf`. They trust the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). They assume a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a linker and loader that preserve the checked code. The caller must use the matching signature and [Apple's arm64 calling convention](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms). The checks cover the selected function only. They do not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
+The proofs start at the MIR printed by `antt nf`. They trust the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). They assume a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a loader that maps the checked bytes unchanged. An object-only check also trusts the static linker to preserve those bytes. The caller must use the matching signature and [Apple's arm64 calling convention](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms). The checks cover the selected function only. They do not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
 
 ## Building without proofs
 

@@ -1,15 +1,20 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# Compile and check a linked main or a relocatable C export.
+# Compile a main or a C export, or check the bytes in an existing file.
 set -euo pipefail
 
 verify=false
 if [ "${1:-}" = --verify ]; then verify=true; shift; fi
 object=false
-if [ "${1:-}" = --object ]; then object=true; shift; fi
+case "${1:-}" in
+  --object) artifact=relocatable; object=true; shift ;;
+  --linked)
+    if ! "$verify"; then echo "--linked requires --verify" >&2; exit 2; fi
+    artifact=linked; object=true; shift ;;
+esac
 if [ "$#" != 3 ]; then
-  echo "usage: $0 [--verify] [--object] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
+  echo "usage: $0 [--verify] [--object|--linked] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
   exit 2
 fi
 case "$1" in
@@ -118,8 +123,8 @@ if "$object"; then
   hint=${BASH_REMATCH[4]}
   bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[2]}" | paste -sd, -)
   compile_only=-c
-  subject="RattleLanguage.Syntax.$ty entry.0 file"
-  proof="[ ${bytes//,/, } ] refl refl refl _ refl refl ($hint)"
+  subject="RattleApple.MachO.$artifact RattleLanguage.Syntax.$ty entry.0 file"
+  proof="[ ${bytes//,/, } ] refl _ refl refl refl _ refl refl ($hint)"
 else
   if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ ){9}\[\]\)' <<< "$result"; then
     echo "expected a closed fn main() -> u8 with an empty trace, got $result" >&2
@@ -128,7 +133,7 @@ else
   bytes=$(grep -Eo '[0-9]+' <<< "$result" | paste -sd, -)
   compile_only=
   subject="file"
-  proof="${bytes%%,*} refl refl omega refl"
+  proof="${bytes%%,*} refl refl omega _ refl refl"
   bytes=${bytes#*,}
 fi
 if "$verify"; then

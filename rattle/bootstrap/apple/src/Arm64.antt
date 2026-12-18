@@ -5,15 +5,17 @@
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleLanguage.Bytes use from_list, read_digits
-from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Options use all, bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use BinaryOp, add, mul, shl, shr, strict, sub, wrapping
 from RattleLanguage.Value use byte, no_provenance
+from RattleReference.Prelude.Lists use count_from
 from native.Bool use eqb, leb, ltb
-from native.List use drop, drop-drop, length
+from native.List use length
 from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
-from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use fun_ext, refl, subst, ◌∙◌, ◌≡◌
 
 abbrev word_bytes : ℕ → List ℕ
 word_bytes n = [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 ]
@@ -79,6 +81,24 @@ pub data Instruction : Type 0 where
   write : (dest : ℕ) → ((ℕ → ℕ) → ℕ) → Instruction
   ret_x30 : Instruction
 
+-- The mapped bytes can have unrelated data on both sides.
+split_read : (image : ℕ → Option ℕ) (offset : ℕ) (first rest : List ℕ)
+    → traverse image (count_from offset (length (first ++ rest))) ≡ some (first ++ rest)
+    → (traverse image (count_from offset (length first)) ≡ some first)
+      × (traverse image (count_from (offset + length first) (length rest)) ≡ some rest)
+split_read image offset [] rest found =
+    let same : offset + 0 ≡ offset = omega in (refl, rw same found)
+split_read image offset (a ∷ more) rest found =
+    let next = traverse image (count_from (offset + 1) (length (more ++ rest))) in
+    let (b, head, after) =
+      bind_found (image offset) (λ b. bind next λ tail. some (b ∷ tail)) found in
+    let (tail, read, same) = bind_found next (λ tail. some (b ∷ tail)) after in
+    let first_byte : image offset ≡ some a = cc only (head, same) in
+    let remaining : next ≡ some (more ++ rest) = cc only (read, same) in
+    let (prefix, suffix) = split_read image (offset + 1) more rest remaining in
+    let position : offset + length (a ∷ more) ≡ offset + 1 + length more = omega in
+    (rw (first_byte, prefix), rw position suffix)
+
 mod _ (wide : Bool) where
   abbrev bits_per_register : ℕ
   bits_per_register = cond wide 64 32
@@ -116,10 +136,13 @@ mod _ (wide : Bool) where
       cond (eqb word 0xd65f03c0) (some ret_x30)
         (cond (beq wide (leb (2 ^ 31) word)) (decode_data (word % 2 ^ 31)) none)
 
-  abbrev fetch : List ℕ → ℕ → Option Instruction
-  fetch text offset =
-      let bytes = from_list (map (λ n. byte n no_provenance) (drop offset text)) in
+  abbrev decode_bytes : List ℕ → Option Instruction
+  decode_bytes text =
+      let bytes = from_list (map (λ n. byte n no_provenance) text) in
       bind (read_digits 4 bytes) decode
+
+  abbrev fetch : (ℕ → Option ℕ) → ℕ → Option Instruction
+  fetch image offset = bind (traverse image (count_from offset 4)) decode_bytes
 
   -- XZR and WZR both read as zero. A W write clears the high half of X.
   abbrev pub words : State → ℕ → ℕ
@@ -132,17 +155,14 @@ mod _ (wide : Bool) where
   }
   execute state ret_x30 = record state { pc = state.x 30 }
 
-  abbrev instruction_at : List ℕ → (base : ℕ) → State → Option Instruction
-  instruction_at text base state =
+  abbrev instruction_at : (ℕ → Option ℕ) → (base : ℕ) → State → Option Instruction
+  instruction_at image base state =
       cond (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64))
-        (fetch text (state.pc - base)) none
-
-  abbrev step : List ℕ → (base : ℕ) → State → Option State
-  step text base state = bind (instruction_at text base state) λ op. some (execute state op)
+        (fetch image (state.pc - base)) none
 
   -- Every step fetches from the same image using its current PC. The last
   -- instruction must return, and earlier instructions may write only registers 0..15.
-  pub data Runs (image : List ℕ) (base : ℕ) : State → State → Type 0 where
+  pub data Runs (image : ℕ → Option ℕ) (base : ℕ) : State → State → Type 0 where
     returns : (state : State)
         → instruction_at image base state ≡ some ret_x30
         → Runs image base state (execute state ret_x30)
@@ -152,27 +172,25 @@ mod _ (wide : Bool) where
         → Runs image base (execute state (write dest f)) last
         → Runs image base state last
 
-  -- Stepping through a suffix must agree with fetching from the whole section.
-  at_pc : (image : List ℕ) (base : ℕ) (state : State) {text : List ℕ} {op : Instruction}
+  at_pc : (image : ℕ → Option ℕ) (base : ℕ) (state : State) {text : List ℕ} {op : Instruction}
       → base ≤ state.pc
       → state.pc % 4 ≡ 0
       → state.pc + 4 ≤ 2 ^ 64
-      → drop (state.pc - base) image ≡ text
-      → fetch text 0 ≡ some op
+      → traverse image (count_from (state.pc - base) 4) ≡ some text
+      → decode_bytes text ≡ some op
       → instruction_at image base state ≡ some op
-  at_pc image base state inside aligned fits suffix decodes =
+  at_pc image base state inside aligned fits read decodes =
       let ok : leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64) ≡ true =
         grind_qf only (inside, aligned, fits) in
-      let op : fetch image (state.pc - base) ≡ _ = ap (λ bytes. fetch bytes 0) suffix ∙ decodes in
-      rw (ok, op)
+      rw (ok, read) decodes
 
   pub record Finished (text : List ℕ) (initial : State) (result : ℕ) : Type 0 where
     pub x : ℕ → ℕ
-    pub ran : (image : List ℕ) (base : ℕ)
+    pub ran : (image : ℕ → Option ℕ) (base : ℕ)
         → base ≤ initial.pc
         → initial.pc % 4 ≡ 0
         → initial.pc + length text ≤ 2 ^ 64
-        → drop (initial.pc - base) image ≡ text
+        → traverse image (count_from (initial.pc - base) (length text)) ≡ some text
         → Runs image base initial (record initial { pc = initial.x 30; x = x })
     pub kept : (i : ℕ) → 16 ≤ i → x i ≡ initial.x i
     pub returned : x 0 % 2 ^ bits_per_register ≡ result
@@ -187,8 +205,7 @@ mod _ (wide : Bool) where
   advance none _ _ _ = none
 
   abbrev pub evaluate : List ℕ → (ℕ → ℕ) → Option ℕ
-  evaluate (a ∷ b ∷ c ∷ d ∷ rest) w =
-      advance (fetch (a ∷ b ∷ c ∷ d ∷ rest) 0) rest w (evaluate rest)
+  evaluate (a ∷ b ∷ c ∷ d ∷ rest) w = advance (decode_bytes [ a, b, c, d ]) rest w (evaluate rest)
   evaluate _ _ = none
 
   changed_view : (state : State) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
@@ -210,7 +227,7 @@ mod _ (wide : Bool) where
 
   sound_step : (a b c d : ℕ) (rest : List ℕ)
       → Sound rest
-      → (op : Option Instruction) → fetch (a ∷ b ∷ c ∷ d ∷ rest) 0 ≡ op
+      → (op : Option Instruction) → decode_bytes [ a, b, c, d ] ≡ op
       → (initial : State) (result : ℕ)
       → advance op rest (words initial) (evaluate rest) ≡ some result
       → Finished (a ∷ b ∷ c ∷ d ∷ rest) initial result
@@ -219,8 +236,10 @@ mod _ (wide : Bool) where
       let end : length rest ≡ 0 = grind_qf only found in
       record {
         x = initial.x;
-        ran = λ image base inside aligned fits suffix.
-            returns initial (at_pc image base initial inside aligned (omega only fits) suffix code);
+        ran = λ image base inside aligned fits read.
+            let bytes = split_read image (initial.pc - base) [ a, b, c, d ] rest read in
+            returns initial
+              (at_pc image base initial inside aligned (omega only fits) bytes.0 code);
         kept = λ _ _. refl;
         returned = some-injective _ _ (rw end at found);
       }
@@ -232,18 +251,16 @@ mod _ (wide : Bool) where
       let same = untouched initial dest f small in
       record {
         x = it.x;
-        ran = λ image base inside aligned fits suffix.
+        ran = λ image base inside aligned fits read.
+            let (bytes, remaining) =
+              split_read image (initial.pc - base) [ a, b, c, d ] rest read in
             let offset : middle.pc - base ≡ initial.pc - base + 4 = omega only inside in
-            let next : drop (middle.pc - base) image ≡ rest =
-              ap (λ n. drop n image) offset
-              ∙ sym (drop-drop 4 (initial.pc - base) image)
-              ∙ ap (drop 4) suffix in
             writes initial dest f small
-              (at_pc image base initial inside aligned (omega only fits) suffix code)
+              (at_pc image base initial inside aligned (omega only fits) bytes code)
               (subst (λ pc. Runs image base middle (record initial { pc = pc; x = it.x }))
                 (same 30 omega)
                 (it.ran image base (omega only inside) (omega only aligned) (omega only fits)
-                  next));
+                  (rw offset remaining)));
         kept = λ i protected. it.kept i protected ∙ same i protected;
         returned = it.returned;
       }
@@ -252,22 +269,24 @@ mod _ (wide : Bool) where
   sound (a ∷ b ∷ c ∷ d ∷ rest) = sound_step a b c d rest (sound rest) _ refl
   sound _ = λ _ result never. absurd (none-ne-some result never)
 
--- The entire final state is specified. Only PC and X0 may change.
-pub Returns : List ℕ → ℕ → Type 0
-Returns text status =
+-- For a closed main even scratch registers other than X0 are preserved.
+abbrev pub Returns : (ℕ → Option ℕ) → (offset : ℕ) → List ℕ → ℕ → Type 0
+Returns image offset text status =
     (length text ≡ 8)
     × (all (λ n. ltb n 256) text ≡ true)
-    × ((initial : State)
+    × (traverse image (count_from offset 8) ≡ some text)
+    × ((base : ℕ) (initial : State)
+        → initial.pc ≡ base + offset
         → initial.pc % 4 ≡ 0
         → initial.pc + 8 ≤ 2 ^ 64
         → initial.x 30 % 4 ≡ 0
         → initial.x 30 < 2 ^ 64
-        → bind (step false text initial.pc initial) (step false text initial.pc)
-          ≡ some
-              (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) status (initial.x i) }))
+        → Runs false image base initial
+            (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) status (initial.x i) }))
 
-first_instruction :
-    (status : ℕ) → status < 256 → fetch false (return_code status) 0 ≡ some (write 0 λ _. status)
+first_instruction : (status : ℕ)
+    → status < 256
+    → decode_bytes false (movz false 0 status) ≡ some (write 0 λ _. status)
 first_instruction status small =
     let n = 0x52800000 + status * 32 + 0 in
     let word =
@@ -282,29 +301,30 @@ first_instruction status small =
       rw (is_data, narrow, low, opcode, dest, immediate) in
     decoded
 
-pub return_code_correct : (status : ℕ) → status < 256 → Returns (return_code status) status
-unfolding Returns
-return_code_correct status small =
+pub return_code_correct : (image : ℕ → Option ℕ) (offset status : ℕ)
+    → status < 256
+    → traverse image (count_from offset 8) ≡ some (return_code status)
+    → Returns image offset (return_code status) status
+return_code_correct image offset status small read =
     let valid : all (λ n. ltb n 256) (return_code status) ≡ true = grind_qf only small in
-    (refl, valid,
-      λ initial aligned fits _ _.
-        let text = return_code status in
-        let base = initial.pc in
-        let here : leb base base && eqb (base % 4) 0 && leb (base + 4) (2 ^ 64) ≡ true =
-          grind_qf only (aligned, fits) in
-        let next : leb base (base + 4) && eqb ((base + 4) % 4) 0 && leb (base + 4 + 4) (2 ^ 64)
-            ≡ true =
-          grind_qf only (aligned, fits) in
-        let start : base - base ≡ 0 = omega in
-        let second : base + 4 - base ≡ 4 = omega in
+    let (first, second) = split_read image offset (movz false 0 status) ret read in
+    (refl, valid, read,
+      λ base initial entry aligned fits _ _.
+        let here : initial.pc - base ≡ offset = omega only entry in
         let moved = execute false initial (write 0 λ _. status) in
-        let first : step false text base initial ≡ some moved =
-          rw (here, start, first_instruction status small) in
-        let last : step false text base moved ≡ some (execute false moved ret_x30) =
-          rw (next, second) in
-        ap (λ state. bind state (step false text base)) first
-        ∙ last
-        ∙ ap
-            (λ n.
-              some (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) n (initial.x i) }))
-            (omega only small))
+        let next : moved.pc - base ≡ offset + 4 = omega only entry in
+        let start =
+          at_pc false image base initial {text = movz false 0 status} {op = write 0 λ _. status}
+            (omega only entry) aligned (omega only fits) (rw here first)
+            (first_instruction status small) in
+        let last =
+          at_pc false image base moved {text = ret} {op = ret_x30} (omega only entry)
+            (omega only aligned) (omega only fits) (rw next second) refl in
+        let steps : Runs false image base initial (execute false moved ret_x30) =
+          writes initial 0 (λ _. status) omega start (returns moved last) in
+        let exact : status % 2 ^ 32 ≡ status = omega only small in
+        subst
+          (λ n.
+            Runs false image base initial
+              (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) n (initial.x i) }))
+          exact steps)

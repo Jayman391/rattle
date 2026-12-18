@@ -1,0 +1,102 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- dyld's export trie names image-relative addresses. LC_FUNCTION_STARTS
+-- must list the selected address and no other start inside the code.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from RattleLanguage.Bytes use Range, end_of, in_range, overlap, range
+from RattleLanguage.Options use all, any, is_some, only_if, ◌>>=◌
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+mod _ (read : ℕ → Option ℕ) where
+  abbrev byte : (limit offset : ℕ) → Option ℕ
+  byte limit offset = do _ ← only_if (ltb offset limit) tt; n ← read offset; only_if (ltb n 256) n
+
+  -- The tenth byte has just one usable bit. Reject redundant leading zeros.
+  abbrev uleb : (limit offset : ℕ) → Option (ℕ × ℕ)
+  uleb limit offset = digits 10 offset
+    where
+      digits : (fuel at : ℕ) → Option (ℕ × ℕ)
+      digits zero _ = none
+      digits (suc fuel) at = do
+        b ← byte limit at
+        _ ← only_if (ltb 0 fuel || leb b 1) tt
+        cond (ltb b 128) (some (b, at + 1)) do
+          (high, next) ← digits fuel (at + 1)
+          only_if (ltb 0 high) (b % 128 + 128 * high, next)
+
+  mod _ (trie : Range) where
+    -- Scan even a mismatched label to reach the next sibling, but never visit its subtree.
+    abbrev label : (fuel at : ℕ) → Option (List ℕ) → Option (ℕ × Option (List ℕ))
+    label zero _ _ = none
+    label (suc fuel) at remaining = do
+      b ← byte (end_of trie) at
+      cond (eqb b 0) (some (at + 1, remaining)) (
+          label fuel (at + 1)
+            (elim remaining [ some (first ∷ rest) ↦ only_if (eqb first b) rest | _ ↦ none ]))
+
+    -- Nodes need not be in address order. Reject pointers into this node or
+    -- its ancestors and require a unique matching edge.
+    abbrev edges : List Range → (parent count at : ℕ) → List ℕ → Option (ℕ × Option (ℕ × List ℕ))
+    edges _ _ zero at _ = some (at, none)
+    edges seen parent (suc count) at name = do
+      (pointer, suffix) ← label (end_of trie - at) at (some name)
+      _ ← only_if (ltb (at + 1) pointer) tt
+      (relative, next) ← uleb (end_of trie) pointer
+      (limit, found) ← edges seen parent count next name
+      let child = trie.start + relative
+      _ ← only_if (ltb child parent || leb limit child) tt
+      _ ← only_if (in_range trie child && not (any (λ r. in_range r child) seen)) tt
+      elim suffix [
+        | none ↦ some (limit, found)
+        | some rest ↦ only_if (not (is_some found)) (limit, some (child, rest))
+      ]
+
+    abbrev lookup : (fuel at : ℕ) → List ℕ → List Range → Option ℕ
+    lookup zero _ _ _ = none
+    lookup (suc fuel) at name seen = do
+      (size, terminal) ← uleb (end_of trie) at
+      let limit = terminal + size
+      count ← byte (end_of trie) limit
+      (after_node, match) ← edges seen at count (limit + 1) name
+      let current = range at (after_node - at)
+      _ ← only_if (not (any (overlap current) seen)) tt
+      elim name [
+        | [] ↦ do
+          -- A strong regular export is exactly flags=0 and the address.
+          (flags, next) ← uleb limit terminal
+          (address, after) ← uleb limit next
+          only_if (eqb flags 0 && eqb after limit) address
+        | _ ∷ _ ↦ do (child, rest) ← match; lookup fuel child rest (current ∷ seen)
+      ]
+
+  mod _ (limit address size : ℕ) where
+    -- Positive deltas followed by a zero terminator and zero padding.
+    abbrev functions : (fuel at previous : ℕ) → Bool → Option ℕ
+    functions zero _ _ _ = none
+    functions (suc fuel) at previous found = do
+      (delta, next) ← uleb limit at
+      let start = previous + delta
+      cond (eqb delta 0)
+          (only_if
+            (found
+              && all_below (limit - next)
+                  λ i. elim (read (next + i)) [ some zero ↦ true | _ ↦ false ])
+            address)
+          do
+            _ ← only_if (ltb start (2 ^ 64) && eqb (start % 4) 0) tt
+            _ ← only_if (leb start address || leb (address + size) start) tt
+            functions fuel next start (found || eqb start address)
+
+  abbrev pub exported : (trie starts : Range) (name : List ℕ) (size : ℕ) → Option ℕ
+  exported trie starts name size = do
+    _ ← only_if (ltb 0 trie.size && ltb 0 starts.size && not (overlap trie starts)) tt
+    _ ← only_if (is_some (read (end_of trie - 1)) && is_some (read (end_of starts - 1))) tt
+    _ ← only_if (ltb 0 (length name) && all (λ b. ltb 0 b && ltb b 256) name) tt
+    let symbol = 95 ∷ name
+    address ← lookup trie (suc (length symbol)) trie.start symbol []
+    _ ← only_if (ltb 0 size && eqb (size % 4) 0 && leb (address + size) (2 ^ 64)) tt
+    functions (end_of starts) address size starts.size starts.start 0 false
