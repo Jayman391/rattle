@@ -13,7 +13,7 @@ from RattleReference.Encoding.BuiltIn use
 from RattleReference.Macros.Expansion use derive_input, static_input
 from RattleReference.Names.Crates use Crate, add_headers, main_of, resolve_all, root_of
 from RattleReference.Names.Declarations use
-    Files, Pending, Written, declare_file, derive_macros, parse_items
+    Files, Pending, Written, declare_file, derive_macros, linux, parse_items
 from RattleReference.Names.Externs use defined_by
 from RattleReference.Names.Headers use with_header
 from RattleReference.Names.Items use
@@ -114,7 +114,7 @@ read_until files (suc modules) last (some id, pending, items) =
       let is_own = same_list same_text (map (λ it. (item items it).name) (skip 1 here.address))
       let only_own : Files =
           map (λ (path, contents). (path, if is_own path then contents else pure ([], none))) files
-      (more, after) ← starting_from items (declare_file only_own here)
+      (more, after) ← starting_from items (declare_file only_own linux here)
       let next : Option Id = elim (find has_file (since (id + 1) after)) [
         | some it ↦ some it.id
         | none ↦ none

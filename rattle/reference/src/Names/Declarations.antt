@@ -209,12 +209,8 @@ check_targets platform contents = elim (filter_map targets_of contents) [
   | _ ↦ invalid "a malformed or repeated targets attribute"
 ]
 
-abbrev pub parsed : Platform → List (List Text × Text) → Files
-parsed platform = map λ (path, source). (path,
-    do
-      contents ← parse_items source
-      when (is_empty path) (check_targets platform contents)
-      pure (contents, some (length source)))
+abbrev pub parsed : List (List Text × Text) → Files
+parsed = map λ (path, source). (path, do pure ((← parse_items source), some (length source)))
 
 -- Items nest no deeper than their text is long, so that is the fuel.
 abbrev Declare : Type 0
@@ -321,15 +317,15 @@ mod _ (files : Files) where
   declare_text parent source = do
     try_flat_map (← lift (parse_items source)) (declare (length source) parent)
 
-  abbrev pub declare_file : Item → Action Items (List Pending)
-  declare_file here = do
+  abbrev pub declare_file : Platform → Item → Action Items (List Pending)
+  declare_file platform here = do
     (contents, file) ← lift (written_inside (← get) here)
+    let root = here.id == here.crate
+    when root (lift (check_targets platform contents))
     let around = with_dialect contents here
     pending ← try_flat_map contents λ it.
-        if here.id == here.crate && is_some (targets_of it)
-        then pure []
-        else declare (unwrap_or file 0) around it
-    pure (if here.id == here.crate then an_allocator around ∷ pending else pending)
+        if root && is_some (targets_of it) then pure [] else declare (unwrap_or file 0) around it
+    pure (if root then an_allocator around ∷ pending else pending)
 
-  abbrev pub declare_crate : (root : Item) → Action Items (List Pending)
-  declare_crate root = modify (λ old. push old root) >> declare_file root
+  abbrev pub declare_crate : Platform → (root : Item) → Action Items (List Pending)
+  declare_crate platform root = modify (λ old. push old root) >> declare_file platform root

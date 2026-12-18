@@ -241,13 +241,13 @@ add_scope earlier files root declare = do
   for_each (since root.id resolved) (check_names resolved)
   add_headers with_header earlier root.id resolved
 
-abbrev add_files : Items → Crate → Files → Result Items
-add_files earlier crate files = do
+abbrev add_files : Platform → Items → Crate → Files → Result Items
+add_files platform earlier crate files = do
   root ← root_of earlier crate
-  add_scope earlier files root (declare_crate files root)
+  add_scope earlier files root (declare_crate files platform root)
 
 abbrev pub add_crate : Platform → Items → Crate → Result Items
-add_crate platform earlier crate = add_files earlier crate (parsed platform crate.files)
+add_crate platform earlier crate = add_files platform earlier crate (parsed crate.files)
 
 -- Only the exported entry loses its ABI. The normal placement checks still reject every
 -- other foreign declaration, including ones in modules, macro expansions or function bodies.
@@ -281,12 +281,12 @@ export_in (first ∷ rest) = do (name, later) ← export_in rest; pure (name, fi
 abbrev pub add_export : Platform → Items → Crate → Result (Item × Items)
 add_export linux _ _ = invalid "C exports require an Apple target"
 add_export platform earlier crate = do
-  (contents, size) ← elim (parsed platform crate.files) [
+  (contents, size) ← elim (parsed crate.files) [
     | [ ([], root) ] ↦ root
     | _ ↦ invalid "expected a single source file"
   ]
   (name, lowered) ← export_in contents
-  items ← add_files earlier crate [ ([], pure (lowered, size)) ]
+  items ← add_files platform earlier crate [ ([], pure (lowered, size)) ]
   let root = item items earlier.count
   require (is_empty (lookup_here items root values (text "main"))) "an object cannot define main"
   for_each (since root.id items) λ it.
