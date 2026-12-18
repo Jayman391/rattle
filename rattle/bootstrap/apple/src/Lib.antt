@@ -1,36 +1,36 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- The Apple bootstrap has no system call table. AnTT checks the bytes at
--- the entry of a closed executable or at a C symbol before or after linking.
+-- Check the executable entry or a C symbol before or after linking.
 
 pub mod Arm64
 pub mod Word
 pub mod Scalar
+pub mod Darwin
+pub mod Frame
 pub mod Dyld
 pub mod MachO
 from Arm64 use
-    Finished, Returns, Runs, State, evaluate, return_code, return_code_correct, sound, words
+    Finished, Returns, Runs, State, evaluate, fetch_word, return_code, return_code_correct, sound,
+    words
 from MachO use
-    Artifact, Destination, File, byte_at, device, entry_offset, export_offset, mac, simulator
+    Artifact, Destination, File, byte_at, device, entry_offset, export_offset, imported_stub, mac,
+    simulator
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
-from RattleBehavior.Behavior use Allows, HangingCalls, exited, has_returned
-from RattleBehavior.Budget use RuntimeConfig
 from RattleDenotation.Denotation use reserving
-from RattleDenotation.Operations use Invocation, call, for_frame, for_tables
+from RattleDenotation.Operations use Invocation, call, for_frame, for_tables, reserve, system_call
 from RattleDenotation.Platform use Event
 from RattleDenotation.Program use Program, enter
 from RattleDenotation.Tables use builds_tables
-from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
-from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
-from RattleIntegers.Integer use pos
+from RattleGuarantees.Guarantee use main_call
+from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Options use all, bind, traverse
 from RattleLanguage.Syntax use Function, IntTy, int, u64, u8
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use eqb_IntTy, int, width
-from RattleMachine.Fairness use in_calls
-from RattleMachine.Machine use MayEnd, Outcome, Starts, returned
+from RattleMachine.Machine use MayEnd, Outcome, returned
+from RattleMachine.Thread use Computation
 from RattleMachineTests.Run use by_running, ending_from, first_memory, pure_end
 from RattleMachineTests.Script use no_scripts
 from RattleMemory.Memory use Memory
@@ -41,16 +41,16 @@ from RattleReference.Names.Crates use Crate
 from RattleReference.Prelude use
     Outcome as Result, Text, accepted, count_from, pure, refused, text, ◌>>=◌
 from RattleReference.Program.Crates use
-    Platform, compile_crate, compile_export, export_type, ios, macos, main_id
+    Platform, compile_crate, compile_export, compile_main, export_type, ios, macos, main_id
 from RattleReference.Program.Linking use Compiled, link, no_crates
 use RattleTrees.Tree as Tree
 from native.Bool use all_below, eqb, ltb, of_all_below
 from native.List use length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], map, ◌∷◌
-from std.Logic use ∥∥₁_map
+from std.Logic use inl
 from std.Option use Option, none, some
-from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 valid : IsValidTarget apple_arm64
 valid = record {
@@ -67,22 +67,27 @@ platform mac = macos
 platform device = ios
 platform simulator = ios
 
--- The reference reserves the first crate for privileged definitions. The user
--- crate sees no library, so there are no language items to serialize with MIR.
+-- The reference reserves the first crate for privileged definitions.
 abbrev empty : Destination → Compiled
 empty destination =
     no_crates (platform destination) (record { max_type_depth = 128 })
       (record { search_depth = 128; max_macro_depth = 128 })
 
-abbrev pub lower : Destination → Bool → Text → Result (Text × ℕ × List Definition)
-lower destination object source =
+pub data Product : Type 0 where
+  closed object : Product
+  runtime : (core : Text) → Product
+
+abbrev pub lower : Destination → Product → Text → Result (Text × ℕ × List Definition)
+lower destination product source =
+    let library : Text = elim product [ runtime contents ↦ contents | _ ↦ [] ] in
     let core =
       compile_crate (empty destination)
-        (record { name = text "core"; dependencies = []; files = [ ([], []) ] }) in
+        (record { name = text "core"; dependencies = []; files = [ ([], library) ] }) in
     let app : Crate = record { name = text "app"; dependencies = []; files = [ ([], source) ] } in
-    let build = core >>= λ c. elim object [
-      | true ↦ compile_export c app
-      | false ↦ do
+    let build = core >>= λ c. elim product [
+      | object ↦ compile_export c app
+      | runtime _ ↦ do (id, definitions) ← compile_main c app; pure (text "main", id, definitions)
+      | closed ↦ do
         crates ← compile_crate c app
         pure (text "main", (← main_id crates), crates.definitions)
     ] in
@@ -99,6 +104,20 @@ matching : (actual : Option ℕ) (mir : Option (Outcome × List Event))
 matching (some n) (some (returned (int u8 (pos k)), [])) e = (n, grind_qf only e, refl,
     ap (λ value. some (returned (int u8 (pos value)), [])) (grind_qf only e))
 matching _ _ never = absurd (false≢true never)
+
+-- Recover the continuation to check symbolically. The proof must still show
+-- the exact two reservations, request name and arguments.
+abbrev resume : Computation → Computation
+resume t = elim (Tree.root t) [
+  | Tree.op (inl (reserve _)) next ↦ next tt
+  | _ ↦ Tree.node Tree.fault
+]
+
+abbrev after_request : Computation → ℤ → Computation
+after_request t = elim (Tree.root t) [
+  | Tree.op (inl (system_call _ _)) next ↦ next
+  | _ ↦ λ _. Tree.node Tree.fault
+]
 
 mod _ (destination : Destination) (mir : ℕ × List Definition) where
   abbrev program : Program
@@ -127,14 +146,14 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
     pub permitted : MayEnd program main (returned (int u8 (pos status))) []
     pub code : List ℕ
     pub offset : ℕ
-    pub entry : entry_offset destination file ≡ some offset
+    pub entry : entry_offset destination file 8 ≡ some offset
     pub returns : Returns (byte_at file) offset code status
 
   pub verified : (file : File) (status : ℕ)
       → program.declarations.target ≡ apple_arm64
       → run main ≡ some (returned (int u8 (pos status)), [])
       → status < 256
-      → (offset : ℕ) → entry_offset destination file ≡ some offset
+      → (offset : ℕ) → entry_offset destination file 8 ≡ some offset
       → traverse (byte_at file) (count_from offset 8) ≡ some (return_code status)
       → ImplementsMain file
   verified file status target ran small offset found read = record {
@@ -149,40 +168,6 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
     entry = found;
     returns = return_code_correct (byte_at file) offset status small read;
   }
-
-  pub meets_claim {κ μ} : {file : File} (compiled : ImplementsMain file) (claim : Claim {κ, μ})
-      → IsCorrect program mir.0 claim
-      → ∥ claim.ensures compiled.status [] ∥₁
-  meets_claim compiled claim correct = ∥∥₁_map (correct.ends_well _ [] compiled.permitted) λ it.
-      let same : it.0 ≡ compiled.status = grind_qf only it.2 in
-      subst (λ status. claim.ensures status []) same it.3
-
-  -- The entry function makes no requests. Resource limits therefore do not
-  -- affect the explanation of its final observation.
-  pub exit_allowed :
-      {file : File} (compiled : ImplementsMain file) (config : RuntimeConfig)
-      (may_hang : HangingCalls)
-      → Allows
-          (record { program = program; main = main; config = record config { inputs = none } })
-          may_hang
-          λ _. record {
-            status = exited compiled.status;
-            trace = [];
-            ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
-          }
-  exit_allowed compiled config may_hang =
-      let it = staying program compiled.permitted.2 in
-      ∣ record {
-        run = it.run;
-        starts = subst (Starts program main) it.starts compiled.permitted.1;
-        is_fair = staying_is_fair program it (in_calls may_hang) λ _. refl;
-        clock = λ time. time + it.since;
-        never_goes_back = λ time. omega;
-        never_stops = λ target. (target, omega);
-        explains = λ time.
-            rw (sym (it.stays (time + it.since) omega).0)
-              (has_returned, tt, λ _. omega, λ _. omega);
-      } ∣₁
 
   pub emit_object : Option (IntTy × List ℕ × String)
   emit_object = bind (program.functions mir.0) Scalar.compile
@@ -322,3 +307,111 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
       (n, small, finished,
         finished.ran (byte_at file) base (omega only entry) aligned fits (rw offset it.read),
         allowed)
+
+  abbrev pub runtime_program : Program
+  runtime_program = record program { system_calls = Darwin.calls }
+
+  pub emit_runtime : Option (List ℕ × String)
+  emit_runtime = bind (runtime_program.functions mir.0) Scalar.compile_runtime
+
+  abbrev next : ℤ → Computation
+  next = after_request (resume (resume (enter runtime_program main)))
+
+  abbrev RuntimeCheck : List ℕ → Type 0
+  RuntimeCheck code =
+      ((memory : Memory) × (first_memory runtime_program (no_scripts runtime_program)
+          ≡ done memory))
+      × (enter runtime_program main
+          ≡ reserving true for_frame (reserving true for_tables (Darwin.request_tree next)))
+      × ((pid : ℕ)
+          → 0 < pid
+          → pid < 2 ^ 31
+          → (initial : State)
+          → (n : ℕ) × (n < 256)
+            × (evaluate false code (λ i. cond (eqb i 0) pid (words false initial i)) ≡ some n)
+            × (next (pos pid) ≡ Tree.pure (int u8 (pos n))))
+
+  pub record ImplementsRuntime (file : File) : Type 0 where
+    pub target : runtime_program.declarations.target ≡ apple_arm64
+    pub valid_target : IsValidTarget runtime_program.declarations.target
+    pub code : List ℕ
+    pub offset : ℕ
+    pub stub : ℕ
+    pub entry : entry_offset destination file (16 + length code) ≡ some offset
+    pub binding : imported_stub destination file (text "getpid") ≡ some stub
+    pub call : Frame.call_target (byte_at file) offset ≡ some stub
+    pub load : fetch_word (byte_at file) (offset + 12) ≡ some 0xa8c17bfd
+    pub read : traverse (byte_at file) (count_from (offset + 16) (length code)) ≡ some code
+    pub bytes : all (λ b. ltb b 256) code ≡ true
+    pub checked : RuntimeCheck code
+
+  pub verified_runtime : (file : File) (code : List ℕ)
+      → runtime_program.declarations.target ≡ apple_arm64
+      → (offset : ℕ) → entry_offset destination file (16 + length code) ≡ some offset
+      → (stub : ℕ) → imported_stub destination file (text "getpid") ≡ some stub
+      → Frame.call_target (byte_at file) offset ≡ some stub
+      → fetch_word (byte_at file) (offset + 12) ≡ some 0xa8c17bfd
+      → traverse (byte_at file) (count_from (offset + 16) (length code)) ≡ some code
+      → all (λ b. ltb b 256) code ≡ true
+      → RuntimeCheck code
+      → ImplementsRuntime file
+  verified_runtime file code target offset entry stub binding branch load read bytes checked =
+      record {
+        target = target;
+        valid_target = subst⁻¹ IsValidTarget target valid;
+        code = code;
+        offset = offset;
+        stub = stub;
+        entry = entry;
+        binding = binding;
+        call = branch;
+        load = load;
+        read = read;
+        bytes = bytes;
+        checked = checked;
+      }
+
+  -- The stub and libSystem supply the reply. Execution on each side of that
+  -- boundary reads the linked image, including the PC-relative branch.
+  pub runtime_call : {file : File} (it : ImplementsRuntime file) (base : ℕ) (initial : State)
+      → initial.pc ≡ base + it.offset
+      → initial.pc % 4 ≡ 0
+      → initial.pc + 16 + length it.code ≤ 2 ^ 64
+      → base + it.stub < 2 ^ 64
+      → Frame.Ready initial
+      → let called = Frame.entered (base + it.stub) initial in
+        (Frame.invoke (byte_at file) base initial ≡ some called)
+        × ((pid : ℕ)
+            → 0 < pid
+            → pid < 2 ^ 31
+            → (back : State) → Frame.Reply called back pid
+            → (restored : Frame.Restored initial back) × (Frame.resume (byte_at file) base back
+                ≡ some restored.state)
+              × (n : ℕ) × (n < 256)
+              × (finished : Finished false it.code restored.state n) × Runs false
+                  (byte_at file)
+                  base restored.state
+                  (record restored.state { pc = initial.x 30; x = finished.x })
+              × MayEnd runtime_program main (returned (int u8 (pos n))) (Darwin.trace pid))
+  runtime_call {file} it base initial entry aligned fits _ ready =
+      let start : initial.pc - base ≡ it.offset = omega only entry in
+      (rw (start, it.call),
+        λ pid positive small back reply.
+          let restored = Frame.restored (base + it.stub) initial back pid ready reply in
+          let load : back.pc - base ≡ it.offset + 12 = omega only (entry, reply.pc) in
+          let offset : restored.state.pc - base ≡ it.offset + 16 =
+            omega only (entry, restored.pc) in
+          let registers = words false restored.state in
+          let same : (λ i. cond (eqb i 0) pid (registers i)) ≡ registers =
+            fun_ext λ i. grind_qf only (restored.result, reply.value) in
+          let ((memory, boot), enters, proof) = it.checked in
+          let (n, bound, result, ends) = proof pid positive small restored.state in
+          let finished = sound false it.code restored.state n (rw same at result) in
+          let ran =
+            finished.ran (byte_at file) base (omega only (entry, restored.pc))
+              (omega only (aligned, restored.pc)) (omega only (fits, restored.pc))
+              (rw offset it.read) in
+          (restored, rw (load, it.load) restored.popped, n, bound, finished,
+            rw (sym restored.link) ran,
+            Darwin.getpid_end runtime_program main memory true next pid n it.target refl boot enters
+              positive small ends))

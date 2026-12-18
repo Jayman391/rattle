@@ -6,10 +6,25 @@ set -euo pipefail
 : "${1:?usage: check.sh SIMULATOR_UDID}"
 cd "$(dirname "$0")"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+  if [ -n "${runner:-}" ]; then
+    # Do not leave a suspended child behind if PID discovery fails.
+    pkill -CONT -P "$runner" -f '/ios-simulator-pid$' || kill "$runner" 2>/dev/null || true
+    wait "$runner" || true
+  fi
+  rm -rf "$work"
+}
+runner=
+trap cleanup EXIT
 cat > "$work/main.rt" <<'PROGRAM'
 fn twice(n: u8) -> u8 { n + n }
 fn main() -> u8 { twice(21) }
+PROGRAM
+cat > "$work/pid.rt" <<'PROGRAM'
+fn main() -> u8 {
+    let pid = unsafe { core::darwin::getpid() } as u32;
+    ((pid ^ 7) & 255) as u8
+}
 PROGRAM
 
 cat > "$work/export.rt" <<'PROGRAM'
@@ -72,6 +87,7 @@ for destination in macos ios ios-simulator; do
     ios-simulator) sdk=iphonesimulator ;;
   esac
   ./build.sh "$destination" "$work/main.rt" "$work/$destination"
+  ./build.sh --runtime "$destination" "$work/pid.rt" "$work/$destination-pid"
   objects=()
   for name in export word pair eight; do
     file="$work/$destination-$name.o"
@@ -97,8 +113,30 @@ expect_exit 42 xcrun simctl spawn -s "$1" "$work/ios-simulator"
 expect_exit 0 "$work/macos-caller"
 expect_exit 0 xcrun simctl spawn -s "$1" "$work/ios-simulator-caller"
 
+"$work/macos-pid" &
+pid=$!
+expect_exit "$(( (pid ^ 7) & 255 ))" wait "$pid"
+
+# simctl has its own PID. Stop its child at launch to read the simulated PID.
+xcrun simctl spawn -s -w "$1" "$work/ios-simulator-pid" &
+runner=$!
+for ((attempt=0; attempt<50; attempt++)); do
+  pid=$(ps -axo pid=,ppid=,stat=,comm= |
+    awk -v parent="$runner" '$2 == parent && $3 ~ /^T/ && /ios-simulator-pid$/ { print $1 }')
+  if [ -n "$pid" ]; then break; fi
+  sleep 0.1
+done
+if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
+  echo 'could not identify the suspended simulator process' >&2
+  exit 1
+fi
+kill -CONT "$pid"
+expect_exit "$(( (pid ^ 7) & 255 ))" wait "$runner"
+runner=
+
 # A successful check with the same inputs distinguishes rejection from a broken verifier.
 ./build.sh --verify macos "$work/main.rt" "$work/macos"
+./build.sh --verify --runtime macos "$work/pid.rt" "$work/macos-pid"
 echo 'fn main() -> u8 { 255 }' > "$work/other.rt"
 ./build.sh macos "$work/other.rt" "$work/other"
 expect_exit 255 "$work/other"
@@ -113,6 +151,17 @@ reject() {
 }
 reject 'TypeMismatch: in' --verify macos "$work/main.rt" "$work/other"
 reject 'TypeMismatch: in' --verify ios "$work/main.rt" "$work/ios-simulator"
+# Change only the import name, keeping the call and result instructions intact.
+# The modified copy is solely an input to the verifier.
+LC_ALL=C sed 's/_getpid/_getuid/g' "$work/macos-pid" > "$work/wrong-import"
+test "$(wc -c < "$work/macos-pid")" -eq "$(wc -c < "$work/wrong-import")"
+reject 'TypeMismatch: in' --verify --runtime macos "$work/pid.rt" "$work/wrong-import"
+reject 'TypeMismatch: in' --verify --runtime ios "$work/pid.rt" "$work/ios-simulator-pid"
+sed 's/pid ^ 7/pid ^ 8/' "$work/pid.rt" > "$work/other.rt"
+reject 'TypeMismatch: in' --verify --runtime macos "$work/other.rt" "$work/macos-pid"
+echo 'fn main() -> u8 { unsafe { core::darwin::getpid() as u8 } }' > "$work/other.rt"
+reject 'the goal fails, at' --runtime macos "$work/other.rt" "$work/refused"
+grep -Fq '256' "$work/log"
 dd if="$work/macos" of="$work/short" bs=1 count=4096 2>/dev/null
 reject 'TypeMismatch: in' --verify macos "$work/main.rt" "$work/short"
 echo '#![targets("aarch64-ios")] fn main() -> u8 { 42 }' > "$work/other.rt"

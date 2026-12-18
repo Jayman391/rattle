@@ -92,6 +92,15 @@ main_id crates = do
     | _ ↦ invalid "main isn't a function"
   ]
 
+abbrev pub compile_main : Compiled → Crate → Result (Mir.FunctionId × List Definition)
+compile_main earlier crate = do
+  elim earlier.platform [ linux ↦ invalid "runtime main requires an Apple target" | _ ↦ pure tt ]
+  check_source crate
+  items ← add_crate earlier.platform earlier.items crate
+  id ← main_id (record earlier { items = items })
+  compiled ← compile_items earlier items (some id)
+  pure (id, compiled.definitions)
+
 abbrev compile_all : Compiled → List Crate → Result Compiled
 compile_all earlier [] = pure earlier
 compile_all earlier (first ∷ rest) = do compile_all (← compile_crate earlier first) rest

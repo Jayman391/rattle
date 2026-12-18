@@ -1,18 +1,19 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Straight-line unsigned functions with register locals.
+-- Straight-line integer functions with register locals.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌^◌
 from Prim.Native.String use String
 use RattleApple.Arm64 as Arm64
 use RattleApple.Word as Word
 from RattleDenotation.Expressions use update
+from RattleGuarantees.Calls use is_named
 from RattleLanguage.Operators use binary_mode
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, IntTy, Local, Operand, Rvalue, Statement, Ty, assign, block, constant,
-    copy, exit, i32, int, local_types, operand, return, shl, shr, skip, u32, u64, u8, unreachable,
-    wrapping, ◌⨾◌
+    BinaryOp, Body, Function, IntTy, Local, Operand, Rvalue, Statement, Ty, assign, block, cast,
+    constant, copy, exit, i32, int, intrinsic, isize, local_types, operand, return, shl, shr, skip,
+    system_call, u32, u64, u8, unreachable, wrapping, ◌⨾◌
 from RattleLanguage.Value use eqb_IntTy, width
 from RattleReference.Program.Crates use export_type
 from native.Bool use eqb, ltb
@@ -46,16 +47,20 @@ supported false u32 = true
 supported true u64 = true
 supported _ _ = false
 
+abbrev runtime : State → Bool
+runtime state = elim state.hints [ some h ↦ h.runtime | none ↦ false ]
+
 -- A shift can use a 32-bit count even when shifting a 64-bit word.
-abbrev fits : Bool → Ty → ℕ → Bool
-fits wide (int ty) bits =
-    (supported wide ty || eqb_IntTy ty i32 || eqb_IntTy ty u32) && ltb bits (2 ^ width ty)
+abbrev fits : State → Ty → ℕ → Bool
+fits state isize bits = runtime state && ltb bits (2 ^ 32)
+fits state (int ty) bits =
+    (supported state.wide ty || eqb_IntTy ty i32 || eqb_IntTy ty u32) && ltb bits (2 ^ width ty)
 fits _ _ _ = false
 
 abbrev read : State → Operand → Option (ℕ × State)
 read state (copy id) = do reg ← state.locals id; some (reg, state)
 read state (constant ty bits) = do
-  _ ← only_if (fits state.wide ty bits) tt
+  _ ← only_if (fits state ty bits) tt
   let next = record state { hints = map (λ h. Word.literal h state.next bits) state.hints }
   fresh next (Arm64.constant state.wide state.next bits)
 
@@ -71,9 +76,23 @@ truncates op = elim (binary_mode op) [ wrapping ↦ true | _ ↦ false ]
 
 abbrev compute : State → Rvalue → Option (ℕ × State)
 compute state (operand source) = read state source
-compute state (Rvalue.binary op (int ty) left right) = do
-  _ ← only_if (supported state.wide ty) tt
-  let byte = eqb_IntTy ty u8
+-- A strict cast preserves the number. The proof has to establish the bound.
+compute state (cast from (int to) source) = do
+  _ ←
+      only_if
+        (runtime state && elim from [
+          | isize ↦ eqb_IntTy to u32 || eqb_IntTy to u8
+          | int u32 ↦ eqb_IntTy to u8
+          | _ ↦ false
+        ])
+        tt
+  read state source
+compute state (Rvalue.binary op ty left right) = do
+  byte ← elim ty [
+    | int own ↦ only_if (supported state.wide own) (eqb_IntTy own u8)
+    | isize ↦ only_if (runtime state) false
+    | _ ↦ none
+  ]
   (a, first) ← read state left
   (b, second) ← read first right
   -- A W-register shift reduces the count modulo 32. A wrapping byte shift needs modulo 8.
@@ -114,7 +133,7 @@ mod _ (types : List Ty) where
     step (exit depth) state = some (record state { flow = exiting depth })
     step (assign id source) state = do
       ty ← get_elem? types id
-      _ ← only_if (fits state.wide ty 0) tt
+      _ ← only_if (fits state ty 0) tt
       (reg, after) ← compute state source
       some (record after { locals = update after.locals id reg })
     step (return source) state = do
@@ -122,12 +141,19 @@ mod _ (types : List Ty) where
       some (record after { flow = returning reg })
     step _ _ = none
 
+abbrev finish : Function → State → Option (List ℕ × String)
+finish f start = do
+  after ← lower (local_types f) f.body start
+  reg ← elim after.flow [ returning r ↦ some r | _ ↦ none ]
+  let code = after.code ++ cond (eqb reg 0) [] (Arm64.move after.wide 0 reg) ++ Arm64.ret
+  some (code, elim after.hints [ none ↦ "λ _. refl" | some h ↦ Word.proof h reg ])
+
 pub compile : Function → Option (IntTy × List ℕ × String)
 compile f = do
   argument ← export_type f
   let count = length f.parameters
   let wide = eqb_IntTy argument u64
-  after ← lower (local_types f) f.body (record {
+  (code, proof) ← finish f (record {
     wide = wide;
     locals = λ i. only_if (ltb i count) i;
     next = count;
@@ -135,6 +161,26 @@ compile f = do
     hints = only_if (not (eqb_IntTy argument u8)) (Word.start (width argument) count);
     flow = next_statement;
   })
-  reg ← elim after.flow [ returning r ↦ some r | _ ↦ none ]
-  let code = after.code ++ cond (eqb reg 0) [] (Arm64.move wide 0 reg) ++ Arm64.ret
-  some (argument, code, elim after.hints [ none ↦ "λ _. refl" | some h ↦ Word.proof h reg ])
+  some (argument, code, proof)
+
+-- The call frame supplies the first assignment's result in W0.
+pub compile_runtime : Function → Option (List ℕ × String)
+compile_runtime f = do
+  _ ← only_if (eqb f.generics.parameter_count 0) tt
+  _ ← elim f.parameters [ [] ↦ some tt | _ ↦ none ]
+  _ ← elim f.result [ int u8 ↦ some tt | _ ↦ none ]
+  elim f.body [
+    | block (assign id (intrinsic (system_call name) []) ⨾ rest) ⨾ later ↦ do
+      _ ← only_if (is_named "getpid" name) tt
+      _ ← elim (get_elem? f.variables id) [ some isize ↦ some tt | _ ↦ none ]
+      finish (record f { body = block rest ⨾ later })
+          (record {
+            wide = false;
+            locals = update (λ _. none) id 0;
+            next = 1;
+            code = [];
+            hints = some Word.after_getpid;
+            flow = next_statement;
+          })
+    | _ ↦ none
+  ]

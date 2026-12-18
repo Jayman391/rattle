@@ -4,7 +4,7 @@
 -- link register and no guarded control stack.
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleLanguage.Bytes use from_list, read_digits
+from RattleLanguage.Bytes use Bytes, from_list, read_digits
 from RattleLanguage.Options use all, bind, only_if, traverse
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use BinaryOp, add, mul, shl, shr, strict, sub, wrapping
@@ -73,7 +73,13 @@ pub record State : Type 0 where
   pub sp : ℕ
   pub nzcv : ℕ
   pub vectors : ℕ → ℕ
-  pub memory : ℕ → ℕ
+  pub memory : Bytes
+
+abbrev read_word : List ℕ → Option ℕ
+read_word text = read_digits 4 (from_list (map (λ n. byte n no_provenance) text))
+
+abbrev pub fetch_word : (ℕ → Option ℕ) → ℕ → Option ℕ
+fetch_word image offset = bind (traverse image (count_from offset 4)) read_word
 
 -- Only non-flag-setting register forms are decoded. The two-input variants
 -- require the shift and all other non-register fields to match exactly.
@@ -137,9 +143,7 @@ mod _ (wide : Bool) where
         (cond (beq wide (leb (2 ^ 31) word)) (decode_data (word % 2 ^ 31)) none)
 
   abbrev decode_bytes : List ℕ → Option Instruction
-  decode_bytes text =
-      let bytes = from_list (map (λ n. byte n no_provenance) text) in
-      bind (read_digits 4 bytes) decode
+  decode_bytes text = bind (read_word text) decode
 
   abbrev fetch : (ℕ → Option ℕ) → ℕ → Option Instruction
   fetch image offset = bind (traverse image (count_from offset 4)) decode_bytes

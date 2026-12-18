@@ -118,6 +118,19 @@ abbrev pub by_cases :
 by_cases true on_true _ = on_true λ _. refl
 by_cases false _ on_false = on_false λ _. refl
 
+abbrev pub first_world : Memory → World
+first_world memory = record { memory = memory; history = empty_history; sleepers = []; trace = [] }
+
+pub return_steps : (program : Program) (world : World) (v : Value)
+    → is_asleep world 0 ≡ false
+    → Steps program
+        (running [ at_node (root (pure v)) [ pure ] ] world)
+        (halted (returned v) world.trace)
+return_steps program world v awake = rw root-node (
+    first_step (schedules _ _ 0 _ refl awake (moves (returns v pure []))) (
+      rw root-node
+        (first_step (schedules _ _ 0 _ refl awake (halts _ (returned v) refl)) (no_steps _))))
+
 mod _ (program : Program) (foreign : ForeignScripts program) where
   -- As in a script, each proof is behind a function.
   abbrev pub Moves : Thread → Type 0
@@ -369,30 +382,22 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
   abbrev pub first_memory : Result Memory
   first_memory = initial_memory program placement
 
-  abbrev first_world : Memory → World
-  first_world memory = record {
-    memory = memory;
-    history = empty_history;
-    sleepers = [];
-    trace = [];
-  }
-
-  -- A symbolic argument can leave the evaluator stuck. A proof of the call's
-  -- tree suffices when only the function's prologue precedes its return.
-  pub pure_end : (i : Invocation) (v : Value) (memory : Memory) (tables : Bool)
+  -- A symbolic argument or reply can leave the evaluator stuck. A proof can
+  -- give the remaining steps directly after the function reserves its frame and tables.
+  pub after_prologue :
+      (i : Invocation) (v : Value) (memory : Memory) (tables : Bool) (body : Computation)
+      (trace : List Event)
       → first_memory ≡ done memory
-      → enter program i ≡ reserving true for_frame (reserving tables for_tables (pure v))
-      → MayEnd program i (returned v) []
-  pure_end i v memory tables boot enters =
+      → enter program i ≡ reserving true for_frame (reserving tables for_tables body)
+      → Steps program
+          (running [ at_node (root body) [ pure ] ] (first_world memory))
+          (halted (returned v) trace)
+      → MayEnd program i (returned v) trace
+  after_prologue i v memory tables body trace boot enters finish =
       let world = first_world memory in
       let Rest = λ (needed : Bool).
-        Steps program
-          (running [ at_node (root (reserving needed for_tables (pure v))) [ pure ] ] world)
-          (halted (returned v) []) in
-      let finish : Rest false = rw root-node (
-        first_step (schedules _ _ 0 _ refl refl (moves (returns v pure []))) (
-          rw root-node
-            (first_step (schedules _ _ 0 _ refl refl (halts _ (returned v) refl)) (no_steps _)))) in
+        Steps program (running [ at_node (root (reserving needed for_tables body)) [ pure ] ] world)
+          (halted (returned v) trace) in
       let after_frame : (needed : Bool) → Rest needed = elim [
         | false ↦ finish
         | true ↦
@@ -404,6 +409,14 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
           rw (enters, root-node)
             (first_step (schedules _ _ 0 _ refl refl (moves (reserves for_frame _ _)))
               (after_frame tables))))
+
+  pub pure_end : (i : Invocation) (v : Value) (memory : Memory) (tables : Bool)
+      → first_memory ≡ done memory
+      → enter program i ≡ reserving true for_frame (reserving tables for_tables (pure v))
+      → MayEnd program i (returned v) []
+  pure_end i v memory tables boot enters =
+      after_prologue i v memory tables (pure v) [] boot enters
+        (return_steps program (first_world memory) v refl)
 
   mod _ (invocation : Invocation) (schedule : Schedule) where
     abbrev pub first_state : Memory → ScriptState

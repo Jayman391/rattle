@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs and single-function arm64 objects. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs, a call to Darwin's `getpid`, and single-function arm64 objects. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -105,9 +105,31 @@ bootstrap/apple/build.sh ios-simulator build/example.rt build/simulator
 
 The iOS outputs are standalone Mach-O executables. The device build still needs packaging and signing to run on a phone. To test on macOS and an installed iOS simulator, run `bootstrap/apple/check.sh SIMULATOR_UDID`. A crate can restrict this path with `#![targets("aarch64-macos")]` or `#![targets("aarch64-ios")]`.
 
-The [reference front end](reference/README.md) lowers the file to MIR. The [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run that returns a byte with an empty event trace within its evaluation limits. The bootstrap emits that result as a constant return and invokes the SDK linker. It rejects programs that need input or other system calls. There is no general Darwin runtime yet.
+The [reference front end](reference/README.md) lowers the file to MIR. The [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run that returns a byte with an empty event trace within its evaluation limits. The bootstrap emits that result as a constant return and invokes the SDK linker.
 
 [AnTT checks](bootstrap/apple/src/Lib.antt) that the linked entry instructions return the same byte as a possible run of the MIR. The `exit_allowed` theorem explains that exit using a fair MIR run. If the MIR has a separate proof of `IsCorrect`, `meets_claim` carries its postcondition to the returned byte. To repeat the entry check, use `bootstrap/apple/build.sh --verify macos build/example.rt build/example`.
+
+### Calling Darwin
+
+With `--runtime`, `main` starts with one call to [`core::darwin::getpid`](bootstrap/apple/core.rt). It can use straight-line integer arithmetic on the reply. This is the only runtime call supported so far.
+
+```sh
+cat > build/pid.rt <<'PROGRAM'
+fn main() -> u8 {
+    let pid = unsafe { core::darwin::getpid() } as u32;
+    ((pid ^ 7) & 255) as u8
+}
+PROGRAM
+bootstrap/apple/build.sh --runtime macos build/pid.rt build/pid
+build/pid & pid=$!
+status=0
+wait "$pid" || status=$?
+test "$status" -eq "$(( (pid ^ 7) & 255 ))"
+```
+
+The `runtime_call` theorem checks the branch from `LC_MAIN` to the stub listed for libSystem's `_getpid`, the [stack frame](bootstrap/apple/src/Frame.antt), and the instructions that compute the exit status. For every positive signed 32-bit PID, it proves a [MIR run](bootstrap/apple/src/Darwin.antt) with that request, reply and result. The mask matters. A direct cast to `u8` fails at PID 256. Use `--verify --runtime ios build/pid.rt Example.app/Example` to check the signed executable.
+
+The caller must provide 16 writable bytes below the aligned stack pointer, separate from the image. The proof assumes the stub and dynamic loader honor the indirect symbol table without interposition, and that libSystem returns the process ID according to the ABI.
 
 ### What the checks assume
 

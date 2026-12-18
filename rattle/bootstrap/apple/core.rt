@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("aarch64-macos", "aarch64-ios")]
+
+pub mod darwin {
+    #[system_call = "getpid"]
+    pub unsafe fn getpid() -> isize;
+}

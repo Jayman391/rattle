@@ -1,0 +1,146 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The frame record of a non-leaf Apple arm64 main. The caller supplies 16
+-- writable bytes immediately below SP, disjoint from the executable image.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleApple.Arm64 use State, fetch_word
+from RattleLanguage.Bytes use digits, from_offset, overwrite, range, read_number
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Bytes use Agree, overwrite_inside, overwrite_outside, read_written_number
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use no_provenance
+from native.Bool use eqb
+from std.Bool use cond, ◌&&◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub record Ready (initial : State) : Type 0 where
+  pub aligned : initial.sp % 16 ≡ 0
+  pub room : 16 ≤ initial.sp
+  pub stack : initial.sp < 2 ^ 64
+  pub frame : initial.x 29 < 2 ^ 64
+  pub link : initial.x 30 < 2 ^ 64
+  pub returns : initial.x 30 % 4 ≡ 0
+
+-- STP X29, X30, [SP, #-16]!
+abbrev pub push : State → State
+push state =
+    let sp = state.sp - 16 in
+    let first = overwrite (range sp 8) (digits (state.x 29) no_provenance) state.memory in
+    record state {
+      pc = state.pc + 4;
+      sp = sp;
+      memory = overwrite (range (sp + 8) 8) (digits (state.x 30) no_provenance) first;
+    }
+
+-- MOV X29, SP
+abbrev pub set_frame : State → State
+set_frame state = record state { pc = state.pc + 4; x = λ i. cond (eqb i 29) state.sp (state.x i) }
+
+abbrev pub branch_link : (target : ℕ) → State → State
+branch_link target state = record state {
+  pc = target;
+  x = λ i. cond (eqb i 30) (state.pc + 4) (state.x i);
+}
+
+abbrev pub entered : (target : ℕ) → State → State
+entered target initial = branch_link target (set_frame (push initial))
+
+-- Only a forward BL to a stub after __text is supported. The top bit of
+-- imm26 must be zero. The displacement is relative to the BL itself.
+abbrev pub call_target : (ℕ → Option ℕ) → (offset : ℕ) → Option ℕ
+call_target image offset = do
+  save ← fetch_word image offset
+  frame ← fetch_word image (offset + 4)
+  branch ← fetch_word image (offset + 8)
+  _ ← only_if (eqb save 0xa9bf7bfd && eqb frame 0x910003fd) tt
+  only_if (eqb (branch / 2 ^ 25) (0x94000000 / 2 ^ 25)) (offset + 8 + 4 * (branch % 2 ^ 26))
+
+abbrev pub invoke : (ℕ → Option ℕ) → (base : ℕ) → State → Option State
+invoke image base initial = do
+  target ← call_target image (initial.pc - base)
+  some (entered (base + target) initial)
+
+-- X18 is reserved to the platform. Only the low halves of V8..V15 are
+-- callee-saved, and X30 need not survive the call.
+pub record Reply (called back : State) (pid : ℕ) : Type 0 where
+  pub pc : back.pc ≡ called.x 30
+  pub stack : back.sp ≡ called.sp
+  pub value : back.x 0 % 2 ^ 32 ≡ pid
+  pub kept : (i : ℕ) → 19 ≤ i → i ≤ 29 → back.x i ≡ called.x i
+  pub vectors : (i : ℕ) → 8 ≤ i → i ≤ 15 → back.vectors i % 2 ^ 64 ≡ called.vectors i % 2 ^ 64
+  pub saved : Agree 16 (from_offset called.sp back.memory) (from_offset called.sp called.memory)
+
+abbrev loaded : State → (frame link : ℕ) → State
+loaded state frame link = record state {
+  pc = state.pc + 4;
+  sp = state.sp + 16;
+  x = λ i. cond (eqb i 29) frame (cond (eqb i 30) link (state.x i));
+}
+
+-- LDP X29, X30, [SP], #16
+abbrev pub pop : State → Option State
+pop state = do
+  frame ← read_number little_endian 8 (from_offset state.sp state.memory)
+  link ← read_number little_endian 8 (from_offset (state.sp + 8) state.memory)
+  some (loaded state frame link)
+
+abbrev pub resume : (ℕ → Option ℕ) → (base : ℕ) → State → Option State
+resume image base state = do
+  instruction ← fetch_word image (state.pc - base)
+  _ ← only_if (eqb instruction 0xa8c17bfd) tt
+  pop state
+
+pub record Restored (initial back : State) : Type 0 where
+  pub state : State
+  pub popped : pop back ≡ some state
+  pub pc : state.pc ≡ initial.pc + 16
+  pub stack : state.sp ≡ initial.sp
+  pub link : state.x 30 ≡ initial.x 30
+  pub result : state.x 0 ≡ back.x 0
+  pub kept : (i : ℕ) → 19 ≤ i → i ≤ 29 → state.x i ≡ initial.x i
+  pub vectors : (i : ℕ) → 8 ≤ i → i ≤ 15 → state.vectors i % 2 ^ 64 ≡ initial.vectors i % 2 ^ 64
+  pub memory : state.memory ≡ back.memory
+  pub flags : state.nzcv ≡ back.nzcv
+
+pub restored : (target : ℕ) (initial back : State) (pid : ℕ)
+    → Ready initial
+    → Reply (entered target initial) back pid
+    → Restored initial back
+restored target initial back pid ready reply =
+    let called = entered target initial in
+    let sp = called.sp in
+    let fp = digits (initial.x 29) no_provenance in
+    let lr = digits (initial.x 30) no_provenance in
+    let first = overwrite (range sp 8) fp initial.memory in
+    let frame =
+      read_written_number little_endian 8 (initial.x 29) no_provenance
+        (from_offset back.sp back.memory) ready.frame
+        λ i inside.
+          ap back.memory (ap (λ address. address + i) reply.stack)
+          ∙ reply.saved i (omega only inside)
+          ∙ overwrite_outside (range (sp + 8) 8) lr first (sp + i) (grind_qf only inside)
+          ∙ overwrite_inside (range sp 8) fp initial.memory i inside in
+    let link =
+      read_written_number little_endian 8 (initial.x 30) no_provenance
+        (from_offset (back.sp + 8) back.memory) ready.link
+        λ i inside.
+          let address : back.sp + 8 + i ≡ sp + (8 + i) = omega only reply.stack in
+          let same : sp + (8 + i) ≡ sp + 8 + i = omega in
+          ap back.memory address
+          ∙ reply.saved (8 + i) (omega only inside)
+          ∙ ap called.memory same
+          ∙ overwrite_inside (range (sp + 8) 8) lr first i inside in
+    record {
+      state = loaded back (initial.x 29) (initial.x 30);
+      popped = rw (frame, link);
+      pc = omega only reply.pc;
+      stack = omega only (reply.stack, ready.room);
+      link = refl;
+      result = refl;
+      kept = λ i low high. grind_qf only (low, high, reply.kept i low high);
+      vectors = reply.vectors;
+      memory = refl;
+      flags = refl;
+    }

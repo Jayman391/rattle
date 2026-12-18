@@ -15,7 +15,8 @@ from RattleLanguage.Syntax use acquire_release, seq_cst, strict, wrapping
 from RattleReference.Encoding.Vectors use vector_intrinsics
 from RattleReference.Names.Items use Item, Items, attribute, item, lang
 from RattleReference.Prelude use
-    List, Option, String, [], any, filter_map, get_elem?, map, none, only_if, spells, ◌++◌, ◌∷◌
+    List, Option, String, [], any, filter_map, get_elem?, map, none, only_if, some, spells,
+    if◌then◌else◌, ◌&&◌, ◌++◌, ◌==◌, ◌∷◌
 
 abbrev intrinsics : List (String × Intrinsic)
 intrinsics =
@@ -108,7 +109,10 @@ intrinsics =
 abbrev pub intrinsic_of : Item → Option Intrinsic
 intrinsic_of it =
     let names = filter_map (attribute it) [ "intrinsic", "system_call" ] in
-    get_elem? (filter_map (λ row. only_if (any (spells row.0) names) row.1) intrinsics) 0
+    -- Only the Apple core declares getpid here. Linux declares it in std.
+    if it.crate == 0 && any (spells "getpid") names
+    then some (of_mir (Mir.system_call "getpid"))
+    else get_elem? (filter_map (λ row. only_if (any (spells row.0) names) row.1) intrinsics) 0
 
 abbrev pub lang_items : Items → LangItems
 lang_items items = record {

@@ -1,0 +1,149 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A single getpid request. Darwin's pid_t is signed 32-bit, while a MIR
+-- system call returns an isize. Every positive pid_t is a possible answer.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Allows, HangingCalls, at_most, exited, has_returned, refusals_in, takes_at_most
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use Invocation, await_reply, for_frame, for_tables, system_call
+from RattleDenotation.Platform use Buffer, Event, OpenCall, SystemCall, calls_in, replied, requested
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use i64, u8
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Value use fits, int
+from RattleMachine.Fairness use in_calls
+from RattleMachine.Machine use
+    MayEnd, Starts, calls_platform, first_step, performs, returned, schedules
+from RattleMachine.Thread use Computation
+from RattleMachine.World use perform, start_call
+from RattleMachineTests.Run use after_prologue, first_memory, first_world, return_steps
+from RattleMachineTests.Script use no_scripts
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, op, pure
+from native.Bool use ltb
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, ∥∥₁_map
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev empty : Buffer
+empty = record { start = null; size = 0 }
+
+abbrev getpid : SystemCall
+getpid = record {
+  header = λ _. empty;
+  list = λ _ _. empty;
+  footprint =
+      λ _ _. elim [ [] ↦ some (record { arguments = []; sent = []; filled = [] }) | _ ↦ none ];
+  accepts = elim [ [] ↦ true | _ ↦ false ];
+  exits = false;
+  allows = λ _ reply. elim reply.received [
+    | [] ↦ elim reply.result [ pos pid ↦ ltb 0 pid && ltb pid (2 ^ 31) | _ ↦ false ]
+    | _ ↦ false
+  ];
+  can_answer = λ _ _. (pos 1, refl, refl);
+}
+
+abbrev pub calls : String → Option SystemCall
+calls name = only_if (is_named "getpid" name) getpid
+
+abbrev pending : OpenCall
+pending = record {
+  row = getpid;
+  request = record { name = "getpid"; arguments = []; sent = [] };
+  filled = [];
+}
+
+abbrev pub trace : ℕ → List Event
+trace pid = [ requested 0 pending.request,
+    replied 0 (record { request = pending.request; received = []; result = pos pid }) ]
+
+abbrev pub request_tree : (ℤ → Computation) → Computation
+request_tree next = node (op (inl (system_call "getpid" [])) next)
+
+pub getpid_end :
+    (program : Program) (i : Invocation) (memory : Memory) (tables : Bool) (next : ℤ → Computation)
+    (pid n : ℕ)
+    → program.declarations.target ≡ apple_arm64
+    → program.system_calls "getpid" ≡ calls "getpid"
+    → first_memory program (no_scripts program) ≡ done memory
+    → enter program i ≡ reserving true for_frame (reserving tables for_tables (request_tree next))
+    → 0 < pid
+    → pid < 2 ^ 31
+    → next (pos pid) ≡ pure (int u8 (pos n))
+    → MayEnd program i (returned (int u8 (pos n))) (trace pid)
+getpid_end program i memory tables next pid n target offered boot enters positive small ends =
+    let before = first_world memory in
+    let asked = record before { trace = [ requested 0 pending.request ] } in
+    let after = record before { trace = trace pid } in
+    let opened : start_call program.declarations.target 0 (program.system_calls "getpid") "getpid"
+          [] (λ _. 0) before
+        ≡ done (pending, asked) =
+      rw (target, offered) in
+    let legal : fits i64 (pos pid) && (ltb 0 pid && ltb pid (2 ^ 31)) ≡ true =
+      grind_qf only (positive, small) in
+    let answered : perform program.declarations.target 0 (await_reply pending) ([], pos pid) asked
+        ≡ done (pos pid, after) =
+      rw (target, legal) in
+    after_prologue program (no_scripts program) i (int u8 (pos n)) memory tables (request_tree next)
+      (trace pid) boot enters
+      (rw root-node (
+        first_step
+          (schedules _ _ 0 _ refl refl
+            (calls_platform "getpid" [] next _ (λ _. 0) pending asked opened))
+          (first_step
+            (schedules _ _ 0 _ refl refl
+              (performs (await_reply pending) next _ ([], pos pid) (pos pid) after answered))
+            (rw ends (return_steps program after (int u8 (pos n)) refl)))))
+
+mod _ (program : Program) (main status : ℕ) (events : List Event)
+    (permitted : MayEnd program (main_call main) (returned (int u8 (pos status))) events) where
+  pub meets_claim {κ μ} : (claim : Claim {κ, μ})
+      → IsCorrect program main claim
+      → ∥ claim.ensures status (calls_in events) ∥₁
+  meets_claim claim correct = ∥∥₁_map (correct.ends_well _ events permitted) λ it.
+      let same : it.0 ≡ status = grind_qf only it.2 in
+      subst (λ code. claim.ensures code (calls_in events)) same it.3
+
+  -- Both a silent return and getpid's two events have zero resource refusals.
+  pub exit_allowed :
+      ((mapped spawned : ℕ → Bool) → refusals_in mapped spawned events ≡ 0)
+      → (config : RuntimeConfig) (may_hang : HangingCalls)
+      → Allows
+          (record {
+            program = program;
+            main = main_call main;
+            config = record config { inputs = none };
+          })
+          may_hang
+          λ _. record {
+            status = exited status;
+            trace = calls_in events;
+            ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+          }
+  exit_allowed no_refusals config may_hang =
+      let it = staying program permitted.2 in
+      ∣ record {
+        run = it.run;
+        starts = subst (Starts program (main_call main)) it.starts permitted.1;
+        is_fair = staying_is_fair program it (in_calls may_hang) λ _. refl;
+        clock = λ time. time + it.since;
+        never_goes_back = λ time. omega;
+        never_stops = λ target. (target, omega);
+        explains = λ time. rw (sym (it.stays (time + it.since) omega).0) (has_returned, tt,
+            λ size. omega only (no_refusals size λ _. false),
+            λ most. omega only (no_refusals (at_most most) (takes_at_most config most)));
+      } ∣₁

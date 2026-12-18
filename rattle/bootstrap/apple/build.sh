@@ -6,15 +6,16 @@ set -euo pipefail
 
 verify=false
 if [ "${1:-}" = --verify ]; then verify=true; shift; fi
-object=false
+product=closed
 case "${1:-}" in
-  --object) artifact=relocatable; object=true; shift ;;
+  --runtime) product=runtime; shift ;;
+  --object) artifact=relocatable; product=object; shift ;;
   --linked)
     if ! "$verify"; then echo "--linked requires --verify" >&2; exit 2; fi
-    artifact=linked; object=true; shift ;;
+    artifact=linked; product=object; shift ;;
 esac
 if [ "$#" != 3 ]; then
-  echo "usage: $0 [--verify] [--object|--linked] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
+  echo "usage: $0 [--verify] [--object|--linked|--runtime] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
   exit 2
 fi
 case "$1" in
@@ -51,10 +52,17 @@ cat > "$work/antt-project.json" <<'PROJECT'
 }
 PROJECT
 module=$work/src/Lib.antt
+# Pass raw bytes, never source syntax, through the generated module.
+source_bytes() {
+  printf '[ '
+  od -An -v -tu1 < "$1" | awk '{for (i=1; i<=NF; i++) printf "%s, ", $i}'
+  printf ']'
+}
+
 {
   cat <<SOURCE
 from Prim.Native.Nat use ℕ
-from RattleApple use lower
+from RattleApple use lower, $product
 from RattleApple.MachO use $destination
 from RattleReference.Encoding.BuiltIn use Definition
 from RattleReference.Prelude use Outcome, accepted
@@ -62,14 +70,15 @@ from std.List use List, [], ◌∷◌
 
 abbrev source : List ℕ
 SOURCE
-  # Pass raw bytes, never source syntax, through the generated module.
-  printf 'source = [ '
-  od -An -v -tu1 < "$2" | awk '{for (i=1; i<=NF; i++) printf "%s, ", $i}'
-  cat <<SOURCE
-]
-abbrev pub result : Outcome (List ℕ × ℕ × List Definition)
-result = lower $destination std.Bool.$object source
-SOURCE
+  printf 'source = '
+  source_bytes "$2"
+  printf '\nabbrev pub result : Outcome (List ℕ × ℕ × List Definition)\n'
+  printf 'result = lower %s (%s' "$destination" "$product"
+  if [ "$product" = runtime ]; then
+    printf ' '
+    source_bytes "$here/core.rt"
+  fi
+  printf ') source\n'
 } > "$module"
 evaluate=("$antt" nf --no-cache --whole "$module" result)
 lowered=$("${evaluate[@]}")
@@ -79,7 +88,13 @@ if [[ "$lowered" != "accepted "* ]]; then
 fi
 
 # As in stage 0, the trusted reference front end hands the proof checker concrete MIR.
-if "$object"; then
+symbol=main
+if [ "$product" = runtime ]; then
+  claim=ImplementsRuntime
+  certify=verified_runtime
+  emit=emit_runtime
+  output='List N.ℕ × Prim.Native.String.String'
+elif [ "$product" = object ]; then
   claim=ImplementsExport
   certify=verified_object
   emit=emit_object
@@ -94,7 +109,6 @@ else
   certify=verified
   emit=emit
   output='List N.ℕ'
-  symbol=main
 fi
 cat > "$module" <<SOURCE
 use Prim.Native.Nat as N
@@ -113,7 +127,18 @@ abbrev pub result : Option ($output)
 result = $emit $destination mir
 SOURCE
 result=$("${evaluate[@]}")
-if "$object"; then
+compile_only=
+subject="file"
+if [ "$product" = runtime ]; then
+  pattern='^std\.Option\.some \((([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
+  if [[ ! "$result" =~ $pattern ]]; then
+    echo "expected a getpid call followed by scalar arithmetic, got $result" >&2
+    exit 1
+  fi
+  hint=${BASH_REMATCH[3]}
+  bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[1]}" | paste -sd, -)
+  proof="[ ${bytes//,/, } ] refl _ refl _ refl refl refl refl refl ($hint)"
+elif [ "$product" = object ]; then
   pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32|u64), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
   if [[ ! "$result" =~ $pattern ]]; then
     echo "unsupported export $symbol, got $result" >&2
@@ -131,8 +156,6 @@ else
     exit 1
   fi
   bytes=$(grep -Eo '[0-9]+' <<< "$result" | paste -sd, -)
-  compile_only=
-  subject="file"
   proof="${bytes%%,*} refl refl omega _ refl refl"
   bytes=${bytes#*,}
 fi
@@ -140,7 +163,13 @@ if "$verify"; then
   image=$3
 else
   image=$work/linked
-  printf '.text\n.p2align 2\n.globl _%s\n_%s:\n.byte %s\n' "$symbol" "$symbol" "$bytes" |
+  {
+    printf '.text\n.p2align 2\n.globl _%s\n_%s:\n' "$symbol" "$symbol"
+    if [ "$product" = runtime ]; then
+      printf '%s\n' 'stp x29, x30, [sp, #-16]!' 'mov x29, sp' 'bl _getpid' 'ldp x29, x30, [sp], #16'
+    fi
+    printf '.byte %s\n' "$bytes"
+  } |
     xcrun --sdk "$sdk" clang -target "$target" ${compile_only:+"$compile_only"} -x assembler - -o "$image"
 fi
 

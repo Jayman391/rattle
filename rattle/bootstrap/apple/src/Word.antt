@@ -6,12 +6,12 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String, ◌++◌
 from RattleIntegers.Integer use pos, ◌-ℤ◌
-from RattleLanguage.Syntax use BinaryOp, IntTy, add, mul, shl, shr, strict, sub, u32
+from RattleLanguage.Syntax use BinaryOp, IntTy, add, i64, mul, shl, shr, strict, sub, u32
 from RattleLanguage.Value use fits, unsigned_of, width
 from RattleLemmas.Text use text_of
 from RattleReference.Prelude use digits_of
 from native.Nat use add-mod_right, mod-eq_of_lt
-from std.Bool use true
+from std.Bool use Bool, cond, false, true
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -19,6 +19,13 @@ from std.Path use ◌≡◌
 pub fits_word : (ty : IntTy) {n : ℕ} → n < 2 ^ width ty → fits (unsigned_of ty) (pos n) ≡ true
 fits_word u32 small = grind_qf only small
 fits_word _ small = grind_qf only small
+
+-- A Darwin pid_t fits in W0 while MIR receives an isize.
+pub fits_isize : {n : ℕ} → n < 2 ^ 32 → fits i64 (pos n) ≡ true
+fits_isize small = grind_qf only small
+
+pub isize_bits : {n : ℕ} → n < 2 ^ 32 → n % 2 ^ 64 ≡ n
+isize_bits small = omega
 
 pub subtract : (a b : ℕ) → b ≤ a → pos a -ℤ pos b ≡ pos (a - b)
 subtract a b safe = grind_qf only safe
@@ -30,16 +37,19 @@ subtract_bits size a b safe small =
 
 pub record Hints : Type 0 where
   pub bits : ℕ
+  pub runtime : Bool
   pub lets : String
   pub equations : String
 
 abbrev number : ℕ → String
 number n = text_of (digits_of n)
 
-abbrev facts : ℕ → String → String
-facts bits i =
-    let ty = "RattleLanguage.Syntax.u" ++ number bits in
-    ", RattleApple.Word.fits_word " ++ ty ++ " b" ++ i ++ ", native.Nat.mod-eq_of_lt b" ++ i
+abbrev facts : Hints → String → String
+facts hints i =
+    let ty = "RattleLanguage.Syntax.u" ++ number hints.bits in
+    let unsigned = ", RattleApple.Word.fits_word " ++ ty ++ " b" ++ i in
+    let signed = ", RattleApple.Word.fits_isize b" ++ i ++ ", RattleApple.Word.isize_bits b" ++ i in
+    unsigned ++ ", native.Nat.mod-eq_of_lt b" ++ i ++ cond hints.runtime signed ""
 
 abbrev binding : ℕ → String → String → String → String
 binding bits i expr bound =
@@ -48,15 +58,20 @@ binding bits i expr bound =
     ++ " = " ++ bound ++ " in "
 
 abbrev pub start : (bits count : ℕ) → Hints
-start bits zero = record { bits = bits; lets = ""; equations = "" }
+start bits zero = record { bits = bits; runtime = false; lets = ""; equations = "" }
 start bits (suc count) =
     let hints = start bits count in
     let i = number count in
     let arg = "N.◌%◌ (initial.x " ++ i ++ ") " ++ number (2 ^ bits) in
     record hints {
       lets = hints.lets ++ binding bits i arg "omega";
-      equations = hints.equations ++ facts bits i;
+      equations = hints.equations ++ facts hints i;
     }
+
+abbrev pub after_getpid : Hints
+after_getpid =
+    let hints = record (start 32 0) { runtime = true } in
+    record hints { lets = binding 32 "0" "pid" "omega"; equations = facts hints "0" }
 
 abbrev pub literal : Hints → (dest n : ℕ) → Hints
 literal hints dest n = record hints {
@@ -74,7 +89,7 @@ binary hints op dest left right =
     let small = "b" ++ number left ++ " b" ++ number right in
     let step = λ (expr bound extra laws : String). some (record hints {
       lets = hints.lets ++ extra ++ binding hints.bits i expr bound;
-      equations = hints.equations ++ laws ++ facts hints.bits i;
+      equations = hints.equations ++ laws ++ facts hints i;
     }) in
     let scale = "(N.◌^◌ 2 " ++ b ++ ")" in
     let shift = "let shift" ++ i ++ " : N.◌<◌ " ++ b ++ " " ++ bits ++ " = omega in " in
@@ -118,9 +133,21 @@ binary hints op dest left right =
       | _ ↦ none
     ]
 
+abbrev tree_laws : String
+tree_laws =
+    "RattleTrees.Proofs.Tree.root-node, RattleTrees.Proofs.Tree.pure-bind, RattleTrees.Proofs.Tree.node-bind"
+
 abbrev pub proof : Hints → ℕ → String
 proof hints reg =
     let i = number reg in
-    "(_, refl), λ initial. " ++ hints.lets ++ "(x" ++ i ++ ", b" ++ i
-    ++ ", simp (native.Bits.zero-bit_or" ++ hints.equations
-    ++ "), simp (RattleTrees.Proofs.Tree.pure-bind" ++ hints.equations ++ "))"
+    let start =
+      cond hints.runtime ("simp (" ++ tree_laws ++ "), λ pid positive small initial. ")
+        "λ initial. " in
+    let bound = cond hints.runtime ("let byte : N.◌<◌ x" ++ i ++ " 256 = omega in ") "" in
+    let laws =
+      cond hints.runtime (tree_laws ++ ", RattleApple.Word.fits_word RattleLanguage.Syntax.u8 byte")
+        "RattleTrees.Proofs.Tree.pure-bind" in
+    let result = "(x" ++ i ++ ", " ++ cond hints.runtime "byte" ("b" ++ i) in
+    let machine = ", simp (native.Bits.zero-bit_or" ++ hints.equations ++ ")" in
+    "(_, refl), " ++ start ++ hints.lets ++ bound ++ result ++ machine ++ ", simp (" ++ laws
+    ++ hints.equations ++ "))"
