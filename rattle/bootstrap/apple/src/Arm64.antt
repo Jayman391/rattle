@@ -9,11 +9,11 @@ from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use BinaryOp, add, mul, shl, shr, strict, sub, wrapping
 from RattleLanguage.Value use byte, no_provenance
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length
+from native.List use drop, drop-drop, length
 from std.Bool use cond, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
-from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 abbrev word_bytes : ℕ → List ℕ
 word_bytes n = [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 ]
@@ -104,10 +104,13 @@ execute state (write dest f) = record state {
 }
 execute state ret_x30 = record state { pc = state.x 30 }
 
+abbrev instruction_at : List ℕ → (base : ℕ) → State → Option Instruction
+instruction_at text base state =
+    cond (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64))
+      (fetch text (state.pc - base)) none
+
 abbrev step : List ℕ → (base : ℕ) → State → Option State
-step text base state =
-    cond (leb base state.pc && eqb (state.pc % 4) 0)
-      (bind (fetch text (state.pc - base)) λ op. some (execute state op)) none
+step text base state = bind (instruction_at text base state) λ op. some (execute state op)
 
 -- The entire final state is specified. Only PC and X0 may change.
 pub Returns : List ℕ → ℕ → Type 0
@@ -139,11 +142,14 @@ unfolding Returns
 return_code_correct status small =
     let valid : all (λ n. ltb n 256) (return_code status) ≡ true = grind_qf only small in
     (refl, valid,
-      λ initial aligned _ _ _.
+      λ initial aligned fits _ _.
         let text = return_code status in
         let base = initial.pc in
-        let here : leb base base && eqb (base % 4) 0 ≡ true = grind_qf only aligned in
-        let next : leb base (base + 4) && eqb ((base + 4) % 4) 0 ≡ true = grind_qf only aligned in
+        let here : leb base base && eqb (base % 4) 0 && leb (base + 4) (2 ^ 64) ≡ true =
+          grind_qf only (aligned, fits) in
+        let next : leb base (base + 4) && eqb ((base + 4) % 4) 0 && leb (base + 4 + 4) (2 ^ 64)
+            ≡ true =
+          grind_qf only (aligned, fits) in
         let start : base - base ≡ 0 = omega in
         let second : base + 4 - base ≡ 4 = omega in
         let moved = execute initial (write 0 λ _. status) in
@@ -157,22 +163,40 @@ return_code_correct status small =
               some (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) n (initial.x i) }))
             (omega only small))
 
--- Straight-line code can only write W0..W15 before returning through X30.
--- Each instruction consumes the next four bytes of the same immutable section.
-pub data Runs : List ℕ → State → State → Type 0 where
-  returns : (text : List ℕ) (state : State)
-      → length text ≡ 4
-      → fetch text 0 ≡ some ret_x30
-      → Runs text state (execute state ret_x30)
-  writes : (text : List ℕ) (state : State) {last : State} (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+-- Every step fetches from the same image using its current PC. The last
+-- instruction must return, and earlier instructions may write only W0..W15.
+pub data Runs (image : List ℕ) (base : ℕ) : State → State → Type 0 where
+  returns : (state : State)
+      → instruction_at image base state ≡ some ret_x30
+      → Runs image base state (execute state ret_x30)
+  writes : (state : State) {last : State} (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
       → dest < 16
-      → fetch text 0 ≡ some (write dest f)
-      → Runs (drop 4 text) (execute state (write dest f)) last
-      → Runs text state last
+      → instruction_at image base state ≡ some (write dest f)
+      → Runs image base (execute state (write dest f)) last
+      → Runs image base state last
+
+-- Stepping through a suffix must agree with fetching from the whole section.
+at_pc : (image : List ℕ) (base : ℕ) (state : State) {text : List ℕ} {op : Instruction}
+    → base ≤ state.pc
+    → state.pc % 4 ≡ 0
+    → state.pc + 4 ≤ 2 ^ 64
+    → drop (state.pc - base) image ≡ text
+    → fetch text 0 ≡ some op
+    → instruction_at image base state ≡ some op
+at_pc image base state inside aligned fits suffix decodes =
+    let ok : leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64) ≡ true =
+      grind_qf only (inside, aligned, fits) in
+    let op : fetch image (state.pc - base) ≡ _ = ap (λ bytes. fetch bytes 0) suffix ∙ decodes in
+    rw (ok, op)
 
 pub record Finished (text : List ℕ) (initial : State) (result : ℕ) : Type 0 where
   pub x : ℕ → ℕ
-  pub ran : Runs text initial (record initial { pc = initial.x 30; x = x })
+  pub ran : (image : List ℕ) (base : ℕ)
+      → base ≤ initial.pc
+      → initial.pc % 4 ≡ 0
+      → initial.pc + length text ≤ 2 ^ 64
+      → drop (initial.pc - base) image ≡ text
+      → Runs image base initial (record initial { pc = initial.x 30; x = x })
   pub kept : (i : ℕ) → 16 ≤ i → x i ≡ initial.x i
   pub returned : x 0 % 2 ^ 32 ≡ result
 
@@ -220,7 +244,8 @@ sound_step a b c d rest ih (some ret_x30) code initial result found =
     let end : length rest ≡ 0 = grind_qf only found in
     record {
       x = initial.x;
-      ran = returns _ initial (rw end) code;
+      ran = λ image base inside aligned fits suffix.
+          returns initial (at_pc image base initial inside aligned (omega only fits) suffix code);
       kept = λ _ _. refl;
       returned = some-injective _ _ (rw end at found);
     }
@@ -232,9 +257,17 @@ sound_step a b c d rest ih (some (write dest f)) code initial result found =
     let same = untouched initial dest f small in
     record {
       x = it.x;
-      ran = writes _ initial dest f small code (
-          subst (λ pc. Runs rest middle (record initial { pc = pc; x = it.x })) (same 30 omega)
-            it.ran);
+      ran = λ image base inside aligned fits suffix.
+          let offset : middle.pc - base ≡ initial.pc - base + 4 = omega only inside in
+          let next : drop (middle.pc - base) image ≡ rest =
+            ap (λ n. drop n image) offset
+            ∙ sym (drop-drop 4 (initial.pc - base) image)
+            ∙ ap (drop 4) suffix in
+          writes initial dest f small
+            (at_pc image base initial inside aligned (omega only fits) suffix code)
+            (subst (λ pc. Runs image base middle (record initial { pc = pc; x = it.x }))
+              (same 30 omega)
+              (it.ran image base (omega only inside) (omega only aligned) (omega only fits) next));
       kept = λ i protected. it.kept i protected ∙ same i protected;
       returned = it.returned;
     }
