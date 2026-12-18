@@ -47,6 +47,32 @@ pub extern "C" fn classify(x: u8) -> u8 {
     if x < 16 { x + 240 } else if x == 128 { 7 } else { x - 16 }
 }
 PROGRAM
+cat > "$work/swap.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn swap(mut x: u8) -> u8 {
+    let mut a = x;
+    let mut b = 7u8;
+    while x != 0 {
+        let old = a;
+        a = b;
+        b = old;
+        x = x >> 1;
+    }
+    a
+}
+PROGRAM
+cat > "$work/breakloop.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn breakloop(mut x: u8) -> u8 {
+    loop {
+        if x <= 7 { break; }
+        x = x >> 1;
+        if x > 42 { continue; }
+        x = x ^ 1;
+    }
+    x
+}
+PROGRAM
 cat > "$work/distance.rt" <<'PROGRAM'
 #[unsafe(no_mangle)]
 pub extern "C" fn distance(a: u32, b: u32) -> u32 { diff(a, b) }
@@ -60,6 +86,18 @@ PROGRAM
 for name in distance chain; do
   echo 'fn diff(a: u32, b: u32) -> u32 { if a < b { b - a } else { a - b } }' >> "$work/$name.rt"
 done
+cat > "$work/rounds.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn rounds(mut x: u32, key: u32) -> u32 {
+    let mut i = 0u32;
+    while i < 4 {
+        let y = x ^ key;
+        x = (y << 5) | (y >> 27);
+        i = i + 1;
+    }
+    x
+}
+PROGRAM
 cat > "$work/word.rt" <<'PROGRAM'
 #[unsafe(no_mangle)]
 pub extern "C" fn mix(x: u32) -> u32 {
@@ -87,8 +125,11 @@ cat > "$work/caller.c" <<'CALLER'
 #include <stdint.h>
 extern uint8_t scramble(uint8_t);
 extern uint8_t classify(uint8_t);
+extern uint8_t swap(uint8_t);
+extern uint8_t breakloop(uint8_t);
 extern uint32_t distance(uint32_t, uint32_t);
 extern uint32_t chain(uint32_t, uint32_t);
+extern uint32_t rounds(uint32_t, uint32_t);
 extern uint32_t mix(uint32_t);
 extern uint64_t mix64(uint64_t, uint64_t);
 extern uint64_t pick(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -97,6 +138,15 @@ int main(void) {
         unsigned y = x ^ 165;
         if (scramble(x) != (uint8_t)((y << 3) | (y >> 5))) return 1;
         if (classify(x) != (x < 16 ? x + 240 : x == 128 ? 7 : x - 16)) return 5;
+        unsigned bits = 0;
+        for (unsigned n = x; n; n >>= 1) ++bits;
+        if (swap(x) != (bits & 1 ? 7 : x)) return 8;
+        unsigned n = x;
+        while (n > 7) {
+            n >>= 1;
+            if (n <= 42) n ^= 1;
+        }
+        if (breakloop(x) != n) return 9;
     }
     if (distance(0, UINT32_MAX) != UINT32_MAX || distance(UINT32_MAX, 0) != UINT32_MAX ||
         distance(UINT32_MAX, UINT32_MAX) != 0) return 6;
@@ -106,6 +156,12 @@ int main(void) {
         if (distance(x, y) != (x < y ? y - x : x - y)) return 6;
         uint32_t dx = x < 7 ? 7 - x : x - 7, dy = y < 7 ? 7 - y : y - 7;
         if (chain(x, y) != ((dx ^ dy) & 255)) return 7;
+        uint32_t r = x;
+        for (unsigned k = 0; k < 4; ++k) {
+            uint32_t t = r ^ y;
+            r = (t << 5) | (t >> 27);
+        }
+        if (rounds(x, y) != r) return 10;
         if (mix(x) != ((y << 7) | (y >> 25))) return 2;
         uint64_t a = ((uint64_t)y << 32) | x;
         uint64_t b = i * UINT64_C(0x9e3779b97f4a7c15);
@@ -130,14 +186,14 @@ for destination in macos ios ios-simulator; do
     ./build.sh --runtime "$destination" "$work/$name.rt" "$work/$destination-$name"
   done
   objects=()
-  for name in export word pair eight nested distance chain; do
+  for name in export word pair eight nested distance chain swap breakloop rounds; do
     file="$work/$destination-$name.o"
     ./build.sh --object "$destination" "$work/$name.rt" "$file"
     objects+=("$file")
   done
   xcrun --sdk "$sdk" clang -arch arm64 -Wall -Wextra -Werror -O2 \
     "$work/caller.c" "${objects[@]}" -o "$work/$destination-caller"
-  for name in pair distance chain; do
+  for name in pair distance chain swap rounds; do
     ./build.sh --verify --linked "$destination" "$work/$name.rt" "$work/$destination-caller"
   done
 done
@@ -265,6 +321,12 @@ pub extern "C" fn bad(x: u8) -> u8 { subtract(x) }
 fn subtract(x: u8) -> u8 { if x == 0 { x - 1 } else { x } }
 PROGRAM
 reject "other has \`false\` (found)" --object macos "$work/fault.rt" "$work/refused"
+# A loop that never finishes for zero must fail verification before execution.
+sed 's/while x != 0/while x == 0/' "$work/swap.rt" > "$work/other.rt"
+reject "other has \`false\` (found)" --object macos "$work/other.rt" "$work/refused"
+# A symbolic-bound word loop exceeds the proof unroller and is refused.
+echo '#[unsafe(no_mangle)] pub extern "C" fn slow(mut x: u32) -> u32 { while x != 0 { x = x >> 1; } x }' > "$work/other.rt"
+reject 'unsupported export slow' --object macos "$work/other.rt" "$work/refused"
 # The unused addressable helper above becomes reachable here.
 sed 's/diff(a, b)/addressable(a)/' "$work/distance.rt" > "$work/other.rt"
 reject 'unsupported export distance' --object macos "$work/other.rt" "$work/refused"

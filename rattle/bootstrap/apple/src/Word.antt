@@ -3,21 +3,27 @@
 -- Hints for a symbolic check of a word function. Each computed value
 -- names an expression and a proof that it fits. The checker compares the
 -- result with both MIR and the independently decoded object.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String, ◌++◌
 from RattleIntegers.Integer use pos, ◌-ℤ◌
-from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, add, eq, ge, gt, i64, le, lt, mul, ne, shl, shr, strict, sub, u32
 from RattleLanguage.Value use fits, unsigned_of, width
 from RattleLemmas.Text use text_of
 pub from RattleMachineTests.Run use by_cases
 from RattleReference.Prelude use digits_of
-from native.Bool use eqb
+from RattleTrees.Node use Signature
+from RattleTrees.Proofs.Tree use again, iterate_unfold
+from RattleTrees.Tree use Tree, iterate, root, ◌>>=◌ as bind_tree
+from native.Bool use eqb, leb, ltb
 from native.Nat use add-mod_right, add-zero, mod-eq_of_lt
 from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
+from std.Path use ap, ◌≡◌
 
 -- The same range fact discharges the MIR type check and register truncation.
 pub fits_word : (ty : IntTy) {n : ℕ} → n < 2 ^ width ty → fits (unsigned_of ty) (pos n) ≡ true
@@ -44,15 +50,20 @@ pub record Hints : Type 0 where
   pub runtime : Bool
   next : ℕ
   names : ℕ → String
+  known : ℕ → Option ℕ
   pub depth : ℕ
   pub lets : String
-  pub equations : String
+  pub machine : String
+  pub mir : String
 
 abbrev number : ℕ → String
 number n = text_of (digits_of n)
 
-abbrev facts : Hints → String → String
-facts hints i =
+abbrev machine_facts : String → String
+machine_facts i = ", native.Nat.mod-eq_of_lt b" ++ i
+
+abbrev mir_facts : Hints → String → String
+mir_facts hints i =
     let ty = "RattleLanguage.Syntax.u" ++ number hints.bits in
     let unsigned = ", RattleApple.Word.fits_word " ++ ty ++ " b" ++ i in
     let signed = ", RattleApple.Word.fits_isize b" ++ i ++ ", RattleApple.Word.isize_bits b" ++ i in
@@ -70,9 +81,11 @@ start bits zero = record {
   runtime = false;
   next = 0;
   names = number;
+  known = λ _. none;
   depth = 0;
   lets = "";
-  equations = "";
+  machine = "";
+  mir = "";
 }
 start bits (suc count) =
     let hints = start bits count in
@@ -81,80 +94,142 @@ start bits (suc count) =
     record hints {
       next = suc count;
       lets = hints.lets ++ binding bits i arg "omega";
-      equations = hints.equations ++ facts hints i;
+      machine = hints.machine ++ machine_facts i;
+      mir = hints.mir ++ mir_facts hints i;
     }
 
 abbrev pub after_getpid : Hints
 after_getpid =
     let hints = record (start 32 0) { runtime = true; next = 1 } in
-    record hints { lets = binding 32 "0" "pid" "omega"; equations = facts hints "0" }
+    record hints {
+      lets = binding 32 "0" "pid" "omega";
+      machine = machine_facts "0";
+      mir = mir_facts hints "0";
+    }
 
 -- A helper can release a register while its old value still occurs in the proof.
-abbrev rebind : Hints → (dest : ℕ) → Hints
-rebind hints dest = record hints {
+abbrev rebind : Hints → (dest : ℕ) → Option ℕ → Hints
+rebind hints dest value = record hints {
   next = suc hints.next;
   names = λ reg. cond (eqb reg dest) (number hints.next) (hints.names reg);
+  known = λ reg. cond (eqb reg dest) value (hints.known reg);
 }
 
+abbrev pub copy : Hints → (dest src : ℕ) → Hints
+copy hints dest src = record hints {
+  names = λ reg. cond (eqb reg dest) (hints.names src) (hints.names reg);
+  known = λ reg. cond (eqb reg dest) (hints.known src) (hints.known reg);
+}
+
+abbrev pub parallel : Hints → List (ℕ × ℕ) → Hints
+parallel hints copies = go copies hints
+  where
+    go : List (ℕ × ℕ) → Hints → Hints
+    go [] current = current
+    go ((dest, src) ∷ rest) current = go rest (record current {
+      names = λ reg. cond (eqb reg dest) (hints.names src) (current.names reg);
+      known = λ reg. cond (eqb reg dest) (hints.known src) (current.known reg);
+    })
+
 abbrev pub literal : Hints → (dest n : ℕ) → Hints
-literal hints dest n = record (rebind hints dest) {
+literal hints dest n = record (rebind hints dest (some n)) {
   lets = hints.lets ++ binding hints.bits (number hints.next) (number n) "omega";
 }
 
+abbrev known_reg : Hints → ℕ → Option ℕ
+known_reg hints reg = cond (eqb reg 31) (some 0) (hints.known reg)
+
+abbrev fold_binary : (bits : ℕ) → BinaryOp → (a b : ℕ) → Option ℕ
+fold_binary bits BinaryOp.bit_xor a b = some (bit_xor a b)
+fold_binary bits BinaryOp.bit_or a b = some (bit_or a b)
+fold_binary bits BinaryOp.bit_and a b = some (bit_and a b)
+fold_binary bits (add strict) a b = only_if (ltb (a + b) (2 ^ bits)) (a + b)
+fold_binary bits (sub strict) a b = only_if (leb b a) (a - b)
+fold_binary bits (mul strict) a b = only_if (ltb (a * b) (2 ^ bits)) (a * b)
+fold_binary bits (shl strict) a b = only_if (ltb b bits) (a * 2 ^ b % 2 ^ bits)
+fold_binary bits (shr strict) a b = only_if (ltb b bits) (a / 2 ^ b)
+fold_binary _ _ _ _ = none
+
 abbrev pub binary : Hints → BinaryOp → (dest left right : ℕ) → Option Hints
-binary hints op dest left right =
-    let bits = number hints.bits in
-    let size = number (2 ^ hints.bits) in
-    let i = number hints.next in
-    let a = "x" ++ hints.names left in
-    let b = "x" ++ hints.names right in
-    let pair = a ++ " " ++ b in
-    let small = "b" ++ hints.names left ++ " b" ++ hints.names right in
-    let step = λ (expr bound extra laws : String). some (record (rebind hints dest) {
-      lets = hints.lets ++ extra ++ binding hints.bits i expr bound;
-      equations = hints.equations ++ laws ++ facts hints i;
-    }) in
-    let scale = "(N.◌^◌ 2 " ++ b ++ ")" in
-    let shift = "let shift" ++ i ++ " : N.◌<◌ " ++ b ++ " " ++ bits ++ " = omega in " in
-    let shift_laws =
-      ", (native.Bool.ltb-eq-true_iff " ++ b ++ " " ++ bits ++ ").1 shift" ++ i
-      ++ ", native.Nat.mod-eq_of_lt shift" ++ i in
-    elim op [
-      | BinaryOp.bit_xor ↦
-          step ("N.bit_xor " ++ pair)
-            ("native.Bits.bit_xor-lt-two-pow " ++ bits ++ " " ++ pair ++ " " ++ small) "" ""
-      | BinaryOp.bit_or ↦
-          step ("N.bit_or " ++ pair)
-            ("native.Bits.bit_or-lt-two-pow " ++ bits ++ " " ++ pair ++ " " ++ small) "" ""
-      | BinaryOp.bit_and ↦
-          step ("N.bit_and " ++ pair) "omega"
-            ("let mask" ++ i ++ " = native.Bits.bit_and-le_right " ++ pair ++ " in let left" ++ i
-              ++ " = native.Bits.bit_and-le_left " ++ pair ++ " in ")
-            ""
-      | add strict ↦ step ("N.◌+◌ " ++ pair) "omega" "" ""
-      | mul strict ↦ step ("N.◌*◌ " ++ pair) "grind" "" ""
-      | sub strict ↦
-          step ("N.◌-◌ " ++ pair) "omega"
-            ("let ordered" ++ i ++ " : N.◌≤◌ " ++ b ++ " " ++ a ++ " = omega in ")
-            (", RattleApple.Word.subtract "
-              ++ pair
-              ++ " ordered"
-              ++ i
-              ++ ", RattleApple.Word.subtract_bits "
-              ++ size
-              ++ " "
-              ++ pair
-              ++ " ordered"
-              ++ i
-              ++ " b"
-              ++ hints.names left)
-      | shl strict ↦
-          step ("N.◌%◌ (N.◌*◌ " ++ a ++ " " ++ scale ++ ") " ++ size) "omega" shift shift_laws
-      | shr strict ↦
-          step ("N.◌/◌ " ++ a ++ " " ++ scale)
-            ("omega (native.Nat.div-le_self " ++ a ++ " " ++ scale ++ ")") shift shift_laws
-      | _ ↦ none
+binary hints op dest left right = elim (known_reg hints left) [
+  | some a ↦ elim (known_reg hints right) [
+    | some b ↦ elim (fold_binary hints.bits op a b) [
+      | some value ↦ some (literal hints dest value)
+      | none ↦ none
     ]
+    | none ↦ symbolic
+  ]
+  | none ↦ symbolic
+]
+  where
+    symbolic : Option Hints
+    symbolic =
+        let bits = number hints.bits in
+        let size = number (2 ^ hints.bits) in
+        let i = number hints.next in
+        let a = "x" ++ hints.names left in
+        let b = "x" ++ hints.names right in
+        let pair = a ++ " " ++ b in
+        let small = "b" ++ hints.names left ++ " b" ++ hints.names right in
+        let step = λ (expr bound extra machine_laws mir_laws : String).
+          some (record (rebind hints dest none) {
+            lets = hints.lets ++ extra ++ binding hints.bits i expr bound;
+            machine = hints.machine ++ machine_laws ++ machine_facts i;
+            mir = hints.mir ++ mir_laws ++ mir_facts hints i;
+          }) in
+        let scale = "(N.◌^◌ 2 " ++ b ++ ")" in
+        let shift = "let shift" ++ i ++ " : N.◌<◌ " ++ b ++ " " ++ bits ++ " = omega in " in
+        let shift_machine = ", native.Nat.mod-eq_of_lt shift" ++ i in
+        let shift_mir = ", (native.Bool.ltb-eq-true_iff " ++ b ++ " " ++ bits ++ ").1 shift" ++ i in
+        elim op [
+          | BinaryOp.bit_xor ↦
+              step ("N.bit_xor " ++ pair)
+                ("native.Bits.bit_xor-lt-two-pow " ++ bits ++ " " ++ pair ++ " " ++ small) "" "" ""
+          | BinaryOp.bit_or ↦
+              step ("N.bit_or " ++ pair)
+                ("native.Bits.bit_or-lt-two-pow " ++ bits ++ " " ++ pair ++ " " ++ small) "" "" ""
+          | BinaryOp.bit_and ↦
+              step ("N.bit_and " ++ pair) "omega"
+                ("let mask" ++ i ++ " = native.Bits.bit_and-le_right " ++ pair ++ " in let left"
+                  ++ i ++ " = native.Bits.bit_and-le_left " ++ pair ++ " in ")
+                "" ""
+          | add strict ↦ step ("N.◌+◌ " ++ pair) "omega" "" "" ""
+          | mul strict ↦ step ("N.◌*◌ " ++ pair) "grind" "" "" ""
+          | sub strict ↦
+              step ("N.◌-◌ " ++ pair) "omega"
+                ("let ordered" ++ i ++ " : N.◌≤◌ " ++ b ++ " " ++ a ++ " = omega in ")
+                (", RattleApple.Word.subtract_bits "
+                  ++ size
+                  ++ " "
+                  ++ pair
+                  ++ " ordered"
+                  ++ i
+                  ++ " b"
+                  ++ hints.names left)
+                (", RattleApple.Word.subtract " ++ pair ++ " ordered" ++ i)
+          | shl strict ↦
+              step ("N.◌%◌ (N.◌*◌ " ++ a ++ " " ++ scale ++ ") " ++ size) "omega" shift
+                shift_machine shift_mir
+          | shr strict ↦
+              step ("N.◌/◌ " ++ a ++ " " ++ scale)
+                ("omega (native.Nat.div-le_self " ++ a ++ " " ++ scale ++ ")") shift shift_machine
+                shift_mir
+          | _ ↦ none
+        ]
+
+abbrev pub known_branch : Hints → BinaryOp → (left right : ℕ) → Option Bool
+known_branch hints op left right = do
+  a ← known_reg hints left
+  b ← known_reg hints right
+  elim op [
+    | eq ↦ some (eqb a b)
+    | ne ↦ some (not (eqb a b))
+    | lt ↦ some (ltb a b)
+    | le ↦ some (leb a b)
+    | gt ↦ some (ltb b a)
+    | ge ↦ some (leb b a)
+    | _ ↦ none
+  ]
 
 -- MIR compares the positive part of each integer plus the other's negative part.
 pub positive_test : (test : ℕ → ℕ → Bool) (a b : ℕ) {result : Bool}
@@ -162,10 +237,13 @@ pub positive_test : (test : ℕ → ℕ → Bool) (a b : ℕ) {result : Bool}
     → test (a + 0) (b + 0) ≡ result
 positive_test test a b same = rw (add-zero a, add-zero b) same
 
+abbrev reg_expr : Hints → ℕ → String
+reg_expr hints reg = cond (eqb reg 31) "0" ("x" ++ hints.names reg)
+
 abbrev comparison : Hints → BinaryOp → (left right : ℕ) → Option (String × String × Bool)
 comparison hints op left right =
-    let a = "x" ++ hints.names left in
-    let b = "x" ++ hints.names right in
+    let a = reg_expr hints left in
+    let b = reg_expr hints right in
     let direct = " " ++ a ++ " " ++ b in
     let reverse = " " ++ b ++ " " ++ a in
     elim op [
@@ -191,9 +269,10 @@ branch hints op left right taken = do
     lets =
         "let path" ++ i ++ " = (native.Bool." ++ test ++ "-eq-" ++ truth ++ "_iff" ++ args
         ++ ").0 (" ++ equation ++ ") in ";
-    equations =
-        hints.equations ++ ", " ++ equation ++ ", RattleApple.Word.positive_test native.Bool."
-        ++ test ++ args ++ " (" ++ equation ++ ")";
+    machine = hints.machine ++ ", " ++ equation;
+    mir =
+        hints.mir ++ ", RattleApple.Word.positive_test native.Bool." ++ test ++ args ++ " ("
+        ++ equation ++ ")";
   })
 
 abbrev pub join : Hints → BinaryOp → (left right : ℕ) (on_true on_false : String) → Option String
@@ -209,9 +288,16 @@ join hints op left right on_true on_false = do
       ++ child (cond inverted on_false on_true)
       ++ child (cond inverted on_true on_false))
 
+-- Unfold a loop only at the root so `simp` never enters an unreached iteration.
+pub root-iterate-bind :
+    {E : Signature} {A B C : Type 0} (body : A → Tree E (A ⊎ B)) (a : A) (next : B → Tree E C)
+    → root (bind_tree (iterate body a) next)
+      ≡ root (bind_tree (bind_tree (body a) (again body)) next)
+root-iterate-bind body a next = ap (λ t. root (bind_tree t next)) (iterate_unfold body a)
+
 abbrev tree_laws : String
 tree_laws =
-    "RattleTrees.Proofs.Tree.root-node, RattleTrees.Proofs.Tree.pure-bind, RattleTrees.Proofs.Tree.node-bind"
+    "RattleTrees.Proofs.Tree.root-node, RattleTrees.Proofs.Tree.pure-bind, RattleTrees.Proofs.Tree.node-bind, RattleTrees.Proofs.Tree.bind_assoc, RattleApple.Word.root-iterate-bind"
 
 abbrev pub prefix : Hints → String → String
 prefix hints body =
@@ -225,5 +311,6 @@ proof hints reg =
       tree_laws
       ++ cond hints.runtime ", RattleApple.Word.fits_word RattleLanguage.Syntax.u8 byte" "" in
     let result = "(x" ++ i ++ ", " ++ cond hints.runtime "byte" ("b" ++ i) in
-    let machine = ", simp (native.Bits.zero-bit_or" ++ hints.equations ++ ")" in
-    hints.lets ++ bound ++ result ++ machine ++ ", simp (" ++ laws ++ hints.equations ++ "))"
+    let machine = ", simp (native.Bits.zero-bit_or" ++ hints.machine ++ ")" in
+    hints.lets ++ bound ++ result ++ machine ++ ", simp (" ++ laws ++ hints.mir
+    ++ ") steps 50000000)"

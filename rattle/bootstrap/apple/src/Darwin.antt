@@ -33,7 +33,7 @@ from RattleMachineTests.Run use
 from RattleMachineTests.Script use no_scripts
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use done
-from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Node use Node, choose, fin, op, ret, ◌⊕◌
 from RattleTrees.Tree use pure, root
 from native.Bool use leb, ltb
 from native.List use length
@@ -143,6 +143,8 @@ mod _ (program : Program) where
   abbrev advance : Reduce → Reduce
   advance _ none (ret value) [] = some value
   advance go reply (ret value) (next ∷ stack) = go reply (root (next value)) stack
+  advance go reply (choose (fin zero) next) stack =
+      go reply (root (next (0, native.Nat.zero-lt-suc 0))) stack
   advance go reply (op (inl (reserve _)) next) stack = go reply (root (next tt)) stack
   advance go reply (op (inr i) next) stack = go reply (root (enter program i)) (next ∷ stack)
   advance go (some pid) (op (inl (system_call name [])) next) stack =
@@ -180,6 +182,11 @@ mod _ (program : Program) where
         first_step (schedules _ _ 0 _ refl refl (halts _ (returned v) (rw same))) (no_steps _)
     sound_step _ rest reply seen (ret value) (next ∷ stack) allowed found =
         first_step (schedules _ _ 0 _ refl refl (moves (returns value next stack)))
+          (rest reply seen _ stack allowed found)
+    sound_step _ rest reply seen (choose (fin zero) next) stack allowed found =
+        first_step
+          (schedules _ _ 0 _ refl refl
+            (moves (Thread.chooses (fin 0) next stack (0, native.Nat.zero-lt-suc 0))))
           (rest reply seen _ stack allowed found)
     sound_step _ rest reply seen (op (inl (reserve room)) next) stack allowed found =
         first_step (schedules _ _ 0 _ refl refl (moves (reserves room next stack)))

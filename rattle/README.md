@@ -81,11 +81,11 @@ bootstrap/apple/build.sh --object ios build/distance.rt build/distance.o
 
 Link the object into your app. Declare `uint32_t distance(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header.
 
-The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations, shifts, nested `if` expressions and early returns.
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations, shifts, nested `if` expressions, `while` and `loop` with `break` and `continue`, and early returns.
 
-Direct calls to local scalar helpers are inlined. The proof follows the original MIR calls and returns. Arguments and temporaries share sixteen registers, and a helper releases its temporaries on return. The scalar compiler rejects recursion, indirect calls, loops and addressable locals.
+Direct calls to local scalar helpers are inlined. The proof follows the original MIR calls, loops and returns. Arguments, loop-carried values and temporaries share sixteen registers, with parallel register moves before backward branches. The scalar compiler rejects recursion, indirect calls, addressable locals and word loops whose trip count depends on symbolic inputs.
 
-AnTT checks all 256 byte inputs or a [symbolic proof](bootstrap/apple/src/Word.antt) for words. In `distance`, the comparison proves each subtraction safe on the path that executes it. The compiler emits a separate return path for each arm, so several successive conditions can produce large functions.
+AnTT checks all 256 byte inputs (including data-dependent loops within the step budget) or a [symbolic proof](bootstrap/apple/src/Word.antt) for words and fixed-count word loops. In `distance`, the comparison proves each subtraction safe on the path that executes it. The compiler emits a separate return path for each arm, so several successive conditions can produce large functions.
 
 Use `--verify --object` to check an existing object. To check linked instructions, keep the symbol exported and run `bootstrap/apple/build.sh --verify --linked ios build/distance.rt Example.app/Example`. The [Mach-O reader](bootstrap/apple/src/MachO.antt) requires a strong export in the [dyld trie](bootstrap/apple/src/Dyld.antt) and a matching entry in `LC_FUNCTION_STARTS`.
 
