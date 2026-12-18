@@ -10,7 +10,7 @@ from RattleLanguage.Syntax use BinaryOp, add, mul, shl, shr, strict, sub, wrappi
 from RattleLanguage.Value use byte, no_provenance
 from native.Bool use eqb, leb, ltb
 from native.List use drop, drop-drop, length
-from std.Bool use cond, true, ◌&&◌
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -18,17 +18,23 @@ from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 abbrev word_bytes : ℕ → List ℕ
 word_bytes n = [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 ]
 
-abbrev pub movz : (dest value : ℕ) → List ℕ
-movz dest value = word_bytes (0x52800000 + value * 32 + dest)
+abbrev sf : Bool → ℕ
+sf wide = cond wide 0x80000000 0
 
--- MOVK replaces the high halfword while keeping the low one from MOVZ.
-abbrev pub constant : (dest value : ℕ) → List ℕ
-constant dest value =
-    movz dest (value % 65536)
-    ++ cond (ltb value 65536) [] (word_bytes (0x72a00000 + value / 65536 * 32 + dest))
+abbrev movz : Bool → (dest value : ℕ) → List ℕ
+movz wide dest value = word_bytes (sf wide + 0x52800000 + value * 32 + dest)
 
-abbrev pub move : (dest src : ℕ) → List ℕ
-move dest src = word_bytes (0x2a0003e0 + src * 65536 + dest)
+-- MOVK replaces a single halfword. MOVZ cleared the unused ones.
+abbrev pub constant : Bool → (dest value : ℕ) → List ℕ
+constant wide dest value =
+    let put = λ (index : ℕ).
+      let part = value / 65536 ^ index % 65536 in
+      cond (eqb part 0) []
+        (word_bytes (sf wide + 0x72800000 + index * 2 ^ 21 + part * 32 + dest)) in
+    movz wide dest (value % 65536) ++ put 1 ++ cond wide (put 2 ++ put 3) []
+
+abbrev pub move : Bool → (dest src : ℕ) → List ℕ
+move wide dest src = word_bytes (sf wide + 0x2a0003e0 + src * 65536 + dest)
 
 abbrev pub uxtb : (dest src : ℕ) → List ℕ
 uxtb dest src = word_bytes (0x53001c00 + src * 32 + dest)
@@ -52,12 +58,12 @@ opcode BinaryOp.bit_or = some 0x2a000000
 opcode BinaryOp.bit_xor = some 0x4a000000
 opcode _ = none
 
-abbrev pub binary : BinaryOp → (dest left right : ℕ) → Option (List ℕ)
-binary op dest left right =
-    bind (opcode op) λ base. some (word_bytes (base + right * 65536 + left * 32 + dest))
+abbrev pub binary : Bool → BinaryOp → (dest left right : ℕ) → Option (List ℕ)
+binary wide op dest left right =
+    bind (opcode op) λ base. some (word_bytes (sf wide + base + right * 65536 + left * 32 + dest))
 
 abbrev pub return_code : ℕ → List ℕ
-return_code status = movz 0 status ++ ret
+return_code status = movz false 0 status ++ ret
 
 pub record State : Type 0 where
   pub pc : ℕ
@@ -67,58 +73,184 @@ pub record State : Type 0 where
   pub vectors : ℕ → ℕ
   pub memory : ℕ → ℕ
 
--- Only the non-flag-setting W forms are decoded. The two-input variants
+-- Only non-flag-setting register forms are decoded. The two-input variants
 -- require the shift and all other non-register fields to match exactly.
 pub data Instruction : Type 0 where
   write : (dest : ℕ) → ((ℕ → ℕ) → ℕ) → Instruction
   ret_x30 : Instruction
 
-abbrev operation : ℕ → Option (ℕ → ℕ → ℕ)
-operation bits = cond (eqb bits 0x0b000000) (some λ a b. a + b) (
-    cond (eqb bits 0x4b000000) (some λ a b. a + 2 ^ 32 - b) (
-      cond (eqb bits 0x1b007c00) (some λ a b. a * b) (
-        cond (eqb bits 0x1ac02000) (some λ a b. a * 2 ^ (b % 32)) (
-          cond (eqb bits 0x1ac02400) (some λ a b. a / 2 ^ (b % 32)) (
-            cond (eqb bits 0x0a000000) (some bit_and) (
-              cond (eqb bits 0x2a000000) (some bit_or)
-                (cond (eqb bits 0x4a000000) (some bit_xor) none)))))))
+mod _ (wide : Bool) where
+  abbrev bits_per_register : ℕ
+  bits_per_register = cond wide 64 32
 
-abbrev decode : ℕ → Option Instruction
-decode word =
-    let dest = word % 32 in
-    let left = word / 32 % 32 in
-    let right = word / 65536 % 32 in
-    let bits = bit_and word 0xffe0fc00 in
-    cond (eqb (word / 2 ^ 21) 0x294) (some (write dest λ _. word / 32 % 65536)) (
-      cond (eqb (word / 2 ^ 21) 0x395)
-        (some (write dest λ w. w dest % 65536 + word / 32 % 65536 * 65536))
-        (cond (eqb word 0xd65f03c0) (some ret_x30) (
-          cond (eqb (word / 1024) (0x53001c00 / 1024)) (some (write dest λ w. w left % 256))
-            (bind (operation bits) λ f. some (write dest λ w. f (w left) (w right))))))
+  abbrev operation : ℕ → Option (ℕ → ℕ → ℕ)
+  operation bits = cond (eqb bits 0x0b000000) (some λ a b. a + b) (
+      cond (eqb bits 0x4b000000) (some λ a b. a + 2 ^ bits_per_register - b) (
+        cond (eqb bits 0x1b007c00) (some λ a b. a * b) (
+          cond (eqb bits 0x1ac02000) (some λ a b. a * 2 ^ (b % bits_per_register)) (
+            cond (eqb bits 0x1ac02400) (some λ a b. a / 2 ^ (b % bits_per_register)) (
+              cond (eqb bits 0x0a000000) (some bit_and) (
+                cond (eqb bits 0x2a000000) (some bit_or)
+                  (cond (eqb bits 0x4a000000) (some bit_xor) none)))))))
 
-abbrev fetch : List ℕ → ℕ → Option Instruction
-fetch text offset =
-    let bytes = from_list (map (λ n. byte n no_provenance) (drop offset text)) in
-    bind (read_digits 4 bytes) decode
+  abbrev decode_data : ℕ → Option Instruction
+  decode_data word =
+      let dest = word % 32 in
+      let left = word / 32 % 32 in
+      let right = word / 65536 % 32 in
+      let field = word / 32 % 65536 in
+      let scale = 2 ^ (16 * (word / 2 ^ 21 % 4)) in
+      cond (eqb (word / 2 ^ 21) 0x294) (some (write dest λ _. field)) (
+        cond (eqb (word / 2 ^ 23) 0xe5 && ltb scale (2 ^ bits_per_register))
+          (some (
+            write dest λ x.
+              let next = scale * 65536 in x dest / next * next + field * scale + x dest % scale))
+          (cond (not wide && eqb (word / 1024) (0x53001c00 / 1024))
+            (some (write dest λ x. x left % 256))
+            (bind (operation (bit_and word 0x7fe0fc00))
+              λ f. some (write dest λ x. f (x left) (x right)))))
 
--- WZR is register 31. W writes zero the upper half of X.
-abbrev words : State → ℕ → ℕ
-words state i = cond (eqb i 31) 0 (state.x i % 2 ^ 32)
+  -- A leaf has a single register width. A mismatched sf bit is an error.
+  abbrev decode : ℕ → Option Instruction
+  decode word =
+      cond (eqb word 0xd65f03c0) (some ret_x30)
+        (cond (beq wide (leb (2 ^ 31) word)) (decode_data (word % 2 ^ 31)) none)
 
-abbrev execute : State → Instruction → State
-execute state (write dest f) = record state {
-  pc = state.pc + 4;
-  x = λ i. cond (eqb i dest) (f (words state) % 2 ^ 32) (state.x i);
-}
-execute state ret_x30 = record state { pc = state.x 30 }
+  abbrev fetch : List ℕ → ℕ → Option Instruction
+  fetch text offset =
+      let bytes = from_list (map (λ n. byte n no_provenance) (drop offset text)) in
+      bind (read_digits 4 bytes) decode
 
-abbrev instruction_at : List ℕ → (base : ℕ) → State → Option Instruction
-instruction_at text base state =
-    cond (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64))
-      (fetch text (state.pc - base)) none
+  -- XZR and WZR both read as zero. A W write clears the high half of X.
+  abbrev pub words : State → ℕ → ℕ
+  words state i = cond (eqb i 31) 0 (state.x i % 2 ^ bits_per_register)
 
-abbrev step : List ℕ → (base : ℕ) → State → Option State
-step text base state = bind (instruction_at text base state) λ op. some (execute state op)
+  abbrev execute : State → Instruction → State
+  execute state (write dest f) = record state {
+    pc = state.pc + 4;
+    x = λ i. cond (eqb i dest) (f (words state) % 2 ^ bits_per_register) (state.x i);
+  }
+  execute state ret_x30 = record state { pc = state.x 30 }
+
+  abbrev instruction_at : List ℕ → (base : ℕ) → State → Option Instruction
+  instruction_at text base state =
+      cond (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64))
+        (fetch text (state.pc - base)) none
+
+  abbrev step : List ℕ → (base : ℕ) → State → Option State
+  step text base state = bind (instruction_at text base state) λ op. some (execute state op)
+
+  -- Every step fetches from the same image using its current PC. The last
+  -- instruction must return, and earlier instructions may write only registers 0..15.
+  pub data Runs (image : List ℕ) (base : ℕ) : State → State → Type 0 where
+    returns : (state : State)
+        → instruction_at image base state ≡ some ret_x30
+        → Runs image base state (execute state ret_x30)
+    writes : (state : State) {last : State} (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+        → dest < 16
+        → instruction_at image base state ≡ some (write dest f)
+        → Runs image base (execute state (write dest f)) last
+        → Runs image base state last
+
+  -- Stepping through a suffix must agree with fetching from the whole section.
+  at_pc : (image : List ℕ) (base : ℕ) (state : State) {text : List ℕ} {op : Instruction}
+      → base ≤ state.pc
+      → state.pc % 4 ≡ 0
+      → state.pc + 4 ≤ 2 ^ 64
+      → drop (state.pc - base) image ≡ text
+      → fetch text 0 ≡ some op
+      → instruction_at image base state ≡ some op
+  at_pc image base state inside aligned fits suffix decodes =
+      let ok : leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64) ≡ true =
+        grind_qf only (inside, aligned, fits) in
+      let op : fetch image (state.pc - base) ≡ _ = ap (λ bytes. fetch bytes 0) suffix ∙ decodes in
+      rw (ok, op)
+
+  pub record Finished (text : List ℕ) (initial : State) (result : ℕ) : Type 0 where
+    pub x : ℕ → ℕ
+    pub ran : (image : List ℕ) (base : ℕ)
+        → base ≤ initial.pc
+        → initial.pc % 4 ≡ 0
+        → initial.pc + length text ≤ 2 ^ 64
+        → drop (initial.pc - base) image ≡ text
+        → Runs image base initial (record initial { pc = initial.x 30; x = x })
+    pub kept : (i : ℕ) → 16 ≤ i → x i ≡ initial.x i
+    pub returned : x 0 % 2 ^ bits_per_register ≡ result
+
+  -- Only the selected register view participates in arithmetic.
+  abbrev changed : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+  changed w dest value i = cond (eqb i dest) (value % 2 ^ bits_per_register) (w i)
+
+  abbrev advance : Option Instruction → List ℕ → (ℕ → ℕ) → ((ℕ → ℕ) → Option ℕ) → Option ℕ
+  advance (some (write dest f)) _ w next = cond (ltb dest 16) (next (changed w dest (f w))) none
+  advance (some ret_x30) rest w _ = only_if (eqb (length rest) 0) (w 0)
+  advance none _ _ _ = none
+
+  abbrev pub evaluate : List ℕ → (ℕ → ℕ) → Option ℕ
+  evaluate (a ∷ b ∷ c ∷ d ∷ rest) w =
+      advance (fetch (a ∷ b ∷ c ∷ d ∷ rest) 0) rest w (evaluate rest)
+  evaluate _ _ = none
+
+  changed_view : (state : State) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+      → dest < 16
+      → words (execute state (write dest f)) ≡ changed (words state) dest (f (words state))
+  changed_view state dest f small = fun_ext λ i. grind_qf only small
+
+  untouched : (state : State) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+      → dest < 16
+      → (i : ℕ) → 16 ≤ i
+      → (execute state (write dest f)).x i ≡ state.x i
+  untouched state dest f small i protected = grind_qf only (small, protected)
+
+  abbrev Sound : List ℕ → Type 0
+  Sound text =
+      (initial : State) (result : ℕ)
+      → evaluate text (words initial) ≡ some result
+      → Finished text initial result
+
+  sound_step : (a b c d : ℕ) (rest : List ℕ)
+      → Sound rest
+      → (op : Option Instruction) → fetch (a ∷ b ∷ c ∷ d ∷ rest) 0 ≡ op
+      → (initial : State) (result : ℕ)
+      → advance op rest (words initial) (evaluate rest) ≡ some result
+      → Finished (a ∷ b ∷ c ∷ d ∷ rest) initial result
+  sound_step a b c d rest ih none _ _ result never = absurd (none-ne-some result never)
+  sound_step a b c d rest ih (some ret_x30) code initial result found =
+      let end : length rest ≡ 0 = grind_qf only found in
+      record {
+        x = initial.x;
+        ran = λ image base inside aligned fits suffix.
+            returns initial (at_pc image base initial inside aligned (omega only fits) suffix code);
+        kept = λ _ _. refl;
+        returned = some-injective _ _ (rw end at found);
+      }
+  sound_step a b c d rest ih (some (write dest f)) code initial result found =
+      let small : dest < 16 = grind_qf only found in
+      let ok : ltb dest 16 ≡ true = grind_qf only small in
+      let middle = execute initial (write dest f) in
+      let it = ih middle result (rw (changed_view initial dest f small) (rw ok at found)) in
+      let same = untouched initial dest f small in
+      record {
+        x = it.x;
+        ran = λ image base inside aligned fits suffix.
+            let offset : middle.pc - base ≡ initial.pc - base + 4 = omega only inside in
+            let next : drop (middle.pc - base) image ≡ rest =
+              ap (λ n. drop n image) offset
+              ∙ sym (drop-drop 4 (initial.pc - base) image)
+              ∙ ap (drop 4) suffix in
+            writes initial dest f small
+              (at_pc image base initial inside aligned (omega only fits) suffix code)
+              (subst (λ pc. Runs image base middle (record initial { pc = pc; x = it.x }))
+                (same 30 omega)
+                (it.ran image base (omega only inside) (omega only aligned) (omega only fits)
+                  next));
+        kept = λ i protected. it.kept i protected ∙ same i protected;
+        returned = it.returned;
+      }
+
+  pub sound : (text : List ℕ) → Sound text
+  sound (a ∷ b ∷ c ∷ d ∷ rest) = sound_step a b c d rest (sound rest) _ refl
+  sound _ = λ _ result never. absurd (none-ne-some result never)
 
 -- The entire final state is specified. Only PC and X0 may change.
 pub Returns : List ℕ → ℕ → Type 0
@@ -130,12 +262,12 @@ Returns text status =
         → initial.pc + 8 ≤ 2 ^ 64
         → initial.x 30 % 4 ≡ 0
         → initial.x 30 < 2 ^ 64
-        → bind (step text initial.pc initial) (step text initial.pc)
+        → bind (step false text initial.pc initial) (step false text initial.pc)
           ≡ some
               (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) status (initial.x i) }))
 
 first_instruction :
-    (status : ℕ) → status < 256 → fetch (return_code status) 0 ≡ some (write 0 λ _. status)
+    (status : ℕ) → status < 256 → fetch false (return_code status) 0 ≡ some (write 0 λ _. status)
 first_instruction status small =
     let n = 0x52800000 + status * 32 + 0 in
     let word =
@@ -143,7 +275,12 @@ first_instruction status small =
     let opcode : eqb (word / 2 ^ 21) 0x294 ≡ true = grind_qf only small in
     let dest : word % 32 ≡ 0 = omega only small in
     let immediate : word / 32 % 65536 ≡ status = omega only small in
-    let decoded : decode word ≡ some (write 0 λ _. status) = rw (opcode, dest, immediate) in decoded
+    let is_data : eqb word 0xd65f03c0 ≡ false = grind_qf only small in
+    let narrow : leb (2 ^ 31) word ≡ false = grind_qf only small in
+    let low : word % 2 ^ 31 ≡ word = omega only small in
+    let decoded : decode false word ≡ some (write 0 λ _. status) =
+      rw (is_data, narrow, low, opcode, dest, immediate) in
+    decoded
 
 pub return_code_correct : (status : ℕ) → status < 256 → Returns (return_code status) status
 unfolding Returns
@@ -160,134 +297,14 @@ return_code_correct status small =
           grind_qf only (aligned, fits) in
         let start : base - base ≡ 0 = omega in
         let second : base + 4 - base ≡ 4 = omega in
-        let moved = execute initial (write 0 λ _. status) in
-        let first : step text base initial ≡ some moved =
+        let moved = execute false initial (write 0 λ _. status) in
+        let first : step false text base initial ≡ some moved =
           rw (here, start, first_instruction status small) in
-        let last : step text base moved ≡ some (execute moved ret_x30) = rw (next, second) in
-        ap (λ state. bind state (step text base)) first
+        let last : step false text base moved ≡ some (execute false moved ret_x30) =
+          rw (next, second) in
+        ap (λ state. bind state (step false text base)) first
         ∙ last
         ∙ ap
             (λ n.
               some (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) n (initial.x i) }))
             (omega only small))
-
--- Every step fetches from the same image using its current PC. The last
--- instruction must return, and earlier instructions may write only W0..W15.
-pub data Runs (image : List ℕ) (base : ℕ) : State → State → Type 0 where
-  returns : (state : State)
-      → instruction_at image base state ≡ some ret_x30
-      → Runs image base state (execute state ret_x30)
-  writes : (state : State) {last : State} (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
-      → dest < 16
-      → instruction_at image base state ≡ some (write dest f)
-      → Runs image base (execute state (write dest f)) last
-      → Runs image base state last
-
--- Stepping through a suffix must agree with fetching from the whole section.
-at_pc : (image : List ℕ) (base : ℕ) (state : State) {text : List ℕ} {op : Instruction}
-    → base ≤ state.pc
-    → state.pc % 4 ≡ 0
-    → state.pc + 4 ≤ 2 ^ 64
-    → drop (state.pc - base) image ≡ text
-    → fetch text 0 ≡ some op
-    → instruction_at image base state ≡ some op
-at_pc image base state inside aligned fits suffix decodes =
-    let ok : leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64) ≡ true =
-      grind_qf only (inside, aligned, fits) in
-    let op : fetch image (state.pc - base) ≡ _ = ap (λ bytes. fetch bytes 0) suffix ∙ decodes in
-    rw (ok, op)
-
-pub record Finished (text : List ℕ) (initial : State) (result : ℕ) : Type 0 where
-  pub x : ℕ → ℕ
-  pub ran : (image : List ℕ) (base : ℕ)
-      → base ≤ initial.pc
-      → initial.pc % 4 ≡ 0
-      → initial.pc + length text ≤ 2 ^ 64
-      → drop (initial.pc - base) image ≡ text
-      → Runs image base initial (record initial { pc = initial.x 30; x = x })
-  pub kept : (i : ℕ) → 16 ≤ i → x i ≡ initial.x i
-  pub returned : x 0 % 2 ^ 32 ≡ result
-
--- The evaluator needs just the W view. No instruction in this subset reads
--- upper register halves, flags, or memory.
-abbrev changed : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
-changed w dest value i = cond (eqb i dest) (value % 2 ^ 32) (w i)
-
-abbrev advance : Option Instruction → List ℕ → (ℕ → ℕ) → ((ℕ → ℕ) → Option ℕ) → Option ℕ
-advance (some (write dest f)) _ w next = cond (ltb dest 16) (next (changed w dest (f w))) none
-advance (some ret_x30) rest w _ = only_if (eqb (length rest) 0) (w 0)
-advance none _ _ _ = none
-
-abbrev pub evaluate : List ℕ → (ℕ → ℕ) → Option ℕ
-evaluate (a ∷ b ∷ c ∷ d ∷ rest) w = advance (fetch (a ∷ b ∷ c ∷ d ∷ rest) 0) rest w (evaluate rest)
-evaluate _ _ = none
-
-abbrev pub arguments : State → ℕ → ℕ → ℕ
-arguments state n i = cond (eqb i 0) n (words state i)
-
-changed_view : (state : State) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
-    → dest < 16
-    → words (execute state (write dest f)) ≡ changed (words state) dest (f (words state))
-changed_view state dest f small = fun_ext λ i. grind_qf only small
-
-untouched : (state : State) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
-    → dest < 16
-    → (i : ℕ) → 16 ≤ i
-    → (execute state (write dest f)).x i ≡ state.x i
-untouched state dest f small i protected = grind_qf only (small, protected)
-
-abbrev Sound : List ℕ → Type 0
-Sound text =
-    (initial : State) (result : ℕ)
-    → evaluate text (words initial) ≡ some result
-    → Finished text initial result
-
-sound_step : (a b c d : ℕ) (rest : List ℕ)
-    → Sound rest
-    → (op : Option Instruction) → fetch (a ∷ b ∷ c ∷ d ∷ rest) 0 ≡ op
-    → (initial : State) (result : ℕ) → advance op rest (words initial) (evaluate rest) ≡ some result
-    → Finished (a ∷ b ∷ c ∷ d ∷ rest) initial result
-sound_step a b c d rest ih none _ _ result never = absurd (none-ne-some result never)
-sound_step a b c d rest ih (some ret_x30) code initial result found =
-    let end : length rest ≡ 0 = grind_qf only found in
-    record {
-      x = initial.x;
-      ran = λ image base inside aligned fits suffix.
-          returns initial (at_pc image base initial inside aligned (omega only fits) suffix code);
-      kept = λ _ _. refl;
-      returned = some-injective _ _ (rw end at found);
-    }
-sound_step a b c d rest ih (some (write dest f)) code initial result found =
-    let small : dest < 16 = grind_qf only found in
-    let ok : ltb dest 16 ≡ true = grind_qf only small in
-    let middle = execute initial (write dest f) in
-    let it = ih middle result (rw (changed_view initial dest f small) (rw ok at found)) in
-    let same = untouched initial dest f small in
-    record {
-      x = it.x;
-      ran = λ image base inside aligned fits suffix.
-          let offset : middle.pc - base ≡ initial.pc - base + 4 = omega only inside in
-          let next : drop (middle.pc - base) image ≡ rest =
-            ap (λ n. drop n image) offset
-            ∙ sym (drop-drop 4 (initial.pc - base) image)
-            ∙ ap (drop 4) suffix in
-          writes initial dest f small
-            (at_pc image base initial inside aligned (omega only fits) suffix code)
-            (subst (λ pc. Runs image base middle (record initial { pc = pc; x = it.x }))
-              (same 30 omega)
-              (it.ran image base (omega only inside) (omega only aligned) (omega only fits) next));
-      kept = λ i protected. it.kept i protected ∙ same i protected;
-      returned = it.returned;
-    }
-
-sound : (text : List ℕ) → Sound text
-sound (a ∷ b ∷ c ∷ d ∷ rest) = sound_step a b c d rest (sound rest) _ refl
-sound _ = λ _ result never. absurd (none-ne-some result never)
-
-pub checked : (text : List ℕ) (initial : State) (arg result : ℕ)
-    → initial.x 0 % 2 ^ 32 ≡ arg
-    → evaluate text (arguments initial arg) ≡ some result
-    → Finished text initial result
-checked text initial arg result given got =
-    let same : words initial ≡ arguments initial arg = fun_ext λ i. grind_qf only given in
-    sound text initial result (ap (evaluate text) same ∙ got)

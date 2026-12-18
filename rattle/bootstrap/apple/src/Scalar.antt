@@ -11,13 +11,14 @@ from RattleLanguage.Operators use binary_mode
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLanguage.Syntax use
     BinaryOp, Body, Function, IntTy, Local, Operand, Rvalue, Statement, Ty, assign, block, constant,
-    copy, exit, i32, int, local_types, operand, return, shl, shr, skip, u32, u8, unreachable,
+    copy, exit, i32, int, local_types, operand, return, shl, shr, skip, u32, u64, u8, unreachable,
     wrapping, ◌⨾◌
 from RattleLanguage.Value use eqb_IntTy, width
+from RattleReference.Program.Crates use export_type
 from native.Bool use eqb, ltb
-from native.List use get_elem?
-from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌
 from std.Option use Option, map, none, some
 
 data Flow : Type 0 where
@@ -26,6 +27,7 @@ data Flow : Type 0 where
   returning : (reg : ℕ) → Flow
 
 record State : Type 0 where
+  wide : Bool
   locals : Local → Option ℕ
   next : ℕ
   code : List ℕ
@@ -38,22 +40,24 @@ fresh state bytes =
     only_if (ltb state.next 16)
       (state.next, record state { next = state.next + 1; code = state.code ++ bytes })
 
-abbrev supported : IntTy → Bool
-supported u8 = true
-supported u32 = true
-supported _ = false
+abbrev supported : Bool → IntTy → Bool
+supported false u8 = true
+supported false u32 = true
+supported true u64 = true
+supported _ _ = false
 
--- Unsuffixed shift amounts are i32.
-abbrev fits : Ty → ℕ → Bool
-fits (int ty) bits = (supported ty || eqb_IntTy ty i32) && ltb bits (2 ^ width ty)
-fits _ _ = false
+-- A shift can use a 32-bit count even when shifting a 64-bit word.
+abbrev fits : Bool → Ty → ℕ → Bool
+fits wide (int ty) bits =
+    (supported wide ty || eqb_IntTy ty i32 || eqb_IntTy ty u32) && ltb bits (2 ^ width ty)
+fits _ _ _ = false
 
 abbrev read : State → Operand → Option (ℕ × State)
 read state (copy id) = do reg ← state.locals id; some (reg, state)
 read state (constant ty bits) = do
-  _ ← only_if (fits ty bits) tt
+  _ ← only_if (fits state.wide ty bits) tt
   let next = record state { hints = map (λ h. Word.literal h state.next bits) state.hints }
-  fresh next (Arm64.constant state.next bits)
+  fresh next (Arm64.constant state.wide state.next bits)
 
 abbrev wraps_count : BinaryOp → Bool
 wraps_count (shl wrapping) = true
@@ -68,18 +72,18 @@ truncates op = elim (binary_mode op) [ wrapping ↦ true | _ ↦ false ]
 abbrev compute : State → Rvalue → Option (ℕ × State)
 compute state (operand source) = read state source
 compute state (Rvalue.binary op (int ty) left right) = do
-  _ ← only_if (supported ty) tt
+  _ ← only_if (supported state.wide ty) tt
   let byte = eqb_IntTy ty u8
   (a, first) ← read state left
   (b, second) ← read first right
-  -- A64 shifts reduce the count modulo 32. A wrapping byte shift needs modulo 8.
+  -- A W-register shift reduces the count modulo 32. A wrapping byte shift needs modulo 8.
   (amount, ready) ← elim (byte && wraps_count op) [
     | false ↦ some (b, second)
     | true ↦ do
-      mask ← Arm64.binary BinaryOp.bit_and second.next b second.next
-      fresh second (Arm64.constant second.next 7 ++ mask)
+      mask ← Arm64.binary false BinaryOp.bit_and second.next b second.next
+      fresh second (Arm64.constant false second.next 7 ++ mask)
   ]
-  bytes ← Arm64.binary op ready.next a amount
+  bytes ← Arm64.binary ready.wide op ready.next a amount
   hints ← elim ready.hints [
     | none ↦ some none
     | some h ↦ do some (some (← Word.binary h op ready.next a amount))
@@ -110,7 +114,7 @@ mod _ (types : List Ty) where
     step (exit depth) state = some (record state { flow = exiting depth })
     step (assign id source) state = do
       ty ← get_elem? types id
-      _ ← only_if (fits ty 0) tt
+      _ ← only_if (fits state.wide ty 0) tt
       (reg, after) ← compute state source
       some (record after { locals = update after.locals id reg })
     step (return source) state = do
@@ -120,19 +124,17 @@ mod _ (types : List Ty) where
 
 pub compile : Function → Option (IntTy × List ℕ × String)
 compile f = do
-  _ ← only_if (eqb f.generics.parameter_count 0) tt
-  argument ← elim f.parameters [ [ int ty ] ↦ some ty | _ ↦ none ]
-  _ ← elim f.result [
-    | int result ↦ only_if (supported argument && eqb_IntTy argument result) tt
-    | _ ↦ none
-  ]
+  argument ← export_type f
+  let count = length f.parameters
+  let wide = eqb_IntTy argument u64
   after ← lower (local_types f) f.body (record {
-    locals = update (λ _. none) 0 0;
-    next = 1;
+    wide = wide;
+    locals = λ i. only_if (ltb i count) i;
+    next = count;
     code = [];
-    hints = only_if (eqb_IntTy argument u32) Word.start;
+    hints = only_if (not (eqb_IntTy argument u8)) (Word.start (width argument) count);
     flow = next_statement;
   })
   reg ← elim after.flow [ returning r ↦ some r | _ ↦ none ]
-  let code = after.code ++ cond (eqb reg 0) [] (Arm64.move 0 reg) ++ Arm64.ret
+  let code = after.code ++ cond (eqb reg 0) [] (Arm64.move wide 0 reg) ++ Arm64.ret
   some (argument, code, elim after.hints [ none ↦ "λ _. refl" | some h ↦ Word.proof h reg ])

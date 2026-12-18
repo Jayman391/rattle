@@ -109,7 +109,7 @@ result = $emit $destination mir
 SOURCE
 result=$("${evaluate[@]}")
 if "$object"; then
-  pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
+  pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32|u64), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
   if [[ ! "$result" =~ $pattern ]]; then
     echo "unsupported export $symbol, got $result" >&2
     exit 1
@@ -119,7 +119,7 @@ if "$object"; then
   bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[2]}" | paste -sd, -)
   compile_only=-c
   subject="RattleLanguage.Syntax.$ty entry.0 file"
-  proof="[ ${bytes//,/, } ] refl refl refl ($hint)"
+  proof="[ ${bytes//,/, } ] refl refl refl _ refl refl ($hint)"
 else
   if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ ){9}\[\]\)' <<< "$result"; then
     echo "expected a closed fn main() -> u8 with an empty trace, got $result" >&2

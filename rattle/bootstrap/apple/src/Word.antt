@@ -1,75 +1,93 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Hints for a symbolic check of one 32-bit function. Each fresh register
+-- Hints for a symbolic check of a word function. Each fresh register
 -- names an expression and a proof that it fits. The checker compares the
 -- result with both MIR and the independently decoded object.
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String, ◌++◌
 from RattleIntegers.Integer use pos, ◌-ℤ◌
-from RattleLanguage.Syntax use BinaryOp, add, mul, shl, shr, strict, sub, u32
-from RattleLanguage.Value use fits
+from RattleLanguage.Syntax use BinaryOp, IntTy, add, mul, shl, shr, strict, sub, u32
+from RattleLanguage.Value use fits, unsigned_of, width
 from RattleLemmas.Text use text_of
 from RattleReference.Prelude use digits_of
+from native.Nat use add-mod_right, mod-eq_of_lt
 from std.Bool use true
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
--- The same range fact discharges the MIR type check and the W-register truncation.
-pub fits_word : {n : ℕ} → n < 2 ^ 32 → fits u32 (pos n) ≡ true
-fits_word small = grind_qf only small
+-- The same range fact discharges the MIR type check and register truncation.
+pub fits_word : (ty : IntTy) {n : ℕ} → n < 2 ^ width ty → fits (unsigned_of ty) (pos n) ≡ true
+fits_word u32 small = grind_qf only small
+fits_word _ small = grind_qf only small
 
 pub subtract : (a b : ℕ) → b ≤ a → pos a -ℤ pos b ≡ pos (a - b)
 subtract a b safe = grind_qf only safe
 
-pub subtract_bits : (a b : ℕ) → b ≤ a → a < 2 ^ 32 → (a + 2 ^ 32 - b) % 2 ^ 32 ≡ a - b
-subtract_bits a b safe small = omega
+pub subtract_bits : (size a b : ℕ) → b ≤ a → a < size → (a + size - b) % size ≡ a - b
+subtract_bits size a b safe small =
+    let rearrange : a + size - b ≡ a - b + size = omega in
+    rw (rearrange, add-mod_right) (mod-eq_of_lt (omega only small))
 
 pub record Hints : Type 0 where
+  pub bits : ℕ
   pub lets : String
   pub equations : String
 
 abbrev number : ℕ → String
 number n = text_of (digits_of n)
 
-abbrev facts : String → String
-facts i = ", RattleApple.Word.fits_word b" ++ i ++ ", native.Nat.mod-eq_of_lt b" ++ i
+abbrev facts : ℕ → String → String
+facts bits i =
+    let ty = "RattleLanguage.Syntax.u" ++ number bits in
+    ", RattleApple.Word.fits_word " ++ ty ++ " b" ++ i ++ ", native.Nat.mod-eq_of_lt b" ++ i
 
-abbrev pub start : Hints
-start = record { lets = ""; equations = facts "0" }
+abbrev binding : ℕ → String → String → String → String
+binding bits i expr bound =
+    let size = number (2 ^ bits) in
+    "let x" ++ i ++ " : N.ℕ = " ++ expr ++ " in let b" ++ i ++ " : N.◌<◌ x" ++ i ++ " " ++ size
+    ++ " = " ++ bound ++ " in "
 
-abbrev binding : String → String → String → String
-binding i expr bound =
-    "let x" ++ i ++ " : N.ℕ = " ++ expr ++ " in let b" ++ i ++ " : N.◌<◌ x" ++ i ++ " 4294967296 = "
-    ++ bound ++ " in "
+abbrev pub start : (bits count : ℕ) → Hints
+start bits zero = record { bits = bits; lets = ""; equations = "" }
+start bits (suc count) =
+    let hints = start bits count in
+    let i = number count in
+    let arg = "N.◌%◌ (initial.x " ++ i ++ ") " ++ number (2 ^ bits) in
+    record hints {
+      lets = hints.lets ++ binding bits i arg "omega";
+      equations = hints.equations ++ facts bits i;
+    }
 
 abbrev pub literal : Hints → (dest n : ℕ) → Hints
 literal hints dest n = record hints {
-  lets = hints.lets ++ binding (number dest) (number n) "omega";
+  lets = hints.lets ++ binding hints.bits (number dest) (number n) "omega";
 }
 
 abbrev pub binary : Hints → BinaryOp → (dest left right : ℕ) → Option Hints
 binary hints op dest left right =
+    let bits = number hints.bits in
+    let size = number (2 ^ hints.bits) in
     let i = number dest in
     let a = "x" ++ number left in
     let b = "x" ++ number right in
     let pair = a ++ " " ++ b in
     let small = "b" ++ number left ++ " b" ++ number right in
     let step = λ (expr bound extra laws : String). some (record hints {
-      lets = hints.lets ++ extra ++ binding i expr bound;
-      equations = hints.equations ++ laws ++ facts i;
+      lets = hints.lets ++ extra ++ binding hints.bits i expr bound;
+      equations = hints.equations ++ laws ++ facts hints.bits i;
     }) in
     let scale = "(N.◌^◌ 2 " ++ b ++ ")" in
-    let shift = "let shift" ++ i ++ " : N.◌<◌ " ++ b ++ " 32 = omega in " in
+    let shift = "let shift" ++ i ++ " : N.◌<◌ " ++ b ++ " " ++ bits ++ " = omega in " in
     let shift_laws =
-      ", (native.Bool.ltb-eq-true_iff " ++ b ++ " 32).1 shift" ++ i
+      ", (native.Bool.ltb-eq-true_iff " ++ b ++ " " ++ bits ++ ").1 shift" ++ i
       ++ ", native.Nat.mod-eq_of_lt shift" ++ i in
     elim op [
       | BinaryOp.bit_xor ↦
-          step ("N.bit_xor " ++ pair) ("native.Bits.bit_xor-lt-two-pow 32 " ++ pair ++ " " ++ small)
-            "" ""
+          step ("N.bit_xor " ++ pair)
+            ("native.Bits.bit_xor-lt-two-pow " ++ bits ++ " " ++ pair ++ " " ++ small) "" ""
       | BinaryOp.bit_or ↦
-          step ("N.bit_or " ++ pair) ("native.Bits.bit_or-lt-two-pow 32 " ++ pair ++ " " ++ small)
-            "" ""
+          step ("N.bit_or " ++ pair)
+            ("native.Bits.bit_or-lt-two-pow " ++ bits ++ " " ++ pair ++ " " ++ small) "" ""
       | BinaryOp.bit_and ↦
           step ("N.bit_and " ++ pair) "omega"
             ("let mask" ++ i ++ " = native.Bits.bit_and-le_right " ++ pair ++ " in let left" ++ i
@@ -85,13 +103,15 @@ binary hints op dest left right =
               ++ " ordered"
               ++ i
               ++ ", RattleApple.Word.subtract_bits "
+              ++ size
+              ++ " "
               ++ pair
               ++ " ordered"
               ++ i
               ++ " b"
               ++ number left)
       | shl strict ↦
-          step ("N.◌%◌ (N.◌*◌ " ++ a ++ " " ++ scale ++ ") 4294967296") "omega" shift shift_laws
+          step ("N.◌%◌ (N.◌*◌ " ++ a ++ " " ++ scale ++ ") " ++ size) "omega" shift shift_laws
       | shr strict ↦
           step ("N.◌/◌ " ++ a ++ " " ++ scale)
             ("omega (native.Nat.div-le_self " ++ a ++ " " ++ scale ++ ")") shift shift_laws
@@ -101,6 +121,6 @@ binary hints op dest left right =
 abbrev pub proof : Hints → ℕ → String
 proof hints reg =
     let i = number reg in
-    "(_, refl), λ x0 b0 initial. " ++ hints.lets ++ "(x" ++ i ++ ", b" ++ i
+    "(_, refl), λ initial. " ++ hints.lets ++ "(x" ++ i ++ ", b" ++ i
     ++ ", simp (native.Bits.zero-bit_or" ++ hints.equations
     ++ "), simp (RattleTrees.Proofs.Tree.pure-bind" ++ hints.equations ++ "))"

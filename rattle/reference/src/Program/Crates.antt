@@ -7,16 +7,19 @@ from Rattle.syntax.specs.Characters use has_forbidden
 from RattleDenotation.Platform use SystemCall
 from RattleDenotation.Program use Program
 from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Options use bind
 use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use eqb_IntTy
 from RattleReference.Checks.Layouts use check_layouts
 from RattleReference.Encoding.BuiltIn use Definition
 from RattleReference.Names.Crates use Crate, add_crate, add_export, main_of
 pub from RattleReference.Names.Declarations use Platform, ios, linux, macos
 from RattleReference.Names.Items use EffortConfig, Items, a_function, own_arguments, since
-from RattleReference.Names.Queries use result_of
+from RattleReference.Names.Queries use parameter_types, result_of
 from RattleReference.Prelude use
-    List, Option, Result, String, Text, [], false, for_each, invalid, is_empty, none, not, pure,
-    require, some, true, try_flat_map, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+    Bool, List, Option, Result, String, Text, [], all, expect, false, for_each, invalid, is_empty,
+    length, none, not, only_if, pure, require, some, try_flat_map, try_map, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌,
+    ◌>>◌, ◌∷◌, ◌≤◌
 from RattleReference.Program.Definitions use define
 from RattleReference.Program.Linking use Compiled, link, no_crates
 from RattleReference.Traits use normalize_fully, param_env
@@ -38,7 +41,23 @@ compile_crate earlier crate = do
   check_source crate
   compile_items earlier (← add_crate earlier.platform earlier.items crate) none
 
--- Check the actual MIR signature used by the Apple object emitter.
+-- Apple exports pass every argument in an integer register. The byte proof uses one input.
+abbrev pub export_type : Mir.Function → Option Mir.IntTy
+export_type f = elim f.result [
+  | Mir.int ty ↦
+      let count = length f.parameters in
+      let words = 1 ≤ count && count ≤ 8 in
+      let allowed : Bool = elim ty [
+        | Mir.u8 ↦ count == 1
+        | Mir.u32 ↦ words
+        | Mir.u64 ↦ words
+        | _ ↦ false
+      ] in
+      let matches : Mir.Ty → Bool = elim [ Mir.int arg ↦ eqb_IntTy arg ty | _ ↦ false ] in
+      only_if (f.generics.parameter_count == 0 && allowed && all matches f.parameters) ty
+  | _ ↦ none
+]
+
 abbrev pub compile_export : Compiled → Crate → Result (Text × Mir.FunctionId × List Definition)
 compile_export earlier crate = do
   check_source crate
@@ -46,13 +65,15 @@ compile_export earlier crate = do
       "the export must be built with an empty core"
   (entry, items) ← add_export earlier.platform earlier.items crate
   crates ← compile_items earlier items (some entry.id)
-  require
-      (elim ((link (λ _. none) crates).functions entry.id) [
-        | some record { parameters = [ Mir.int Mir.u8 ]; result = Mir.int Mir.u8; .. } ↦ true
-        | some record { parameters = [ Mir.int Mir.u32 ]; result = Mir.int Mir.u32; .. } ↦ true
-        | _ ↦ false
-      ])
-      "expected a fn(u8) -> u8 or fn(u32) -> u32 export"
+  let reason : String = "expected fn(u8) -> u8 or 1 to 8 u32 or u64 arguments matching the result"
+  ty ← expect reason (bind ((link (λ _. none) crates).functions entry.id) export_type)
+  -- Erasure makes `char` indistinguishable from `u32` in MIR.
+  env ← param_env items entry.generics
+  declared ← elim entry.kind [
+    | a_function f ↦ try_map (f.result ∷ parameter_types entry) (normalize_fully env)
+    | _ ↦ invalid reason
+  ]
+  require (all (same (leaf (of_scalar (Mir.int ty)))) declared) reason
   pure (entry.name, entry.id, crates.definitions)
 
 abbrev pub main_id : Compiled → Result Mir.FunctionId
