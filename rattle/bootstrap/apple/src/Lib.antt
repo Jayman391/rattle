@@ -24,9 +24,10 @@ from RattleDenotation.Program use Program, enter
 from RattleDenotation.Tables use builds_tables
 from RattleGuarantees.Guarantee use main_call
 from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bytes use from_offset, read_number
 from RattleLanguage.Options use all, bind, traverse
 from RattleLanguage.Syntax use Function, IntTy, int, u64, u8
-from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Target use apple_arm64, little_endian
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use eqb_IntTy, int, width
 from RattleMachine.Machine use MayEnd, Outcome, returned
@@ -337,9 +338,12 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
     pub code : List ℕ
     pub offset : ℕ
     pub stub : ℕ
+    pub pointer : ℕ
     pub entry : entry_offset destination file (16 + length code) ≡ some offset
-    pub binding : imported_stub destination file (text "getpid") ≡ some stub
+    pub binding : imported_stub destination file (text "getpid") ≡ some (stub, pointer)
     pub call : Frame.call_target (byte_at file) offset ≡ some stub
+    pub aligned : stub % 4 ≡ 0
+    pub dispatch : Frame.stub_pointer (byte_at file) stub ≡ some pointer
     pub load : fetch_word (byte_at file) (offset + 12) ≡ some 0xa8c17bfd
     pub read : traverse (byte_at file) (count_from (offset + 16) (length code)) ≡ some code
     pub bytes : all (λ b. ltb b 256) code ≡ true
@@ -348,70 +352,91 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   pub verified_runtime : (file : File) (code : List ℕ)
       → runtime_program.declarations.target ≡ apple_arm64
       → (offset : ℕ) → entry_offset destination file (16 + length code) ≡ some offset
-      → (stub : ℕ) → imported_stub destination file (text "getpid") ≡ some stub
+      → (stub pointer : ℕ) → imported_stub destination file (text "getpid") ≡ some (stub, pointer)
       → Frame.call_target (byte_at file) offset ≡ some stub
+      → stub % 4 ≡ 0
+      → Frame.stub_pointer (byte_at file) stub ≡ some pointer
       → fetch_word (byte_at file) (offset + 12) ≡ some 0xa8c17bfd
       → traverse (byte_at file) (count_from (offset + 16) (length code)) ≡ some code
       → all (λ b. ltb b 256) code ≡ true
       → RuntimeCheck code
       → ImplementsRuntime file
-  verified_runtime file code target offset entry stub binding branch load read bytes checked =
+  verified_runtime file code target offset entry stub pointer binding branch aligned dispatch load
+        read bytes checked =
       record {
         target = target;
         valid_target = subst⁻¹ IsValidTarget target valid;
         code = code;
         offset = offset;
         stub = stub;
+        pointer = pointer;
         entry = entry;
         binding = binding;
         call = branch;
+        aligned = aligned;
+        dispatch = dispatch;
         load = load;
         read = read;
         bytes = bytes;
         checked = checked;
       }
 
-  -- The stub and libSystem supply the reply. Execution on each side of that
-  -- boundary reads the linked image, including the PC-relative branch.
+  -- The loaded pointer may lead through dyld's lazy binder. Its target
+  -- must implement getpid and satisfy the calling convention.
   pub runtime_call : {file : File} (it : ImplementsRuntime file) (base : ℕ) (initial : State)
+      → base % 4096 ≡ 0
       → initial.pc ≡ base + it.offset
       → initial.pc % 4 ≡ 0
       → initial.pc + 16 + length it.code ≤ 2 ^ 64
-      → base + it.stub < 2 ^ 64
+      → base + it.stub + 12 ≤ 2 ^ 64
+      → base + it.pointer + 8 ≤ 2 ^ 64
       → Frame.Ready initial
       → let called = Frame.entered (base + it.stub) initial in
         (Frame.invoke (byte_at file) base initial ≡ some called)
-        × ((pid : ℕ)
-            → 0 < pid
-            → pid < 2 ^ 31
-            → (back : State) → Frame.Reply called back pid
-            → (restored : Frame.Restored initial back) × (Frame.resume (byte_at file) base back
-                ≡ some restored.state)
-              × (n : ℕ) × (n < 256)
-              × (finished : Finished false it.code restored.state n) × Runs false
-                  (byte_at file)
-                  base restored.state
-                  (record restored.state { pc = initial.x 30; x = finished.x })
-              × MayEnd runtime_program main (returned (int u8 (pos n))) (Darwin.trace pid))
-  runtime_call {file} it base initial entry aligned fits _ ready =
+        × ((target : ℕ)
+            → target < 2 ^ 64
+            → target % 4 ≡ 0
+            → read_number little_endian 8 (from_offset (base + it.pointer) called.memory)
+              ≡ some target
+            → let callee = Frame.dispatched called target in
+              (Frame.run_stub (byte_at file) base called ≡ some callee)
+              × ((pid : ℕ)
+                  → 0 < pid
+                  → pid < 2 ^ 31
+                  → (back : State) → Frame.Reply callee back pid
+                  → (restored : Frame.Restored initial back) × (Frame.resume
+                        (byte_at file)
+                        base back
+                      ≡ some restored.state)
+                    × (n : ℕ) × (n < 256)
+                    × (finished : Finished false it.code restored.state n) × Runs false
+                        (byte_at file)
+                        base restored.state
+                        (record restored.state { pc = initial.x 30; x = finished.x })
+                    × MayEnd runtime_program main (returned (int u8 (pos n))) (Darwin.trace pid)))
+  runtime_call {file} it base initial page entry aligned fits stub_fits mapped ready =
       let start : initial.pc - base ≡ it.offset = omega only entry in
+      let called = Frame.entered (base + it.stub) initial in
       (rw (start, it.call),
-        λ pid positive small back reply.
-          let restored = Frame.restored (base + it.stub) initial back pid ready reply in
-          let load : back.pc - base ≡ it.offset + 12 = omega only (entry, reply.pc) in
-          let offset : restored.state.pc - base ≡ it.offset + 16 =
-            omega only (entry, restored.pc) in
-          let registers = words false restored.state in
-          let same : (λ i. cond (eqb i 0) pid (registers i)) ≡ registers =
-            fun_ext λ i. grind_qf only (restored.result, reply.value) in
-          let ((memory, boot), enters, proof) = it.checked in
-          let (n, bound, result, ends) = proof pid positive small restored.state in
-          let finished = sound false it.code restored.state n (rw same at result) in
-          let ran =
-            finished.ran (byte_at file) base (omega only (entry, restored.pc))
-              (omega only (aligned, restored.pc)) (omega only (fits, restored.pc))
-              (rw offset it.read) in
-          (restored, rw (load, it.load) restored.popped, n, bound, finished,
-            rw (sym restored.link) ran,
-            Darwin.getpid_end runtime_program main memory true next pid n it.target refl boot enters
-              positive small ends))
+        λ target valid aligned_target read.
+          (Frame.through_stub (byte_at file) base it.stub it.pointer target called page refl
+              it.aligned stub_fits mapped valid aligned_target it.dispatch read,
+            λ pid positive small back reply.
+              let restored = Frame.restored (base + it.stub) target initial back pid ready reply in
+              let load : back.pc - base ≡ it.offset + 12 = omega only (entry, reply.pc) in
+              let offset : restored.state.pc - base ≡ it.offset + 16 =
+                omega only (entry, restored.pc) in
+              let registers = words false restored.state in
+              let same : (λ i. cond (eqb i 0) pid (registers i)) ≡ registers =
+                fun_ext λ i. grind_qf only (restored.result, reply.value) in
+              let ((memory, boot), enters, proof) = it.checked in
+              let (n, bound, result, ends) = proof pid positive small restored.state in
+              let finished = sound false it.code restored.state n (rw same at result) in
+              let ran =
+                finished.ran (byte_at file) base (omega only (entry, restored.pc))
+                  (omega only (aligned, restored.pc)) (omega only (fits, restored.pc))
+                  (rw offset it.read) in
+              (restored, rw (load, it.load) restored.popped, n, bound, finished,
+                rw (sym restored.link) ran,
+                Darwin.getpid_end runtime_program main memory true next pid n it.target refl boot
+                  enters positive small ends)))

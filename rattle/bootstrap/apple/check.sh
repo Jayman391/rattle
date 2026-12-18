@@ -156,6 +156,11 @@ reject 'TypeMismatch: in' --verify ios "$work/main.rt" "$work/ios-simulator"
 LC_ALL=C sed 's/_getpid/_getuid/g' "$work/macos-pid" > "$work/wrong-import"
 test "$(wc -c < "$work/macos-pid")" -eq "$(wc -c < "$work/wrong-import")"
 reject 'TypeMismatch: in' --verify --runtime macos "$work/pid.rt" "$work/wrong-import"
+# Redirect LDR X16, [X16] to the adjacent slot at [X16, #8]. Leave the
+# indirect symbol table intact so the name and branch still match.
+LC_ALL=C sed "s/$(printf '\x10\x02\x40\xf9')/$(printf '\x10\x06\x40\xf9')/g" \
+  "$work/macos-pid" > "$work/wrong-pointer"
+reject 'TypeMismatch: in' --verify --runtime macos "$work/pid.rt" "$work/wrong-pointer"
 reject 'TypeMismatch: in' --verify --runtime ios "$work/pid.rt" "$work/ios-simulator-pid"
 sed 's/pid ^ 7/pid ^ 8/' "$work/pid.rt" > "$work/other.rt"
 reject 'TypeMismatch: in' --verify --runtime macos "$work/other.rt" "$work/macos-pid"

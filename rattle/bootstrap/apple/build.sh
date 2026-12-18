@@ -137,7 +137,7 @@ if [ "$product" = runtime ]; then
   fi
   hint=${BASH_REMATCH[3]}
   bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[1]}" | paste -sd, -)
-  proof="[ ${bytes//,/, } ] refl _ refl _ refl refl refl refl refl ($hint)"
+  proof="[ ${bytes//,/, } ] refl _ refl _ _ refl refl refl refl refl refl refl ($hint)"
 elif [ "$product" = object ]; then
   pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32|u64), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
   if [[ ! "$result" =~ $pattern ]]; then

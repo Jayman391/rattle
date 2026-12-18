@@ -11,11 +11,11 @@ from RattleLanguage.Options use all, is_some, only_if, repeat, traverse, ◌>>=�
 from RattleLanguage.Value use no_provenance
 from RattleReference.Prelude.Actions use if◌then◌else◌
 from RattleReference.Prelude.Lists use
-    count_from, filter_map, numbered, reverse, same_list, text as bytes_of
+    count_from, filter_map, flat_map, numbered, reverse, same_list, text as bytes_of
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 pub data Destination : Type 0 where
@@ -58,29 +58,39 @@ matches read stride offset expected =
       | none ↦ false
     ]
 
-abbrev in_text : File → (section : ℕ) → String → Bool
-in_text file section name =
-    let field = λ (s : String). bytes_of s ++ repeat (16 - length (bytes_of s)) 0 in
-    matches (byte_at file) 1 section (field name ++ field "__TEXT")
+abbrev named : File → (at : ℕ) → String → Bool
+named file at name =
+    let bytes = bytes_of name in matches (byte_at file) 1 at (bytes ++ repeat (16 - length bytes) 0)
 
-abbrev code_section : File → (section vmaddr filesize kind : ℕ) → Option Range
-code_section file section vmaddr filesize kind = do
+abbrev in_text : File → (section : ℕ) → String → Bool
+in_text file section name = named file section name && named file (section + 16) "__TEXT"
+
+abbrev mapped_section : File → (section vmaddr : ℕ) → Range → (alignment : ℕ) → Option Range
+mapped_section file section vmaddr segment minimum = do
   address ← wide file (section + 32)
   size ← wide file (section + 40)
   offset ← word file (section + 48)
   alignment ← word file (section + 52)
   relocations ← word file (section + 60)
+  _ ← only_if (leb minimum alignment && ltb alignment 32 && eqb (address % 2 ^ alignment) 0) tt
+  _ ← only_if (eqb (offset % 2 ^ minimum) 0 && eqb (size % 2 ^ minimum) 0 && eqb relocations 0) tt
+  _ ←
+      only_if
+        (is_inside (range offset size) segment && eqb address (vmaddr + offset - segment.start)) tt
+  some (range offset size)
+
+abbrev code_section : File → (section vmaddr filesize kind : ℕ) → Option Range
+code_section file section vmaddr filesize kind = do
+  code ← mapped_section file section vmaddr (range 0 filesize) 2
   flags ← word file (section + 64)
-  _ ← only_if (leb 2 alignment && ltb alignment 32 && eqb (address % 2 ^ alignment) 0) tt
-  _ ← only_if (eqb address (vmaddr + offset) && eqb (offset % 4) 0 && eqb (size % 4) 0) tt
-  _ ← only_if (leb (offset + size) filesize && eqb relocations 0) tt
-  only_if (eqb flags (0x80000000 + kind) || eqb flags (0x80000400 + kind)) (range offset size)
+  only_if (eqb flags (0x80000000 + kind) || eqb flags (0x80000400 + kind)) code
 
 pub record Commands : Type 0 where
   pub segment : Option ℕ  -- __TEXT in an executable, the only segment in an object
   pub symbols : Option ℕ
   pub dynamic : Option ℕ
   pub libraries : List ℕ
+  pub data_segments : List ℕ
   pub text : Option Range
   pub linkedit : Option Range
   pub entry : Option ℕ
@@ -96,6 +106,7 @@ empty = record {
   symbols = none;
   dynamic = none;
   libraries = [];
+  data_segments = [];
   text = none;
   linkedit = none;
   entry = none;
@@ -111,8 +122,6 @@ empty = record {
 abbrev segment : File → (offset size : ℕ) → Commands → Option Commands
 segment file offset size seen = do
   _ ← only_if (leb 72 size) tt
-  name ← wide file (offset + 8)
-  rest ← wide file (offset + 16)
   vmaddr ← wide file (offset + 24)
   vmsize ← wide file (offset + 32)
   fileoff ← wide file (offset + 40)
@@ -132,19 +141,24 @@ segment file offset size seen = do
     file_end = cond (eqb filesize 0) seen.file_end (fileoff + filesize);
     vm_end = vmaddr + vmsize;
   }
-  if eqb name 0x545845545f5f && eqb rest 0
+  let is = named file (offset + 8)
+  if is "__TEXT"
       then do
         _ ← only_if (not (is_some seen.text) && eqb fileoff 0 && eqb flags 0 && ltb 0 sections) tt
         _ ← only_if (eqb maxprot 5 && eqb initprot 5) tt
         _ ← only_if (in_text file (offset + 72) "__text") tt
         code ← code_section file (offset + 72) vmaddr filesize 0
         some (record next { text = some code; segment = some offset })
-      else if eqb name 0x44454b4e494c5f5f && eqb rest 0x5449
+      else if is "__LINKEDIT"
       then do
         _ ← only_if (not (is_some seen.linkedit) && eqb flags 0 && eqb sections 0) tt
         only_if (eqb maxprot 1 && eqb initprot 1)
             (record next { linkedit = some (range fileoff filesize) })
-      else only_if (eqb (initprot / 4 % 2) 0) next
+      else do
+        _ ← only_if (eqb (initprot / 4 % 2) 0) tt
+        if is "__DATA" || is "__DATA_CONST"
+            then some (record next { data_segments = offset ∷ seen.data_segments })
+            else some next
 
 abbrev read_command : File → Destination → (offset size kind : ℕ) → Commands → Option Commands
 read_command file destination offset size kind seen =
@@ -335,9 +349,51 @@ undefined_symbol file table dynamic ordinal name = do
   let strong = 1 + ordinal * 2 ^ 24
   only_if (eqb value 0 && (eqb info strong || eqb info (strong + 0x10000))) index
 
--- The loader is assumed to bind each stub according to the indirect symbol
--- table, without interposition. Its implementation is outside this proof.
-abbrev pub imported_stub : Destination → File → (name : List ℕ) → Option ℕ
+-- reserved1 supplies the first indirect symbol index. Addresses are relative
+-- to the image header, even if segment file and VM offsets differ.
+abbrev slots : File → (section entries stride : ℕ) → Range → Option (List (ℕ × ℕ))
+slots file section entries stride area = do
+  base ← word file (section + 68)
+  let count = area.size / stride
+  _ ← only_if (eqb (area.size % stride) 0 && leb (base + count) entries) tt
+  some (map (λ i. (base + i, area.start + i * stride)) (count_from 0 count))
+
+abbrev pointers : File → (image entries segment : ℕ) → Option (List (ℕ × ℕ))
+pointers file image entries segment = do
+  let constant = named file (segment + 8) "__DATA_CONST"
+  let section_name = cond constant "__got" "__la_symbol_ptr"
+  let kind = cond constant 6 7
+  vmaddr ← wide file (segment + 24)
+  fileoff ← wide file (segment + 40)
+  filesize ← wide file (segment + 48)
+  sections ← word file (segment + 64)
+  let segment_name = cond constant "__DATA_CONST" "__DATA"
+  groups ←
+      traverse
+        (λ i. do
+          let section = segment + 72 + 80 * i
+          flags ← word file (section + 64)
+          if named file section section_name || eqb (flags % 256) kind
+              then do
+                _ ←
+                    only_if
+                      (named file section section_name && named file (section + 16) segment_name) tt
+                _ ← only_if (eqb flags kind && matches (word file) 4 (section + 72) [ 0, 0 ]) tt
+                -- SG_READ_ONLY makes __DATA_CONST read-only after dyld's fixups.
+                _ ←
+                    only_if
+                      (matches (word file) 4 (segment + 56) [ 3, 3, sections, cond constant 16 0 ])
+                      tt
+                _ ← only_if (leb image vmaddr) tt
+                area ← mapped_section file section vmaddr (range fileoff filesize) 3
+                slots file section entries 8
+                    (range (vmaddr - image + (area.start - fileoff)) area.size)
+              else some [])
+        (count_from 0 sections)
+  some (flat_map (λ group. group) groups)
+
+-- dyld is trusted to bind the selected pointer, without interposition.
+abbrev pub imported_stub : Destination → File → (name : List ℕ) → Option (ℕ × ℕ)
 imported_stub destination file name = do
   seen ← executable destination file
   flags ← word file 24
@@ -359,22 +415,23 @@ imported_stub destination file name = do
   let section = header number
   _ ← only_if (in_text file section "__stubs") tt
   stubs ← code_section file section vmaddr filesize 8
-  _ ← only_if (leb (end_of text) stubs.start && eqb (stubs.size % 12) 0) tt
-  base ← word file (section + 68)
+  _ ← only_if (leb (end_of text) stubs.start) tt
   _ ← only_if (matches (word file) 4 (section + 72) [ 12, 0 ]) tt
-  let count = stubs.size / 12
   table ← symbol_table file symbols linkedit.start
   indirect ← word file (dynamic + 56)
   entries ← word file (dynamic + 60)
   _ ← only_if (leb (table.entries + table.count * 16) indirect && eqb (indirect % 4) 0) tt
-  _ ← only_if (leb (base + count) entries && leb (indirect + entries * 4) table.strings.start) tt
+  _ ← only_if (leb (indirect + entries * 4) table.strings.start) tt
   _ ← only_if (is_inside table.strings linkedit) tt
   ordinal ← system_ordinal file seen.libraries
   id ← undefined_symbol file table dynamic ordinal name
-  slot ← unique (count_from 0 count) λ i. do
-    index ← word file (indirect + 4 * (base + i))
+  let refers = λ (slot : ℕ × ℕ). do
+    index ← word file (indirect + 4 * slot.0)
     only_if (ltb index table.count && ltb index 0x40000000) (eqb index id)
-  some (stubs.start + slot * 12)
+  stub ← unique (← slots file section entries 12 stubs) refers
+  groups ← traverse (pointers file vmaddr entries) seen.data_segments
+  pointer ← unique (flat_map (λ group. group) groups) refers
+  only_if (not (eqb stub.0 pointer.0)) (stub.1, pointer.1)
 
 pub data Artifact : Type 0 where
   relocatable linked : Artifact

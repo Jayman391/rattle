@@ -8,12 +8,13 @@ from RattleApple.Arm64 use State, fetch_word
 from RattleLanguage.Bytes use digits, from_offset, overwrite, range, read_number
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLanguage.Proofs.Bytes use Agree, overwrite_inside, overwrite_outside, read_written_number
+from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Target use little_endian
 from RattleLanguage.Value use no_provenance
-from native.Bool use eqb
-from std.Bool use cond, ◌&&◌
-from std.Option use Option, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use cond, true, ◌&&◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
 
 pub record Ready (initial : State) : Type 0 where
   pub aligned : initial.sp % 16 ≡ 0
@@ -62,6 +63,75 @@ invoke image base initial = do
   target ← call_target image (initial.pc - base)
   some (entered (base + target) initial)
 
+-- Positive-page ADRP X16, LDR X16,[X16,#imm], BR X16. ADRP always uses
+-- 4 KiB pages even when the host maps 16 KiB pages.
+abbrev stub_fields : (ℕ → Option ℕ) → ℕ → Option (ℕ × ℕ)
+stub_fields image offset = do
+  page ← fetch_word image offset
+  load ← fetch_word image (offset + 4)
+  jump ← fetch_word image (offset + 8)
+  let high = page / 32 % 2 ^ 19
+  let low = page / 2 ^ 29 % 4
+  let pages = 4 * high + low
+  let index = load / 1024 % 4096
+  _ ←
+      only_if
+        (ltb 0 pages && ltb pages (2 ^ 20) && eqb page (0x90000010 + high * 32 + low * 2 ^ 29)) tt
+  only_if (eqb load (0xf9400210 + index * 1024) && eqb jump 0xd61f0200) (pages, 8 * index)
+
+abbrev pub stub_pointer : (ℕ → Option ℕ) → (offset : ℕ) → Option ℕ
+stub_pointer image offset = do
+  (pages, displacement) ← stub_fields image offset
+  some ((offset / 4096 + pages) * 4096 + displacement)
+
+abbrev write16 : State → ℕ → State
+write16 state value = record state { pc = state.pc + 4; x = λ i. cond (eqb i 16) value (state.x i) }
+
+abbrev pub run_stub : (ℕ → Option ℕ) → ℕ → State → Option State
+run_stub image base state = do
+  _ ← only_if (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 12) (2 ^ 64)) tt
+  (pages, displacement) ← stub_fields image (state.pc - base)
+  let page = write16 state ((state.pc / 4096 + pages) * 4096)
+  let address = page.x 16 + displacement
+  _ ← only_if (leb (address + 8) (2 ^ 64)) tt
+  value ← read_number little_endian 8 (from_offset address page.memory)
+  let loaded = write16 page value
+  only_if (ltb value (2 ^ 64) && eqb (value % 4) 0) (record loaded { pc = loaded.x 16 })
+
+-- BR does not set a new link register. The saved frame and all other registers survive.
+abbrev pub dispatched : State → ℕ → State
+dispatched called target = record called {
+  pc = target;
+  x = λ i. cond (eqb i 16) target (called.x i);
+}
+
+pub through_stub : (image : ℕ → Option ℕ) (base stub pointer target : ℕ) (called : State)
+    → base % 4096 ≡ 0
+    → called.pc ≡ base + stub
+    → stub % 4 ≡ 0
+    → base + stub + 12 ≤ 2 ^ 64
+    → base + pointer + 8 ≤ 2 ^ 64
+    → target < 2 ^ 64
+    → target % 4 ≡ 0
+    → stub_pointer image stub ≡ some pointer
+    → read_number little_endian 8 (from_offset (base + pointer) called.memory) ≡ some target
+    → run_stub image base called ≡ some (dispatched called target)
+through_stub image base stub pointer target called aligned at_stub boundary fits mapped valid
+      target_ok found read =
+    let (pair, decoded, result) = bind_found (stub_fields image stub) _ found in
+    let offset : (stub / 4096 + pair.0) * 4096 + pair.1 ≡ pointer = some-injective _ _ result in
+    let first : leb base called.pc && eqb (called.pc % 4) 0 && leb (called.pc + 12) (2 ^ 64)
+        ≡ true =
+      grind_qf only (aligned, at_stub, boundary, fits) in
+    let index : called.pc - base ≡ stub = omega only at_stub in
+    let address : (called.pc / 4096 + pair.0) * 4096 + pair.1 ≡ base + pointer =
+      omega only (aligned, at_stub, offset) in
+    let readable : leb (base + pointer + 8) (2 ^ 64) ≡ true = grind_qf only mapped in
+    let branch : ltb target (2 ^ 64) && eqb (target % 4) 0 ≡ true =
+      grind_qf only (valid, target_ok) in
+    rw (first, index, decoded, address, readable, read, branch)
+      (ap (λ x. some (record called { pc = target; x = x })) (fun_ext λ i. grind_qf))
+
 -- X18 is reserved to the platform. Only the low halves of V8..V15 are
 -- callee-saved, and X30 need not survive the call.
 pub record Reply (called back : State) (pid : ℕ) : Type 0 where
@@ -104,12 +174,12 @@ pub record Restored (initial back : State) : Type 0 where
   pub memory : state.memory ≡ back.memory
   pub flags : state.nzcv ≡ back.nzcv
 
-pub restored : (target : ℕ) (initial back : State) (pid : ℕ)
+pub restored : (stub target : ℕ) (initial back : State) (pid : ℕ)
     → Ready initial
-    → Reply (entered target initial) back pid
+    → Reply (dispatched (entered stub initial) target) back pid
     → Restored initial back
-restored target initial back pid ready reply =
-    let called = entered target initial in
+restored stub target initial back pid ready reply =
+    let called = dispatched (entered stub initial) target in
     let sp = called.sp in
     let fp = digits (initial.x 29) no_provenance in
     let lr = digits (initial.x 30) no_provenance in

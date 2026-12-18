@@ -127,9 +127,9 @@ wait "$pid" || status=$?
 test "$status" -eq "$(( (pid ^ 7) & 255 ))"
 ```
 
-The `runtime_call` theorem checks the branch from `LC_MAIN` to the stub listed for libSystem's `_getpid`, the [stack frame](bootstrap/apple/src/Frame.antt), and the instructions that compute the exit status. For every positive signed 32-bit PID, it proves a [MIR run](bootstrap/apple/src/Darwin.antt) with that request, reply and result. The mask matters. A direct cast to `u8` fails at PID 256. Use `--verify --runtime ios build/pid.rt Example.app/Example` to check the signed executable.
+The `runtime_call` theorem checks the [stack frame](bootstrap/apple/src/Frame.antt), follows the branch from the entry point through the stub, and checks that the stub loads the pointer listed for libSystem's `_getpid`. For every positive signed 32-bit PID, it proves a [MIR run](bootstrap/apple/src/Darwin.antt) with that request, reply and exit status. The mask matters. A direct cast to `u8` fails at PID 256. Use `--verify --runtime ios build/pid.rt Example.app/Example` to check the signed executable.
 
-The caller must provide 16 writable bytes below the aligned stack pointer, separate from the image. The proof assumes the stub and dynamic loader honor the indirect symbol table without interposition, and that libSystem returns the process ID according to the ABI.
+The caller must provide 16 writable bytes below the aligned stack pointer, separate from the image. The proof assumes dyld resolves the checked pointer in `__got` or `__la_symbol_ptr` without interposition, and that libSystem returns the process ID according to the ABI.
 
 ### What the checks assume
 
