@@ -4,35 +4,42 @@
 -- the entry of a closed executable or at a C symbol in a relocatable object.
 
 pub mod Arm64
+pub mod Word
 pub mod Scalar
 pub mod MachO
 from Arm64 use
     Finished, Returns, State, arguments, checked, evaluate, return_code, return_code_correct
 from MachO use Destination, File, device, entry_code, mac, object_code, simulator
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
 from RattleBehavior.Behavior use Allows, HangingCalls, exited, has_returned
 from RattleBehavior.Budget use RuntimeConfig
-from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Denotation use reserving
+from RattleDenotation.Operations use Invocation, call, for_frame, for_tables
 from RattleDenotation.Platform use Event
-from RattleDenotation.Program use Program
+from RattleDenotation.Program use Program, enter
+from RattleDenotation.Tables use builds_tables
 from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
 from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
 from RattleIntegers.Integer use pos
 from RattleLanguage.Options use all, bind
-from RattleLanguage.Syntax use int, u8
+from RattleLanguage.Syntax use IntTy, int, u32, u8
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use scalar
-from RattleLanguage.Value use int
+from RattleLanguage.Value use int, width
 from RattleMachine.Fairness use in_calls
 from RattleMachine.Machine use MayEnd, Outcome, Starts, returned
-from RattleMachineTests.Run use by_running, ending_from, first_memory
+from RattleMachineTests.Run use by_running, ending_from, first_memory, pure_end
 from RattleMachineTests.Script use no_scripts
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done
 from RattleOwnership.Values use IsValidTarget
 from RattleReference.Encoding.BuiltIn use Definition
 from RattleReference.Names.Crates use Crate
 from RattleReference.Prelude use Outcome as Result, Text, accepted, pure, refused, text, ◌>>=◌
 from RattleReference.Program.Crates use Platform, compile_crate, compile_export, ios, macos, main_id
 from RattleReference.Program.Linking use Compiled, link, no_crates
+use RattleTrees.Tree as Tree
 from native.Bool use all_below, eqb, ltb, of_all_below
 from native.List use length
 from std.Bool use Bool, false, false≢true, true, ◌&&◌
@@ -170,48 +177,84 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
               (has_returned, tt, λ _. omega, λ _. omega);
       } ∣₁
 
-  pub emit_object : Option (List ℕ)
+  pub emit_object : Option (IntTy × List ℕ × String)
   emit_object = bind (program.functions mir.0) Scalar.compile
 
-  abbrev invoke : ℕ → Invocation
-  invoke arg =
-      call (record { id = mir.0; generic_args = [] }) [ int u8 (pos arg) ] (scalar (int u8))
+  abbrev invoke : IntTy → ℕ → Invocation
+  invoke ty arg =
+      call (record { id = mir.0; generic_args = [] }) [ int ty (pos arg) ] (scalar (int ty))
 
-  -- At the ABI boundary the caller zero extends the byte in W0. Every other
-  -- incoming register, including the high half of X0, remains arbitrary.
-  pub record ImplementsExport (name : Text) (file : File) : Type 0 where
+  -- At the ABI boundary the caller zero extends the argument in W0. The high
+  -- half of X0 and the other incoming registers remain arbitrary.
+  pub record ImplementsExport (ty : IntTy) (name : Text) (file : File) : Type 0 where
     pub target : program.declarations.target ≡ apple_arm64
     pub code : List ℕ
     pub symbol : object_code destination name file ≡ some code
     pub bytes : all (λ b. ltb b 256) code ≡ true
     pub correct : (arg : ℕ)
-        → arg < 256
+        → arg < 2 ^ width ty
         → (initial : State) → initial.x 0 % 2 ^ 32 ≡ arg
         → initial.pc % 4 ≡ 0
         → initial.pc + length code ≤ 2 ^ 64
         → initial.x 30 % 4 ≡ 0
         → initial.x 30 < 2 ^ 64
-        → (n : ℕ) × (n < 256)
+        → (n : ℕ) × (n < 2 ^ width ty)
           × Finished code initial n
-          × MayEnd program (invoke arg) (returned (int u8 (pos n))) []
+          × MayEnd program (invoke ty arg) (returned (int ty (pos n))) []
 
   abbrev agrees : List ℕ → State → ℕ → Bool
-  agrees code initial arg = matches (evaluate code (arguments initial arg)) (run (invoke arg))
+  agrees code initial arg = matches (evaluate code (arguments initial arg)) (run (invoke u8 arg))
 
-  pub verified_object : (name : Text) (file : File) (code : List ℕ)
+  abbrev tables : Bool
+  tables = elim (program.functions mir.0) [ some f ↦ builds_tables f | none ↦ false ]
+
+  -- Both paths must certify every input. For a word, prove the function tree
+  -- directly, keeping the argument symbolic throughout.
+  abbrev Check : IntTy → List ℕ → Type 0
+  Check u8 code = (initial : State) → all_below 256 (agrees code initial) ≡ true
+  Check u32 code =
+      ((memory : Memory) × (first_memory program (no_scripts program) ≡ done memory))
+      × ((arg : ℕ)
+          → arg < 2 ^ 32
+          → (initial : State)
+          → (n : ℕ) × (n < 2 ^ 32)
+            × (evaluate code (arguments initial arg) ≡ some n)
+            × (enter program (invoke u32 arg)
+                ≡ reserving true for_frame
+                    (reserving tables for_tables (Tree.pure (int u32 (pos n))))))
+  Check _ _ = ⊥
+
+  justify : (ty : IntTy) (code : List ℕ)
+      → Check ty code
+      → (arg : ℕ) → arg < 2 ^ width ty
+      → (initial : State)
+      → (n : ℕ) × (n < 2 ^ width ty)
+        × (evaluate code (arguments initial arg) ≡ some n)
+        × MayEnd program (invoke ty arg) (returned (int ty (pos n))) []
+  justify u8 code every arg small initial =
+      let it = matching _ _ (of_all_below 256 (agrees code initial) (every initial) arg small) in
+      (it.0, it.1, it.2,
+        by_running program (no_scripts program) (invoke u8 arg) []
+          (returned (int u8 (pos it.0)), []) it.3)
+  justify u32 code ((memory, boot), proof) arg small initial =
+      let it = proof arg small initial in
+      (it.0, it.1, it.2,
+        pure_end program (no_scripts program) (invoke u32 arg) (int u32 (pos it.0)) memory tables
+          boot it.3)
+  justify _ _ never _ _ _ = absurd never
+
+  pub verified_object : (ty : IntTy) (name : Text) (file : File) (code : List ℕ)
       → program.declarations.target ≡ apple_arm64
       → object_code destination name file ≡ some code
       → all (λ b. ltb b 256) code ≡ true
-      → ((initial : State) → all_below 256 (agrees code initial) ≡ true)
-      → ImplementsExport name file
-  verified_object name file code target found bytes every = record {
+      → Check ty code
+      → ImplementsExport ty name file
+  verified_object ty name file code target found bytes proof = record {
     target = target;
     code = code;
     symbol = found;
     bytes = bytes;
     correct = λ arg small initial given _ _ _ _.
-        let it = matching _ _ (of_all_below 256 (agrees code initial) (every initial) arg small) in
-        (it.0, it.1, checked code initial arg it.0 given it.2,
-          by_running program (no_scripts program) (invoke arg) [] (returned (int u8 (pos it.0)), [])
-            it.3);
+        let it = justify ty code proof arg small initial in
+        (it.0, it.1, checked code initial arg it.0 given it.2, it.3);
   }

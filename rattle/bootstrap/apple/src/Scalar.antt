@@ -1,26 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Straight-line byte functions. Only direct accesses to a scoped slot are
--- accepted, so a store can replace the slot's register without aliasing.
+-- Straight-line unsigned functions with register locals.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
-from RattleApple.Arm64 use binary, move, movz, ret, uxtb
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌^◌
+from Prim.Native.String use String
+use RattleApple.Arm64 as Arm64
+use RattleApple.Word as Word
 from RattleDenotation.Expressions use update
 from RattleLanguage.Operators use binary_mode
-from RattleLanguage.Options use is_some, only_if, ◌>>=◌
+from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, Local, Operand, Rvalue, Statement, Ty, assign, block, constant, copy,
-    deref, exit, i32, int, load, local_types, non_null, operand, return, shl, shr, skip, store, u32,
-    u8, unreachable, with_storage, wrapping, ◌⨾◌
+    BinaryOp, Body, Function, IntTy, Local, Operand, Rvalue, Statement, Ty, assign, block, constant,
+    copy, exit, i32, int, local_types, operand, return, shl, shr, skip, u32, u8, unreachable,
+    wrapping, ◌⨾◌
+from RattleLanguage.Value use eqb_IntTy, width
 from native.Bool use eqb, ltb
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, not, true
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use Option, none, some
-
-data Location : Type 0 where
-  value : ℕ → Location
-  slot : Option ℕ → Location
+from std.Option use Option, map, none, some
 
 data Flow : Type 0 where
   next_statement : Flow
@@ -28,9 +26,10 @@ data Flow : Type 0 where
   returning : (reg : ℕ) → Flow
 
 record State : Type 0 where
-  locals : Local → Option Location
+  locals : Local → Option ℕ
   next : ℕ
   code : List ℕ
+  hints : Option Word.Hints
   flow : Flow
 
 -- Copies share registers. A new value never overwrites one still in use.
@@ -39,16 +38,22 @@ fresh state bytes =
     only_if (ltb state.next 16)
       (state.next, record state { next = state.next + 1; code = state.code ++ bytes })
 
-abbrev fits : Ty → ℕ → Bool
-fits (int u8) bits = ltb bits 256
+abbrev supported : IntTy → Bool
+supported u8 = true
+supported u32 = true
+supported _ = false
+
 -- Unsuffixed shift amounts are i32.
-fits (int i32) bits = ltb bits 65536
-fits (int u32) bits = ltb bits 65536
+abbrev fits : Ty → ℕ → Bool
+fits (int ty) bits = (supported ty || eqb_IntTy ty i32) && ltb bits (2 ^ width ty)
 fits _ _ = false
 
 abbrev read : State → Operand → Option (ℕ × State)
-read state (copy id) = elim (state.locals id) [ some (value reg) ↦ some (reg, state) | _ ↦ none ]
-read state (constant ty bits) = do _ ← only_if (fits ty bits) tt; fresh state (movz state.next bits)
+read state (copy id) = do reg ← state.locals id; some (reg, state)
+read state (constant ty bits) = do
+  _ ← only_if (fits ty bits) tt
+  let next = record state { hints = map (λ h. Word.literal h state.next bits) state.hints }
+  fresh next (Arm64.constant state.next bits)
 
 abbrev wraps_count : BinaryOp → Bool
 wraps_count (shl wrapping) = true
@@ -62,22 +67,25 @@ truncates op = elim (binary_mode op) [ wrapping ↦ true | _ ↦ false ]
 
 abbrev compute : State → Rvalue → Option (ℕ × State)
 compute state (operand source) = read state source
-compute state (load (deref (copy id) (int u8))) = elim (state.locals id) [
-  | some (slot (some reg)) ↦ some (reg, state)
-  | _ ↦ none
-]
-compute state (Rvalue.binary op (int u8) left right) = do
+compute state (Rvalue.binary op (int ty) left right) = do
+  _ ← only_if (supported ty) tt
+  let byte = eqb_IntTy ty u8
   (a, first) ← read state left
   (b, second) ← read first right
   -- A64 shifts reduce the count modulo 32. A wrapping byte shift needs modulo 8.
-  (amount, ready) ← elim (wraps_count op) [
+  (amount, ready) ← elim (byte && wraps_count op) [
     | false ↦ some (b, second)
     | true ↦ do
-      mask ← binary BinaryOp.bit_and second.next b second.next
-      fresh second (movz second.next 7 ++ mask)
+      mask ← Arm64.binary BinaryOp.bit_and second.next b second.next
+      fresh second (Arm64.constant second.next 7 ++ mask)
   ]
-  bytes ← binary op ready.next a amount
-  fresh ready (bytes ++ cond (truncates op) (uxtb ready.next ready.next) [])
+  bytes ← Arm64.binary op ready.next a amount
+  hints ← elim ready.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.binary h op ready.next a amount))
+  ]
+  fresh (record ready { hints = hints })
+      (bytes ++ cond (byte && truncates op) (Arm64.uxtb ready.next ready.next) [])
 compute _ _ = none
 
 mod _ (types : List Ty) where
@@ -104,31 +112,27 @@ mod _ (types : List Ty) where
       ty ← get_elem? types id
       _ ← only_if (fits ty 0) tt
       (reg, after) ← compute state source
-      some (record after { locals = update after.locals id (value reg) })
-    step (with_storage id (int u8) body) state = do
-      _ ← elim (get_elem? types id) [ some non_null ↦ some tt | _ ↦ none ]
-      _ ← only_if (not (is_some (state.locals id))) tt
-      after ← lower body (record state { locals = update state.locals id (slot none) })
-      some (record after { locals = λ i. cond (eqb id i) none (after.locals i) })
-    step (store (deref (copy id) (int u8)) source) state = do
-      _ ← elim (state.locals id) [ some (slot _) ↦ some tt | _ ↦ none ]
-      (reg, after) ← read state source
-      some (record after { locals = update after.locals id (slot (some reg)) })
+      some (record after { locals = update after.locals id reg })
     step (return source) state = do
       (reg, after) ← read state source
       some (record after { flow = returning reg })
     step _ _ = none
 
-pub compile : Function → Option (List ℕ)
+pub compile : Function → Option (IntTy × List ℕ × String)
 compile f = do
   _ ← only_if (eqb f.generics.parameter_count 0) tt
-  _ ← elim f.parameters [ [ int u8 ] ↦ some tt | _ ↦ none ]
-  _ ← elim f.result [ int u8 ↦ some tt | _ ↦ none ]
+  argument ← elim f.parameters [ [ int ty ] ↦ some ty | _ ↦ none ]
+  _ ← elim f.result [
+    | int result ↦ only_if (supported argument && eqb_IntTy argument result) tt
+    | _ ↦ none
+  ]
   after ← lower (local_types f) f.body (record {
-    locals = update (λ _. none) 0 (value 0);
+    locals = update (λ _. none) 0 0;
     next = 1;
     code = [];
+    hints = only_if (eqb_IntTy argument u32) Word.start;
     flow = next_statement;
   })
   reg ← elim after.flow [ returning r ↦ some r | _ ↦ none ]
-  some (after.code ++ cond (eqb reg 0) [] (move 0 reg) ++ ret)
+  let code = after.code ++ cond (eqb reg 0) [] (Arm64.move 0 reg) ++ Arm64.ret
+  some (argument, code, elim after.hints [ none ↦ "λ _. refl" | some h ↦ Word.proof h reg ])

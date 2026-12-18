@@ -30,9 +30,9 @@ from RattleReference.Names.Items use
 from RattleReference.Names.Queries use has_written_body, member, trait_of
 from RattleReference.Prelude use
     Bool, List, Option, Result, String, Text, [], any, count_from, false, filter, filter_map, find,
-    flat_map, internal_error, is_empty, length, map, max, none, pure, skip, some, spells,
-    starting_from, take, true, try_flat_map, try_map, unwrap, unwrap_or, when, ℕ, if◌then◌else◌,
-    ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌
+    flat_map, internal_error, is_empty, length, map, max, none, not, pure, skip, some, spells,
+    starting_from, take, true, try_flat_map, try_map, undecided, unwrap, unwrap_or, when, ℕ,
+    if◌then◌else◌, ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌
 from RattleReference.Traits use Closure, ParamEnv, param_env
 from RattleReference.Types use Bound, Ty, fuel, has_head, leaf, of_closure, of_scalar, parts
 from RattleReference.Typing.Bodies use type_body
@@ -48,7 +48,7 @@ largest_alignment ((name, token) ∷ rest) =
     ] in
     max written (largest_alignment rest)
 
-mod _ (env : ParamEnv) (owner : Item) where
+mod _ (env : ParamEnv) (owner : Item) (is_export : Bool) where
   abbrev items : Items
   items = env.items
 
@@ -66,12 +66,23 @@ mod _ (env : ParamEnv) (owner : Item) where
     | false ↦ is_well_formed core f false
   ]
 
-  abbrev lower : Code.Function → Result Mir.Function
-  lower f = lowered (passes f) (lower_function core f)
+  -- Scalar exports cannot take the address of a local. Check that restriction before
+  -- lowering, so the same well-formedness rules cover both choices of storage.
+  abbrev lower : (locals_only : Bool) → Code.Function → Result Mir.Function
+  lower locals_only f = do
+    let body =
+        if locals_only
+        then record f {
+          variables = map (λ (v : Code.Declaration). record v { home = Code.in_local }) f.variables;
+        }
+        else f
+    let valid = passes body
+    when (locals_only && not valid) (undecided "an export needs addressable storage")
+    lowered valid (lower_function core body)
 
   abbrev lower_closure : List Closure → Ty × Code.Function → Result (List Definition)
   lower_closure known (τ, f) = do
-    code ← lower f
+    code ← lower false f
     own ←
         unwrap "not a closure" (find (λ (other : Closure). has_head (of_closure other.id) τ) known)
     pure (
@@ -82,7 +93,7 @@ mod _ (env : ParamEnv) (owner : Item) where
 
   -- An `async fn` only builds a frame, whose type has the function's id.
   abbrev lower_own : Elaborated → Result (List Definition)
-  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower f) ]
+  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower is_export f) ]
   lower_own (asynchronous body) = do
     machine ← lowered (is_well_formed_coroutine core body) (lower_coroutine core body)
     let implement = λ (trait : String). impl_by owner.id (lang items trait) machine.poll.generics
@@ -202,20 +213,20 @@ mod _ (env : ParamEnv) (owner : Item) where
   ]
 
 abbrev with_body :
-    (looks_for_rivals is_known_valid : Bool) → Items → Item → Result (List Definition)
-with_body looks_for_rivals is_known_valid outer owner = do
+    (looks_for_rivals is_known_valid : Bool) → Option Id → Items → Item → Result (List Definition)
+with_body looks_for_rivals is_known_valid export outer owner = do
   (items, inner) ← add_body outer owner
   try_flat_map (owner ∷ inner) λ it. do
     env ← param_env items it.generics
     define_in (record env { looks_for_rivals = looks_for_rivals; is_known_valid = is_known_valid })
-        it
+        it (elim export [ some id ↦ it.id == id | none ↦ false ])
 
 abbrev pub translate : Items → Item → Result (List Definition)
-translate = with_body false true
+translate = with_body false true none
 
 -- This is `translate` with the checks that only refuse. Core relies on its assumptions winning.
-abbrev pub define : Items → Item → Result (List Definition)
-define items owner = do
+abbrev pub define : Option Id → Items → Item → Result (List Definition)
+define export items owner = do
   check_item items owner
   when (is_constant owner && has_written_body owner) (check_constant items fuel [] owner)
-  with_body (0 < owner.crate) false items owner
+  with_body (0 < owner.crate) false export items owner

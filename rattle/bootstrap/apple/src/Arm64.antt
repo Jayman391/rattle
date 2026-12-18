@@ -21,6 +21,12 @@ word_bytes n = [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 ]
 abbrev pub movz : (dest value : ℕ) → List ℕ
 movz dest value = word_bytes (0x52800000 + value * 32 + dest)
 
+-- MOVK replaces the high halfword while keeping the low one from MOVZ.
+abbrev pub constant : (dest value : ℕ) → List ℕ
+constant dest value =
+    movz dest (value % 65536)
+    ++ cond (ltb value 65536) [] (word_bytes (0x72a00000 + value / 65536 * 32 + dest))
+
 abbrev pub move : (dest src : ℕ) → List ℕ
 move dest src = word_bytes (0x2a0003e0 + src * 65536 + dest)
 
@@ -84,9 +90,11 @@ decode word =
     let right = word / 65536 % 32 in
     let bits = bit_and word 0xffe0fc00 in
     cond (eqb (word / 2 ^ 21) 0x294) (some (write dest λ _. word / 32 % 65536)) (
-      cond (eqb word 0xd65f03c0) (some ret_x30) (
-        cond (eqb (word / 1024) (0x53001c00 / 1024)) (some (write dest λ w. w left % 256))
-          (bind (operation bits) λ f. some (write dest λ w. f (w left) (w right)))))
+      cond (eqb (word / 2 ^ 21) 0x395)
+        (some (write dest λ w. w dest % 65536 + word / 32 % 65536 * 65536))
+        (cond (eqb word 0xd65f03c0) (some ret_x30) (
+          cond (eqb (word / 1024) (0x53001c00 / 1024)) (some (write dest λ w. w left % 256))
+            (bind (operation bits) λ f. some (write dest λ w. f (w left) (w right))))))
 
 abbrev fetch : List ℕ → ℕ → Option Instruction
 fetch text offset =

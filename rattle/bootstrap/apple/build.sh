@@ -38,6 +38,8 @@ cat > "$work/antt-project.json" <<'PROJECT'
     "RattleIntegers": "../../logic/semantics/integers",
     "RattleLanguage": "../../logic/semantics/language",
     "RattleReference": "../../reference",
+    "RattleTrees": "../../logic/semantics/trees",
+    "native": "../../antt/lib/native",
     "std": "../../antt/lib"
   },
   "native-extensions": ["nat", "char", "string"]
@@ -76,6 +78,7 @@ if "$object"; then
   claim=ImplementsExport
   certify=verified_object
   emit=emit_object
+  output='RattleLanguage.Syntax.IntTy × List N.ℕ × Prim.Native.String.String'
   symbol=$(grep -Eo '[0-9]+' <<< "${lowered%%,*}" | awk '{ printf "%c", $1 }')
   if [[ ! "$symbol" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]]; then
     echo "invalid C symbol" >&2
@@ -85,10 +88,11 @@ else
   claim=ImplementsMain
   certify=verified
   emit=emit
+  output='List N.ℕ'
   symbol=main
 fi
 cat > "$module" <<SOURCE
-from Prim.Native.Nat use ℕ
+use Prim.Native.Nat as N
 from RattleApple use $claim, $emit, $certify
 from RattleApple.MachO use File, $destination
 from RattleReference.Encoding.BuiltIn use Definition
@@ -96,24 +100,32 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option
 from std.Path use refl
 
-abbrev entry : List ℕ × ℕ × List Definition
+abbrev entry : List N.ℕ × N.ℕ × List Definition
 entry = ${lowered#accepted }
-abbrev mir : ℕ × List Definition
+abbrev mir : N.ℕ × List Definition
 mir = (entry.1, entry.2)
-abbrev pub result : Option (List ℕ)
+abbrev pub result : Option ($output)
 result = $emit $destination mir
 SOURCE
 result=$("${evaluate[@]}")
-if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ )+\[\]\)' <<< "$result"; then
-  echo "unsupported MIR or no successful silent execution for $symbol, got $result" >&2
-  exit 1
-fi
-bytes=$(grep -Eo '[0-9]+' <<< "$result" | paste -sd, -)
 if "$object"; then
+  pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
+  if [[ ! "$result" =~ $pattern ]]; then
+    echo "unsupported export $symbol, got $result" >&2
+    exit 1
+  fi
+  ty=${BASH_REMATCH[1]}
+  hint=${BASH_REMATCH[4]}
+  bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[2]}" | paste -sd, -)
   compile_only=-c
-  subject="entry.0 file"
-  proof="[ ${bytes//,/, } ] refl refl refl (λ _. refl)"
+  subject="RattleLanguage.Syntax.$ty entry.0 file"
+  proof="[ ${bytes//,/, } ] refl refl refl ($hint)"
 else
+  if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ ){9}\[\]\)' <<< "$result"; then
+    echo "expected a closed fn main() -> u8 with an empty trace, got $result" >&2
+    exit 1
+  fi
+  bytes=$(grep -Eo '[0-9]+' <<< "$result" | paste -sd, -)
   compile_only=
   subject="file"
   proof="${bytes%%,*} refl refl omega refl"

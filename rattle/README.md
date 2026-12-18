@@ -66,7 +66,9 @@ bootstrap/apple/build.sh --object ios-simulator build/scramble.rt build/simulato
 
 Link the matching object into your target. Declare `uint8_t scramble(uint8_t);` in a C header that includes `<stdint.h>`. Swift can use the same header through a bridging header.
 
-The [scalar compiler](bootstrap/apple/src/Scalar.antt) handles a single exported `u8` to `u8` function. It supports local byte bindings, addition, subtraction, multiplication, bitwise AND, OR, XOR and shifts. It has fifteen temporary registers and cannot spill values to the stack, branch, or call other functions yet. The [object check](bootstrap/apple/src/Lib.antt) looks up the exported symbol and checks its ARM64 instructions against MIR for all 256 arguments. A single fault, such as overflow at 255 in `x + 1`, fails the build. Use `--verify --object` to repeat the check on an existing object.
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one public C export with signature `fn(u8) -> u8` or `fn(u32) -> u32`. For the latter use `uint32_t` in the C header. It supports local bindings, addition, subtraction, multiplication, bitwise AND, OR, XOR and shifts. It has fifteen temporary registers and cannot take local addresses, spill to the stack, branch, or call other functions yet.
+
+The [object check](bootstrap/apple/src/Lib.antt) looks up the exported symbol and checks its ARM64 instructions against MIR for every input. For bytes, it enumerates all 256 values. For words, AnTT checks a [symbolic proof](bootstrap/apple/src/Word.antt) with the argument left as a variable. The build fails if the compiler cannot prove that each operation is defined. For example, `x + 1` overflows at the largest input, while `(x >> 1) + 1` fits. The proof search can also reject valid programs. Use `--verify --object` to repeat the check on an existing object.
 
 ### Running a closed program
 

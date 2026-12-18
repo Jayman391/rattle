@@ -19,13 +19,26 @@ pub extern "C" fn scramble(x: u8) -> u8 {
     (y << 3) | (y >> 5)
 }
 PROGRAM
+cat > "$work/word.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn mix(x: u32) -> u32 {
+    let y = x ^ 0xdeadbeef;
+    (y << 7) | (y >> 25)
+}
+PROGRAM
 cat > "$work/caller.c" <<'CALLER'
 #include <stdint.h>
 extern uint8_t scramble(uint8_t);
+extern uint32_t mix(uint32_t);
 int main(void) {
     for (unsigned x = 0; x < 256; ++x) {
         unsigned y = x ^ 165;
         if (scramble(x) != (uint8_t)((y << 3) | (y >> 5))) return 1;
+    }
+    for (uint32_t i = 0; i < 65536; ++i) {
+        uint32_t x = i == 65535 ? UINT32_MAX : i * 0x9e3779b1u;
+        uint32_t y = x ^ 0xdeadbeef;
+        if (mix(x) != ((y << 7) | (y >> 25))) return 2;
     }
     return 0;
 }
@@ -39,8 +52,9 @@ for destination in macos ios ios-simulator; do
   esac
   ./build.sh "$destination" "$work/main.rt" "$work/$destination"
   ./build.sh --object "$destination" "$work/export.rt" "$work/$destination.o"
+  ./build.sh --object "$destination" "$work/word.rt" "$work/$destination-word.o"
   xcrun --sdk "$sdk" clang -arch arm64 -Wall -Wextra -Werror -O2 \
-    "$work/caller.c" "$work/$destination.o" -o "$work/$destination-caller"
+    "$work/caller.c" "$work/$destination.o" "$work/$destination-word.o" -o "$work/$destination-caller"
 done
 
 expect_exit() {
@@ -91,6 +105,11 @@ reject 'TypeMismatch: in' --verify --object macos "$work/other.rt" "$work/macos.
 # One fault at 255 is enough to reject the whole export.
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { x + 1 }' > "$work/other.rt"
 reject 'false ≡ true' --object macos "$work/other.rt" "$work/refused"
-echo '#[unsafe(no_mangle)] pub extern "C" fn wide(x: u32) -> u32 { x }' > "$work/other.rt"
-reject 'expected a fn(u8) -> u8 export' --object macos "$work/other.rt" "$work/refused"
+echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u32) -> u32 { x + 1 }' > "$work/other.rt"
+reject 'the goal fails, at' --object macos "$work/other.rt" "$work/refused"
+grep -Fq '4294967295' "$work/log"
+echo '#[unsafe(no_mangle)] pub extern "C" fn wide(x: u64) -> u64 { x }' > "$work/other.rt"
+reject 'expected a fn(u8) -> u8 or fn(u32) -> u32 export' --object macos "$work/other.rt" "$work/refused"
+echo '#[unsafe(no_mangle)] pub extern "C" fn addr(x: u32) -> u32 { let p = &raw const x; x }' > "$work/other.rt"
+reject 'an export needs addressable storage' --object macos "$work/other.rt" "$work/refused"
 test ! -e "$work/refused"
