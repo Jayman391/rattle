@@ -11,7 +11,8 @@ from RattleReference.Macros.Expansion use output_of
 from RattleReference.Names.Arguments use parameter_named
 from RattleReference.Names.Bindings use the_one
 from RattleReference.Names.Declarations use
-    Files, Pending, a_call, an_allocator, an_import, call_to, declare_crate, declare_text, parsed
+    Files, Pending, Platform, a_call, an_allocator, an_import, call_to, declare_crate, declare_text,
+    parsed
 from RattleReference.Names.Headers use with_header
 from RattleReference.Names.Imports use resolve_imports
 from RattleReference.Names.Items use
@@ -239,10 +240,10 @@ add_scope earlier files root declare = do
   for_each (since root.id resolved) (check_names resolved)
   add_headers with_header earlier root.id resolved
 
-abbrev pub add_crate : Items → Crate → Result Items
-add_crate earlier crate = do
+abbrev pub add_crate : Platform → Items → Crate → Result Items
+add_crate platform earlier crate = do
   root ← root_of earlier crate
-  let files = parsed crate.files
+  let files = parsed platform crate.files
   add_scope earlier files root (declare_crate files root)
 
 abbrev items_in : Item → List Text

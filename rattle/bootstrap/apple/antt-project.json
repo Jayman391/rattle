@@ -1,0 +1,16 @@
+{
+  "name": "RattleApple",
+  "mounts": {
+    "RattleDenotation": "../../logic/semantics/denotation",
+    "RattleIntegers": "../../logic/semantics/integers",
+    "RattleLanguage": "../../logic/semantics/language",
+    "RattleMachine": "../../logic/semantics/machine",
+    "RattleMachineTests": "../../logic/semantics/machine/tests",
+    "RattleOwnership": "../../logic/ownership",
+    "RattleReference": "../../reference",
+    "RattleTrees": "../../logic/semantics/trees",
+    "native": "../../antt/lib/native",
+    "std": "../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

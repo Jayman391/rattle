@@ -11,7 +11,6 @@ use RattleLanguage.Syntax as Mir
 from RattleLanguage.Syntax use
     Constant, Constants, aggregate_constant, function_constant, next_constant, no_constants,
     repeat_constant, scalar_constant, static_constant
-from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use Value, to_bits
 from RattleReference.Encoding.Lang use lang_items
 from RattleReference.Encoding.Tables use callee, empty_table, entry
@@ -32,7 +31,7 @@ from RattleReference.Typing.Tree use
     Expr, Operation, Pattern, adjusted, apply, autoref, binary, binding, block, by_value, bytes,
     call, cast, cons, construct, deref, from_many, literal, local, nil, present, promoted, reborrow,
     repeat, static, to_const, to_pointer, to_raw, to_slice, type_of, unary, unchanged, written
-from RattleTypeCheck.Scalars use on_target
+from RattleTypeCheck.Scalars use resolved
 
 abbrev pub is_constant : Item → Bool
 is_constant it = elim it.kind [ a_constant _ _ ↦ true | _ ↦ false ]
@@ -42,8 +41,7 @@ to_constants [] = no_constants
 to_constants (first ∷ rest) = next_constant first (to_constants rest)
 
 abbrev as_value : Constant → Action Table Value
-as_value (scalar_constant ty bits) =
-    expect "not a number" (constant_value (on_target x86_64 ty) bits)
+as_value (scalar_constant ty bits) = expect "not a number" (constant_value (resolved true ty) bits)
 as_value _ = invalid "a constant computes with an address"
 
 abbrev from_value : Mir.Ty → Option Value → Action Table Constant
@@ -61,7 +59,7 @@ fold_operation _ ty (binary op) [ a, b ] = do
 fold_operation τ ty cast [ a ] = elim (head τ) [
   | of_pointer _ ↦
       pure (elim a [ scalar_constant _ bits ↦ scalar_constant ty bits | address ↦ address ])
-  | _ ↦ do from_value ty (cast_value (on_target x86_64 ty) (← as_value a))
+  | _ ↦ do from_value ty (cast_value (resolved true ty) (← as_value a))
 ]
 fold_operation τ ty (construct which order _) fields =
     let nothing = scalar_constant ty 0 in

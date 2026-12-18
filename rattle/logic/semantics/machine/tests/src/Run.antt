@@ -18,7 +18,7 @@ from RattleLanguage.Bytes use end_of
 from RattleLanguage.Layout.Rules use largest, round_up
 from RattleLanguage.MemoryOp use MemoryOp, allocate_stack, map_pages
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Target use Target
 from RattleLanguage.Value use Value
 from RattleMachine.History use empty_history, learn
 from RattleMachine.Machine use
@@ -32,7 +32,7 @@ from RattleMachine.World use RequestChoice, World, perform, start_call
 from RattleMachineTests.Script use
     ForeignScripts, Script, choose_script, fault_script, op_script, ret_script, scripted_enter,
     tree_of
-from RattleMemory.Memory use Block, Memory, MemoryChoice, ThreadId
+from RattleMemory.Memory use Block, Memory, ThreadId
 from RattleMemory.Result use Result, done, impossible, undefined
 from RattleMemory.ThreadLocals use cleanup
 from RattleTrees.Node use Choice, Node, choose, fault, fin, op, ret, ω, ◌⊕◌
@@ -62,16 +62,6 @@ pub at_root : (P : Thread → Type 0) (n : Node (Op ⊕ Call) Value Computation)
     → P (at_node n callers)
     → P (at_node (root (node n)) callers)
 at_root P n callers = subst⁻¹ (λ m. P (at_node m callers)) (root-node n)
-
-abbrev pub next_address : Memory → ℕ
-next_address memory =
-    round_up (max 1 (largest (λ (old : Block). cond old.live (end_of old.addresses) 0) memory))
-      x86_64.page_size
-
-abbrev pub memory_choice : Memory → (o : MemoryOp) → MemoryChoice o
-memory_choice memory (allocate_stack _ _) = next_address memory
-memory_choice memory (map_pages _) = some (next_address memory)
-memory_choice _ _ = tt
 
 -- Each turn is a thread and a hint. It lasts through the thread's next atomic, request, reply, wait
 -- or spawn. After the last turn, `main` runs alone.
@@ -103,17 +93,23 @@ reply_choice world hint it =
         (record { request = it.request; received = received; result = pos n }) in
     (received, pos (cond (is_allowed 1) 1 (cond (is_allowed 0) 0 2)))
 
-abbrev pub request_choice : World → (hint : ℕ) (request : Request) → RequestChoice request
-request_choice world hint (plain (map_pages _)) =
-    only_if (not (eqb hint heap_is_full)) (next_address world.memory)
-request_choice world _ (plain o) = memory_choice world.memory o
-request_choice world _ (remap_pages _ _ _) = some (next_address world.memory)
-request_choice _ age (atomic _ _ _ _) = age
-request_choice world _ (find_thread_local _ _ _) = next_address world.memory
-request_choice _ age (wait _ _ _) = age
-request_choice _ index (wake _ _) = λ _. index
-request_choice world hint (await_reply it) = reply_choice world hint it
-request_choice _ _ _ = tt
+mod _ (target : Target) (world : World) where
+  abbrev next_address : ℕ
+  next_address =
+      round_up
+        (max 1 (largest (λ (old : Block). cond old.live (end_of old.addresses) 0) world.memory))
+        target.page_size
+
+  abbrev pub request_choice : (hint : ℕ) (request : Request) → RequestChoice request
+  request_choice _ (plain (allocate_stack _ _)) = next_address
+  request_choice hint (plain (map_pages _)) = only_if (not (eqb hint heap_is_full)) next_address
+  request_choice _ (remap_pages _ _ _) = some next_address
+  request_choice age (atomic _ _ _ _) = age
+  request_choice _ (find_thread_local _ _ _) = next_address
+  request_choice age (wait _ _ _) = age
+  request_choice index (wake _ _) = λ _. index
+  request_choice hint (await_reply it) = reply_choice world hint it
+  request_choice _ _ = tt
 
 abbrev pub by_cases :
     {A : Type 0} (b : Bool) → ((Unit {0} → b ≡ true) → A) → ((Unit {0} → b ≡ false) → A) → A
@@ -183,7 +179,7 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
         (callers : List ScriptCaller) (result : Result (RequestAnswer request × World))
         → (Unit {0}
             → perform program.declarations.target me request
-                (request_choice world hint request)
+                (request_choice program.declarations.target world hint request)
                 world
               ≡ result)
         → Advances (thread_of (op_script (inl (on_world request)) next, callers))
@@ -362,7 +358,7 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
 
   abbrev pub placement : Placement program.declarations.target
   placement = record {
-    of_static = λ id. x86_64.page_size * (id + 1);
+    of_static = λ id. program.declarations.target.page_size * (id + 1);
     of_nans = λ _. 0;
     of_function = λ _ _. (0, native.Nat.zero-lt-suc _);
     of_table = λ _ _. (0, native.Nat.zero-lt-suc _);

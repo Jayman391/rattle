@@ -1,0 +1,101 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Whole-program evaluation for closed programs with no system call table.
+
+pub mod Arm64
+pub mod MachO
+from Arm64 use Returns, return_code, return_code_correct
+from MachO use Destination, File, device, entry_code, mac, simulator
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use int, u8
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use int
+from RattleMachine.Machine use MayEnd, Outcome, returned
+from RattleMachineTests.Run use by_running, ending_from, first_memory
+from RattleMachineTests.Script use no_scripts
+from RattleOwnership.Values use IsValidTarget
+from RattleReference.Encoding.BuiltIn use Definition
+from RattleReference.Prelude use Outcome as Result, Text, accepted, refused, text, ◌>>=◌
+from RattleReference.Program.Crates use Platform, compile_crate, ios, macos, main_id
+from RattleReference.Program.Linking use Compiled, link, no_crates
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst⁻¹, ◌≡◌
+
+valid : IsValidTarget apple_arm64
+valid = record {
+  pointer_align = (3, refl);
+  int_max_align = (4, refl);
+  max_atomic_size = (3, refl);
+  page_size = (14, refl);
+  pointers_fit = omega;
+  has_futexes = omega;
+}
+
+abbrev platform : Destination → Platform
+platform mac = macos
+platform device = ios
+platform simulator = ios
+
+-- The reference reserves the first crate for privileged definitions. The user
+-- crate sees no library, so there are no language items to serialize with MIR.
+abbrev empty : Destination → Compiled
+empty destination =
+    no_crates (platform destination) (record { max_type_depth = 128 })
+      (record { search_depth = 128; max_macro_depth = 128 })
+
+abbrev pub lower : Destination → Text → Result (ℕ × List Definition)
+lower destination source =
+    let core =
+      compile_crate (empty destination)
+        (record { name = text "core"; dependencies = []; files = [ ([], []) ] }) in
+    let app = core >>= λ c.
+    compile_crate c (record { name = text "app"; dependencies = []; files = [ ([], source) ] }) in
+    elim (app tt) [
+      | accepted (crates, _) ↦ elim (main_id crates tt) [
+        | accepted (id, _) ↦ accepted (id, crates.definitions)
+        | refused why ↦ refused why
+      ]
+      | refused why ↦ refused why
+    ]
+
+mod _ (destination : Destination) (mir : ℕ × List Definition) where
+  abbrev program : Program
+  program = link (λ _. none) (record (empty destination) { definitions = mir.1 })
+
+  abbrev main : Invocation
+  main = call (record { id = mir.0; generic_args = [] }) [] (scalar (int u8))
+
+  abbrev run : Option (Outcome × List Event)
+  run = ending_from program (no_scripts program) main [] (first_memory program (no_scripts program))
+
+  abbrev pub emit : Option (List ℕ)
+  emit = elim run [
+    | some (returned (int u8 (pos status)), []) ↦ some (status ∷ return_code status)
+    | _ ↦ none
+  ]
+
+  -- One permitted MIR result, and the entry instructions of the actual linked file.
+  abbrev pub ImplementsMain : File → Type 0
+  ImplementsMain file =
+      (program.declarations.target ≡ apple_arm64)
+      × IsValidTarget program.declarations.target
+      × ((status : ℕ) × (status < 256)
+          × MayEnd program main (returned (int u8 (pos status))) []
+          × ((code : List ℕ) × (entry_code destination file ≡ some code) × Returns code status))
+
+  pub verified : (file : File) (status : ℕ)
+      → program.declarations.target ≡ apple_arm64
+      → run ≡ some (returned (int u8 (pos status)), [])
+      → status < 256
+      → entry_code destination file ≡ some (return_code status)
+      → ImplementsMain file
+  verified file status target ran small linked = (target, subst⁻¹ IsValidTarget target valid,
+      (status, small,
+      by_running program (no_scripts program) main [] (returned (int u8 (pos status)), []) ran,
+      (return_code status, linked, return_code_correct status small)))

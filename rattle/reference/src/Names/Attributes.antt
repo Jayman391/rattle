@@ -9,9 +9,9 @@ from RattleReference.Names.Items use Id, Item, Visibility
 from RattleReference.Names.Outlines use Segment, is_just, lone, unqualified
 from RattleReference.Prelude use
     Bool, List, Option, Result, String, Text, [], any, done, false, filter_map, invalid, is_empty,
-    length, list_of, map, maybe_of, none, pure, require, some, spells, take, text, try_flat_map,
-    try_map, unwrap_or, without, without_last, if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌,
-    ◌∷◌
+    length, list_of, map, maybe_of, none, not, pure, require, some, spells, take, text,
+    try_flat_map, try_map, unwrap_or, without, without_last, if◌then◌else◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌,
+    ◌>>=◌, ◌>>◌, ◌∷◌
 
 abbrev pub visibility_of : (address : List Id) → Ast Sort.visibility → Result Visibility
 visibility_of _ Ast.public = pure []
@@ -36,20 +36,21 @@ visibility_in parent seen = elim parent.syntax [
 
 abbrev known_attributes : List String
 known_attributes = [ "derive", "allow", "deny", "deprecated", "doc", "expect", "forbid",
-    "non_exhaustive", "track_caller", "warn", "uses", "keyed_by", "targets", "edition", "no_std",
-    "tactic", "should_panic", "thread_local", "derive_where", "dialect", "new_thread", "unproved",
-    "cold", "must_use", "dyn_form", "macro_export", "macro_use", "may_dangle", "inline", "linear",
+    "non_exhaustive", "track_caller", "warn", "uses", "keyed_by", "edition", "no_std", "tactic",
+    "should_panic", "thread_local", "derive_where", "dialect", "new_thread", "unproved", "cold",
+    "must_use", "dyn_form", "macro_export", "macro_use", "may_dangle", "inline", "linear",
     "never_panics", "partial", "repr", "total", "unconfined", "unsafe", "form_in", "ref_form",
     "sized_form", "slice_form", "str_form", "tail_form", "tail_ref_form", "global_allocator" ]
 
 abbrev pub attributes_of : (in_core : Bool) → Ast Sort.attribute → Result (List (Text × Text))
 attributes_of in_core (Ast.attribute_named _ written value arguments) = do
   let name = unmarked written
+  require (not (spells "targets" name)) "targets must be an inner attribute of the crate root"
   let known =
       known_attributes
       ++ (if in_core
-          then [ "default_in_dyn", "derived", "intrinsic", "lang", "long_tuples",
-              "never_zero", "system_call" ]
+          then [ "default_in_dyn", "derived", "intrinsic", "lang", "long_tuples", "never_zero",
+              "system_call" ]
           else [])
   require (any (λ it. spells it name) known) "an unknown attribute"
   let words : List Text = elim (maybe_of value) [

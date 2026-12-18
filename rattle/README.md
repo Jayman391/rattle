@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-Rattle only supports x86-64 Linux. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs on arm64. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -36,6 +36,29 @@ bazel test //tests/runner/stack:stack_test    # run a crate's #[test] functions
 ```
 
 The first build checks the logic and standard library, which takes about 5 minutes on 12 cores. See [`tests/outside`](tests/outside) for how to use Rattle from your own Bazel module.
+
+## Apple bootstrap
+
+On an Apple silicon Mac with Xcode and rustup, you can build a single file with a `fn main() -> u8` and no library dependencies. Run these commands from this folder.
+
+```sh
+(cd ../antt && cargo build --locked --release -p antt)
+mkdir -p build
+echo 'fn twice(n: u8) -> u8 { n + n } fn main() -> u8 { twice(21) }' > build/example.rt
+bootstrap/apple/build.sh macos build/example.rt build/example
+build/example
+echo $?   # 42
+bootstrap/apple/build.sh ios build/example.rt build/device
+bootstrap/apple/build.sh ios-simulator build/example.rt build/simulator
+```
+
+The iOS outputs are standalone Mach-O executables. The device build still needs packaging and signing to run on a phone. To test on macOS and an installed iOS simulator, run `bootstrap/apple/check.sh SIMULATOR_UDID`. A crate can restrict this path with `#![targets("aarch64-macos")]` or `#![targets("aarch64-ios")]`.
+
+The [reference front end](reference/README.md) lowers the file to MIR. The [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run that returns a byte with an empty event trace within its evaluation limits. The bootstrap emits that result as a constant return and invokes the SDK linker. It rejects programs that need input or other system calls. There is no general Darwin runtime yet.
+
+[AnTT checks](bootstrap/apple/src/Lib.antt) that this return is possible in MIR and that the linked entry instructions return the same byte. To repeat that check, use `bootstrap/apple/build.sh --verify macos build/example.rt build/example`.
+
+The proof starts at the MIR printed by `antt nf`. It trusts the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). It assumes a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a loader that maps the checked entry bytes unchanged. It covers the entry function only. It does not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
 
 ## Building without proofs
 

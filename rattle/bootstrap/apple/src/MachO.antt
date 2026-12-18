@@ -1,0 +1,108 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The part of mach-o/loader.h needed to recover the entry code of a thin arm64
+-- executable. dyld is trusted to accept the image and map it without changing that code.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Bytes use byte_number, digits, to_list
+from RattleLanguage.Options use is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Value use no_provenance
+from native.Bool use eqb, leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Option use Option, none, some
+
+pub data Destination : Type 0 where
+  mac device simulator : Destination
+
+abbrev platform : Destination → ℕ
+platform mac = 1
+platform device = 2
+platform simulator = 7
+
+-- Rows of 64 little-endian words keep both indexing and proof terms shallow.
+abbrev pub File : Type 0
+File = List (List ℕ)
+
+abbrev word : File → (offset : ℕ) → Option ℕ
+word file offset = do row ← get_elem? file (offset / 256); get_elem? row (offset / 4 % 64)
+
+abbrev wide : File → (offset : ℕ) → Option ℕ
+wide file offset = do
+  low ← word file offset
+  high ← word file (offset + 4)
+  some (low + 2 ^ 32 * high)
+
+pub record Commands : Type 0 where
+  pub text_size : Option ℕ
+  pub entry : Option ℕ
+  pub version : Bool
+
+abbrev read_command : File → Destination → (offset size kind : ℕ) → Commands → Option Commands
+read_command file destination offset size kind seen =
+    cond (eqb kind 0x19) segment
+      (cond (eqb kind 0x80000028) main (cond (eqb kind 0x32) version (some seen)))
+  where
+    -- LC_SEGMENT_64. __TEXT starts at file offset zero and is read-execute.
+    segment : Option Commands
+    segment = do
+      _ ← only_if (leb 72 size) tt
+      name ← wide file (offset + 8)
+      rest ← wide file (offset + 16)
+      vmsize ← wide file (offset + 32)
+      fileoff ← wide file (offset + 40)
+      filesize ← wide file (offset + 48)
+      initprot ← word file (offset + 60)
+      sections ← word file (offset + 64)
+      _ ← only_if (eqb size (72 + 80 * sections) && leb filesize vmsize) tt
+      _ ← only_if (eqb filesize 0 || is_some (word file (fileoff + filesize - 1))) tt
+      cond (eqb name 0x545845545f5f && eqb rest 0)
+          (do
+            _ ← only_if (eqb fileoff 0 && eqb initprot 5) tt
+            elim seen.text_size [
+              | none ↦ some (record seen { text_size = some filesize })
+              | some _ ↦ none
+            ])
+          (only_if (eqb (initprot / 4 % 2) 0) seen)
+
+    main : Option Commands
+    main = do
+      _ ← only_if (eqb size 24) tt
+      entry ← wide file (offset + 8)
+      elim seen.entry [ none ↦ some (record seen { entry = some entry }) | some _ ↦ none ]
+
+    version : Option Commands
+    version = do
+      _ ← only_if (not seen.version && leb 24 size) tt
+      target ← word file (offset + 8)
+      only_if (eqb target (platform destination)) (record seen { version = true })
+
+abbrev scan : File → Destination → (count offset limit : ℕ) → Commands → Option Commands
+scan _ _ zero offset limit seen = only_if (eqb offset limit) seen
+scan file destination (suc count) offset limit seen = do
+  kind ← word file offset
+  size ← word file (offset + 4)
+  _ ← only_if (leb 8 size && eqb (size % 8) 0 && leb (offset + size) limit) tt
+  next ← read_command file destination offset size kind seen
+  scan file destination count (offset + size) limit next
+
+abbrev pub entry_code : Destination → File → Option (List ℕ)
+entry_code destination file = do
+  magic ← word file 0
+  cpu ← word file 4
+  subtype ← word file 8
+  kind ← word file 12
+  _ ← only_if (eqb magic 0xfeedfacf && eqb cpu 0x100000c && eqb subtype 0 && eqb kind 2) tt
+  count ← word file 16
+  size ← word file 20
+  seen ←
+      scan file destination count 32 (32 + size)
+        (record { text_size = none; entry = none; version = false })
+  limit ← seen.text_size
+  entry ← seen.entry
+  _ ←
+      only_if (seen.version && leb (32 + size) entry && eqb (entry % 4) 0 && leb (entry + 8) limit)
+        tt
+  code ← wide file entry
+  traverse byte_number (to_list 8 (digits code no_provenance))

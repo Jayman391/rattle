@@ -1,0 +1,93 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A64 leaf functions with a byte result. The model assumes executable, immutable text,
+-- an ordinary call with a valid link register, and no guarded control stack.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use from_list, read_digits
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Value use byte, no_provenance
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use cond, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- MOVZ W0, #status splits the immediate at bit 8 of the instruction. RET defaults to X30.
+abbrev pub return_code : ℕ → List ℕ
+return_code status = [ status % 8 * 32, status / 8, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6 ]
+
+record State : Type 0 where
+  pc : ℕ
+  x : ℕ → ℕ
+  sp : ℕ
+  nzcv : ℕ
+  vectors : ℕ → ℕ
+  memory : ℕ → ℕ
+
+data Instruction : Type 0 where
+  movz_w0 : (immediate : ℕ) → Instruction
+  ret_x30 : Instruction
+
+-- Only the unshifted 32-bit MOVZ to W0 and a return through X30 are in the model.
+abbrev decode : ℕ → Option Instruction
+decode word =
+    cond (eqb (word / 2 ^ 21) 0x294 && eqb (word % 32) 0) (some (movz_w0 (word / 32 % 65536)))
+      (cond (eqb word 0xd65f03c0) (some ret_x30) none)
+
+abbrev fetch : List ℕ → ℕ → Option Instruction
+fetch text offset =
+    let bytes = from_list (map (λ n. byte n no_provenance) (drop offset text)) in
+    bind (read_digits 4 bytes) decode
+
+abbrev execute : State → Instruction → State
+execute state (movz_w0 immediate) = record state {
+  pc = state.pc + 4;
+  x = λ i. cond (eqb i 0) immediate (state.x i);
+}
+execute state ret_x30 = record state { pc = state.x 30 }
+
+abbrev step : List ℕ → (base : ℕ) → State → Option State
+step text base state =
+    cond (leb base state.pc && eqb (state.pc % 4) 0)
+      (bind (fetch text (state.pc - base)) λ op. some (execute state op)) none
+
+-- The entire final state is specified. Only PC and X0 may change.
+pub Returns : List ℕ → ℕ → Type 0
+Returns text status =
+    (length text ≡ 8)
+    × (all (λ n. ltb n 256) text ≡ true)
+    × ((initial : State)
+        → initial.pc % 4 ≡ 0
+        → initial.pc + 8 ≤ 2 ^ 64
+        → initial.x 30 % 4 ≡ 0
+        → initial.x 30 < 2 ^ 64
+        → bind (step text initial.pc initial) (step text initial.pc)
+          ≡ some
+              (record initial { pc = initial.x 30; x = λ i. cond (eqb i 0) status (initial.x i) }))
+
+first_instruction :
+    (status : ℕ) → status < 256 → fetch (return_code status) 0 ≡ some (movz_w0 status)
+first_instruction status small =
+    let word = status % 8 * 32 + 256 * (status / 8 + 256 * (128 + 256 * 82)) in
+    let opcode : eqb (word / 2 ^ 21) 0x294 && eqb (word % 32) 0 ≡ true = grind_qf only small in
+    let immediate : word / 32 % 65536 ≡ status = omega only small in rw (opcode, immediate)
+
+pub return_code_correct : (status : ℕ) → status < 256 → Returns (return_code status) status
+unfolding Returns
+return_code_correct status small =
+    let valid : all (λ n. ltb n 256) (return_code status) ≡ true = grind_qf only small in
+    (refl, valid,
+      λ initial aligned _ _ _.
+        let text = return_code status in
+        let base = initial.pc in
+        let here : leb base base && eqb (base % 4) 0 ≡ true = grind_qf only aligned in
+        let next : leb base (base + 4) && eqb ((base + 4) % 4) 0 ≡ true = grind_qf only aligned in
+        let start : base - base ≡ 0 = omega in
+        let second : base + 4 - base ≡ 4 = omega in
+        let moved = execute initial (movz_w0 status) in
+        let first : step text base initial ≡ some moved =
+          rw (here, start, first_instruction status small) in
+        let last : step text base moved ≡ some (execute moved ret_x30) = rw (next, second) in
+        ap (λ state. bind state (step text base)) first ∙ last)
