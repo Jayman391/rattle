@@ -6,12 +6,15 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String, ◌++◌
 from RattleIntegers.Integer use pos, ◌-ℤ◌
-from RattleLanguage.Syntax use BinaryOp, IntTy, add, i64, mul, shl, shr, strict, sub, u32
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, add, eq, ge, gt, i64, le, lt, mul, ne, shl, shr, strict, sub, u32
 from RattleLanguage.Value use fits, unsigned_of, width
 from RattleLemmas.Text use text_of
+pub from RattleMachineTests.Run use by_cases
 from RattleReference.Prelude use digits_of
-from native.Nat use add-mod_right, mod-eq_of_lt
-from std.Bool use Bool, cond, false, true
+from native.Nat use add-mod_right, add-zero, mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -38,6 +41,7 @@ subtract_bits size a b safe small =
 pub record Hints : Type 0 where
   pub bits : ℕ
   pub runtime : Bool
+  pub depth : ℕ
   pub lets : String
   pub equations : String
 
@@ -58,7 +62,7 @@ binding bits i expr bound =
     ++ " = " ++ bound ++ " in "
 
 abbrev pub start : (bits count : ℕ) → Hints
-start bits zero = record { bits = bits; runtime = false; lets = ""; equations = "" }
+start bits zero = record { bits = bits; runtime = false; depth = 0; lets = ""; equations = "" }
 start bits (suc count) =
     let hints = start bits count in
     let i = number count in
@@ -133,21 +137,77 @@ binary hints op dest left right =
       | _ ↦ none
     ]
 
+-- MIR compares the positive part of each integer plus the other's negative part.
+pub positive_test : (test : ℕ → ℕ → Bool) (a b : ℕ) {result : Bool}
+    → test a b ≡ result
+    → test (a + 0) (b + 0) ≡ result
+positive_test test a b same = rw (add-zero a, add-zero b) same
+
+abbrev comparison : BinaryOp → (left right : ℕ) → Option (String × String × Bool)
+comparison op left right =
+    let a = "x" ++ number left in
+    let b = "x" ++ number right in
+    let direct = " " ++ a ++ " " ++ b in
+    let reverse = " " ++ b ++ " " ++ a in
+    elim op [
+      | eq ↦ some ("eqb", direct, false)
+      | ne ↦ some ("eqb", direct, true)
+      | lt ↦ some ("ltb", direct, false)
+      | le ↦ some ("leb", direct, false)
+      | gt ↦ some ("ltb", reverse, false)
+      | ge ↦ some ("leb", reverse, false)
+      | _ ↦ none
+    ]
+
+-- The enclosing split binds all expressions up to the comparison. Each child
+-- adds just its own arithmetic fact and keeps the equations for the whole path.
+abbrev pub branch : Hints → BinaryOp → (left right : ℕ) → Bool → Option Hints
+branch hints op left right taken = do
+  (test, args, inverted) ← comparison op left right
+  let i = number hints.depth
+  let truth = cond (cond inverted (not taken) taken) "true" "false"
+  let equation = "case" ++ i ++ " tt"
+  some (record hints {
+    depth = suc hints.depth;
+    lets =
+        "let path" ++ i ++ " = (native.Bool." ++ test ++ "-eq-" ++ truth ++ "_iff" ++ args
+        ++ ").0 (" ++ equation ++ ") in ";
+    equations =
+        hints.equations ++ ", " ++ equation ++ ", RattleApple.Word.positive_test native.Bool."
+        ++ test ++ args ++ " (" ++ equation ++ ")";
+  })
+
+abbrev pub join : Hints → BinaryOp → (left right : ℕ) (on_true on_false : String) → Option String
+join hints op left right on_true on_false = do
+  (test, args, inverted) ← comparison op left right
+  let child = λ (body : String). " (λ case" ++ number hints.depth ++ ". " ++ body ++ ")"
+  some (
+      hints.lets
+      ++ "RattleApple.Word.by_cases (native.Bool."
+      ++ test
+      ++ args
+      ++ ")"
+      ++ child (cond inverted on_false on_true)
+      ++ child (cond inverted on_true on_false))
+
 abbrev tree_laws : String
 tree_laws =
     "RattleTrees.Proofs.Tree.root-node, RattleTrees.Proofs.Tree.pure-bind, RattleTrees.Proofs.Tree.node-bind"
 
-abbrev pub proof : Hints → ℕ → String
-proof hints reg =
-    let i = number reg in
+abbrev pub prefix : Hints → String → String
+prefix hints body =
     let start =
       cond hints.runtime ("simp (" ++ tree_laws ++ "), λ pid positive small initial. ")
         "λ initial. " in
+    "(_, refl), " ++ start ++ body
+
+abbrev pub proof : Hints → ℕ → String
+proof hints reg =
+    let i = number reg in
     let bound = cond hints.runtime ("let byte : N.◌<◌ x" ++ i ++ " 256 = omega in ") "" in
     let laws =
       cond hints.runtime (tree_laws ++ ", RattleApple.Word.fits_word RattleLanguage.Syntax.u8 byte")
         "RattleTrees.Proofs.Tree.pure-bind" in
     let result = "(x" ++ i ++ ", " ++ cond hints.runtime "byte" ("b" ++ i) in
     let machine = ", simp (native.Bits.zero-bit_or" ++ hints.equations ++ ")" in
-    "(_, refl), " ++ start ++ hints.lets ++ bound ++ result ++ machine ++ ", simp (" ++ laws
-    ++ hints.equations ++ "))"
+    hints.lets ++ bound ++ result ++ machine ++ ", simp (" ++ laws ++ hints.equations ++ "))"

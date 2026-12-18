@@ -62,25 +62,29 @@ Without `--runtime`, the [MIR evaluator](logic/semantics/machine/tests/src/Run.a
 With `--runtime`, `main` makes one [Darwin call](bootstrap/apple/core.rt).
 
 - `write` takes a fixed buffer. The descriptor and count must fit unsigned 16-bit immediates. The [checker](bootstrap/apple/src/Write.antt) compares the exact outgoing bytes with MIR and verifies a table of exit statuses for every count from zero through the buffer length and for `-1`. The example returns 1 on a short write and 2 on error.
-- `getpid` can be followed by straight-line arithmetic. AnTT checks every positive signed 32-bit PID. For example, `unsafe { (core::darwin::getpid() & 255isize) as u8 }` fits in a byte.
+- `getpid` can be followed by arithmetic and unsigned comparisons. AnTT checks every positive signed 32-bit PID. For example, `unsafe { (core::darwin::getpid() & 255isize) as u8 }` fits in a byte.
 
 Running on an iPhone requires packaging and signing. To check the signed executable, use `bootstrap/apple/build.sh --verify --runtime ios build/hello.rt Example.app/Example`. A crate can restrict its targets with `#![targets("aarch64-macos", "aarch64-ios")]`.
 
 ### C and Swift
 
 ```sh
-cat > build/mix.rt <<'PROGRAM'
+cat > build/distance.rt <<'PROGRAM'
 #[unsafe(no_mangle)]
-pub extern "C" fn mix(x: u32, key: u32) -> u32 { (x ^ key) >> 3 }
+pub extern "C" fn distance(a: u32, b: u32) -> u32 {
+    if a < b { b - a } else { a - b }
+}
 PROGRAM
-bootstrap/apple/build.sh --object ios build/mix.rt build/mix.o
+bootstrap/apple/build.sh --object ios build/distance.rt build/distance.o
 ```
 
-Link the object into your app. Declare `uint32_t mix(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header.
+Link the object into your app. Declare `uint32_t distance(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header.
 
-The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations and shifts. Arguments and temporaries share sixteen registers. Branches, calls and addressable locals are unsupported. AnTT checks all 256 byte inputs or a [symbolic proof](bootstrap/apple/src/Word.antt) for words. It rejects operations it cannot prove safe, such as `x + 1` for an unrestricted input.
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations, shifts, nested `if` expressions and early returns. Arguments and temporaries share sixteen registers. Loops, calls and addressable locals are unsupported.
 
-Use `--verify --object` to check an existing object. To check linked instructions, keep the symbol exported and run `bootstrap/apple/build.sh --verify --linked ios build/mix.rt Example.app/Example`. The [Mach-O reader](bootstrap/apple/src/MachO.antt) requires a strong export in the [dyld trie](bootstrap/apple/src/Dyld.antt) and a matching entry in `LC_FUNCTION_STARTS`.
+AnTT checks all 256 byte inputs or a [symbolic proof](bootstrap/apple/src/Word.antt) for words. In `distance`, the comparison proves each subtraction safe on the path that executes it. The compiler emits a separate return path for each arm, so several successive conditions can produce large functions.
+
+Use `--verify --object` to check an existing object. To check linked instructions, keep the symbol exported and run `bootstrap/apple/build.sh --verify --linked ios build/distance.rt Example.app/Example`. The [Mach-O reader](bootstrap/apple/src/MachO.antt) requires a strong export in the [dyld trie](bootstrap/apple/src/Dyld.antt) and a matching entry in `LC_FUNCTION_STARTS`.
 
 ### Proof scope
 

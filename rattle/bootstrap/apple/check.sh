@@ -23,7 +23,7 @@ PROGRAM
 cat > "$work/pid.rt" <<'PROGRAM'
 fn main() -> u8 {
     let pid = unsafe { core::darwin::getpid() } as u32;
-    ((pid ^ 7) & 255) as u8
+    if pid > 7 { ((pid ^ 7) & 255) as u8 } else { 0 }
 }
 PROGRAM
 cat > "$work/write.rt" <<'PROGRAM'
@@ -38,6 +38,18 @@ cat > "$work/export.rt" <<'PROGRAM'
 pub extern "C" fn scramble(x: u8) -> u8 {
     let y = x ^ 165u8;
     (y << 3) | (y >> 5)
+}
+PROGRAM
+cat > "$work/nested.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn classify(x: u8) -> u8 {
+    if x < 16 { x + 240 } else if x == 128 { 7 } else { x - 16 }
+}
+PROGRAM
+cat > "$work/distance.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn distance(a: u32, b: u32) -> u32 {
+    if a < b { b - a } else { a - b }
 }
 PROGRAM
 cat > "$work/word.rt" <<'PROGRAM'
@@ -63,6 +75,8 @@ PROGRAM
 cat > "$work/caller.c" <<'CALLER'
 #include <stdint.h>
 extern uint8_t scramble(uint8_t);
+extern uint8_t classify(uint8_t);
+extern uint32_t distance(uint32_t, uint32_t);
 extern uint32_t mix(uint32_t);
 extern uint64_t mix64(uint64_t, uint64_t);
 extern uint64_t pick(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -70,10 +84,14 @@ int main(void) {
     for (unsigned x = 0; x < 256; ++x) {
         unsigned y = x ^ 165;
         if (scramble(x) != (uint8_t)((y << 3) | (y >> 5))) return 1;
+        if (classify(x) != (x < 16 ? x + 240 : x == 128 ? 7 : x - 16)) return 5;
     }
+    if (distance(0, UINT32_MAX) != UINT32_MAX || distance(UINT32_MAX, 0) != UINT32_MAX ||
+        distance(UINT32_MAX, UINT32_MAX) != 0) return 6;
     for (uint32_t i = 0; i < 65536; ++i) {
         uint32_t x = i == 65535 ? UINT32_MAX : i * 0x9e3779b1u;
         uint32_t y = x ^ 0xdeadbeef;
+        if (distance(x, y) != (x < y ? y - x : x - y)) return 6;
         if (mix(x) != ((y << 7) | (y >> 25))) return 2;
         uint64_t a = ((uint64_t)y << 32) | x;
         uint64_t b = i * UINT64_C(0x9e3779b97f4a7c15);
@@ -97,14 +115,16 @@ for destination in macos ios ios-simulator; do
     ./build.sh --runtime "$destination" "$work/$name.rt" "$work/$destination-$name"
   done
   objects=()
-  for name in export word pair eight; do
+  for name in export word pair eight nested distance; do
     file="$work/$destination-$name.o"
     ./build.sh --object "$destination" "$work/$name.rt" "$file"
     objects+=("$file")
   done
   xcrun --sdk "$sdk" clang -arch arm64 -Wall -Wextra -Werror -O2 \
     "$work/caller.c" "${objects[@]}" -o "$work/$destination-caller"
-  ./build.sh --verify --linked "$destination" "$work/pair.rt" "$work/$destination-caller"
+  for name in pair distance; do
+    ./build.sh --verify --linked "$destination" "$work/$name.rt" "$work/$destination-caller"
+  done
 done
 
 expect_exit() {
@@ -136,9 +156,12 @@ expect_exit 2 "$work/macos-write" >&-
 test "$(wc -c < "$work/limited")" -eq 1024
 test "$(tail -c 1 "$work/limited")" = O
 
+expect_pid() {
+  local pid=$1
+  expect_exit "$((pid > 7 ? ((pid ^ 7) & 255) : 0))" wait "${2:-$pid}"
+}
 "$work/macos-pid" &
-pid=$!
-expect_exit "$(( (pid ^ 7) & 255 ))" wait "$pid"
+expect_pid "$!"
 
 # simctl has its own PID. Stop its child at launch to read the simulated PID.
 xcrun simctl spawn -s -w "$1" "$work/ios-simulator-pid" &
@@ -154,7 +177,7 @@ if [[ ! "$pid" =~ ^[0-9]+$ ]]; then
   exit 1
 fi
 kill -CONT "$pid"
-expect_exit "$(( (pid ^ 7) & 255 ))" wait "$runner"
+expect_pid "$pid" "$runner"
 runner=
 
 # A successful check with the same inputs distinguishes rejection from a broken verifier.
@@ -220,6 +243,9 @@ reject 'TypeMismatch: in' --verify --linked macos "$work/other.rt" "$work/macos-
 # One fault at 255 is enough to reject the whole export.
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { x + 1 }' > "$work/other.rt"
 reject 'false ≡ true' --object macos "$work/other.rt" "$work/refused"
+# Only the arm taken at zero underflows.
+echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { if x == 0 { x - 1 } else { x } }' > "$work/fault.rt"
+reject "other has \`false\` (found)" --object macos "$work/fault.rt" "$work/refused"
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u32) -> u32 { x + 1 }' > "$work/other.rt"
 reject 'the goal fails, at' --object macos "$work/other.rt" "$work/refused"
 grep -Fq '4294967295' "$work/log"

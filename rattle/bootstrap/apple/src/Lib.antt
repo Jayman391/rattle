@@ -162,7 +162,7 @@ Arguments (output fd bytes) image base called =
 abbrev Returned : Routine → (ℕ → Option ℕ) → (base offset : ℕ) → State → (n : ℕ) → Type 0
 Returned (getpid code) image base _ state n =
     (finished : Finished false code state n) × Runs false image base state
-      (record state { pc = state.x 30; x = finished.x })
+      (record state { pc = state.x 30; x = finished.x; nzcv = finished.nzcv })
 Returned (output _ _) image base offset state n =
     Write.finish image base state ≡ some (Write.finished state (base + offset + Write.table) n)
 
@@ -342,7 +342,7 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
             (eqb_IntTy ty u64)
             (byte_at file)
             base initial
-            (record initial { pc = initial.x 30; x = finished.x })
+            (record initial { pc = initial.x 30; x = finished.x; nzcv = finished.nzcv })
         × MayEnd program
             (invoke it.function ty (words (eqb_IntTy ty u64) initial))
             (returned (int ty (pos n)))
