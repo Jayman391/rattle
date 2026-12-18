@@ -1,13 +1,15 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# Compile one closed crate and certify the linked entry point, or recheck an existing image.
+# Compile and check a linked main or a relocatable C export.
 set -euo pipefail
 
 verify=false
 if [ "${1:-}" = --verify ]; then verify=true; shift; fi
+object=false
+if [ "${1:-}" = --object ]; then object=true; shift; fi
 if [ "$#" != 3 ]; then
-  echo "usage: $0 [--verify] macos|ios|ios-simulator SOURCE.rt EXECUTABLE" >&2
+  echo "usage: $0 [--verify] [--object] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
   exit 2
 fi
 case "$1" in
@@ -17,7 +19,7 @@ case "$1" in
   *) echo "unsupported Apple target: $1" >&2; exit 2 ;;
 esac
 if [ "$2" -ef "$3" ] || [ -d "$3" ]; then
-  echo "expected a separate executable path" >&2
+  echo "expected a separate output path" >&2
   exit 2
 fi
 
@@ -58,8 +60,8 @@ SOURCE
   od -An -v -tu1 < "$2" | awk '{for (i=1; i<=NF; i++) printf "%s, ", $i}'
   cat <<SOURCE
 ]
-abbrev pub result : Outcome (ℕ × List Definition)
-result = lower $destination source
+abbrev pub result : Outcome (List ℕ × ℕ × List Definition)
+result = lower $destination std.Bool.$object source
 SOURCE
 } > "$module"
 evaluate=("$antt" nf --no-cache --whole "$module" result)
@@ -70,38 +72,62 @@ if [[ "$lowered" != "accepted "* ]]; then
 fi
 
 # As in stage 0, the trusted reference front end hands the proof checker concrete MIR.
+if "$object"; then
+  claim=ImplementsExport
+  certify=verified_object
+  emit=emit_object
+  symbol=$(grep -Eo '[0-9]+' <<< "${lowered%%,*}" | awk '{ printf "%c", $1 }')
+  if [[ ! "$symbol" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]]; then
+    echo "invalid C symbol" >&2
+    exit 1
+  fi
+else
+  claim=ImplementsMain
+  certify=verified
+  emit=emit
+  symbol=main
+fi
 cat > "$module" <<SOURCE
 from Prim.Native.Nat use ℕ
-from RattleApple use ImplementsMain, emit, verified
+from RattleApple use $claim, $emit, $certify
 from RattleApple.MachO use File, $destination
 from RattleReference.Encoding.BuiltIn use Definition
 from std.List use List, [], ◌∷◌
 from std.Option use Option
 from std.Path use refl
 
+abbrev entry : List ℕ × ℕ × List Definition
+entry = ${lowered#accepted }
 abbrev mir : ℕ × List Definition
-mir = ${lowered#accepted }
+mir = (entry.1, entry.2)
 abbrev pub result : Option (List ℕ)
-result = emit $destination mir
+result = $emit $destination mir
 SOURCE
 result=$("${evaluate[@]}")
-if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ ){9}\[\]\)' <<< "$result"; then
-  echo "expected a closed fn main() -> u8 with an empty trace, got $result" >&2
+if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ )+\[\]\)' <<< "$result"; then
+  echo "unsupported MIR or no successful silent execution for $symbol, got $result" >&2
   exit 1
 fi
-numbers=$(printf '%s\n' "$result" | grep -Eo '[0-9]+')
-status=$(head -1 <<< "$numbers")
+bytes=$(grep -Eo '[0-9]+' <<< "$result" | paste -sd, -)
+if "$object"; then
+  compile_only=-c
+  subject="entry.0 file"
+  proof="[ ${bytes//,/, } ] refl refl refl (λ _. refl)"
+else
+  compile_only=
+  subject="file"
+  proof="${bytes%%,*} refl refl omega refl"
+  bytes=${bytes#*,}
+fi
 if "$verify"; then
   image=$3
 else
   image=$work/linked
-  bytes=$(tail -n +2 <<< "$numbers" | paste -sd, -)
-  printf '.text\n.p2align 2\n.globl _main\n_main:\n.byte %s\n' "$bytes" |
-    xcrun --sdk "$sdk" clang -target "$target" -x assembler - -o "$image"
+  printf '.text\n.p2align 2\n.globl _%s\n_%s:\n.byte %s\n' "$symbol" "$symbol" "$bytes" |
+    xcrun --sdk "$sdk" clang -target "$target" ${compile_only:+"$compile_only"} -x assembler - -o "$image"
 fi
 
-# Re-read the file after linking. The proof checks the platform, the executable
-# mapping, LC_MAIN and the instructions at that offset, including on --verify.
+# Check the bytes at LC_MAIN or the exported symbol, including on --verify.
 if (( $(wc -c < "$image") % 4 )); then
   echo "incomplete Mach-O word" >&2
   exit 1
@@ -119,8 +145,8 @@ fi
   '
   cat <<SOURCE
 ]
-pub compiled : ImplementsMain $destination mir file
-compiled = verified $destination mir file $status refl refl omega refl
+pub compiled : $claim $destination mir $subject
+compiled = $certify $destination mir $subject $proof
 SOURCE
 } >> "$module"
 "$antt" check --no-cache "$module"

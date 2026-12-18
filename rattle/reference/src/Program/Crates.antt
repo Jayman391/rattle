@@ -9,26 +9,48 @@ from RattleDenotation.Program use Program
 from RattleLanguage.Limits use CompilationConfig
 use RattleLanguage.Syntax as Mir
 from RattleReference.Checks.Layouts use check_layouts
-from RattleReference.Names.Crates use Crate, add_crate, main_of
+from RattleReference.Encoding.BuiltIn use Definition
+from RattleReference.Names.Crates use Crate, add_crate, add_export, main_of
 pub from RattleReference.Names.Declarations use Platform, ios, linux, macos
-from RattleReference.Names.Items use EffortConfig, a_function, own_arguments, since
+from RattleReference.Names.Items use EffortConfig, Items, a_function, own_arguments, since
 from RattleReference.Names.Queries use result_of
 from RattleReference.Prelude use
-    List, Option, Result, String, [], for_each, invalid, is_empty, none, not, pure, require,
-    try_flat_map, ◌&&◌, ◌++◌, ◌>>=◌, ◌>>◌, ◌∷◌
+    List, Option, Result, String, Text, [], for_each, invalid, is_empty, none, not, pure, require,
+    some, try_flat_map, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
 from RattleReference.Program.Definitions use define
 from RattleReference.Program.Linking use Compiled, link, no_crates
 from RattleReference.Traits use normalize_fully, param_env
 from RattleReference.Types use leaf, of_scalar, same
 
-abbrev pub compile_crate : Compiled → Crate → Result Compiled
-compile_crate earlier crate = do
-  for_each crate.files λ file. require (not (has_forbidden file.1)) "a misleading character"
-  items ← add_crate earlier.platform earlier.items crate
+abbrev check_source : Crate → Result Unit
+check_source crate =
+    for_each crate.files λ file. require (not (has_forbidden file.1)) "a misleading character"
+
+abbrev compile_items : Compiled → Items → Result Compiled
+compile_items earlier items = do
   own ← try_flat_map (since earlier.items.count items) (define items)
   let crates = record earlier { items = items; definitions = own ++ earlier.definitions }
   check_layouts (link (λ _. none) crates).declarations own
   pure crates
+
+abbrev pub compile_crate : Compiled → Crate → Result Compiled
+compile_crate earlier crate = do
+  check_source crate
+  compile_items earlier (← add_crate earlier.platform earlier.items crate)
+
+-- Check the actual MIR signature used by the Apple object emitter.
+abbrev pub compile_export : Compiled → Crate → Result (Text × Mir.FunctionId × List Definition)
+compile_export earlier crate = do
+  check_source crate
+  require (earlier.items.count == 1 && is_empty earlier.definitions && is_empty crate.dependencies)
+      "the export must be built with an empty core"
+  (entry, items) ← add_export earlier.platform earlier.items crate
+  crates ← compile_items earlier items
+  elim ((link (λ _. none) crates).functions entry.id) [
+    | some record { parameters = [ Mir.int Mir.u8 ]; result = Mir.int Mir.u8; .. } ↦
+        pure (entry.name, entry.id, crates.definitions)
+    | _ ↦ invalid "expected a fn(u8) -> u8 export"
+  ]
 
 abbrev pub main_id : Compiled → Result Mir.FunctionId
 main_id crates = do

@@ -12,8 +12,35 @@ fn twice(n: u8) -> u8 { n + n }
 fn main() -> u8 { twice(21) }
 PROGRAM
 
+cat > "$work/export.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn scramble(x: u8) -> u8 {
+    let y = x ^ 165u8;
+    (y << 3) | (y >> 5)
+}
+PROGRAM
+cat > "$work/caller.c" <<'CALLER'
+#include <stdint.h>
+extern uint8_t scramble(uint8_t);
+int main(void) {
+    for (unsigned x = 0; x < 256; ++x) {
+        unsigned y = x ^ 165;
+        if (scramble(x) != (uint8_t)((y << 3) | (y >> 5))) return 1;
+    }
+    return 0;
+}
+CALLER
+
 for destination in macos ios ios-simulator; do
+  case "$destination" in
+    macos) sdk=macosx ;;
+    ios) sdk=iphoneos ;;
+    ios-simulator) sdk=iphonesimulator ;;
+  esac
   ./build.sh "$destination" "$work/main.rt" "$work/$destination"
+  ./build.sh --object "$destination" "$work/export.rt" "$work/$destination.o"
+  xcrun --sdk "$sdk" clang -arch arm64 -Wall -Wextra -Werror -O2 \
+    "$work/caller.c" "$work/$destination.o" -o "$work/$destination-caller"
 done
 
 expect_exit() {
@@ -27,6 +54,8 @@ expect_exit() {
 }
 expect_exit 42 "$work/macos"
 expect_exit 42 xcrun simctl spawn -s "$1" "$work/ios-simulator"
+expect_exit 0 "$work/macos-caller"
+expect_exit 0 xcrun simctl spawn -s "$1" "$work/ios-simulator-caller"
 
 # A successful check with the same inputs distinguishes rejection from a broken verifier.
 ./build.sh --verify macos "$work/main.rt" "$work/macos"
@@ -55,4 +84,13 @@ echo '#[targets("aarch64-ios")] fn main() -> u8 { 42 }' > "$work/other.rt"
 reject 'targets must be an inner attribute' macos "$work/other.rt" "$work/refused"
 echo 'fn main() -> u8 { 255u8 + 1u8 }' > "$work/other.rt"
 reject 'got std.Option.none' ios "$work/other.rt" "$work/refused"
+./build.sh --verify --object macos "$work/export.rt" "$work/macos.o"
+reject 'TypeMismatch: in' --verify --object ios "$work/export.rt" "$work/ios-simulator.o"
+sed 's/scramble/other/' "$work/export.rt" > "$work/other.rt"
+reject 'TypeMismatch: in' --verify --object macos "$work/other.rt" "$work/macos.o"
+# One fault at 255 is enough to reject the whole export.
+echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { x + 1 }' > "$work/other.rt"
+reject 'false ≡ true' --object macos "$work/other.rt" "$work/refused"
+echo '#[unsafe(no_mangle)] pub extern "C" fn wide(x: u32) -> u32 { x }' > "$work/other.rt"
+reject 'expected a fn(u8) -> u8 export' --object macos "$work/other.rt" "$work/refused"
 test ! -e "$work/refused"

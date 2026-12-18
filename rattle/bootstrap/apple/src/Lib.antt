@@ -1,22 +1,27 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- Whole-program evaluation for closed programs with no system call table.
+-- The Apple bootstrap has no system call table. AnTT checks the bytes at
+-- the entry of a closed executable or at a C symbol in a relocatable object.
 
 pub mod Arm64
+pub mod Scalar
 pub mod MachO
-from Arm64 use Returns, return_code, return_code_correct
-from MachO use Destination, File, device, entry_code, mac, simulator
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from Arm64 use
+    Finished, Returns, State, arguments, checked, evaluate, return_code, return_code_correct
+from MachO use Destination, File, device, entry_code, mac, object_code, simulator
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleBehavior.Behavior use Allows, HangingCalls, exited, has_returned
 from RattleBehavior.Budget use RuntimeConfig
-from RattleDenotation.Operations use Invocation
+from RattleDenotation.Operations use Invocation, call
 from RattleDenotation.Platform use Event
 from RattleDenotation.Program use Program
 from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
 from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
 from RattleIntegers.Integer use pos
-from RattleLanguage.Syntax use u8
+from RattleLanguage.Options use all, bind
+from RattleLanguage.Syntax use int, u8
 from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Types use scalar
 from RattleLanguage.Value use int
 from RattleMachine.Fairness use in_calls
 from RattleMachine.Machine use MayEnd, Outcome, Starts, returned
@@ -24,13 +29,17 @@ from RattleMachineTests.Run use by_running, ending_from, first_memory
 from RattleMachineTests.Script use no_scripts
 from RattleOwnership.Values use IsValidTarget
 from RattleReference.Encoding.BuiltIn use Definition
-from RattleReference.Prelude use Outcome as Result, Text, accepted, refused, text, ◌>>=◌
-from RattleReference.Program.Crates use Platform, compile_crate, ios, macos, main_id
+from RattleReference.Names.Crates use Crate
+from RattleReference.Prelude use Outcome as Result, Text, accepted, pure, refused, text, ◌>>=◌
+from RattleReference.Program.Crates use Platform, compile_crate, compile_export, ios, macos, main_id
 from RattleReference.Program.Linking use Compiled, link, no_crates
+from native.Bool use all_below, eqb, ltb, of_all_below
+from native.List use length
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Logic use ∥∥₁_map
 from std.Option use Option, none, some
-from std.Path use refl, subst, subst⁻¹, sym, ◌≡◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌
 
 valid : IsValidTarget apple_arm64
 valid = record {
@@ -54,20 +63,31 @@ empty destination =
     no_crates (platform destination) (record { max_type_depth = 128 })
       (record { search_depth = 128; max_macro_depth = 128 })
 
-abbrev pub lower : Destination → Text → Result (ℕ × List Definition)
-lower destination source =
+abbrev pub lower : Destination → Bool → Text → Result (Text × ℕ × List Definition)
+lower destination object source =
     let core =
       compile_crate (empty destination)
         (record { name = text "core"; dependencies = []; files = [ ([], []) ] }) in
-    let app = core >>= λ c.
-    compile_crate c (record { name = text "app"; dependencies = []; files = [ ([], source) ] }) in
-    elim (app tt) [
-      | accepted (crates, _) ↦ elim (main_id crates tt) [
-        | accepted (id, _) ↦ accepted (id, crates.definitions)
-        | refused why ↦ refused why
-      ]
-      | refused why ↦ refused why
-    ]
+    let app : Crate = record { name = text "app"; dependencies = []; files = [ ([], source) ] } in
+    let build = core >>= λ c. elim object [
+      | true ↦ compile_export c app
+      | false ↦ do
+        crates ← compile_crate c app
+        pure (text "main", (← main_id crates), crates.definitions)
+    ] in
+    elim (build tt) [ accepted (entry, _) ↦ accepted entry | refused why ↦ refused why ]
+
+-- A fault, incomplete run or visible event can never certify a byte result.
+abbrev matches : Option ℕ → Option (Outcome × List Event) → Bool
+matches (some n) (some (returned (int u8 (pos k)), [])) = ltb n 256 && eqb n k
+matches _ _ = false
+
+matching : (actual : Option ℕ) (mir : Option (Outcome × List Event))
+    → matches actual mir ≡ true
+    → (n : ℕ) × (n < 256) × (actual ≡ some n) × (mir ≡ some (returned (int u8 (pos n)), []))
+matching (some n) (some (returned (int u8 (pos k)), [])) e = (n, grind_qf only e, refl,
+    ap (λ value. some (returned (int u8 (pos value)), [])) (grind_qf only e))
+matching _ _ never = absurd (false≢true never)
 
 mod _ (destination : Destination) (mir : ℕ × List Definition) where
   abbrev program : Program
@@ -76,11 +96,13 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   abbrev main : Invocation
   main = main_call mir.0
 
-  abbrev run : Option (Outcome × List Event)
-  run = ending_from program (no_scripts program) main [] (first_memory program (no_scripts program))
+  abbrev run : Invocation → Option (Outcome × List Event)
+  run invocation =
+      ending_from program (no_scripts program) invocation []
+        (first_memory program (no_scripts program))
 
   abbrev pub emit : Option (List ℕ)
-  emit = elim run [
+  emit = elim (run main) [
     | some (returned (int u8 (pos status)), []) ↦ some (status ∷ return_code status)
     | _ ↦ none
   ]
@@ -98,7 +120,7 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
 
   pub verified : (file : File) (status : ℕ)
       → program.declarations.target ≡ apple_arm64
-      → run ≡ some (returned (int u8 (pos status)), [])
+      → run main ≡ some (returned (int u8 (pos status)), [])
       → status < 256
       → entry_code destination file ≡ some (return_code status)
       → ImplementsMain file
@@ -147,3 +169,49 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
             rw (sym (it.stays (time + it.since) omega).0)
               (has_returned, tt, λ _. omega, λ _. omega);
       } ∣₁
+
+  pub emit_object : Option (List ℕ)
+  emit_object = bind (program.functions mir.0) Scalar.compile
+
+  abbrev invoke : ℕ → Invocation
+  invoke arg =
+      call (record { id = mir.0; generic_args = [] }) [ int u8 (pos arg) ] (scalar (int u8))
+
+  -- At the ABI boundary the caller zero extends the byte in W0. Every other
+  -- incoming register, including the high half of X0, remains arbitrary.
+  pub record ImplementsExport (name : Text) (file : File) : Type 0 where
+    pub target : program.declarations.target ≡ apple_arm64
+    pub code : List ℕ
+    pub symbol : object_code destination name file ≡ some code
+    pub bytes : all (λ b. ltb b 256) code ≡ true
+    pub correct : (arg : ℕ)
+        → arg < 256
+        → (initial : State) → initial.x 0 % 2 ^ 32 ≡ arg
+        → initial.pc % 4 ≡ 0
+        → initial.pc + length code ≤ 2 ^ 64
+        → initial.x 30 % 4 ≡ 0
+        → initial.x 30 < 2 ^ 64
+        → (n : ℕ) × (n < 256)
+          × Finished code initial n
+          × MayEnd program (invoke arg) (returned (int u8 (pos n))) []
+
+  abbrev agrees : List ℕ → State → ℕ → Bool
+  agrees code initial arg = matches (evaluate code (arguments initial arg)) (run (invoke arg))
+
+  pub verified_object : (name : Text) (file : File) (code : List ℕ)
+      → program.declarations.target ≡ apple_arm64
+      → object_code destination name file ≡ some code
+      → all (λ b. ltb b 256) code ≡ true
+      → ((initial : State) → all_below 256 (agrees code initial) ≡ true)
+      → ImplementsExport name file
+  verified_object name file code target found bytes every = record {
+    target = target;
+    code = code;
+    symbol = found;
+    bytes = bytes;
+    correct = λ arg small initial given _ _ _ _.
+        let it = matching _ _ (of_all_below 256 (agrees code initial) (every initial) arg small) in
+        (it.0, it.1, checked code initial arg it.0 given it.2,
+          by_running program (no_scripts program) (invoke arg) [] (returned (int u8 (pos it.0)), [])
+            it.3);
+  }

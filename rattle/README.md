@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs on arm64. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs and single-function arm64 objects. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -39,11 +39,40 @@ The first build checks the logic and standard library, which takes about 5 minut
 
 ## Apple bootstrap
 
-On an Apple silicon Mac with Xcode and rustup, you can build a single file with a `fn main() -> u8` and no library dependencies. Run these commands from this folder.
+On an Apple silicon Mac with Xcode and rustup, build the checker once from this folder.
 
 ```sh
 (cd ../antt && cargo build --locked --release -p antt)
 mkdir -p build
+```
+
+### Calling Rattle from C or Swift
+
+Use `--object` for a function that takes a byte at runtime. Put this in `build/scramble.rt`.
+
+```rattle
+#[unsafe(no_mangle)]
+pub extern "C" fn scramble(x: u8) -> u8 {
+    let y = x ^ 165u8;
+    (y << 3) | (y >> 5)
+}
+```
+
+```sh
+bootstrap/apple/build.sh --object macos build/scramble.rt build/mac.o
+bootstrap/apple/build.sh --object ios build/scramble.rt build/device.o
+bootstrap/apple/build.sh --object ios-simulator build/scramble.rt build/simulator.o
+```
+
+Link the matching object into your target. Declare `uint8_t scramble(uint8_t);` in a C header that includes `<stdint.h>`. Swift can use the same header through a bridging header.
+
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) handles a single exported `u8` to `u8` function. It supports local byte bindings, addition, subtraction, multiplication, bitwise AND, OR, XOR and shifts. It has fifteen temporary registers and cannot spill values to the stack, branch, or call other functions yet. The [object check](bootstrap/apple/src/Lib.antt) looks up the exported symbol and checks its ARM64 instructions against MIR for all 256 arguments. A single fault, such as overflow at 255 in `x + 1`, fails the build. Use `--verify --object` to repeat the check on an existing object.
+
+### Running a closed program
+
+A standalone program has a `fn main() -> u8` and no library dependencies.
+
+```sh
 echo 'fn twice(n: u8) -> u8 { n + n } fn main() -> u8 { twice(21) }' > build/example.rt
 bootstrap/apple/build.sh macos build/example.rt build/example
 build/example
@@ -58,7 +87,9 @@ The [reference front end](reference/README.md) lowers the file to MIR. The [MIR 
 
 [AnTT checks](bootstrap/apple/src/Lib.antt) that the linked entry instructions return the same byte as a possible run of the MIR. The `exit_allowed` theorem explains that exit using a fair MIR run. If the MIR has a separate proof of `IsCorrect`, `meets_claim` carries its postcondition to the returned byte. To repeat the entry check, use `bootstrap/apple/build.sh --verify macos build/example.rt build/example`.
 
-The proof starts at the MIR printed by `antt nf`. It trusts the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). It assumes a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a loader that maps the checked entry bytes unchanged. It covers the entry function only. It does not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
+### What the checks assume
+
+Both proofs start at the MIR printed by `antt nf`. They trust the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). They assume a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a linker and loader that preserve the checked code. The caller must use the matching signature and [Apple's arm64 calling convention](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms). The checks cover the selected function only. They do not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
 
 ## Building without proofs
 

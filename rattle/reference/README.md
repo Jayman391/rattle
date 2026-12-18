@@ -107,7 +107,7 @@ Of the failures in `Prelude/Failures`, only `invalid` says that a program is wro
 - A macro in a body that names one of that body's variables
 - An alias or a default that repeats a `_`
 - An associated type as the name in a struct literal or pattern
-- An `extern "C" fn`, as an item or a type, and an `extern` block of any language but Rattle
+- An `extern "C" fn`, as an item or a type, and an `extern` block of any language but Rattle. The [Apple object bootstrap](../README.md#apple-bootstrap) accepts one root export of the form `#[unsafe(no_mangle)] pub extern "C" fn name(x: u8) -> u8`. It lowers the body as an ordinary function and checks the resulting MIR signature.
 - An `extern "Rattle"` item or its definition in a body, and a `#[global_allocator]` in a `mod { .. }`
 
 **Traits**
