@@ -27,15 +27,16 @@ from RattleReference.Names.Externs use defined_by
 from RattleReference.Names.Items use
     Id, Item, Items, Variant, a_constant, a_data_type, a_function, a_static, an_impl, attribute,
     derived, is_lang, lang, missing, written
-from RattleReference.Names.Queries use has_written_body, member, trait_of
+from RattleReference.Names.Queries use has_written_body, member, parameter_types, trait_of
 from RattleReference.Prelude use
-    Bool, List, Option, Result, String, Text, [], any, count_from, false, filter, filter_map, find,
-    flat_map, internal_error, is_empty, length, map, max, none, not, pure, skip, some, spells,
-    starting_from, take, true, try_flat_map, try_map, undecided, unwrap, unwrap_or, when, ℕ,
-    if◌then◌else◌, ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌
+    Bool, List, Option, Result, String, Text, [], all, any, count_from, false, filter, filter_map,
+    find, flat_map, internal_error, is_empty, is_some, length, map, max, none, not, pure, skip,
+    some, spells, starting_from, take, true, try_flat_map, try_map, undecided, unwrap, unwrap_or,
+    when, ℕ, if◌then◌else◌, ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌||◌, ◌∷◌
 from RattleReference.Traits use Closure, ParamEnv, param_env
 from RattleReference.Types use Bound, Ty, fuel, has_head, leaf, of_closure, of_scalar, parts
 from RattleReference.Typing.Bodies use type_body
+from RattleReference.Typing.Literals use is_scalar
 from RattleReference.Typing.Tree use TypedFunction
 from RattleTypeCheck.Scalars use resolved
 
@@ -48,7 +49,7 @@ largest_alignment ((name, token) ∷ rest) =
     ] in
     max written (largest_alignment rest)
 
-mod _ (env : ParamEnv) (owner : Item) (in_registers : Bool) where
+mod _ (env : ParamEnv) (owner : Item) (register_entry : Option Id) where
   abbrev items : Items
   items = env.items
 
@@ -66,23 +67,25 @@ mod _ (env : ParamEnv) (owner : Item) (in_registers : Bool) where
     | false ↦ is_well_formed core f false
   ]
 
-  -- Recheck after moving the entry's locals into registers. Taking a local's
-  -- address is only valid when it has storage.
-  abbrev lower : (locals_only : Bool) → Code.Function → Result Mir.Function
-  lower locals_only f = do
-    let body =
-        if locals_only
-        then record f {
-          variables = map (λ (v : Code.Declaration). record v { home = Code.in_local }) f.variables;
-        }
-        else f
-    let valid = passes body
-    when (locals_only && not valid) (undecided "entry function needs addressable storage")
-    lowered valid (lower_function core body)
+  -- Only the entry must fit. Helpers that take a local's address keep their
+  -- storage, so the backend can reject a call without rejecting unused code.
+  abbrev lower : Option Id → Code.Function → Result Mir.Function
+  lower root f = do
+    let required : Bool = elim root [ some id ↦ owner.id == id | none ↦ false ]
+    let helper = is_some root && is_empty owner.generics.parameters && elim owner.kind [
+      | a_function fn ↦ all is_scalar (fn.result ∷ parameter_types owner)
+      | _ ↦ false
+    ]
+    let local = record f {
+      variables = map (λ (v : Code.Declaration). record v { home = Code.in_local }) f.variables;
+    }
+    let registers = (required || helper) && passes local
+    when (required && not registers) (undecided "entry function needs addressable storage")
+    lowered (registers || passes f) (lower_function core (if registers then local else f))
 
   abbrev lower_closure : List Closure → Ty × Code.Function → Result (List Definition)
   lower_closure known (τ, f) = do
-    code ← lower false f
+    code ← lower none f
     own ←
         unwrap "not a closure" (find (λ (other : Closure). has_head (of_closure other.id) τ) known)
     pure (
@@ -93,7 +96,7 @@ mod _ (env : ParamEnv) (owner : Item) (in_registers : Bool) where
 
   -- An `async fn` only builds a frame, whose type has the function's id.
   abbrev lower_own : Elaborated → Result (List Definition)
-  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower in_registers f) ]
+  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower register_entry f) ]
   lower_own (asynchronous body) = do
     machine ← lowered (is_well_formed_coroutine core body) (lower_coroutine core body)
     let implement = λ (trait : String). impl_by owner.id (lang items trait) machine.poll.generics
@@ -219,7 +222,7 @@ with_body looks_for_rivals is_known_valid register_entry outer owner = do
   try_flat_map (owner ∷ inner) λ it. do
     env ← param_env items it.generics
     define_in (record env { looks_for_rivals = looks_for_rivals; is_known_valid = is_known_valid })
-        it (elim register_entry [ some id ↦ it.id == id | none ↦ false ])
+        it register_entry
 
 abbrev pub translate : Items → Item → Result (List Definition)
 translate = with_body false true none

@@ -8,13 +8,11 @@
 
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌
 from Prim.Native.String use String
-from RattleDenotation.Denotation use reserving
 from RattleDenotation.Operations use
     Call, Invocation, Op, Request, RequestAnswer, abort, atomic, await_reply, find_thread_local,
-    for_frame, for_tables, on_memory, on_world, plain, remap_pages, reserve, spawn, system_call,
-    wait, wake
+    on_memory, on_world, plain, remap_pages, reserve, spawn, system_call, wait, wake
 from RattleDenotation.Platform use Event, OpenCall
-from RattleDenotation.Program use Program, enter
+from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use end_of
 from RattleLanguage.Layout.Rules use largest, round_up
@@ -26,11 +24,11 @@ from RattleLanguage.Value use Value
 from RattleMachine.History use empty_history, learn
 from RattleMachine.Machine use
     MayEnd, Outcome, State, Step, StepBy, Steps, awaken, calls_platform, cleans_up, ending, faulted,
-    first_step, halted, halts, is_asleep, misuses_platform, moves, no_steps, performs, returned,
-    running, schedules, spawns, start, stopped, violates, wakes_up
+    first_step, halted, halts, is_asleep, misuses_platform, moves, no_steps, performs, running,
+    schedules, spawns, start, stopped, violates, wakes_up
 from RattleMachine.Statics use Placement, initial_memory
 from RattleMachine.Thread use
-    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, new_thread, reserves, returns
+    Caller, Computation, Thread, ThreadStep, at_node, calls, chooses, reserves, returns
 from RattleMachine.World use RequestChoice, World, perform, start_call
 from RattleMachineTests.Script use
     ForeignScripts, Script, choose_script, fault_script, op_script, ret_script, scripted_enter,
@@ -126,15 +124,8 @@ by_cases false _ on_false = on_false λ _. refl
 abbrev pub first_world : Memory → World
 first_world memory = record { memory = memory; history = empty_history; sleepers = []; trace = [] }
 
-pub return_steps : (program : Program) (world : World) (v : Value)
-    → is_asleep world 0 ≡ false
-    → Steps program
-        (running [ at_node (root (pure v)) [ pure ] ] world)
-        (halted (returned v) world.trace)
-return_steps program world v awake = rw root-node (
-    first_step (schedules _ _ 0 _ refl awake (moves (returns v pure []))) (
-      rw root-node
-        (first_step (schedules _ _ 0 _ refl awake (halts _ (returned v) refl)) (no_steps _))))
+abbrev pub fuel_limit : ℕ
+fuel_limit = 2000
 
 mod _ (program : Program) (foreign : ForeignScripts program) where
   -- As in a script, each proof is behind a function.
@@ -403,48 +394,12 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
   abbrev pub first_memory : Result Memory
   first_memory = initial_memory program placement
 
-  -- A symbolic argument or reply can leave the evaluator stuck. A proof can
-  -- give the remaining steps directly after the function reserves its frame and tables.
-  pub after_prologue :
-      (i : Invocation) (v : Value) (memory : Memory) (tables : Bool) (body : Computation)
-      (trace : List Event)
-      → first_memory ≡ done memory
-      → enter program i ≡ reserving true for_frame (reserving tables for_tables body)
-      → Steps program
-          (running [ at_node (root body) [ pure ] ] (first_world memory))
-          (halted (returned v) trace)
-      → MayEnd program i (returned v) trace
-  after_prologue i v memory tables body trace boot enters finish =
-      let world = first_world memory in
-      let Rest = λ (needed : Bool).
-        Steps program (running [ at_node (root (reserving needed for_tables body)) [ pure ] ] world)
-          (halted (returned v) trace) in
-      let after_frame : (needed : Bool) → Rest needed = elim [
-        | false ↦ finish
-        | true ↦
-            rw root-node
-              (first_step (schedules _ _ 0 _ refl refl (moves (reserves for_tables _ _))) finish)
-      ] in
-      (running [ new_thread i ] world, (placement, ap (start i) boot),
-        first_step (schedules _ _ 0 _ refl refl (moves (calls i pure []))) (
-          rw (enters, root-node)
-            (first_step (schedules _ _ 0 _ refl refl (moves (reserves for_frame _ _)))
-              (after_frame tables))))
-
-  pub pure_end : (i : Invocation) (v : Value) (memory : Memory) (tables : Bool)
-      → first_memory ≡ done memory
-      → enter program i ≡ reserving true for_frame (reserving tables for_tables (pure v))
-      → MayEnd program i (returned v) []
-  pure_end i v memory tables boot enters =
-      after_prologue i v memory tables (pure v) [] boot enters
-        (return_steps program (first_world memory) v refl)
-
   mod _ (invocation : Invocation) (schedule : Schedule) where
     abbrev pub first_state : Memory → ScriptState
     first_state memory = live [ (op_script (inr invocation) ret_script, []) ] (first_world memory)
 
     abbrev attempt : ReplyChoice → (memory : Memory) → Finishes (state_of (first_state memory))
-    attempt reply memory = run_with reply 2000 schedule (first_state memory)
+    attempt reply memory = run_with reply fuel_limit schedule (first_state memory)
 
     abbrev pub ending_with : ReplyChoice → Result Memory → Option Ending
     ending_with reply (done memory) = bind (attempt reply memory) λ finished. some finished.0

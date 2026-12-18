@@ -8,9 +8,8 @@ from Prim.Native.String use String
 from RattleBehavior.Behavior use
     Allows, HangingCalls, at_most, exited, has_returned, refusals_in, takes_at_most
 from RattleBehavior.Budget use RuntimeConfig
-from RattleDenotation.Denotation use reserving
 from RattleDenotation.Intrinsics use null
-from RattleDenotation.Operations use Invocation, await_reply, for_frame, for_tables, system_call
+from RattleDenotation.Operations use Call, Invocation, Op, await_reply, reserve, system_call
 from RattleDenotation.Platform use
     Buffer, Event, Footprint, OpenCall, SystemCall, SystemRequest, calls_in, replied, requested
 from RattleDenotation.Program use Program, enter
@@ -24,24 +23,26 @@ from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Value use Value, fits, int, ptr, to_bits
 from RattleMachine.Fairness use in_calls
 from RattleMachine.Machine use
-    MayEnd, Outcome, Starts, calls_platform, first_step, performs, returned, schedules
-from RattleMachine.Thread use Computation
+    MayEnd, Outcome, Starts, Steps, calls_platform, first_step, halted, halts, moves, no_steps,
+    performs, returned, running, schedules, start
+use RattleMachine.Thread as Thread
+from RattleMachine.Thread use Caller, Computation, at_node, new_thread, reserves, returns
 from RattleMachine.World use perform, start_call
 from RattleMachineTests.Run use
-    ReplyChoice, after_prologue, by_running_with, ending_with, first_memory, first_world,
-    return_steps
+    ReplyChoice, by_running_with, ending_with, first_memory, first_world, fuel_limit, placement
 from RattleMachineTests.Script use no_scripts
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use done
-from RattleTrees.Proofs.Tree use root-node
-from RattleTrees.Tree use node, op, pure
+from RattleTrees.Node use Node, op, ret, ◌⊕◌
+from RattleTrees.Tree use pure, root
 from native.Bool use leb, ltb
 from native.List use length
-from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
-from std.Logic use inl, ∥∥₁_map
-from std.Option use Option, none, some
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌≡◌
+from text.TextEquality use path_by_compare
 
 abbrev empty : Buffer
 empty = record { start = null; size = 0 }
@@ -97,12 +98,13 @@ pending = record {
   filled = [];
 }
 
-abbrev exchange : SystemRequest → ℤ → List Event
-exchange request result = [ requested 0 request,
-    replied 0 (record { request = request; received = []; result = result }) ]
+abbrev exchange : List Event → SystemRequest → ℤ → List Event
+exchange seen request result =
+    (seen ++ [ requested 0 request ])
+    ++ [ replied 0 (record { request = request; received = []; result = result }) ]
 
 abbrev pub trace : ℕ → List Event
-trace pid = exchange pending.request (pos pid)
+trace pid = exchange [] pending.request (pos pid)
 
 abbrev write_result : ℕ → ℤ
 write_result zero = negsuc 0
@@ -110,7 +112,7 @@ write_result (suc count) = pos count
 
 abbrev pub write_trace : (fd : ℕ) (bytes : List ℕ) (index : ℕ) → List Event
 write_trace fd bytes index =
-    exchange (record { name = "write"; arguments = [ fd, length bytes ]; sent = [ bytes ] })
+    exchange [] (record { name = "write"; arguments = [ fd, length bytes ]; sent = [ bytes ] })
       (write_result index)
 
 abbrev write_reply : ℕ → ReplyChoice
@@ -128,43 +130,103 @@ write_end program i index n fd bytes =
     by_running_with program (no_scripts program) i [] (write_reply index)
       (returned (int u8 (pos n)), write_trace fd bytes index)
 
-abbrev pub request_tree : (ℤ → Computation) → Computation
-request_tree next = node (op (inl (system_call "getpid" [])) next)
+-- For symbolic arguments, expose only the thread's current operation. The
+-- continuation runs in the checked machine with the same call stack.
+abbrev Reduce : Type 0
+Reduce = Option ℕ → Node (Op ⊕ Call) Value Computation → List Caller → Option Value
 
-pub getpid_end :
-    (program : Program) (i : Invocation) (memory : Memory) (tables : Bool) (next : ℤ → Computation)
-    (pid n : ℕ)
-    → program.declarations.target ≡ apple_arm64
-    → program.system_calls "getpid" ≡ calls "getpid"
-    → first_memory program (no_scripts program) ≡ done memory
-    → enter program i ≡ reserving true for_frame (reserving tables for_tables (request_tree next))
-    → 0 < pid
-    → pid < 2 ^ 31
-    → next (pos pid) ≡ pure (int u8 (pos n))
-    → MayEnd program i (returned (int u8 (pos n))) (trace pid)
-getpid_end program i memory tables next pid n target offered boot enters positive small ends =
-    let before = first_world memory in
-    let asked = record before { trace = [ requested 0 pending.request ] } in
-    let after = record before { trace = trace pid } in
-    let opened : start_call program.declarations.target 0 (program.system_calls "getpid") "getpid"
-          [] (λ _. 0) before
-        ≡ done (pending, asked) =
-      rw (target, offered) in
-    let legal : fits i64 (pos pid) && (ltb 0 pid && ltb pid (2 ^ 31)) ≡ true =
-      grind_qf only (positive, small) in
-    let answered : perform program.declarations.target 0 (await_reply pending) ([], pos pid) asked
-        ≡ done (pos pid, after) =
-      rw (target, legal) in
-    after_prologue program (no_scripts program) i (int u8 (pos n)) memory tables (request_tree next)
-      (trace pid) boot enters
-      (rw root-node (
-        first_step
-          (schedules _ _ 0 _ refl refl
-            (calls_platform "getpid" [] next _ (λ _. 0) pending asked opened))
-          (first_step
+abbrev completed : Option ℕ → List Event → List Event
+completed none seen = seen
+completed (some pid) seen = exchange seen pending.request (pos pid)
+
+mod _ (program : Program) where
+  abbrev advance : Reduce → Reduce
+  advance _ none (ret value) [] = some value
+  advance go reply (ret value) (next ∷ stack) = go reply (root (next value)) stack
+  advance go reply (op (inl (reserve _)) next) stack = go reply (root (next tt)) stack
+  advance go reply (op (inr i) next) stack = go reply (root (enter program i)) (next ∷ stack)
+  advance go (some pid) (op (inl (system_call name [])) next) stack =
+      cond (is_named "getpid" name) (go none (root (next (pos pid))) stack) none
+  advance _ _ _ _ = none
+
+  abbrev reduce : ℕ → Reduce
+  reduce zero = λ _ _ _. none
+  reduce (suc fuel) = advance (reduce fuel)
+
+  abbrev pub pure_run : Option ℕ → Computation → Option Value
+  pure_run reply body = reduce fuel_limit reply (root body) [ pure ]
+
+  abbrev pub Allowed : Option ℕ → Type 0
+  Allowed none = Unit
+  Allowed (some pid) =
+      (program.declarations.target ≡ apple_arm64)
+      × (program.system_calls "getpid" ≡ calls "getpid")
+      × (0 < pid)
+      × (pid < 2 ^ 31)
+
+  mod _ (memory : Memory) (v : Value) where
+    abbrev Sound : Reduce → Type 0
+    Sound run =
+        (reply : Option ℕ) (seen : List Event) (n : Node (Op ⊕ Call) Value Computation)
+        (stack : List Caller)
+        → Allowed reply
+        → run reply n stack ≡ some v
+        → Steps program (running [ at_node n stack ] (record (first_world memory) { trace = seen }))
+            (halted (returned v) (completed reply seen))
+
+    sound_step : (go : Reduce) → Sound go → Sound (advance go)
+    sound_step _ _ none _ (ret value) [] _ found =
+        let same = some-injective value v found in
+        first_step (schedules _ _ 0 _ refl refl (halts _ (returned v) (rw same))) (no_steps _)
+    sound_step _ rest reply seen (ret value) (next ∷ stack) allowed found =
+        first_step (schedules _ _ 0 _ refl refl (moves (returns value next stack)))
+          (rest reply seen _ stack allowed found)
+    sound_step _ rest reply seen (op (inl (reserve room)) next) stack allowed found =
+        first_step (schedules _ _ 0 _ refl refl (moves (reserves room next stack)))
+          (rest reply seen _ stack allowed found)
+    sound_step _ rest reply seen (op (inr i) next) stack allowed found =
+        first_step (schedules _ _ 0 _ refl refl (moves (Thread.calls i next stack)))
+          (rest reply seen _ (next ∷ stack) allowed found)
+    sound_step go rest (some pid) seen (op (inl (system_call name [])) next) stack allowed found =
+        let (target, offered, positive, small) = allowed in
+        let named : is_named "getpid" name ≡ true = grind_qf only found in
+        let same = path_by_compare "getpid" name (grind_qf only named) in
+        let before = record (first_world memory) { trace = seen } in
+        let asked = record before { trace = seen ++ [ requested 0 pending.request ] } in
+        let after = record before { trace = completed (some pid) seen } in
+        let opened : start_call program.declarations.target 0 (program.system_calls "getpid")
+              "getpid" [] (λ _. 0) before
+            ≡ done (pending, asked) =
+          rw (target, offered) in
+        let legal : fits i64 (pos pid) && (ltb 0 pid && ltb pid (2 ^ 31)) ≡ true =
+          grind_qf only (positive, small) in
+        let answered : perform program.declarations.target 0 (await_reply pending) ([], pos pid)
+              asked
+            ≡ done (pos pid, after) =
+          rw (target, legal) in
+        rw (sym same) (
+          first_step
             (schedules _ _ 0 _ refl refl
-              (performs (await_reply pending) next _ ([], pos pid) (pos pid) after answered))
-            (rw ends (return_steps program after (int u8 (pos n)) refl)))))
+              (calls_platform "getpid" [] next stack (λ _. 0) pending asked opened))
+            (first_step
+              (schedules _ _ 0 _ refl refl
+                (performs (await_reply pending) next stack ([], pos pid) (pos pid) after answered))
+              (rest none after.trace _ stack tt (rw named at found))))
+    sound_step _ _ _ _ _ _ _ never = absurd (none-ne-some v never)
+
+    sound : (fuel : ℕ) → Sound (reduce fuel)
+    sound zero = λ _ _ _ _ _ never. absurd (none-ne-some v never)
+    sound (suc fuel) = sound_step (reduce fuel) (sound fuel)
+
+  pub pure_end : (i : Invocation) (memory : Memory) (reply : Option ℕ) (v : Value)
+      → first_memory program (no_scripts program) ≡ done memory
+      → Allowed reply
+      → pure_run reply (enter program i) ≡ some v
+      → MayEnd program i (returned v) (completed reply [])
+  pure_end i memory reply v boot allowed result = (running [ new_thread i ] (first_world memory),
+      (placement program (no_scripts program), ap (start i) boot),
+      first_step (schedules _ _ 0 _ refl refl (moves (Thread.calls i pure [])))
+        (sound memory v fuel_limit reply [] _ [ pure ] allowed result))
 
 mod _ (program : Program) (main status : ℕ) (events : List Event)
     (permitted : MayEnd program (main_call main) (returned (int u8 (pos status))) events) where

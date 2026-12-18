@@ -18,13 +18,11 @@ from MachO use
     simulator
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
-from RattleDenotation.Denotation use reserving
-from RattleDenotation.Operations use Invocation, call, for_frame, for_tables, reserve, system_call
+from RattleDenotation.Operations use Invocation, call
 from RattleDenotation.Platform use Event
 from RattleDenotation.Program use Program, enter
-from RattleDenotation.Tables use builds_tables
 from RattleGuarantees.Guarantee use main_call
-from RattleIntegers.Integer use pos, ℤ
+from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use from_offset, read_number
 from RattleLanguage.Layout.Rules use round_up
 from RattleLanguage.Options use all, bind, traverse
@@ -33,8 +31,7 @@ from RattleLanguage.Target use apple_arm64, little_endian
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use eqb_IntTy, int, width
 from RattleMachine.Machine use MayEnd, Outcome, returned
-from RattleMachine.Thread use Computation
-from RattleMachineTests.Run use by_running, ending_from, first_memory, pure_end
+from RattleMachineTests.Run use by_running, ending_from, first_memory
 from RattleMachineTests.Script use no_scripts
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use done
@@ -46,12 +43,10 @@ from RattleReference.Prelude use
 from RattleReference.Program.Crates use
     Platform, compile_crate, compile_export, compile_main, export_type, ios, macos, main_id
 from RattleReference.Program.Linking use Compiled, link, no_crates
-use RattleTrees.Tree as Tree
 from native.Bool use all_below, eqb, ltb, of_all_below
 from native.List use length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], map, ◌∷◌
-from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -107,20 +102,6 @@ matching : (actual : Option ℕ) (mir : Option (Outcome × List Event))
 matching (some n) (some (returned (int u8 (pos k)), [])) e = (n, grind_qf only e, refl,
     ap (λ value. some (returned (int u8 (pos value)), [])) (grind_qf only e))
 matching _ _ never = absurd (false≢true never)
-
--- Recover the continuation to check symbolically. The proof must still show
--- the exact two reservations, request name and arguments.
-abbrev resume : Computation → Computation
-resume t = elim (Tree.root t) [
-  | Tree.op (inl (reserve _)) next ↦ next tt
-  | _ ↦ Tree.node Tree.fault
-]
-
-abbrev after_request : Computation → ℤ → Computation
-after_request t = elim (Tree.root t) [
-  | Tree.op (inl (system_call _ _)) next ↦ next
-  | _ ↦ λ _. Tree.node Tree.fault
-]
 
 -- The proof uses the actual result bytes of the linked image. Candidate
 -- tables and proof hints are only inputs to the build.
@@ -217,7 +198,7 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   }
 
   pub emit_object : Option (IntTy × List ℕ × String)
-  emit_object = bind (program.functions mir.0) Scalar.compile
+  emit_object = Scalar.compile program (length mir.1) mir.0
 
   -- Apple passes integer arguments in order in X0..X7. Narrower types use W
   -- registers, and the caller must extend a byte to 32 bits.
@@ -270,9 +251,8 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
             let registers = words wide initial in
             (n : ℕ) × (n < 2 ^ width ty)
             × (evaluate wide code registers ≡ some n)
-            × (enter program (invoke f ty registers)
-                ≡ reserving true for_frame
-                    (reserving (builds_tables f) for_tables (Tree.pure (int ty (pos n))))))
+            × (Darwin.pure_run program none (enter program (invoke f ty registers))
+                ≡ some (int ty (pos n))))
 
   justify : (f : Function) (ty : IntTy) (code : List ℕ)
       → Check f ty code
@@ -295,9 +275,7 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   justify f ty code ((memory, boot), proof) initial _ =
       let it = proof initial in
       let call = invoke f ty (words (eqb_IntTy ty u64) initial) in
-      (it.0, it.1, it.2,
-        pure_end program (no_scripts program) call (int ty (pos it.0)) memory (builds_tables f) boot
-          it.3)
+      (it.0, it.1, it.2, Darwin.pure_end program call memory none (int ty (pos it.0)) boot tt it.3)
 
   pub verified_object :
       (artifact : Artifact) (ty : IntTy) (name : Text) (file : File) (code : List ℕ)
@@ -359,13 +337,10 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   runtime_program = record program { system_calls = Darwin.calls }
 
   pub emit_runtime : Option Emission
-  emit_runtime = elim (bind (runtime_program.functions mir.0) Scalar.compile_runtime) [
+  emit_runtime = elim (Scalar.compile_runtime runtime_program (length mir.1) mir.0) [
     | some (code, hint) ↦ some (scalar_code code hint)
     | none ↦ bind (Write.compile runtime_program main) λ it. some (write_code it.0 it.1 it.2)
   ]
-
-  abbrev next : ℤ → Computation
-  next = after_request (resume (resume (enter runtime_program main)))
 
   abbrev RuntimeCheck : Routine → (ℕ → Option ℕ) → (offset : ℕ) → Type 0
   RuntimeCheck (output fd bytes) image offset =
@@ -375,15 +350,14 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
       × (all (λ b. ltb b 256) code ≡ true)
       × ((memory : Memory) × (first_memory runtime_program (no_scripts runtime_program)
             ≡ done memory))
-      × (enter runtime_program main
-          ≡ reserving true for_frame (reserving true for_tables (Darwin.request_tree next)))
       × ((pid : ℕ)
           → 0 < pid
           → pid < 2 ^ 31
           → (initial : State)
           → (n : ℕ) × (n < 256)
             × (evaluate false code (λ i. cond (eqb i 0) pid (words false initial i)) ≡ some n)
-            × (next (pos pid) ≡ Tree.pure (int u8 (pos n))))
+            × (Darwin.pure_run runtime_program (some pid) (enter runtime_program main)
+                ≡ some (int u8 (pos n))))
 
   args_correct :
       (routine : Routine) (image : ℕ → Option ℕ) (base offset stub target : ℕ) (initial : State)
@@ -411,7 +385,7 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
         × Returned routine image base offset restored.state n
         × MayEnd runtime_program main (returned (int u8 (pos n))) (events routine index)
   after_call (getpid code) image base offset pid initial back restored target entry aligned fits _
-        (read, _, (memory, boot), enters, proof) (positive, small, value) =
+        (read, _, (memory, boot), proof) (positive, small, value) =
       let start : restored.state.pc - base ≡ offset + 16 = omega only (entry, restored.pc) in
       let registers = words false restored.state in
       let same : (λ i. cond (eqb i 0) pid (registers i)) ≡ registers =
@@ -422,8 +396,8 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
         finished.ran image base (omega only (entry, restored.pc))
           (omega only (aligned, restored.pc)) (omega only (fits, restored.pc)) (rw start read) in
       (n, bound, (finished, ran),
-        Darwin.getpid_end runtime_program main memory true next pid n target refl boot enters
-          positive small ends)
+        Darwin.pure_end runtime_program main memory (some pid) (int u8 (pos n)) boot
+          (target, refl, positive, small) ends)
   after_call (output fd bytes) image base offset index initial back restored _ entry aligned fits
         ready proof (within, answer) =
       let (n, bound, read, allowed) =

@@ -14,7 +14,8 @@
     "RattleReference": "../../reference",
     "RattleTrees": "../../logic/semantics/trees",
     "native": "../../antt/lib/native",
-    "std": "../../antt/lib"
+    "std": "../../antt/lib",
+    "text": "../../antt/lib/native-text"
   },
   "native-extensions": ["nat", "char", "string"]
 }

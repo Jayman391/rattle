@@ -21,8 +21,9 @@ fn twice(n: u8) -> u8 { n + n }
 fn main() -> u8 { twice(21) }
 PROGRAM
 cat > "$work/pid.rt" <<'PROGRAM'
+fn current() -> u32 { (unsafe { core::darwin::getpid() }) as u32 }
 fn main() -> u8 {
-    let pid = unsafe { core::darwin::getpid() } as u32;
+    let pid = current();
     if pid > 7 { ((pid ^ 7) & 255) as u8 } else { 0 }
 }
 PROGRAM
@@ -48,10 +49,17 @@ pub extern "C" fn classify(x: u8) -> u8 {
 PROGRAM
 cat > "$work/distance.rt" <<'PROGRAM'
 #[unsafe(no_mangle)]
-pub extern "C" fn distance(a: u32, b: u32) -> u32 {
-    if a < b { b - a } else { a - b }
-}
+pub extern "C" fn distance(a: u32, b: u32) -> u32 { diff(a, b) }
+fn addressable(x: u32) -> u32 { let _p = &raw const x; x }
 PROGRAM
+cat > "$work/chain.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn chain(a: u32, b: u32) -> u32 { nested(a) ^ nested(b) }
+fn nested(x: u32) -> u32 { diff(x, 7) & 255 }
+PROGRAM
+for name in distance chain; do
+  echo 'fn diff(a: u32, b: u32) -> u32 { if a < b { b - a } else { a - b } }' >> "$work/$name.rt"
+done
 cat > "$work/word.rt" <<'PROGRAM'
 #[unsafe(no_mangle)]
 pub extern "C" fn mix(x: u32) -> u32 {
@@ -62,6 +70,9 @@ PROGRAM
 cat > "$work/pair.rt" <<'PROGRAM'
 #[unsafe(no_mangle)]
 pub extern "C" fn mix64(x: u64, key: u64) -> u64 {
+    round(round(x, key), x)
+}
+fn round(x: u64, key: u64) -> u64 {
     let y = x ^ key ^ 0xfedcba9876543210u64;
     (y << 37) | (y >> 27)
 }
@@ -77,6 +88,7 @@ cat > "$work/caller.c" <<'CALLER'
 extern uint8_t scramble(uint8_t);
 extern uint8_t classify(uint8_t);
 extern uint32_t distance(uint32_t, uint32_t);
+extern uint32_t chain(uint32_t, uint32_t);
 extern uint32_t mix(uint32_t);
 extern uint64_t mix64(uint64_t, uint64_t);
 extern uint64_t pick(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
@@ -92,10 +104,13 @@ int main(void) {
         uint32_t x = i == 65535 ? UINT32_MAX : i * 0x9e3779b1u;
         uint32_t y = x ^ 0xdeadbeef;
         if (distance(x, y) != (x < y ? y - x : x - y)) return 6;
+        uint32_t dx = x < 7 ? 7 - x : x - 7, dy = y < 7 ? 7 - y : y - 7;
+        if (chain(x, y) != ((dx ^ dy) & 255)) return 7;
         if (mix(x) != ((y << 7) | (y >> 25))) return 2;
         uint64_t a = ((uint64_t)y << 32) | x;
         uint64_t b = i * UINT64_C(0x9e3779b97f4a7c15);
         uint64_t z = a ^ b ^ UINT64_C(0xfedcba9876543210);
+        z = ((z << 37) | (z >> 27)) ^ a ^ UINT64_C(0xfedcba9876543210);
         if (mix64(a, b) != ((z << 37) | (z >> 27))) return 3;
         uint64_t c = a ^ (b >> 13), d = a + b, e = d * 17, f = a - b, g = ~b, h = b << 33;
         if (pick(a,b,c,d,e,f,g,h) != ((a & b) ^ (c | d) ^ (e & f) ^ (g | h))) return 4;
@@ -115,14 +130,14 @@ for destination in macos ios ios-simulator; do
     ./build.sh --runtime "$destination" "$work/$name.rt" "$work/$destination-$name"
   done
   objects=()
-  for name in export word pair eight nested distance; do
+  for name in export word pair eight nested distance chain; do
     file="$work/$destination-$name.o"
     ./build.sh --object "$destination" "$work/$name.rt" "$file"
     objects+=("$file")
   done
   xcrun --sdk "$sdk" clang -arch arm64 -Wall -Wextra -Werror -O2 \
     "$work/caller.c" "${objects[@]}" -o "$work/$destination-caller"
-  for name in pair distance; do
+  for name in pair distance chain; do
     ./build.sh --verify --linked "$destination" "$work/$name.rt" "$work/$destination-caller"
   done
 done
@@ -243,9 +258,24 @@ reject 'TypeMismatch: in' --verify --linked macos "$work/other.rt" "$work/macos-
 # One fault at 255 is enough to reject the whole export.
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { x + 1 }' > "$work/other.rt"
 reject 'false ≡ true' --object macos "$work/other.rt" "$work/refused"
-# Only the arm taken at zero underflows.
-echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { if x == 0 { x - 1 } else { x } }' > "$work/fault.rt"
+# Only the helper's arm taken at zero underflows.
+cat > "$work/fault.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn bad(x: u8) -> u8 { subtract(x) }
+fn subtract(x: u8) -> u8 { if x == 0 { x - 1 } else { x } }
+PROGRAM
 reject "other has \`false\` (found)" --object macos "$work/fault.rt" "$work/refused"
+# The unused addressable helper above becomes reachable here.
+sed 's/diff(a, b)/addressable(a)/' "$work/distance.rt" > "$work/other.rt"
+reject 'unsupported export distance' --object macos "$work/other.rt" "$work/refused"
+# An unrelated definition must not buy another recursive call.
+cat > "$work/other.rt" <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn finite(x: u32) -> u32 { helper(x, true) }
+fn helper(x: u32, again: bool) -> u32 { if again { helper(x, false) } else { x } }
+fn unused() -> u32 { 12 }
+PROGRAM
+reject 'unsupported export finite' --object macos "$work/other.rt" "$work/refused"
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u32) -> u32 { x + 1 }' > "$work/other.rt"
 reject 'the goal fails, at' --object macos "$work/other.rt" "$work/refused"
 grep -Fq '4294967295' "$work/log"

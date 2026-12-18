@@ -59,7 +59,7 @@ build/hello
 
 Without `--runtime`, the [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run of `fn main() -> u8` with no visible events. The executable returns that constant byte.
 
-With `--runtime`, `main` makes one [Darwin call](bootstrap/apple/core.rt).
+With `--runtime`, `main` makes one [Darwin call](bootstrap/apple/core.rt), directly or through a local helper.
 
 - `write` takes a fixed buffer. The descriptor and count must fit unsigned 16-bit immediates. The [checker](bootstrap/apple/src/Write.antt) compares the exact outgoing bytes with MIR and verifies a table of exit statuses for every count from zero through the buffer length and for `-1`. The example returns 1 on a short write and 2 on error.
 - `getpid` can be followed by arithmetic and unsigned comparisons. AnTT checks every positive signed 32-bit PID. For example, `unsafe { (core::darwin::getpid() & 255isize) as u8 }` fits in a byte.
@@ -72,15 +72,18 @@ Running on an iPhone requires packaging and signing. To check the signed executa
 cat > build/distance.rt <<'PROGRAM'
 #[unsafe(no_mangle)]
 pub extern "C" fn distance(a: u32, b: u32) -> u32 {
-    if a < b { b - a } else { a - b }
+    if less(a, b) { b - a } else { a - b }
 }
+fn less(a: u32, b: u32) -> bool { a < b }
 PROGRAM
 bootstrap/apple/build.sh --object ios build/distance.rt build/distance.o
 ```
 
 Link the object into your app. Declare `uint32_t distance(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header.
 
-The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations, shifts, nested `if` expressions and early returns. Arguments and temporaries share sixteen registers. Loops, calls and addressable locals are unsupported.
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations, shifts, nested `if` expressions and early returns.
+
+Direct calls to local scalar helpers are inlined. The proof follows the original MIR calls and returns. Arguments and temporaries share sixteen registers, and a helper releases its temporaries on return. The scalar compiler rejects recursion, indirect calls, loops and addressable locals.
 
 AnTT checks all 256 byte inputs or a [symbolic proof](bootstrap/apple/src/Word.antt) for words. In `distance`, the comparison proves each subtraction safe on the path that executes it. The compiler emits a separate return path for each arm, so several successive conditions can produce large functions.
 

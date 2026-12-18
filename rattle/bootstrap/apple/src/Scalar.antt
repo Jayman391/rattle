@@ -2,27 +2,30 @@
 
 -- Integer functions with register locals and structured conditionals.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌^◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌^◌
 from Prim.Native.String use String
 use RattleApple.Arm64 as Arm64
 use RattleApple.Word as Word
 from RattleDenotation.Expressions use update
+from RattleDenotation.Program use Program
 from RattleGuarantees.Calls use is_named
 from RattleLanguage.Operators use binary_mode
-from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Options use any, only_if, without, ◌>>=◌
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp, assign, block,
-    bool, cast, constant, copy, exit, i32, int, intrinsic, isize, local_types, operand, return, shl,
-    shr, skip, system_call, u32, u64, u8, unit, wrapping, ◌⨾◌
+    BinaryOp, Body, Function, FunctionId, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
+    assign, block, bool, cast, constant, copy, exit, function, i32, int, intrinsic, isize,
+    local_types, operand, return, shl, shr, skip, system_call, u32, u64, u8, unit, wrapping, ◌⨾◌
 from RattleLanguage.Value use eqb_IntTy, width
+from RattleReference.Prelude.Lists use count_from
 from RattleReference.Program.Crates use export_type
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌++◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, map, none, some
 
 data Location : Type 0 where
+  empty : Location
   register : ℕ → Location
   literal : Bool → Location
   test : BinaryOp → (left right : ℕ) → Location
@@ -31,15 +34,21 @@ data Location : Type 0 where
 record State : Type 0 where
   wide : Bool
   locals : Local → Option Location
-  next : ℕ
+  free : List ℕ
   code : List ℕ
   hints : Option Word.Hints
+  pending_pid : Bool
 
--- Copies share registers. A new value never overwrites one still in use.
-abbrev fresh : State → List ℕ → Option (ℕ × State)
-fresh state bytes =
-    only_if (ltb state.next 16)
-      (state.next, record state { next = state.next + 1; code = state.code ++ bytes })
+abbrev fresh : State → Option (ℕ × State)
+fresh state = elim state.free [ [] ↦ none | reg ∷ rest ↦ some (reg, record state { free = rest }) ]
+
+-- On return the caller can reuse every helper temporary except the result.
+-- A deferred comparison keeps both of its operands live.
+abbrev uses : Location → ℕ → Bool
+uses (register r) i = eqb r i
+uses (test _ a b) i = eqb a i || eqb b i
+uses (inverted predicate) i = uses predicate i
+uses _ _ = false
 
 abbrev supported : Bool → IntTy → Bool
 supported false u8 = true
@@ -57,12 +66,24 @@ fits state (int ty) bits =
     (supported state.wide ty || eqb_IntTy ty i32 || eqb_IntTy ty u32) && ltb bits (2 ^ width ty)
 fits _ _ _ = false
 
-abbrev read : State → Operand → Option (ℕ × State)
-read state (copy id) = elim (state.locals id) [ some (register reg) ↦ some (reg, state) | _ ↦ none ]
-read state (constant ty bits) = do
+abbrev locate : State → Operand → Option (Location × State)
+locate state (copy id) = do value ← state.locals id; some (value, state)
+locate state (constant unit zero) = some (empty, state)
+locate state (constant bool bits) = only_if (ltb bits 2) (literal (eqb bits 1), state)
+locate state (constant ty bits) = do
   _ ← only_if (fits state ty bits) tt
-  let next = record state { hints = map (λ h. Word.literal h state.next bits) state.hints }
-  fresh next (Arm64.constant state.wide state.next bits)
+  (reg, after) ← fresh state
+  some (register reg,
+      record after {
+        hints = map (λ h. Word.literal h reg bits) state.hints;
+        code = state.code ++ Arm64.constant state.wide reg bits;
+      })
+
+abbrev read : State → Operand → Option (ℕ × State)
+read state source = elim (locate state source) [
+  | some (register reg, after) ↦ some (reg, after)
+  | _ ↦ none
+]
 
 abbrev wraps_count : BinaryOp → Bool
 wraps_count (shl wrapping) = true
@@ -75,7 +96,6 @@ truncates (shl _) = true
 truncates op = elim (binary_mode op) [ wrapping ↦ true | _ ↦ false ]
 
 abbrev compute : State → Rvalue → Option (ℕ × State)
-compute state (operand source) = read state source
 -- A strict cast preserves the number. The proof has to establish the bound.
 compute state (cast from (int to) source) = do
   _ ←
@@ -99,39 +119,40 @@ compute state (Rvalue.binary op ty left right) = do
   (amount, ready) ← elim (byte && wraps_count op) [
     | false ↦ some (b, second)
     | true ↦ do
-      mask ← Arm64.binary false BinaryOp.bit_and second.next b second.next
-      fresh second (Arm64.constant false second.next 7 ++ mask)
+      (reg, allocated) ← fresh second
+      mask ← Arm64.binary false BinaryOp.bit_and reg b reg
+      some (reg, record allocated { code = second.code ++ Arm64.constant false reg 7 ++ mask })
   ]
-  bytes ← Arm64.binary ready.wide op ready.next a amount
+  (reg, after) ← fresh ready
+  bytes ← Arm64.binary ready.wide op reg a amount
   hints ← elim ready.hints [
     | none ↦ some none
-    | some h ↦ do some (some (← Word.binary h op ready.next a amount))
+    | some h ↦ do some (some (← Word.binary h op reg a amount))
   ]
-  fresh (record ready { hints = hints })
-      (bytes ++ cond (byte && truncates op) (Arm64.uxtb ready.next ready.next) [])
+  some (reg,
+      record after {
+        hints = hints;
+        code = ready.code ++ bytes ++ cond (byte && truncates op) (Arm64.uxtb reg reg) [];
+      })
 compute _ _ = none
 
 -- A comparison holds immutable source registers until the branch uses it.
 -- A copied boolean therefore needs neither a new register nor live flags.
-abbrev condition : State → Operand → Option Location
-condition state (copy id) = state.locals id
-condition _ (constant bool value) = only_if (ltb value 2) (literal (eqb value 1))
-condition _ _ = none
-
 abbrev assign_local : State → Local → Ty → Rvalue → Option State
+assign_local state id isize (intrinsic (system_call name) []) = do
+  _ ← only_if (state.pending_pid && is_named "getpid" name) tt
+  some (record state { locals = update state.locals id (register 0); pending_pid = false })
+assign_local state id _ (operand source) = do
+  (value, after) ← locate state source
+  some (record after { locals = update after.locals id value })
 assign_local state id bool (Rvalue.binary op (int ty) left right) = do
   _ ← only_if (supported state.wide ty) tt
   (a, first) ← read state left
   (b, after) ← read first right
   some (record after { locals = update after.locals id (test op a b) })
-assign_local state id bool (operand source) = do
-  predicate ← condition state source
-  some (record state { locals = update state.locals id predicate })
 assign_local state id bool (Rvalue.unary UnaryOp.not bool source) = do
-  predicate ← condition state source
-  some (record state { locals = update state.locals id (inverted predicate) })
-assign_local state _ unit (operand (constant unit zero)) = some state
-assign_local state _ unit (operand (copy _)) = some state
+  (value, after) ← locate state source
+  some (record after { locals = update after.locals id (inverted value) })
 assign_local state id ty source = do
   _ ← only_if (fits state ty 0) tt
   (reg, after) ← compute state source
@@ -143,6 +164,7 @@ Continuation = State → Option (List ℕ × String)
 -- Each arm gets its own continuation through RET. Registers allocated in
 -- one arm can be reused in the other, including for the function result.
 abbrev choose : Location → Continuation → Continuation → Continuation
+choose empty _ _ _ = none
 choose (register _) _ _ _ = none
 choose (literal value) when_true when_false state = cond value when_true when_false state
 choose (inverted predicate) when_true when_false state = choose predicate when_false when_true state
@@ -162,7 +184,19 @@ choose (test op left right) when_true when_false state = do
   ]
   some (state.code ++ jump ++ else_code ++ then_code, proof)
 
-mod _ (types : List Ty) where
+-- Evaluate arguments in the caller before changing the local namespace.
+-- A helper gets its own locals but shares registers and code.
+abbrev arguments : State → List Operand → Option (List Location × State)
+arguments state [] = some ([], state)
+arguments state (first ∷ rest) = do
+  (value, after) ← locate state first
+  (tail, last) ← arguments after rest
+  some (value ∷ tail, last)
+
+abbrev Call : Type 0
+Call = FunctionId → List Operand → (Location → Continuation) → Continuation
+
+mod _ (types : List Ty) (invoke : Call) (return_to : Location → Continuation) where
   abbrev mutual
     lower : Body → Continuation → (ℕ → Continuation) → Continuation
     lower skip next _ = next
@@ -174,51 +208,73 @@ mod _ (types : List Ty) where
     step (assign id source) next _ =
         λ state. do ty ← get_elem? types id; next (← assign_local state id ty source)
     step (Statement.cond source when_true when_false) next leave = λ state. do
-      predicate ← condition state source
-      choose predicate (lower when_true next leave) (lower when_false next leave) state
-    step (return source) _ _ = λ state. do
-      (reg, after) ← read state source
+      (predicate, after) ← locate state source
+      choose predicate (lower when_true next leave) (lower when_false next leave) after
+    step (Statement.call dest (function id []) args) next _ = λ state.
+        invoke id args
+          (λ result after. next (record after {
+            locals = update state.locals dest result;
+            free = without (uses result) state.free;
+          }))
+          state
+    step (return source) _ _ =
+        λ state. do (value, after) ← locate state source; return_to value after
+    step _ _ _ = λ _. none
+
+-- The active path rejects cycles but permits sibling calls to the same helper.
+-- Its length is bounded by the number of definitions.
+abbrev inline : Program → ℕ → List FunctionId → Function → (Location → Continuation) → Continuation
+inline _ zero _ _ _ _ = none
+inline program (suc depth) active f return_to state = do
+  _ ← only_if (eqb f.generics.parameter_count 0) tt
+  let invoke : Call = λ id args resume caller. do
+    _ ← only_if (not (any (eqb id) active)) tt
+    callee ← program.functions id
+    _ ← only_if (eqb (length callee.parameters) (length args)) tt
+    (values, after) ← arguments caller args
+    inline program depth (id ∷ active) callee resume (record after { locals = get_elem? values })
+  lower (local_types f) invoke return_to f.body (λ _. none) (λ _ _. none) state
+
+abbrev finish : Program → ℕ → FunctionId → Function → State → Option (List ℕ × String)
+finish program depth entry f start = do
+  (code, proof) ← inline program depth [ entry ] f emit_return start
+  some (code, elim start.hints [ none ↦ proof | some h ↦ Word.prefix h proof ])
+  where
+    emit_return : Location → Continuation
+    emit_return (register reg) after = do
+      _ ← only_if (not after.pending_pid) tt
       let move = cond (eqb reg 0) [] (Arm64.move after.wide 0 reg)
       let proof : String = elim after.hints [ none ↦ "λ _. refl" | some h ↦ Word.proof h reg ]
       some (after.code ++ move ++ Arm64.ret, proof)
-    step _ _ _ = λ _. none
+    emit_return _ _ = none
 
-abbrev finish : Function → State → Option (List ℕ × String)
-finish f start = do
-  (code, proof) ← lower (local_types f) f.body (λ _. none) (λ _ _. none) start
-  some (code, elim start.hints [ none ↦ proof | some h ↦ Word.prefix h proof ])
-
-pub compile : Function → Option (IntTy × List ℕ × String)
-compile f = do
+pub compile : Program → ℕ → FunctionId → Option (IntTy × List ℕ × String)
+compile program depth entry = do
+  f ← program.functions entry
   argument ← export_type f
   let count = length f.parameters
-  let wide = eqb_IntTy argument u64
-  (code, proof) ← finish f (record {
-    wide = wide;
+  (code, proof) ← finish program depth entry f (record {
+    wide = eqb_IntTy argument u64;
     locals = λ i. only_if (ltb i count) (register i);
-    next = count;
+    free = count_from count (16 - count);
     code = [];
     hints = only_if (not (eqb_IntTy argument u8)) (Word.start (width argument) count);
+    pending_pid = false;
   })
   some (argument, code, proof)
 
--- The call frame supplies the first assignment's result in W0.
-pub compile_runtime : Function → Option (List ℕ × String)
-compile_runtime f = do
-  _ ← only_if (eqb f.generics.parameter_count 0) tt
+-- Reserve W0 for the platform reply. Exactly one getpid must occur on
+-- every path, including when a helper makes the call.
+pub compile_runtime : Program → ℕ → FunctionId → Option (List ℕ × String)
+compile_runtime program depth entry = do
+  f ← program.functions entry
   _ ← elim f.parameters [ [] ↦ some tt | _ ↦ none ]
   _ ← elim f.result [ int u8 ↦ some tt | _ ↦ none ]
-  elim f.body [
-    | block (assign id (intrinsic (system_call name) []) ⨾ rest) ⨾ later ↦ do
-      _ ← only_if (is_named "getpid" name) tt
-      _ ← elim (get_elem? f.variables id) [ some isize ↦ some tt | _ ↦ none ]
-      finish (record f { body = block rest ⨾ later })
-          (record {
-            wide = false;
-            locals = update (λ _. none) id (register 0);
-            next = 1;
-            code = [];
-            hints = some Word.after_getpid;
-          })
-    | _ ↦ none
-  ]
+  finish program depth entry f (record {
+    wide = false;
+    locals = λ _. none;
+    free = count_from 1 15;
+    code = [];
+    hints = some Word.after_getpid;
+    pending_pid = true;
+  })
