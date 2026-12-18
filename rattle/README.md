@@ -56,7 +56,7 @@ The iOS outputs are standalone Mach-O executables. The device build still needs 
 
 The [reference front end](reference/README.md) lowers the file to MIR. The [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run that returns a byte with an empty event trace within its evaluation limits. The bootstrap emits that result as a constant return and invokes the SDK linker. It rejects programs that need input or other system calls. There is no general Darwin runtime yet.
 
-[AnTT checks](bootstrap/apple/src/Lib.antt) that this return is possible in MIR and that the linked entry instructions return the same byte. To repeat that check, use `bootstrap/apple/build.sh --verify macos build/example.rt build/example`.
+[AnTT checks](bootstrap/apple/src/Lib.antt) that the linked entry instructions return the same byte as a possible run of the MIR. The `exit_allowed` theorem explains that exit using a fair MIR run. If the MIR has a separate proof of `IsCorrect`, `meets_claim` carries its postcondition to the returned byte. To repeat the entry check, use `bootstrap/apple/build.sh --verify macos build/example.rt build/example`.
 
 The proof starts at the MIR printed by `antt nf`. It trusts the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). It assumes a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a loader that maps the checked entry bytes unchanged. It covers the entry function only. It does not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
 

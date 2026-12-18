@@ -6,16 +6,20 @@ pub mod Arm64
 pub mod MachO
 from Arm64 use Returns, return_code, return_code_correct
 from MachO use Destination, File, device, entry_code, mac, simulator
-from Prim.Native.Nat use ℕ, ◌<◌
-from RattleDenotation.Operations use Invocation, call
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleBehavior.Behavior use Allows, HangingCalls, exited, has_returned
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Invocation
 from RattleDenotation.Platform use Event
 from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
 from RattleIntegers.Integer use pos
-from RattleLanguage.Syntax use int, u8
+from RattleLanguage.Syntax use u8
 from RattleLanguage.Target use apple_arm64
-from RattleLanguage.Types use scalar
 from RattleLanguage.Value use int
-from RattleMachine.Machine use MayEnd, Outcome, returned
+from RattleMachine.Fairness use in_calls
+from RattleMachine.Machine use MayEnd, Outcome, Starts, returned
 from RattleMachineTests.Run use by_running, ending_from, first_memory
 from RattleMachineTests.Script use no_scripts
 from RattleOwnership.Values use IsValidTarget
@@ -24,8 +28,9 @@ from RattleReference.Prelude use Outcome as Result, Text, accepted, refused, tex
 from RattleReference.Program.Crates use Platform, compile_crate, ios, macos, main_id
 from RattleReference.Program.Linking use Compiled, link, no_crates
 from std.List use List, [], ◌∷◌
+from std.Logic use ∥∥₁_map
 from std.Option use Option, none, some
-from std.Path use refl, subst⁻¹, ◌≡◌
+from std.Path use refl, subst, subst⁻¹, sym, ◌≡◌
 
 valid : IsValidTarget apple_arm64
 valid = record {
@@ -69,7 +74,7 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   program = link (λ _. none) (record (empty destination) { definitions = mir.1 })
 
   abbrev main : Invocation
-  main = call (record { id = mir.0; generic_args = [] }) [] (scalar (int u8))
+  main = main_call mir.0
 
   abbrev run : Option (Outcome × List Event)
   run = ending_from program (no_scripts program) main [] (first_memory program (no_scripts program))
@@ -81,13 +86,15 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   ]
 
   -- One permitted MIR result, and the entry instructions of the actual linked file.
-  abbrev pub ImplementsMain : File → Type 0
-  ImplementsMain file =
-      (program.declarations.target ≡ apple_arm64)
-      × IsValidTarget program.declarations.target
-      × ((status : ℕ) × (status < 256)
-          × MayEnd program main (returned (int u8 (pos status))) []
-          × ((code : List ℕ) × (entry_code destination file ≡ some code) × Returns code status))
+  pub record ImplementsMain (file : File) : Type 0 where
+    pub target : program.declarations.target ≡ apple_arm64
+    pub valid_target : IsValidTarget program.declarations.target
+    pub status : ℕ
+    pub fits : status < 256
+    pub permitted : MayEnd program main (returned (int u8 (pos status))) []
+    pub code : List ℕ
+    pub entry : entry_code destination file ≡ some code
+    pub returns : Returns code status
 
   pub verified : (file : File) (status : ℕ)
       → program.declarations.target ≡ apple_arm64
@@ -95,7 +102,48 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
       → status < 256
       → entry_code destination file ≡ some (return_code status)
       → ImplementsMain file
-  verified file status target ran small linked = (target, subst⁻¹ IsValidTarget target valid,
-      (status, small,
-      by_running program (no_scripts program) main [] (returned (int u8 (pos status)), []) ran,
-      (return_code status, linked, return_code_correct status small)))
+  verified file status target ran small linked = record {
+    target = target;
+    valid_target = subst⁻¹ IsValidTarget target valid;
+    status = status;
+    fits = small;
+    permitted =
+        by_running program (no_scripts program) main [] (returned (int u8 (pos status)), []) ran;
+    code = return_code status;
+    entry = linked;
+    returns = return_code_correct status small;
+  }
+
+  pub meets_claim {κ μ} : {file : File} (compiled : ImplementsMain file) (claim : Claim {κ, μ})
+      → IsCorrect program mir.0 claim
+      → ∥ claim.ensures compiled.status [] ∥₁
+  meets_claim compiled claim correct = ∥∥₁_map (correct.ends_well _ [] compiled.permitted) λ it.
+      let same : it.0 ≡ compiled.status = grind_qf only it.2 in
+      subst (λ status. claim.ensures status []) same it.3
+
+  -- The entry function makes no requests. Resource limits therefore do not
+  -- affect the explanation of its final observation.
+  pub exit_allowed :
+      {file : File} (compiled : ImplementsMain file) (config : RuntimeConfig)
+      (may_hang : HangingCalls)
+      → Allows
+          (record { program = program; main = main; config = record config { inputs = none } })
+          may_hang
+          λ _. record {
+            status = exited compiled.status;
+            trace = [];
+            ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+          }
+  exit_allowed compiled config may_hang =
+      let it = staying program compiled.permitted.2 in
+      ∣ record {
+        run = it.run;
+        starts = subst (Starts program main) it.starts compiled.permitted.1;
+        is_fair = staying_is_fair program it (in_calls may_hang) λ _. refl;
+        clock = λ time. time + it.since;
+        never_goes_back = λ time. omega;
+        never_stops = λ target. (target, omega);
+        explains = λ time.
+            rw (sym (it.stays (time + it.since) omega).0)
+              (has_returned, tt, λ _. omega, λ _. omega);
+      } ∣₁
