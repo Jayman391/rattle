@@ -48,7 +48,7 @@ largest_alignment ((name, token) ∷ rest) =
     ] in
     max written (largest_alignment rest)
 
-mod _ (env : ParamEnv) (owner : Item) (is_export : Bool) where
+mod _ (env : ParamEnv) (owner : Item) (in_registers : Bool) where
   abbrev items : Items
   items = env.items
 
@@ -66,8 +66,8 @@ mod _ (env : ParamEnv) (owner : Item) (is_export : Bool) where
     | false ↦ is_well_formed core f false
   ]
 
-  -- Scalar exports cannot take the address of a local. Check that restriction before
-  -- lowering, so the same well-formedness rules cover both choices of storage.
+  -- Recheck after moving the entry's locals into registers. Taking a local's
+  -- address is only valid when it has storage.
   abbrev lower : (locals_only : Bool) → Code.Function → Result Mir.Function
   lower locals_only f = do
     let body =
@@ -77,7 +77,7 @@ mod _ (env : ParamEnv) (owner : Item) (is_export : Bool) where
         }
         else f
     let valid = passes body
-    when (locals_only && not valid) (undecided "an export needs addressable storage")
+    when (locals_only && not valid) (undecided "entry function needs addressable storage")
     lowered valid (lower_function core body)
 
   abbrev lower_closure : List Closure → Ty × Code.Function → Result (List Definition)
@@ -93,7 +93,7 @@ mod _ (env : ParamEnv) (owner : Item) (is_export : Bool) where
 
   -- An `async fn` only builds a frame, whose type has the function's id.
   abbrev lower_own : Elaborated → Result (List Definition)
-  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower is_export f) ]
+  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower in_registers f) ]
   lower_own (asynchronous body) = do
     machine ← lowered (is_well_formed_coroutine core body) (lower_coroutine core body)
     let implement = λ (trait : String). impl_by owner.id (lang items trait) machine.poll.generics
@@ -214,19 +214,19 @@ mod _ (env : ParamEnv) (owner : Item) (is_export : Bool) where
 
 abbrev with_body :
     (looks_for_rivals is_known_valid : Bool) → Option Id → Items → Item → Result (List Definition)
-with_body looks_for_rivals is_known_valid export outer owner = do
+with_body looks_for_rivals is_known_valid register_entry outer owner = do
   (items, inner) ← add_body outer owner
   try_flat_map (owner ∷ inner) λ it. do
     env ← param_env items it.generics
     define_in (record env { looks_for_rivals = looks_for_rivals; is_known_valid = is_known_valid })
-        it (elim export [ some id ↦ it.id == id | none ↦ false ])
+        it (elim register_entry [ some id ↦ it.id == id | none ↦ false ])
 
 abbrev pub translate : Items → Item → Result (List Definition)
 translate = with_body false true none
 
 -- This is `translate` with the checks that only refuse. Core relies on its assumptions winning.
 abbrev pub define : Option Id → Items → Item → Result (List Definition)
-define export items owner = do
+define register_entry items owner = do
   check_item items owner
   when (is_constant owner && has_written_body owner) (check_constant items fuel [] owner)
-  with_body (0 < owner.crate) false export items owner
+  with_body (0 < owner.crate) false register_entry items owner

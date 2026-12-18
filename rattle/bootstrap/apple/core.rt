@@ -5,4 +5,7 @@
 pub mod darwin {
     #[system_call = "getpid"]
     pub unsafe fn getpid() -> isize;
+
+    #[system_call = "write"]
+    pub unsafe fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
 }

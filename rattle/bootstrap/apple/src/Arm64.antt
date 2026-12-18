@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
--- A64 integer leaf functions. Text is immutable and executable, with an ordinary
--- link register and no guarded control stack.
+-- A64 instruction fetch and integer execution. Text is immutable and executable,
+-- with an ordinary link register and no guarded control stack.
 
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleLanguage.Bytes use Bytes, from_list, read_digits
@@ -74,6 +74,12 @@ pub record State : Type 0 where
   pub nzcv : ℕ
   pub vectors : ℕ → ℕ
   pub memory : Bytes
+
+abbrev pub write_register : State → (dest value : ℕ) → State
+write_register state dest value = record state {
+  pc = state.pc + 4;
+  x = λ i. cond (eqb i dest) value (state.x i);
+}
 
 abbrev read_word : List ℕ → Option ℕ
 read_word text = read_digits 4 (from_list (map (λ n. byte n no_provenance) text))
@@ -153,10 +159,7 @@ mod _ (wide : Bool) where
   words state i = cond (eqb i 31) 0 (state.x i % 2 ^ bits_per_register)
 
   abbrev execute : State → Instruction → State
-  execute state (write dest f) = record state {
-    pc = state.pc + 4;
-    x = λ i. cond (eqb i dest) (f (words state) % 2 ^ bits_per_register) (state.x i);
-  }
+  execute state (write dest f) = write_register state dest (f (words state) % 2 ^ bits_per_register)
   execute state ret_x30 = record state { pc = state.x 30 }
 
   abbrev instruction_at : (ℕ → Option ℕ) → (base : ℕ) → State → Option Instruction

@@ -4,7 +4,7 @@
 -- writable bytes immediately below SP, disjoint from the executable image.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleApple.Arm64 use State, fetch_word
+from RattleApple.Arm64 use State, fetch_word, write_register
 from RattleLanguage.Bytes use digits, from_offset, overwrite, range, read_number
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleLanguage.Proofs.Bytes use Agree, overwrite_inside, overwrite_outside, read_written_number
@@ -35,33 +35,63 @@ push state =
       memory = overwrite (range (sp + 8) 8) (digits (state.x 30) no_provenance) first;
     }
 
--- MOV X29, SP
-abbrev pub set_frame : State → State
-set_frame state = record state { pc = state.pc + 4; x = λ i. cond (eqb i 29) state.sp (state.x i) }
-
-abbrev pub branch_link : (target : ℕ) → State → State
+abbrev branch_link : (target : ℕ) → State → State
 branch_link target state = record state {
   pc = target;
   x = λ i. cond (eqb i 30) (state.pc + 4) (state.x i);
 }
 
-abbrev pub entered : (target : ℕ) → State → State
-entered target initial = branch_link target (set_frame (push initial))
+pub data Setup : Type 0 where
+  no_args : Setup
+  buffer : (fd distance size : ℕ) → Setup
+
+abbrev pub link_offset : Setup → ℕ
+link_offset no_args = 12
+link_offset (buffer _ _ _) = 24
+
+-- The second argument is relative to the ADR at entry + 12.
+abbrev arguments : Setup → State → (i : ℕ) → ℕ
+arguments no_args state i = state.x i
+arguments (buffer fd distance size) state i =
+    cond (eqb i 0) fd (cond (eqb i 1) (state.pc + 4 + distance) size)
+
+abbrev pub entered : Setup → (target : ℕ) → State → State
+entered args target initial =
+    let saved = push initial in
+    let frame = write_register saved 29 saved.sp in
+    branch_link target (record frame {
+      pc = initial.pc + (link_offset args - 4);
+      x = λ i. cond (ltb i 3) (arguments args frame i) (frame.x i);
+    })
+
+-- MOVZ W0, ADR X1 (forward), MOVZ X2. Reject high halfword shifts and
+-- displacements outside the positive range of ADR's signed immediate.
+abbrev check_args : Setup → (ℕ → Option ℕ) → (offset : ℕ) → Option Unit
+check_args no_args _ _ = some tt
+check_args (buffer fd distance size) image offset = do
+  descriptor ← fetch_word image (offset + 8)
+  address ← fetch_word image (offset + 12)
+  count ← fetch_word image (offset + 16)
+  _ ← only_if (ltb fd 65536 && ltb size 65536 && ltb distance (2 ^ 20)) tt
+  _ ← only_if (eqb descriptor (0x52800000 + fd * 32) && eqb count (0xd2800002 + size * 32)) tt
+  only_if (eqb address (0x10000001 + distance / 4 * 32 + distance % 4 * 2 ^ 29)) tt
 
 -- Only a forward BL to a stub after __text is supported. The top bit of
 -- imm26 must be zero. The displacement is relative to the BL itself.
-abbrev pub call_target : (ℕ → Option ℕ) → (offset : ℕ) → Option ℕ
-call_target image offset = do
+abbrev pub call_target : Setup → (ℕ → Option ℕ) → (offset : ℕ) → Option ℕ
+call_target args image offset = do
   save ← fetch_word image offset
   frame ← fetch_word image (offset + 4)
-  branch ← fetch_word image (offset + 8)
   _ ← only_if (eqb save 0xa9bf7bfd && eqb frame 0x910003fd) tt
-  only_if (eqb (branch / 2 ^ 25) (0x94000000 / 2 ^ 25)) (offset + 8 + 4 * (branch % 2 ^ 26))
+  _ ← check_args args image offset
+  let pc = offset + (link_offset args - 4)
+  branch ← fetch_word image pc
+  only_if (eqb (branch / 2 ^ 25) (0x94000000 / 2 ^ 25)) (pc + 4 * (branch % 2 ^ 26))
 
-abbrev pub invoke : (ℕ → Option ℕ) → (base : ℕ) → State → Option State
-invoke image base initial = do
-  target ← call_target image (initial.pc - base)
-  some (entered (base + target) initial)
+abbrev pub invoke : Setup → (ℕ → Option ℕ) → (base : ℕ) → State → Option State
+invoke args image base initial = do
+  target ← call_target args image (initial.pc - base)
+  some (entered args (base + target) initial)
 
 -- Positive-page ADRP X16, LDR X16,[X16,#imm], BR X16. ADRP always uses
 -- 4 KiB pages even when the host maps 16 KiB pages.
@@ -84,18 +114,15 @@ stub_pointer image offset = do
   (pages, displacement) ← stub_fields image offset
   some ((offset / 4096 + pages) * 4096 + displacement)
 
-abbrev write16 : State → ℕ → State
-write16 state value = record state { pc = state.pc + 4; x = λ i. cond (eqb i 16) value (state.x i) }
-
 abbrev pub run_stub : (ℕ → Option ℕ) → ℕ → State → Option State
 run_stub image base state = do
   _ ← only_if (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 12) (2 ^ 64)) tt
   (pages, displacement) ← stub_fields image (state.pc - base)
-  let page = write16 state ((state.pc / 4096 + pages) * 4096)
+  let page = write_register state 16 ((state.pc / 4096 + pages) * 4096)
   let address = page.x 16 + displacement
   _ ← only_if (leb (address + 8) (2 ^ 64)) tt
   value ← read_number little_endian 8 (from_offset address page.memory)
-  let loaded = write16 page value
+  let loaded = write_register page 16 value
   only_if (ltb value (2 ^ 64) && eqb (value % 4) 0) (record loaded { pc = loaded.x 16 })
 
 -- BR does not set a new link register. The saved frame and all other registers survive.
@@ -134,10 +161,9 @@ through_stub image base stub pointer target called aligned at_stub boundary fits
 
 -- X18 is reserved to the platform. Only the low halves of V8..V15 are
 -- callee-saved, and X30 need not survive the call.
-pub record Reply (called back : State) (pid : ℕ) : Type 0 where
+pub record Reply (called back : State) : Type 0 where
   pub pc : back.pc ≡ called.x 30
   pub stack : back.sp ≡ called.sp
-  pub value : back.x 0 % 2 ^ 32 ≡ pid
   pub kept : (i : ℕ) → 19 ≤ i → i ≤ 29 → back.x i ≡ called.x i
   pub vectors : (i : ℕ) → 8 ≤ i → i ≤ 15 → back.vectors i % 2 ^ 64 ≡ called.vectors i % 2 ^ 64
   pub saved : Agree 16 (from_offset called.sp back.memory) (from_offset called.sp called.memory)
@@ -162,10 +188,10 @@ resume image base state = do
   _ ← only_if (eqb instruction 0xa8c17bfd) tt
   pop state
 
-pub record Restored (initial back : State) : Type 0 where
+pub record Restored (args : Setup) (initial back : State) : Type 0 where
   pub state : State
   pub popped : pop back ≡ some state
-  pub pc : state.pc ≡ initial.pc + 16
+  pub pc : state.pc ≡ initial.pc + link_offset args + 4
   pub stack : state.sp ≡ initial.sp
   pub link : state.x 30 ≡ initial.x 30
   pub result : state.x 0 ≡ back.x 0
@@ -174,12 +200,16 @@ pub record Restored (initial back : State) : Type 0 where
   pub memory : state.memory ≡ back.memory
   pub flags : state.nzcv ≡ back.nzcv
 
-pub restored : (stub target : ℕ) (initial back : State) (pid : ℕ)
+pub link_bound : (args : Setup) → 4 ≤ link_offset args
+link_bound no_args = omega
+link_bound (buffer _ _ _) = omega
+
+pub restored : (args : Setup) (stub target : ℕ) (initial back : State)
     → Ready initial
-    → Reply (dispatched (entered stub initial) target) back pid
-    → Restored initial back
-restored stub target initial back pid ready reply =
-    let called = dispatched (entered stub initial) target in
+    → Reply (dispatched (entered args stub initial) target) back
+    → Restored args initial back
+restored args stub target initial back ready reply =
+    let called = dispatched (entered args stub initial) target in
     let sp = called.sp in
     let fp = digits (initial.x 29) no_provenance in
     let lr = digits (initial.x 30) no_provenance in
@@ -205,7 +235,7 @@ restored stub target initial back pid ready reply =
     record {
       state = loaded back (initial.x 29) (initial.x 30);
       popped = rw (frame, link);
-      pc = omega only reply.pc;
+      pc = omega only (reply.pc, link_bound args);
       stack = omega only (reply.stack, ready.room);
       link = refl;
       result = refl;

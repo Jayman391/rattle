@@ -54,13 +54,17 @@ PROJECT
 module=$work/src/Lib.antt
 # Pass raw bytes, never source syntax, through the generated module.
 source_bytes() {
-  printf '[ '
-  od -An -v -tu1 < "$1" | awk '{for (i=1; i<=NF; i++) printf "%s, ", $i}'
-  printf ']'
+  od -An -v -tu1 < "$1" | awk '
+    BEGIN { printf "[" }
+    { for (i=1; i<=NF; i++) printf " %s,", $i }
+    END { print (NR ? " ]" : "]") }
+  '
 }
 
-{
-  cat <<SOURCE
+source=$(source_bytes "$2")
+input=$product
+if [ "$product" = runtime ]; then input="runtime $(source_bytes "$here/core.rt")"; fi
+cat > "$module" <<SOURCE
 from Prim.Native.Nat use ℕ
 from RattleApple use lower, $product
 from RattleApple.MachO use $destination
@@ -68,18 +72,10 @@ from RattleReference.Encoding.BuiltIn use Definition
 from RattleReference.Prelude use Outcome, accepted
 from std.List use List, [], ◌∷◌
 
-abbrev source : List ℕ
+abbrev pub result : Outcome (List ℕ × ℕ × List Definition)
+result = lower $destination ($input) $source
 SOURCE
-  printf 'source = '
-  source_bytes "$2"
-  printf '\nabbrev pub result : Outcome (List ℕ × ℕ × List Definition)\n'
-  printf 'result = lower %s (%s' "$destination" "$product"
-  if [ "$product" = runtime ]; then
-    printf ' '
-    source_bytes "$here/core.rt"
-  fi
-  printf ') source\n'
-} > "$module"
+
 evaluate=("$antt" nf --no-cache --whole "$module" result)
 lowered=$("${evaluate[@]}")
 if [[ "$lowered" != "accepted "* ]]; then
@@ -91,12 +87,10 @@ fi
 symbol=main
 if [ "$product" = runtime ]; then
   claim=ImplementsRuntime
-  certify=verified_runtime
   emit=emit_runtime
-  output='List N.ℕ × Prim.Native.String.String'
+  output='RattleApple.Emission'
 elif [ "$product" = object ]; then
   claim=ImplementsExport
-  certify=verified_object
   emit=emit_object
   output='RattleLanguage.Syntax.IntTy × List N.ℕ × Prim.Native.String.String'
   symbol=$(grep -Eo '[0-9]+' <<< "${lowered%%,*}" | awk '{ printf "%c", $1 }')
@@ -106,13 +100,12 @@ elif [ "$product" = object ]; then
   fi
 else
   claim=ImplementsMain
-  certify=verified
   emit=emit
   output='List N.ℕ'
 fi
 cat > "$module" <<SOURCE
 use Prim.Native.Nat as N
-from RattleApple use $claim, $emit, $certify
+from RattleApple use $claim, $emit
 from RattleApple.MachO use File, $destination
 from RattleReference.Encoding.BuiltIn use Definition
 from std.List use List, [], ◌∷◌
@@ -127,17 +120,40 @@ abbrev pub result : Option ($output)
 result = $emit $destination mir
 SOURCE
 result=$("${evaluate[@]}")
+
+# Convert a checked list of decimal byte literals to assembler syntax.
+assembly_bytes() {
+  if [ "$1" != '[]' ]; then grep -Eo '[0-9]+' <<< "$1" | paste -sd, -; fi
+}
+
 compile_only=
 subject="file"
 if [ "$product" = runtime ]; then
-  pattern='^std\.Option\.some \((([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
-  if [[ ! "$result" =~ $pattern ]]; then
-    echo "expected a getpid call followed by scalar arithmetic, got $result" >&2
+  list='\(([0-9]+ ∷ )+\[\]\)'
+  scalar='^std\.Option\.some \(RattleApple\.scalar_code ('"$list"') "([^"]+)"\)$'
+  write='^std\.Option\.some \(RattleApple\.write_code ([0-9]+) ('"$list"'|\[\]) ('"$list"')\)$'
+  if [[ "$result" =~ $scalar ]]; then
+    service=getpid
+    hint="refl, refl, ${BASH_REMATCH[3]}"
+    routine="RattleApple.getpid ${BASH_REMATCH[1]}"
+    bytes=$(assembly_bytes "${BASH_REMATCH[1]}")
+  elif [[ "$result" =~ $write ]]; then
+    service="write"
+    fd=${BASH_REMATCH[1]}
+    routine="RattleApple.output $fd ${BASH_REMATCH[2]}"
+    buffer=$(assembly_bytes "${BASH_REMATCH[2]}")
+    bytes=$(assembly_bytes "${BASH_REMATCH[4]}")
+    hint="refl, refl, refl, refl"
+  else
+    echo "expected one getpid or write call with a byte result, got $result" >&2
     exit 1
   fi
-  hint=${BASH_REMATCH[3]}
-  bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[1]}" | paste -sd, -)
-  proof="[ ${bytes//,/, } ] refl _ refl _ _ refl refl refl refl refl refl refl ($hint)"
+  proof="record {
+    target = refl; valid_target = RattleApple.valid; routine = $routine;
+    offset = _; stub = _; pointer = _;
+    entry = refl; binding = refl; call = refl; aligned = refl; dispatch = refl; load = refl;
+    checked = ($hint);
+  }"
 elif [ "$product" = object ]; then
   pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32|u64), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
   if [[ ! "$result" =~ $pattern ]]; then
@@ -146,17 +162,19 @@ elif [ "$product" = object ]; then
   fi
   ty=${BASH_REMATCH[1]}
   hint=${BASH_REMATCH[4]}
-  bytes=$(grep -Eo '[0-9]+' <<< "${BASH_REMATCH[2]}" | paste -sd, -)
+  code=${BASH_REMATCH[2]}
+  bytes=$(assembly_bytes "$code")
   compile_only=-c
   subject="RattleApple.MachO.$artifact RattleLanguage.Syntax.$ty entry.0 file"
-  proof="[ ${bytes//,/, } ] refl _ refl refl refl _ refl refl ($hint)"
+  proof="RattleApple.verified_object $destination mir $subject ($code)
+    refl _ refl refl refl _ refl refl ($hint)"
 else
   if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ ){9}\[\]\)' <<< "$result"; then
     echo "expected a closed fn main() -> u8 with an empty trace, got $result" >&2
     exit 1
   fi
-  bytes=$(grep -Eo '[0-9]+' <<< "$result" | paste -sd, -)
-  proof="${bytes%%,*} refl refl omega _ refl refl"
+  bytes=$(assembly_bytes "$result")
+  proof="RattleApple.verified $destination mir file ${bytes%%,*} refl refl omega _ refl refl"
   bytes=${bytes#*,}
 fi
 if "$verify"; then
@@ -166,9 +184,22 @@ else
   {
     printf '.text\n.p2align 2\n.globl _%s\n_%s:\n' "$symbol" "$symbol"
     if [ "$product" = runtime ]; then
-      printf '%s\n' 'stp x29, x30, [sp, #-16]!' 'mov x29, sp' 'bl _getpid' 'ldp x29, x30, [sp], #16'
+      printf '%s\n' 'stp x29, x30, [sp, #-16]!' 'mov x29, sp'
+      if [ "$service" = write ]; then
+        count=$(awk -F, '{ print NF }' <<< "$buffer")
+        printf '%s\n' "movz w0, #$fd" 'adr x1, Lbytes' "movz x2, #$count"
+      fi
+      printf '%s\n' "bl _$service" 'ldp x29, x30, [sp], #16'
+      if [ "$service" = write ]; then
+        printf '%s\n' 'add x0, x0, #1' 'adr x1, Lresults' 'ldrb w0, [x1, x0]' 'ret' 'Lresults:'
+      fi
     fi
     printf '.byte %s\n' "$bytes"
+    if [ "$product" = runtime ] && [ "$service" = write ]; then
+      printf 'Lbytes:\n'
+      if [ -n "$buffer" ]; then printf '.byte %s\n' "$buffer"; fi
+      printf '.p2align 2,0\n'
+    fi
   } |
     xcrun --sdk "$sdk" clang -target "$target" ${compile_only:+"$compile_only"} -x assembler - -o "$image"
 fi
@@ -192,7 +223,7 @@ fi
   cat <<SOURCE
 ]
 pub compiled : $claim $destination mir $subject
-compiled = $certify $destination mir $subject $proof
+compiled = $proof
 SOURCE
 } >> "$module"
 "$antt" check --no-cache "$module"

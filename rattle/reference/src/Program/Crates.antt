@@ -30,8 +30,8 @@ check_source crate =
     for_each crate.files λ file. require (not (has_forbidden file.1)) "a misleading character"
 
 abbrev compile_items : Compiled → Items → Option Mir.FunctionId → Result Compiled
-compile_items earlier items export = do
-  own ← try_flat_map (since earlier.items.count items) (define export items)
+compile_items earlier items register_entry = do
+  own ← try_flat_map (since earlier.items.count items) (define register_entry items)
   let crates = record earlier { items = items; definitions = own ++ earlier.definitions }
   check_layouts (link (λ _. none) crates).declarations own
   pure crates
@@ -76,12 +76,12 @@ compile_export earlier crate = do
   require (all (same (leaf (of_scalar (Mir.int ty)))) declared) reason
   pure (entry.name, entry.id, crates.definitions)
 
-abbrev pub main_id : Compiled → Result Mir.FunctionId
-main_id crates = do
-  main ← main_of crates.items
+abbrev pub main_id : Items → Result Mir.FunctionId
+main_id items = do
+  main ← main_of items
   elim main.kind [
     | a_function f ↦ do
-      result ← normalize_fully (← param_env crates.items main.generics) (result_of main f)
+      result ← normalize_fully (← param_env items main.generics) (result_of main f)
       require
           (is_empty f.parameters
             && is_empty (own_arguments main)
@@ -97,7 +97,7 @@ compile_main earlier crate = do
   elim earlier.platform [ linux ↦ invalid "runtime main requires an Apple target" | _ ↦ pure tt ]
   check_source crate
   items ← add_crate earlier.platform earlier.items crate
-  id ← main_id (record earlier { items = items })
+  id ← main_id items
   compiled ← compile_items earlier items (some id)
   pure (id, compiled.definitions)
 
@@ -114,4 +114,4 @@ abbrev pub compile :
     → Result (Program × Mir.FunctionId)
 compile platform limits effort system_calls sources = do
   crates ← compile_all (no_crates platform limits effort) sources
-  pure (link system_calls crates, (← main_id crates))
+  pure (link system_calls crates, (← main_id crates.items))

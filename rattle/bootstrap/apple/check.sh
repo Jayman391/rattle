@@ -26,6 +26,12 @@ fn main() -> u8 {
     ((pid ^ 7) & 255) as u8
 }
 PROGRAM
+cat > "$work/write.rt" <<'PROGRAM'
+fn main() -> u8 {
+    let n = unsafe { core::darwin::write(1, &raw const b"OK\n"[0], 3) };
+    if n == 3 { 0 } else if n == -1 { 2 } else { 1 }
+}
+PROGRAM
 
 cat > "$work/export.rt" <<'PROGRAM'
 #[unsafe(no_mangle)]
@@ -87,7 +93,9 @@ for destination in macos ios ios-simulator; do
     ios-simulator) sdk=iphonesimulator ;;
   esac
   ./build.sh "$destination" "$work/main.rt" "$work/$destination"
-  ./build.sh --runtime "$destination" "$work/pid.rt" "$work/$destination-pid"
+  for name in pid write; do
+    ./build.sh --runtime "$destination" "$work/$name.rt" "$work/$destination-$name"
+  done
   objects=()
   for name in export word pair eight; do
     file="$work/$destination-$name.o"
@@ -113,6 +121,21 @@ expect_exit 42 xcrun simctl spawn -s "$1" "$work/ios-simulator"
 expect_exit 0 "$work/macos-caller"
 expect_exit 0 xcrun simctl spawn -s "$1" "$work/ios-simulator-caller"
 
+printf 'OK\n' > "$work/expected"
+expect_exit 0 "$work/macos-write" > "$work/output"
+cmp "$work/expected" "$work/output"
+expect_exit 0 xcrun simctl spawn -s "$1" "$work/ios-simulator-write" > "$work/output"
+cmp "$work/expected" "$work/output"
+expect_exit 2 "$work/macos-write" >&-
+# Leave one byte below Bash's 1 KiB file limit on the same descriptor.
+(
+  ulimit -f 1
+  dd if=/dev/zero bs=1023 count=1 2>/dev/null
+  expect_exit 1 "$work/macos-write"
+) > "$work/limited"
+test "$(wc -c < "$work/limited")" -eq 1024
+test "$(tail -c 1 "$work/limited")" = O
+
 "$work/macos-pid" &
 pid=$!
 expect_exit "$(( (pid ^ 7) & 255 ))" wait "$pid"
@@ -136,7 +159,9 @@ runner=
 
 # A successful check with the same inputs distinguishes rejection from a broken verifier.
 ./build.sh --verify macos "$work/main.rt" "$work/macos"
-./build.sh --verify --runtime macos "$work/pid.rt" "$work/macos-pid"
+for name in pid write; do
+  ./build.sh --verify --runtime macos "$work/$name.rt" "$work/macos-$name"
+done
 echo 'fn main() -> u8 { 255 }' > "$work/other.rt"
 ./build.sh macos "$work/other.rt" "$work/other"
 expect_exit 255 "$work/other"
@@ -151,6 +176,10 @@ reject() {
 }
 reject 'TypeMismatch: in' --verify macos "$work/main.rt" "$work/other"
 reject 'TypeMismatch: in' --verify ios "$work/main.rt" "$work/ios-simulator"
+sed 's/OK/NO/' "$work/write.rt" > "$work/other.rt"
+reject 'TypeMismatch: in' --verify --runtime macos "$work/other.rt" "$work/macos-write"
+sed 's/else { 1 }/else { 3 }/' "$work/write.rt" > "$work/other.rt"
+reject 'TypeMismatch: in' --verify --runtime macos "$work/other.rt" "$work/macos-write"
 # Change only the import name, keeping the call and result instructions intact.
 # The modified copy is solely an input to the verifier.
 LC_ALL=C sed 's/_getpid/_getuid/g' "$work/macos-pid" > "$work/wrong-import"
@@ -202,5 +231,5 @@ reject '1 to 8 u32 or u64 arguments' --object macos "$work/other.rt" "$work/refu
 echo '#[unsafe(no_mangle)] pub extern "C" fn mixed(x: u32, y: u64) -> u64 { y }' > "$work/other.rt"
 reject 'matching the result' --object macos "$work/other.rt" "$work/refused"
 echo '#[unsafe(no_mangle)] pub extern "C" fn addr(x: u32) -> u32 { let p = &raw const x; x }' > "$work/other.rt"
-reject 'an export needs addressable storage' --object macos "$work/other.rt" "$work/refused"
+reject 'entry function needs addressable storage' --object macos "$work/other.rt" "$work/refused"
 test ! -e "$work/refused"

@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs, a call to Darwin's `getpid`, and single-function arm64 objects. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs, a single Darwin call, and single-function arm64 objects. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -39,101 +39,56 @@ The first build checks the logic and standard library, which takes about 5 minut
 
 ## Apple bootstrap
 
-On an Apple silicon Mac with Xcode and rustup, build the checker once from this folder.
+The reference compiler can build thin arm64 Mach-O files for `macos`, `ios` and `ios-simulator`. On an Apple silicon Mac with Xcode and rustup, run these commands from this folder.
 
 ```sh
 (cd ../antt && cargo build --locked --release -p antt)
 mkdir -p build
-```
-
-### Calling Rattle from C or Swift
-
-Use `--object` for a function that takes a byte at runtime. Put this in `build/scramble.rt`.
-
-```rattle
-#[unsafe(no_mangle)]
-pub extern "C" fn scramble(x: u8) -> u8 {
-    let y = x ^ 165u8;
-    (y << 3) | (y >> 5)
-}
-```
-
-```sh
-bootstrap/apple/build.sh --object macos build/scramble.rt build/mac.o
-bootstrap/apple/build.sh --object ios build/scramble.rt build/device.o
-bootstrap/apple/build.sh --object ios-simulator build/scramble.rt build/simulator.o
-```
-
-Link the matching object into your target. Declare `uint8_t scramble(uint8_t);` in a C header that includes `<stdint.h>`. Swift can use the same header through a bridging header.
-
-The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one public C export per object.
-
-| Rattle parameters and result | C type | Arguments |
-|---|---|---|
-| `u8` | `uint8_t` | 1 |
-| `u32` | `uint32_t` | 1–8 |
-| `u64` | `uint64_t` | 1–8 |
-
-Use the same type for every parameter and the result. For example, `fn mix64(x: u64, key: u64) -> u64` receives its arguments in X0 and X1 and returns in X0. The compiler supports local bindings, addition, subtraction, multiplication, bitwise AND, OR, XOR and shifts. Arguments and temporary values share sixteen registers. The function cannot take local addresses, spill to the stack, branch, or call other functions yet.
-
-The [object check](bootstrap/apple/src/Lib.antt) looks up the exported symbol and checks its ARM64 instructions against MIR for every input. For bytes, it enumerates all 256 values. For words, AnTT checks a [symbolic proof](bootstrap/apple/src/Word.antt) over all incoming register values. The build fails if the compiler cannot prove that each operation is defined. For example, `x + 1` overflows at the largest input, while `(x >> 1) + 1` fits. The proof search can also reject valid programs. Use `--verify --object` to repeat the check on an existing object.
-
-### Checking an export after linking
-
-Pass the executable inside the app bundle, using the same destination and source you used for the object.
-
-```sh
-bootstrap/apple/build.sh --verify --linked ios build/scramble.rt build/Example.app/Example
-```
-
-The [Mach-O reader](bootstrap/apple/src/MachO.antt) follows the [dyld export trie](bootstrap/apple/src/Dyld.antt) to `_scramble` and checks that the function starts there and fits inside executable `__TEXT,__text`. The `linked_call` theorem checks instruction fetches from that file at the caller's load address. It covers a call that enters at that export. It doesn't establish which function an arbitrary caller invokes.
-
-This check accepts thin arm64 executables with a regular, strong export and `LC_FUNCTION_STARTS`. Keep the function exported when linking. Binaries with hidden or stripped exports, encrypted code, or data embedded in the instruction stream are unsupported.
-
-### Running a closed program
-
-A standalone program has a `fn main() -> u8` and no library dependencies.
-
-```sh
-echo 'fn twice(n: u8) -> u8 { n + n } fn main() -> u8 { twice(21) }' > build/example.rt
-bootstrap/apple/build.sh macos build/example.rt build/example
-build/example
-echo $?   # 42
-bootstrap/apple/build.sh ios build/example.rt build/device
-bootstrap/apple/build.sh ios-simulator build/example.rt build/simulator
-```
-
-The iOS outputs are standalone Mach-O executables. The device build still needs packaging and signing to run on a phone. To test on macOS and an installed iOS simulator, run `bootstrap/apple/check.sh SIMULATOR_UDID`. A crate can restrict this path with `#![targets("aarch64-macos")]` or `#![targets("aarch64-ios")]`.
-
-The [reference front end](reference/README.md) lowers the file to MIR. The [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run that returns a byte with an empty event trace within its evaluation limits. The bootstrap emits that result as a constant return and invokes the SDK linker.
-
-[AnTT checks](bootstrap/apple/src/Lib.antt) that the linked entry instructions return the same byte as a possible run of the MIR. The `exit_allowed` theorem explains that exit using a fair MIR run. If the MIR has a separate proof of `IsCorrect`, `meets_claim` carries its postcondition to the returned byte. To repeat the entry check, use `bootstrap/apple/build.sh --verify macos build/example.rt build/example`.
-
-### Calling Darwin
-
-With `--runtime`, `main` starts with one call to [`core::darwin::getpid`](bootstrap/apple/core.rt). It can use straight-line integer arithmetic on the reply. This is the only runtime call supported so far.
-
-```sh
-cat > build/pid.rt <<'PROGRAM'
+cat > build/hello.rt <<'PROGRAM'
 fn main() -> u8 {
-    let pid = unsafe { core::darwin::getpid() } as u32;
-    ((pid ^ 7) & 255) as u8
+    let bytes = b"Hello from Rattle!\n";
+    let n = unsafe { core::darwin::write(1, &raw const bytes[0], 19) };
+    if n == 19 { 0 } else if n == -1 { 2 } else { 1 }
 }
 PROGRAM
-bootstrap/apple/build.sh --runtime macos build/pid.rt build/pid
-build/pid & pid=$!
-status=0
-wait "$pid" || status=$?
-test "$status" -eq "$(( (pid ^ 7) & 255 ))"
+bootstrap/apple/build.sh --runtime macos build/hello.rt build/hello
+build/hello
 ```
 
-The `runtime_call` theorem checks the [stack frame](bootstrap/apple/src/Frame.antt), follows the branch from the entry point through the stub, and checks that the stub loads the pointer listed for libSystem's `_getpid`. For every positive signed 32-bit PID, it proves a [MIR run](bootstrap/apple/src/Darwin.antt) with that request, reply and exit status. The mask matters. A direct cast to `u8` fails at PID 256. Use `--verify --runtime ios build/pid.rt Example.app/Example` to check the signed executable.
+### Executables
 
-The caller must provide 16 writable bytes below the aligned stack pointer, separate from the image. The proof assumes dyld resolves the checked pointer in `__got` or `__la_symbol_ptr` without interposition, and that libSystem returns the process ID according to the ABI.
+Without `--runtime`, the [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run of `fn main() -> u8` with no visible events. The executable returns that constant byte.
 
-### What the checks assume
+With `--runtime`, `main` makes one [Darwin call](bootstrap/apple/core.rt).
 
-The proofs start at the MIR printed by `antt nf`. They trust the reference front end, the script that passes that MIR and the file's words to AnTT, and the [AnTT checker](../antt/README.md#trusted-base). They assume a target with 16 KiB pages, an ordinary arm64 call with a valid return address and no guarded control stack, and a loader that maps the checked bytes unchanged. An object-only check also trusts the static linker to preserve those bytes. The caller must use the matching signature and [Apple's arm64 calling convention](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms). The checks cover the selected function only. They do not check source contracts, all possible MIR runs, dynamic libraries, signing, or startup and shutdown. Use trusted inputs only.
+- `write` takes a fixed buffer. The descriptor and count must fit unsigned 16-bit immediates. The [checker](bootstrap/apple/src/Write.antt) compares the exact outgoing bytes with MIR and verifies a table of exit statuses for every count from zero through the buffer length and for `-1`. The example returns 1 on a short write and 2 on error.
+- `getpid` can be followed by straight-line arithmetic. AnTT checks every positive signed 32-bit PID. For example, `unsafe { (core::darwin::getpid() & 255isize) as u8 }` fits in a byte.
+
+Running on an iPhone requires packaging and signing. To check the signed executable, use `bootstrap/apple/build.sh --verify --runtime ios build/hello.rt Example.app/Example`. A crate can restrict its targets with `#![targets("aarch64-macos", "aarch64-ios")]`.
+
+### C and Swift
+
+```sh
+cat > build/mix.rt <<'PROGRAM'
+#[unsafe(no_mangle)]
+pub extern "C" fn mix(x: u32, key: u32) -> u32 { (x ^ key) >> 3 }
+PROGRAM
+bootstrap/apple/build.sh --object ios build/mix.rt build/mix.o
+```
+
+Link the object into your app. Declare `uint32_t mix(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header.
+
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations and shifts. Arguments and temporaries share sixteen registers. Branches, calls and addressable locals are unsupported. AnTT checks all 256 byte inputs or a [symbolic proof](bootstrap/apple/src/Word.antt) for words. It rejects operations it cannot prove safe, such as `x + 1` for an unrestricted input.
+
+Use `--verify --object` to check an existing object. To check linked instructions, keep the symbol exported and run `bootstrap/apple/build.sh --verify --linked ios build/mix.rt Example.app/Example`. The [Mach-O reader](bootstrap/apple/src/MachO.antt) requires a strong export in the [dyld trie](bootstrap/apple/src/Dyld.antt) and a matching entry in `LC_FUNCTION_STARTS`.
+
+### Proof scope
+
+[AnTT](bootstrap/apple/src/Lib.antt) checks that the selected entry or export returns a result permitted by the MIR. For a runtime call it also checks the stack frame, branch, import stub, arguments and reply. [The exit proof](bootstrap/apple/src/Darwin.antt) gives a fair MIR run and carries over any separately proved postcondition.
+
+The proofs trust the reference front end, the script passing MIR and file words to [AnTT](../antt/README.md#trusted-base), and the loader mapping the checked bytes unchanged. Object-only checks also trust the linker. They assume 16 KiB pages, [Apple's arm64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms), a valid return address and no guarded control stack. Runtime calls need 16 writable bytes below the aligned stack pointer, disjoint from the image. They assume dyld binds the checked pointer without interposition and libSystem honors the call. The checks exclude startup, signing, caller behavior, signals, `errno` and blocked calls.
+
+Run `bootstrap/apple/check.sh SIMULATOR_UDID` to exercise the Mac and simulator builds and cross-compile for iPhone.
 
 ## Building without proofs
 

@@ -7,6 +7,7 @@ pub mod Word
 pub mod Scalar
 pub mod Darwin
 pub mod Frame
+pub mod Write
 pub mod Dyld
 pub mod MachO
 from Arm64 use
@@ -25,6 +26,7 @@ from RattleDenotation.Tables use builds_tables
 from RattleGuarantees.Guarantee use main_call
 from RattleIntegers.Integer use pos, ℤ
 from RattleLanguage.Bytes use from_offset, read_number
+from RattleLanguage.Layout.Rules use round_up
 from RattleLanguage.Options use all, bind, traverse
 from RattleLanguage.Syntax use Function, IntTy, int, u64, u8
 from RattleLanguage.Target use apple_arm64, little_endian
@@ -53,7 +55,7 @@ from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
-valid : IsValidTarget apple_arm64
+pub valid : IsValidTarget apple_arm64
 valid = record {
   pointer_align = (3, refl);
   int_max_align = (4, refl);
@@ -90,7 +92,7 @@ lower destination product source =
       | runtime _ ↦ do (id, definitions) ← compile_main c app; pure (text "main", id, definitions)
       | closed ↦ do
         crates ← compile_crate c app
-        pure (text "main", (← main_id crates), crates.definitions)
+        pure (text "main", (← main_id crates.items), crates.definitions)
     ] in
     elim (build tt) [ accepted (entry, _) ↦ accepted entry | refused why ↦ refused why ]
 
@@ -119,6 +121,50 @@ after_request t = elim (Tree.root t) [
   | Tree.op (inl (system_call _ _)) next ↦ next
   | _ ↦ λ _. Tree.node Tree.fault
 ]
+
+-- The proof uses the actual result bytes of the linked image. Candidate
+-- tables and proof hints are only inputs to the build.
+pub data Emission : Type 0 where
+  scalar_code : List ℕ → String → Emission
+  write_code : ℕ → List ℕ → List ℕ → Emission
+
+pub data Routine : Type 0 where
+  getpid : (code : List ℕ) → Routine
+  output : (fd : ℕ) (bytes : List ℕ) → Routine
+
+abbrev setup : Routine → Frame.Setup
+setup (getpid _) = Frame.no_args
+setup (output fd bytes) = Frame.buffer fd (Write.payload bytes - 12) (length bytes)
+
+abbrev symbol : Routine → Text
+symbol (getpid _) = text "getpid"
+symbol (output _ _) = text "write"
+
+abbrev extent : Routine → ℕ
+extent (getpid code) = 16 + length code
+extent (output _ bytes) = round_up (Write.payload bytes + length bytes) 4
+
+abbrev Response : Routine → (raw index : ℕ) → Type 0
+Response (getpid _) raw pid = (0 < pid) × (pid < 2 ^ 31) × (raw % 2 ^ 32 ≡ pid)
+Response (output _ bytes) raw index = (index < length bytes + 2) × Write.returned raw index
+
+abbrev events : Routine → ℕ → List Event
+events (getpid _) pid = Darwin.trace pid
+events (output fd bytes) index = Darwin.write_trace fd bytes index
+
+abbrev Arguments : Routine → (ℕ → Option ℕ) → (base : ℕ) → State → Type 0
+Arguments (getpid _) _ _ _ = Unit
+Arguments (output fd bytes) image base called =
+    (called.x 0 ≡ fd)
+    × (called.x 2 ≡ length bytes)
+    × (traverse image (count_from (called.x 1 - base) (called.x 2)) ≡ some bytes)
+
+abbrev Returned : Routine → (ℕ → Option ℕ) → (base offset : ℕ) → State → (n : ℕ) → Type 0
+Returned (getpid code) image base _ state n =
+    (finished : Finished false code state n) × Runs false image base state
+      (record state { pc = state.x 30; x = finished.x })
+Returned (output _ _) image base offset state n =
+    Write.finish image base state ≡ some (Write.finished state (base + offset + Write.table) n)
 
 mod _ (destination : Destination) (mir : ℕ × List Definition) where
   abbrev program : Program
@@ -312,16 +358,23 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
   abbrev pub runtime_program : Program
   runtime_program = record program { system_calls = Darwin.calls }
 
-  pub emit_runtime : Option (List ℕ × String)
-  emit_runtime = bind (runtime_program.functions mir.0) Scalar.compile_runtime
+  pub emit_runtime : Option Emission
+  emit_runtime = elim (bind (runtime_program.functions mir.0) Scalar.compile_runtime) [
+    | some (code, hint) ↦ some (scalar_code code hint)
+    | none ↦ bind (Write.compile runtime_program main) λ it. some (write_code it.0 it.1 it.2)
+  ]
 
   abbrev next : ℤ → Computation
   next = after_request (resume (resume (enter runtime_program main)))
 
-  abbrev RuntimeCheck : List ℕ → Type 0
-  RuntimeCheck code =
-      ((memory : Memory) × (first_memory runtime_program (no_scripts runtime_program)
-          ≡ done memory))
+  abbrev RuntimeCheck : Routine → (ℕ → Option ℕ) → (offset : ℕ) → Type 0
+  RuntimeCheck (output fd bytes) image offset =
+      Write.Checked runtime_program main fd bytes image offset
+  RuntimeCheck (getpid code) image offset =
+      (traverse image (count_from (offset + 16) (length code)) ≡ some code)
+      × (all (λ b. ltb b 256) code ≡ true)
+      × ((memory : Memory) × (first_memory runtime_program (no_scripts runtime_program)
+            ≡ done memory))
       × (enter runtime_program main
           ≡ reserving true for_frame (reserving true for_tables (Darwin.request_tree next)))
       × ((pid : ℕ)
@@ -332,67 +385,85 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
             × (evaluate false code (λ i. cond (eqb i 0) pid (words false initial i)) ≡ some n)
             × (next (pos pid) ≡ Tree.pure (int u8 (pos n))))
 
+  args_correct :
+      (routine : Routine) (image : ℕ → Option ℕ) (base offset stub target : ℕ) (initial : State)
+      → initial.pc ≡ base + offset
+      → RuntimeCheck routine image offset
+      → Arguments routine image base
+          (Frame.dispatched (Frame.entered (setup routine) stub initial) target)
+  args_correct (getpid _) _ _ _ _ _ _ _ _ = tt
+  args_correct (output fd bytes) image base offset stub target initial entry proof =
+      let called = Frame.dispatched (Frame.entered (setup (output fd bytes)) stub initial) target in
+      let address : called.x 1 - base ≡ offset + Write.payload bytes = omega only entry in
+      (refl, refl, rw address proof.1)
+
+  after_call :
+      (routine : Routine) (image : ℕ → Option ℕ) (base offset index : ℕ) (initial back : State)
+      (restored : Frame.Restored (setup routine) initial back)
+      → runtime_program.declarations.target ≡ apple_arm64
+      → initial.pc ≡ base + offset
+      → initial.pc % 4 ≡ 0
+      → initial.pc + extent routine ≤ 2 ^ 64
+      → Frame.Ready initial
+      → RuntimeCheck routine image offset
+      → Response routine (back.x 0) index
+      → (n : ℕ) × (n < 256)
+        × Returned routine image base offset restored.state n
+        × MayEnd runtime_program main (returned (int u8 (pos n))) (events routine index)
+  after_call (getpid code) image base offset pid initial back restored target entry aligned fits _
+        (read, _, (memory, boot), enters, proof) (positive, small, value) =
+      let start : restored.state.pc - base ≡ offset + 16 = omega only (entry, restored.pc) in
+      let registers = words false restored.state in
+      let same : (λ i. cond (eqb i 0) pid (registers i)) ≡ registers =
+        fun_ext λ i. grind_qf only (restored.result, value) in
+      let (n, bound, result, ends) = proof pid positive small restored.state in
+      let finished = sound false code restored.state n (rw same at result) in
+      let ran =
+        finished.ran image base (omega only (entry, restored.pc))
+          (omega only (aligned, restored.pc)) (omega only (fits, restored.pc)) (rw start read) in
+      (n, bound, (finished, ran),
+        Darwin.getpid_end runtime_program main memory true next pid n target refl boot enters
+          positive small ends)
+  after_call (output fd bytes) image base offset index initial back restored _ entry aligned fits
+        ready proof (within, answer) =
+      let (n, bound, read, allowed) =
+        Write.permitted runtime_program main fd bytes image offset proof index within in
+      let ran =
+        Write.finish_correct image base offset index n restored.state
+          (omega only (entry, restored.pc)) (omega only (aligned, restored.pc))
+          (omega only (entry, fits, within)) (rw restored.link ready.returns)
+          (rw restored.link ready.link) (rw restored.result answer) proof.0 read bound in
+      (n, bound, ran, allowed)
+
   pub record ImplementsRuntime (file : File) : Type 0 where
     pub target : runtime_program.declarations.target ≡ apple_arm64
     pub valid_target : IsValidTarget runtime_program.declarations.target
-    pub code : List ℕ
+    pub routine : Routine
     pub offset : ℕ
     pub stub : ℕ
     pub pointer : ℕ
-    pub entry : entry_offset destination file (16 + length code) ≡ some offset
-    pub binding : imported_stub destination file (text "getpid") ≡ some (stub, pointer)
-    pub call : Frame.call_target (byte_at file) offset ≡ some stub
+    pub entry : entry_offset destination file (extent routine) ≡ some offset
+    pub binding : imported_stub destination file (symbol routine) ≡ some (stub, pointer)
+    pub call : Frame.call_target (setup routine) (byte_at file) offset ≡ some stub
     pub aligned : stub % 4 ≡ 0
     pub dispatch : Frame.stub_pointer (byte_at file) stub ≡ some pointer
-    pub load : fetch_word (byte_at file) (offset + 12) ≡ some 0xa8c17bfd
-    pub read : traverse (byte_at file) (count_from (offset + 16) (length code)) ≡ some code
-    pub bytes : all (λ b. ltb b 256) code ≡ true
-    pub checked : RuntimeCheck code
-
-  pub verified_runtime : (file : File) (code : List ℕ)
-      → runtime_program.declarations.target ≡ apple_arm64
-      → (offset : ℕ) → entry_offset destination file (16 + length code) ≡ some offset
-      → (stub pointer : ℕ) → imported_stub destination file (text "getpid") ≡ some (stub, pointer)
-      → Frame.call_target (byte_at file) offset ≡ some stub
-      → stub % 4 ≡ 0
-      → Frame.stub_pointer (byte_at file) stub ≡ some pointer
-      → fetch_word (byte_at file) (offset + 12) ≡ some 0xa8c17bfd
-      → traverse (byte_at file) (count_from (offset + 16) (length code)) ≡ some code
-      → all (λ b. ltb b 256) code ≡ true
-      → RuntimeCheck code
-      → ImplementsRuntime file
-  verified_runtime file code target offset entry stub pointer binding branch aligned dispatch load
-        read bytes checked =
-      record {
-        target = target;
-        valid_target = subst⁻¹ IsValidTarget target valid;
-        code = code;
-        offset = offset;
-        stub = stub;
-        pointer = pointer;
-        entry = entry;
-        binding = binding;
-        call = branch;
-        aligned = aligned;
-        dispatch = dispatch;
-        load = load;
-        read = read;
-        bytes = bytes;
-        checked = checked;
-      }
+    pub load :
+        fetch_word (byte_at file) (offset + Frame.link_offset (setup routine)) ≡ some 0xa8c17bfd
+    pub checked : RuntimeCheck routine (byte_at file) offset
 
   -- The loaded pointer may lead through dyld's lazy binder. Its target
-  -- must implement getpid and satisfy the calling convention.
+  -- must implement the selected call and satisfy the calling convention.
   pub runtime_call : {file : File} (it : ImplementsRuntime file) (base : ℕ) (initial : State)
       → base % 4096 ≡ 0
       → initial.pc ≡ base + it.offset
       → initial.pc % 4 ≡ 0
-      → initial.pc + 16 + length it.code ≤ 2 ^ 64
+      → initial.pc + extent it.routine ≤ 2 ^ 64
       → base + it.stub + 12 ≤ 2 ^ 64
       → base + it.pointer + 8 ≤ 2 ^ 64
       → Frame.Ready initial
-      → let called = Frame.entered (base + it.stub) initial in
-        (Frame.invoke (byte_at file) base initial ≡ some called)
+      → let args = setup it.routine in
+        let called = Frame.entered args (base + it.stub) initial in
+        (Frame.invoke args (byte_at file) base initial ≡ some called)
         × ((target : ℕ)
             → target < 2 ^ 64
             → target % 4 ≡ 0
@@ -400,43 +471,34 @@ mod _ (destination : Destination) (mir : ℕ × List Definition) where
               ≡ some target
             → let callee = Frame.dispatched called target in
               (Frame.run_stub (byte_at file) base called ≡ some callee)
-              × ((pid : ℕ)
-                  → 0 < pid
-                  → pid < 2 ^ 31
-                  → (back : State) → Frame.Reply callee back pid
-                  → (restored : Frame.Restored initial back) × (Frame.resume
+              × Arguments it.routine (byte_at file) base callee
+              × ((index : ℕ) (back : State)
+                  → Frame.Reply callee back
+                  → Response it.routine (back.x 0) index
+                  → (restored : Frame.Restored args initial back) × (Frame.resume
                         (byte_at file)
                         base back
                       ≡ some restored.state)
                     × (n : ℕ) × (n < 256)
-                    × (finished : Finished false it.code restored.state n) × Runs false
-                        (byte_at file)
-                        base restored.state
-                        (record restored.state { pc = initial.x 30; x = finished.x })
-                    × MayEnd runtime_program main (returned (int u8 (pos n))) (Darwin.trace pid)))
+                    × Returned it.routine (byte_at file) base it.offset restored.state n
+                    × MayEnd runtime_program main
+                        (returned (int u8 (pos n)))
+                        (events it.routine index)))
   runtime_call {file} it base initial page entry aligned fits stub_fits mapped ready =
       let start : initial.pc - base ≡ it.offset = omega only entry in
-      let called = Frame.entered (base + it.stub) initial in
+      let args = setup it.routine in
+      let called = Frame.entered args (base + it.stub) initial in
       (rw (start, it.call),
         λ target valid aligned_target read.
           (Frame.through_stub (byte_at file) base it.stub it.pointer target called page refl
               it.aligned stub_fits mapped valid aligned_target it.dispatch read,
-            λ pid positive small back reply.
-              let restored = Frame.restored (base + it.stub) target initial back pid ready reply in
-              let load : back.pc - base ≡ it.offset + 12 = omega only (entry, reply.pc) in
-              let offset : restored.state.pc - base ≡ it.offset + 16 =
-                omega only (entry, restored.pc) in
-              let registers = words false restored.state in
-              let same : (λ i. cond (eqb i 0) pid (registers i)) ≡ registers =
-                fun_ext λ i. grind_qf only (restored.result, reply.value) in
-              let ((memory, boot), enters, proof) = it.checked in
-              let (n, bound, result, ends) = proof pid positive small restored.state in
-              let finished = sound false it.code restored.state n (rw same at result) in
-              let ran =
-                finished.ran (byte_at file) base (omega only (entry, restored.pc))
-                  (omega only (aligned, restored.pc)) (omega only (fits, restored.pc))
-                  (rw offset it.read) in
-              (restored, rw (load, it.load) restored.popped, n, bound, finished,
-                rw (sym restored.link) ran,
-                Darwin.getpid_end runtime_program main memory true next pid n it.target refl boot
-                  enters positive small ends)))
+            args_correct it.routine (byte_at file) base it.offset (base + it.stub) target initial
+              entry it.checked,
+            λ index back reply answer.
+              let restored = Frame.restored args (base + it.stub) target initial back ready reply in
+              let load : back.pc - base ≡ it.offset + Frame.link_offset args =
+                omega only (entry, reply.pc, Frame.link_bound args) in
+              let (n, bound, ran, allowed) =
+                after_call it.routine (byte_at file) base it.offset index initial back restored
+                  it.target entry aligned fits ready it.checked answer in
+              (restored, rw (load, it.load) restored.popped, n, bound, ran, allowed)))
