@@ -95,6 +95,44 @@ class PortTest(unittest.TestCase):
     def test_refuses_other_process(self):
         self.refused('1234 read(0, "", 1) = 0\n+++ exited with 0 +++\n', ["more than one process"])
 
+    # --threads: a `strace -f` recording, kept calls from one thread only (Java runs main on a second thread).
+    JAVA = ('100 execve("/usr/bin/java", ["java"], 0x7ffd /* 9 vars */) = 0\n'
+            '100 futex(0x7f00, FUTEX_WAIT, 2, NULL <unfinished ...>\n'
+            '101 write(1, "\\x68\\x69", 2) = 2\n'
+            '102 write(5, "\\x00", 1) = 1\n'
+            '100 <... futex resumed>) = 0\n'
+            '101 +++ exited with 0 +++\n'
+            '100 +++ exited with 0 +++\n')
+
+    def test_threads_one_writer(self):
+        run = port.parse_run(self.JAVA, [("write", 1)], threads=True)
+        self.assertEqual([(c.name, c.fd, c.data, c.result) for c in run.calls], [("write", 1, b"hi", 2)])
+        self.assertEqual(run.status, 0)
+        self.assertEqual(run.dropped, {"execve": 1, "futex": 1, "write": 1})
+
+    def test_threads_off_still_refuses(self):
+        self.refused(self.JAVA, ["more than one process"], keep=[("write", 1)])
+
+    def test_threads_refuses_two_writers(self):
+        text = self.JAVA.replace('102 write(5, "\\x00", 1) = 1', '102 write(1, "\\x00", 1) = 1')
+        with self.assertRaises(port.Refusal) as cm:
+            port.parse_run(text, [("write", 1)], threads=True)
+        self.assertIn("more than one thread", str(cm.exception))
+
+    def test_threads_refuses_split_kept_call(self):
+        text = self.JAVA.replace("futex(0x7f00, FUTEX_WAIT, 2, NULL", 'write(1, "\\x68"')
+        with self.assertRaises(port.Refusal) as cm:
+            port.parse_run(text, [("write", 1)], threads=True)
+        self.assertIn("unfinished or resumed call", str(cm.exception))
+
+    def test_threads_status_is_first_process(self):
+        text = self.JAVA.replace("101 +++ exited with 0 +++", "101 +++ exited with 7 +++")
+        self.assertEqual(port.parse_run(text, [("write", 1)], threads=True).status, 0)
+
+    def test_threads_refuses_signal(self):
+        with self.assertRaises(port.Refusal):
+            port.parse_run(self.JAVA + "100 +++ killed by SIGKILL +++\n", [("write", 1)], threads=True)
+
     def test_refuses_unfinished(self):
         self.refused("read(0,  <unfinished ...>\n+++ exited with 0 +++\n", ["unfinished or resumed call"])
 

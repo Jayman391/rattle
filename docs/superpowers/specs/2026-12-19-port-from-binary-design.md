@@ -115,6 +115,18 @@ It links to the `rattle` and `antt` skills and does not repeat them.
 
 Piece 2 is a separate change with its own review, since it touches trusted code and needs the Lean build. It may change only `Main.lean` and add the test script. If a call's buffers can't be reached from there, it stops and comes back with what it would need. It needs a native x86-64 Linux machine: `x86-run` requires Linux 6.7 or later, Landlock and a Haswell-class processor, and is not expected to run under emulation.
 
+### Piece 3: one program, six languages
+
+Added 2026-12-19 at the user's request. The recorder watches system calls, so the source language of the binary should not matter. This piece tests that claim.
+
+- A second example, `rattle/tools/port/example/hello/`: one Rattle program that writes `Hello, world!` and a newline to descriptor 1 and exits with 0.
+- Six recordings as its evidence, one each of a hello world in C, Rust, Fortran, Go, Python and Java, each made with `strace -f -xx` and converted with `--keep write:1`.
+- The spec says that the bytes written to descriptor 1, joined in order, are the expected text, and that the status is 0. It does not fix the number of `write` calls, since a runtime may split its output. A language whose text differs (Fortran's list-directed `print` starts with a space) is recorded from a program written to print exactly the expected bytes; if that is not possible the difference is stated and the language is left out, not hidden in the spec.
+- **The single-thread rule.** Java runs `main` on a second thread and Go starts several, so a recording needs `strace -f`, which the converter refused. The converter gains `--threads`: it accepts pid prefixes when every kept call comes from one thread, takes the status from the process `strace` was given, and counts a dropped call that another thread's line split in two. It still refuses a kept call from a second thread, a split kept call and a run killed by a signal. Without `--threads` nothing changes, so the x86 model's `[pid N]` lines are refused as before and `calls_check.sh` stands.
+- What it shows: the recording and conversion path is independent of the language. It does not test Rattle harder than one hello world would, and like every recording it is evidence about those runs only.
+
+Unknown until recorded: whether a run includes signal lines (`--- SIGSEGV ... ---` at JVM start, `SIGURG` in Go), which the converter refuses as unrecognised. If one does, that comes back to the user as a new decision; the rule is not widened without it.
+
 ## Risks
 
 - **Evidence may be laborious.** `cat`'s spec has "there exists" parts (`Copying`, `EndsWith`), so a statement about a run needs its witnesses written out, with `refl` for the parts that compute. For short runs this should be a few lines each, but it is unproven. The plan's first step is a spike: state and prove one run against the existing `cat` spec. If one run takes more than about twenty lines, stop and bring that back before building the rest.

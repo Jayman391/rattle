@@ -27,7 +27,8 @@ CALL = re.compile(r'(\w+)\((\d+), "((?:\\x[0-9a-f]{2})*)"(\.\.\.)?, (\d+)\)\s*= 
 FAILED_READ = re.compile(r"read\(\d+, 0x[0-9a-f]+, \d+\)\s*= -\d+ .*")
 EXIT = re.compile(r"\+\+\+ exited with (\d+) \+\+\+")
 SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+(?: \(core dumped\))? \+\+\+")
-PID = re.compile(r"(?:\d+ |\[pid +\d+\] )")
+PID = re.compile(r"(?:(\d+) |\[pid +(\d+)\] )")
+SPLIT = re.compile(r"(?:(\w+)\(.*<unfinished \.\.\.>|<\.\.\. (\w+) resumed>.*)")
 RUN_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
@@ -41,20 +42,33 @@ def parse_keep(text):
     return out
 
 
-def parse_run(text, keep):
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-    for line in lines:  # run-level refusals, before the kept/unkept split
-        if PID.match(line):
+def parse_run(text, keep, threads=False):
+    """With threads (a `strace -f` recording), every kept call must come from one thread."""
+    names = {k for k, _ in keep}
+    lines, calls, dropped, status, owner = [], [], {}, None, None
+    for line in (l.strip() for l in text.splitlines() if l.strip()):  # run-level refusals first
+        pid, m = None, PID.match(line)
+        if m and not threads:
             raise Refusal("more than one process (pid prefix) in: " + line)
-        if "<unfinished ...>" in line or line.startswith("<..."):
-            raise Refusal("unfinished or resumed call in: " + line)
+        if m:
+            pid, line = m.group(1) or m.group(2), line[m.end():]
         if SIGNAL.fullmatch(line):
             raise Refusal("run did not exit normally: " + line)
-    calls, dropped, status = [], {}, None
-    for line in lines:
+        if "<unfinished ...>" in line or line.startswith("<..."):
+            s = SPLIT.fullmatch(line)
+            # ponytail: a kept call split by another thread is refused, not joined; record again.
+            if not threads or not s or (s.group(1) or s.group(2)) in names:
+                raise Refusal("unfinished or resumed call in: " + line)
+            if s.group(1):
+                dropped[s.group(1)] = dropped.get(s.group(1), 0) + 1
+            continue
+        lines.append((pid, line))
+    first = lines[0][0] if lines else None  # strace starts with the process it was given
+    for pid, line in lines:
         m = EXIT.fullmatch(line)
         if m:
-            status = int(m.group(1))
+            if pid == first:
+                status = int(m.group(1))
             continue
         h = HEAD.match(line)
         n = re.match(r"(\w+)\(", line)
@@ -91,6 +105,9 @@ def parse_run(text, keep):
             raise Refusal("write buffer has %d bytes but size is %d: %s" % (len(data), size, line))
         if name == "read" and result >= 0 and len(data) != result:
             raise Refusal("read buffer has %d bytes but result is %d: %s" % (len(data), result, line))
+        if calls and pid != owner:
+            raise Refusal("kept calls come from more than one thread: " + line)
+        owner = pid
         calls.append(Call(name, fd, size, data, result))
     if status is None:
         raise Refusal("no exit line")
@@ -141,8 +158,8 @@ def convert(args):
         with open(path, "rb") as f:
             raw = f.read()
         header.append("-- source: %s sha256 %s" % (os.path.basename(path), hashlib.sha256(raw).hexdigest()))
-        runs.append((name, parse_run(raw.decode("utf-8"), keep)))
-    header.append("-- --keep " + args.keep)
+        runs.append((name, parse_run(raw.decode("utf-8"), keep, args.threads)))
+    header.append("-- --keep " + args.keep + (" --threads" if args.threads else ""))
     for name, run in runs:
         counts = ", ".join("%s %d" % kv for kv in sorted(run.dropped.items())) or "none"
         header.append("-- %sdropped: %s" % (name + " " if len(runs) > 1 else "", counts))
@@ -157,6 +174,7 @@ def main(argv):
     c = sub.add_parser("convert")
     c.add_argument("files", nargs="+")
     c.add_argument("--keep", required=True)
+    c.add_argument("--threads", action="store_true", help="accept a strace -f recording whose kept calls all come from one thread")
     c.add_argument("--module", default="Runs")
     c.add_argument("--output", required=True)
     args = ap.parse_args(argv)

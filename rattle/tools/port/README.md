@@ -10,7 +10,7 @@ Only `read` and `write` can be kept. A failed call is `negsuc (e - 1)` for error
 
 It refuses, with a message and status 1:
 
-- a run with more than one process or thread
+- a run with more than one process or thread, unless `--threads` is given (below)
 - an unfinished or resumed call
 - a run killed by a signal
 - a buffer that `strace` cut short (`...`), or one whose length is not the call's size or result
@@ -20,6 +20,8 @@ It refuses, with a message and status 1:
 - a `--keep` item whose descriptor is not a number ("bad --keep item")
 - a file stem that is not a valid run name ("bad run name"), or two inputs with the same stem ("two input files have the same name")
 - a run with no exit line ("no exit line"), or a line it does not recognise
+
+With `--threads` it takes a `strace -f` recording, in which each line starts with a process number, when every kept call comes from one thread. Java needs this, since it runs `main` on a second thread. The status is that of the process `strace` was given. A dropped call that another thread's line split in two is counted once; a split kept call, or kept calls from two threads, is refused. The header comment records the option.
 
 ## Tests
 
