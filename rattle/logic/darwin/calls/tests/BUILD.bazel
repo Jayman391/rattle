@@ -1,4 +1,14 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# AnTT test library for RattleDarwin (`RattleDarwinTests`).
+load("//bazel:antt.bzl", "antt_library")
+
+antt_library(
+    name = "tests",
+    deps = [
+        "//logic/darwin/calls",
+        "//logic/semantics/denotation",
+        "//logic/semantics/integers",
+        "//logic/semantics/language",
+    ],
+)

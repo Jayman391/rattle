@@ -1,4 +1,28 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# AnTT test library for RattleDarwinProcess (checked with `antt check --no-cache src`).
+load("//bazel:antt.bzl", "antt_library")
+
+antt_library(
+    name = "tests",
+    deps = [
+        "//compiler/backend/refinement/arm64",
+        "//compiler/backend/refinement/arm64/tests",
+        "//compiler/backend/refinement/behavior",
+        "//compiler/backend/refinement/darwin",
+        "//compiler/backend/refinement/function",
+        "//compiler/backend/refinement/instances",
+        "//logic/darwin/calls",
+        "//logic/darwin/inputs",
+        "//logic/guarantees",
+        "//logic/guarantees/typecheck",
+        "//logic/semantics/denotation",
+        "//logic/semantics/ieee",
+        "//logic/semantics/integers",
+        "//logic/semantics/language",
+        "//logic/semantics/machine",
+        "//logic/semantics/machine/tests",
+        "//logic/semantics/memory",
+        "//logic/semantics/trees",
+    ],
+)
