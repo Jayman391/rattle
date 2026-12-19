@@ -261,7 +261,10 @@ def writeBack (x : Reached setup Start) : IO (Reached setup Start) := do
       let offset := v.filePage ((a + size).toNat / pageBytes) * pageBytes
       Outside.growing (← line i) number (packWords [offset, gained.toNat])
   | some (.notice i (.sigaction _ action)) => Outside.setSigchldAction (← line i) action
-  | some (.notice i (.started j _)) => Outside.copyName (← line i) (← line j)
+  | some (.notice i (.started j _)) =>
+    Outside.copyName (← line i) (← line j)
+    -- The model makes the thread itself, so no request shows it; `port.py` refuses this line.
+    writeCall calls s!"[pid {j}] +++ started +++"
   | some (.notice _ (.forked _ (some j) _)) => Outside.attachVforkChild (← line j)
   | _ => pure ()
   return access x found (finds := true)
@@ -379,7 +382,7 @@ partial def loop (x : Reached setup Start) (waiting : List Waiting) (exposed : B
   let pending ← IO.lazyPure fun _ => rootPending x.state.kernel
   let x := x.forget.runSlice i (splitmix64 seed) deadline (overrule (← sealed.get))
   let sent := x.state.sent i
-  let x ← writeBack sealed lines x
+  let x ← writeBack sealed lines calls x
   if shares then Outside.sharedMemoryTurn false
   let now := x.state.threads.get i
   if let some o := x.state.stop setup i then
