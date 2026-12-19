@@ -548,7 +548,7 @@ encode (vec_mov_gpr elem_bits lane signed rn rd) =
     ]
 encode (vec_ext imm4 rm rn rd) =
     only_if (ltb imm4 16 && ltb rm 32 && ltb rn 32 && ltb rd 32)
-      (0x6e000000 + rm * 2 ^ 16 + imm4 * 1024 + rn * 32 + rd)
+      (0x6e000000 + rm * 2 ^ 16 + imm4 * 2 ^ 11 + rn * 32 + rd)
 encode (vec_tbl rm rn rd) =
     only_if (ltb rm 32 && ltb rn 32 && ltb rd 32) (0x4e000000 + rm * 2 ^ 16 + rn * 32 + rd)
 encode (vec_rev group_bits elem_bits rn rd) =
@@ -557,7 +557,7 @@ encode (vec_rev group_bits elem_bits rn rd) =
         (cond (eqb elem_bits 16) (some 1) (cond (eqb elem_bits 32) (some 2) none)) in
     let opc_opt : Option (ℕ × ℕ) =
       cond (eqb group_bits 64) (some (0, 0))
-        (cond (eqb group_bits 32) (some (1, 0)) (cond (eqb group_bits 16) (some (1, 1)) none)) in
+        (cond (eqb group_bits 32) (some (1, 0)) (cond (eqb group_bits 16) (some (0, 1)) none)) in
     elim sz_opt [
       | none ↦ none
       | some sz ↦ elim opc_opt [
@@ -880,7 +880,9 @@ decode_fp_neon w =
                         some (vec_bit op rm rn rd))
                       (cond
                         (eqb (field w 24 8) 0x6e && eqb (field w 21 1) 1 && eqb (field w 10 6) 7)
-                        (some (vec_bit (cond (eqb (field w 22 2) 0) veor vbsl) rm rn rd))
+                        (let c = field w 22 2 in
+                          cond (eqb c 0) (some (vec_bit veor rm rn rd))
+                            (cond (eqb c 1) (some (vec_bit vbsl rm rn rd)) none))
                         (cond (eqb (field w 10 22) (0x6e205800 / 1024)) (some (vec_mvn rn rd)) (
                           cond
                             (eqb (field w 24 8) 0x4e
@@ -924,8 +926,9 @@ decode_fp_neon w =
                                   (cond
                                     (eqb (field w 24 8) 0x6e
                                       && eqb (field w 21 3) 0
-                                      && eqb (field w 14 2) 0)
-                                    (some (vec_ext (field w 10 4) rm rn rd))
+                                      && eqb (field w 15 1) 0
+                                      && eqb (field w 10 1) 0)
+                                    (some (vec_ext (field w 11 4) rm rn rd))
                                     (cond
                                       (eqb (field w 24 5) 0x0f
                                         && bit_set w 30
@@ -989,12 +992,12 @@ decode_fp_neon w =
                                             elim op_opt [
                                               | some op ↦ some (vec_int_bin bits op rm rn rd)
                                               | none ↦
-                                                  cond (eqb u 1 && eqb (field w 10 12) 0x02e)
+                                                  cond (eqb u 1 && eqb (field w 10 12) 0x82e)
                                                     (some (vec_int_neg bits rn rd))
                                                     (cond (eqb op6 2 && ltb sz 3)
                                                       (some
                                                         (vec_rev (cond (eqb u 0) 64 32) bits rn rd))
-                                                      (cond (eqb u 1 && eqb op6 6 && eqb sz 0)
+                                                      (cond (eqb u 0 && eqb op6 6 && eqb sz 0)
                                                         (some (vec_rev 16 8 rn rd))
                                                         (cond (eqb w (0x6ea1f800 + rn * 32 + rd))
                                                           (some (vec_fp_sqrt binary32 rn rd))

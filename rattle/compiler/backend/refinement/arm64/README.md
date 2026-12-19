@@ -12,7 +12,7 @@ A model of user-space ARMv8-A (A64) for `apple_arm64`. Nothing here is tested ag
 
 ## What is proved
 
-That `decode` inverts `encode` on the instructions that `encode` produces. `Memory` defines `Coupled`, a relation to MIR's `RattleMachine.World`, but no transition is proved to keep it. The model isn't yet shown to allow every behavior that ARMv8 allows: loads are never reordered, for example.
+That `decode` inverts `encode` on the instructions that `encode` produces. The tests also check 46 encodings against the words that clang assembles, and a few bitfield results measured on an M-series CPU. Other encodings are not checked against hardware. `Memory` defines `Coupled`, a relation to MIR's `RattleMachine.World`, but no transition is proved to keep it. The model isn't yet shown to allow every behavior that ARMv8 allows: loads are never reordered, for example.
 
 ## What is assumed
 

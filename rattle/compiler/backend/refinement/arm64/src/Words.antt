@@ -228,18 +228,6 @@ decode_bit_masks bits n immr imms =
               trunc bits (replicate_bits telem esize bits)))
     ]
 
--- Helper for UBFM/SBFM/BFM using ARMv8-A bitfield masks.
-abbrev pub bitfield_masks : (bits immr imms : ℕ) → ℕ × ℕ × ℕ
-bitfield_masks bits immr imms =
-    let r = immr % bits in
-    let s = imms % bits in
-    let diff = (s + bits - r) % bits in
-    let mask_s = ones (suc s) in
-    let wmask =
-      cond (leb r s) (shift_ror bits mask_s r)
-        (trunc bits (ones (suc diff) * 2 ^ (bits - r) + ones (suc s))) in
-    let tmask = ones (suc diff) in (r, s, trunc bits (cond (leb r s) (ones (suc (s - r))) tmask))
-
 abbrev pub bfm_op : (bits dst src immr imms : ℕ) → ℕ
 bfm_op bits dst src immr imms =
     let d = trunc bits dst in
@@ -249,7 +237,8 @@ bfm_op bits dst src immr imms =
     let w = shift_ror bits x r in
     let top_mask = ones (suc s) in
     let wmask = shift_ror bits top_mask r in
-    let tmask = cond (leb r s) (ones (suc (s - r)) * 2 ^ r) (ones (suc (s + bits - r))) in
+    -- `DecodeBitMasks` leaves `tmask` unrotated: the low `(s - r) mod bits + 1` bits.
+    let tmask = ones (suc ((s + bits - r) % bits)) in
     let bot = bit_or (bit_and d (bit_not bits wmask)) (bit_and w wmask) in
     trunc bits (bit_or (bit_and d (bit_not bits tmask)) (bit_and bot tmask))
 

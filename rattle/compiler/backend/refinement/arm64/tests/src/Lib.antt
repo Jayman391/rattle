@@ -11,17 +11,18 @@ use RattleArm64.Simd as Sm
 from RattleArm64.Step use MayRun, Registers, Step, exec_instr, fetch_word, is_stxr_fail
 from RattleArm64.Syntax use
     Instr, a1, a2, a4, a8, add_sub_ext, add_sub_imm, add_sub_shift, adr, atomic_cas, atomic_rmw,
-    bit_op1, bitfield, blr, br, branch_cond, branch_imm, branch_reg, clrex, clz, compare_branch,
-    cond_select, csel, csinc, div, dmb, extr, fadd, fmadd, fmul, fp_bin, fp_cmp, fp_cvt,
-    fp_from_int, fp_mov_gpr, fp_mul_add, fp_rint, fp_to_int, fp_un, fsqrt, hint, ish, ldadd,
+    bfm, bit_op1, bitfield, blr, br, branch_cond, branch_imm, branch_reg, clrex, clz,
+    compare_branch, cond_select, csel, csinc, div, dmb, extr, fadd, fmadd, fmul, fp_bin, fp_cmp,
+    fp_cvt, fp_from_int, fp_mov_gpr, fp_mul_add, fp_rint, fp_to_int, fp_un, fsqrt, hint, ish, ldadd,
     load_acquire, load_exclusive, load_s32, load_s64, load_store, load_store_pair, load_u,
     logical_imm, logical_shift, mov_wide, movk, movn, movz, mrs_tpidrro, mul_add_sub, mul_high, nop,
     op_and, op_orr, pair_post, pair_pre, post_index, pre_index, rbit, reg_off, ret, rev64, sbfm,
     store_exclusive, store_m, store_release, swp, test_branch, ubfm, unscaled_off, unsigned_off,
-    vadd, vand, vbsl, vcmeq, vec_bit, vec_dup_gpr, vec_fp_bin, vec_fp_sqrt, vec_ins_gpr,
-    vec_int_bin, vec_mov_gpr, vec_shift, vec_tbl, veor, vfadd, vfmul, vmul, vshl, vsshr, vushr,
-    vzip1
-from RattleArm64.Words use empty_flags, eq, lsl, ne, smulh_op, trunc, umulh_op, uxtw
+    vadd, vand, vbic, vbsl, vcmeq, vcmge, vcmgt, vcmhi, vcmhs, vec_bit, vec_dup_gpr, vec_ext,
+    vec_fp_bin, vec_fp_sqrt, vec_ins_gpr, vec_int_bin, vec_int_neg, vec_mov_gpr, vec_mvn, vec_rev,
+    vec_shift, vec_tbl, veor, vfadd, vfcmeq, vfcmge, vfcmgt, vfdiv, vfmul, vfsub, vmul, vorn, vorr,
+    vshl, vsshr, vsub, vushr, vuzp1, vuzp2, vzip1, vzip2
+from RattleArm64.Words use bfm_op, empty_flags, eq, lsl, ne, smulh_op, trunc, umulh_op, uxtw
 from RattleDenotation.Operations use for_frame, on_memory, reserve
 from RattleFunction.Agreement use Agree, Encodes, MayBecome, has_byte
 from RattleFunction.Cache use no_updates
@@ -354,6 +355,19 @@ smulh_neg1_neg1 = refl
 
 pub smulh_min_neg1 : smulh_op (2 ^ 63) (2 ^ 64 - 1) ≡ 0
 smulh_min_neg1 = refl
+
+-- Values measured on an M-series CPU.
+-- `bfxil x0, x1, #4, #8` is `bfm x0, x1, #4, #11`.
+pub bfxil_64 : bfm_op 64 0xaaaa 0x1234 4 11 ≡ 0xaa23
+bfxil_64 = refl
+
+-- `bfxil w0, w1, #4, #8`
+pub bfxil_32 : bfm_op 32 0xaaaa 0x1234 4 11 ≡ 0xaa23
+bfxil_32 = refl
+
+-- `bfi x0, x1, #8, #4` is `bfm x0, x1, #56, #3`.
+pub bfi_64 : bfm_op 64 0xffff 5 56 3 ≡ 0xf5ff
+bfi_64 = refl
 
 pub ldrsb_x_sign_extends :
     elim (exec_instr all_rw (load_store a1 load_s64 (unsigned_off 0) 0 2) (
@@ -973,3 +987,201 @@ entry_is_entry = record {
   };
   has_frame = refl;
 }
+
+-- ## Encodings from clang
+
+-- Each instruction encodes to the word that `clang -arch arm64` assembles, and that word decodes back.
+abbrev Assembles : Instr → ℕ → Type 0
+Assembles it w = (encode it ≡ some w) × (decode w ≡ some it)
+
+-- `add v1.16b, v2.16b, v3.16b`
+pub asm_add_v1_16b_v2_16b_v3_16b : Assembles (vec_int_bin 8 vadd 3 2 1) 0x4e238441
+asm_add_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `sub v1.4s, v2.4s, v3.4s`
+pub asm_sub_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vsub 3 2 1) 0x6ea38441
+asm_sub_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `mul v1.8h, v2.8h, v3.8h`
+pub asm_mul_v1_8h_v2_8h_v3_8h : Assembles (vec_int_bin 16 vmul 3 2 1) 0x4e639c41
+asm_mul_v1_8h_v2_8h_v3_8h = (refl, refl)
+
+-- `cmeq v1.2d, v2.2d, v3.2d`
+pub asm_cmeq_v1_2d_v2_2d_v3_2d : Assembles (vec_int_bin 64 vcmeq 3 2 1) 0x6ee38c41
+asm_cmeq_v1_2d_v2_2d_v3_2d = (refl, refl)
+
+-- `cmhi v1.4s, v2.4s, v3.4s`
+pub asm_cmhi_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vcmhi 3 2 1) 0x6ea33441
+asm_cmhi_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `cmhs v1.4s, v2.4s, v3.4s`
+pub asm_cmhs_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vcmhs 3 2 1) 0x6ea33c41
+asm_cmhs_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `cmgt v1.4s, v2.4s, v3.4s`
+pub asm_cmgt_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vcmgt 3 2 1) 0x4ea33441
+asm_cmgt_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `cmge v1.4s, v2.4s, v3.4s`
+pub asm_cmge_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vcmge 3 2 1) 0x4ea33c41
+asm_cmge_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `zip1 v1.4s, v2.4s, v3.4s`
+pub asm_zip1_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vzip1 3 2 1) 0x4e833841
+asm_zip1_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `zip2 v1.4s, v2.4s, v3.4s`
+pub asm_zip2_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vzip2 3 2 1) 0x4e837841
+asm_zip2_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `uzp1 v1.4s, v2.4s, v3.4s`
+pub asm_uzp1_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vuzp1 3 2 1) 0x4e831841
+asm_uzp1_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `uzp2 v1.4s, v2.4s, v3.4s`
+pub asm_uzp2_v1_4s_v2_4s_v3_4s : Assembles (vec_int_bin 32 vuzp2 3 2 1) 0x4e835841
+asm_uzp2_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `neg v1.4s, v2.4s`
+pub asm_neg_v1_4s_v2_4s : Assembles (vec_int_neg 32 2 1) 0x6ea0b841
+asm_neg_v1_4s_v2_4s = (refl, refl)
+
+-- `and v1.16b, v2.16b, v3.16b`
+pub asm_and_v1_16b_v2_16b_v3_16b : Assembles (vec_bit vand 3 2 1) 0x4e231c41
+asm_and_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `bic v1.16b, v2.16b, v3.16b`
+pub asm_bic_v1_16b_v2_16b_v3_16b : Assembles (vec_bit vbic 3 2 1) 0x4e631c41
+asm_bic_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `orr v1.16b, v2.16b, v3.16b`
+pub asm_orr_v1_16b_v2_16b_v3_16b : Assembles (vec_bit vorr 3 2 1) 0x4ea31c41
+asm_orr_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `orn v1.16b, v2.16b, v3.16b`
+pub asm_orn_v1_16b_v2_16b_v3_16b : Assembles (vec_bit vorn 3 2 1) 0x4ee31c41
+asm_orn_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `eor v1.16b, v2.16b, v3.16b`
+pub asm_eor_v1_16b_v2_16b_v3_16b : Assembles (vec_bit veor 3 2 1) 0x6e231c41
+asm_eor_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `bsl v1.16b, v2.16b, v3.16b`
+pub asm_bsl_v1_16b_v2_16b_v3_16b : Assembles (vec_bit vbsl 3 2 1) 0x6e631c41
+asm_bsl_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `mvn v1.16b, v2.16b`
+pub asm_mvn_v1_16b_v2_16b : Assembles (vec_mvn 2 1) 0x6e205841
+asm_mvn_v1_16b_v2_16b = (refl, refl)
+
+-- `shl v1.4s, v2.4s, #3`
+pub asm_shl_v1_4s_v2_4s_3 : Assembles (vec_shift 32 vshl 3 2 1) 0x4f235441
+asm_shl_v1_4s_v2_4s_3 = (refl, refl)
+
+-- `ushr v1.4s, v2.4s, #3`
+pub asm_ushr_v1_4s_v2_4s_3 : Assembles (vec_shift 32 vushr 3 2 1) 0x6f3d0441
+asm_ushr_v1_4s_v2_4s_3 = (refl, refl)
+
+-- `sshr v1.2d, v2.2d, #3`
+pub asm_sshr_v1_2d_v2_2d_3 : Assembles (vec_shift 64 vsshr 3 2 1) 0x4f7d0441
+asm_sshr_v1_2d_v2_2d_3 = (refl, refl)
+
+-- `dup v1.4s, w2`
+pub asm_dup_v1_4s_w2 : Assembles (vec_dup_gpr 32 2 1) 0x4e040c41
+asm_dup_v1_4s_w2 = (refl, refl)
+
+-- `dup v1.2d, x2`
+pub asm_dup_v1_2d_x2 : Assembles (vec_dup_gpr 64 2 1) 0x4e080c41
+asm_dup_v1_2d_x2 = (refl, refl)
+
+-- `mov v1.s[2], w2`
+pub asm_mov_v1_s_2_w2 : Assembles (vec_ins_gpr 32 2 2 1) 0x4e141c41
+asm_mov_v1_s_2_w2 = (refl, refl)
+
+-- `umov w1, v2.s[2]`
+pub asm_umov_w1_v2_s_2 : Assembles (vec_mov_gpr 32 2 false 2 1) 0x0e143c41
+asm_umov_w1_v2_s_2 = (refl, refl)
+
+-- `mov x1, v2.d[1]`
+pub asm_mov_x1_v2_d_1 : Assembles (vec_mov_gpr 64 1 false 2 1) 0x4e183c41
+asm_mov_x1_v2_d_1 = (refl, refl)
+
+-- `smov w1, v2.b[3]`
+pub asm_smov_w1_v2_b_3 : Assembles (vec_mov_gpr 8 3 true 2 1) 0x0e072c41
+asm_smov_w1_v2_b_3 = (refl, refl)
+
+-- `ext v1.16b, v2.16b, v3.16b, #5`
+pub asm_ext_v1_16b_v2_16b_v3_16b_5 : Assembles (vec_ext 5 3 2 1) 0x6e032841
+asm_ext_v1_16b_v2_16b_v3_16b_5 = (refl, refl)
+
+-- `tbl v1.16b, {v2.16b}, v3.16b`
+pub asm_tbl_v1_16b_v2_16b_v3_16b : Assembles (vec_tbl 3 2 1) 0x4e030041
+asm_tbl_v1_16b_v2_16b_v3_16b = (refl, refl)
+
+-- `rev16 v1.16b, v2.16b`
+pub asm_rev16_v1_16b_v2_16b : Assembles (vec_rev 16 8 2 1) 0x4e201841
+asm_rev16_v1_16b_v2_16b = (refl, refl)
+
+-- `rev32 v1.8h, v2.8h`
+pub asm_rev32_v1_8h_v2_8h : Assembles (vec_rev 32 16 2 1) 0x6e600841
+asm_rev32_v1_8h_v2_8h = (refl, refl)
+
+-- `rev64 v1.4s, v2.4s`
+pub asm_rev64_v1_4s_v2_4s : Assembles (vec_rev 64 32 2 1) 0x4ea00841
+asm_rev64_v1_4s_v2_4s = (refl, refl)
+
+-- `fadd v1.4s, v2.4s, v3.4s`
+pub asm_fadd_v1_4s_v2_4s_v3_4s : Assembles (vec_fp_bin binary32 vfadd 3 2 1) 0x4e23d441
+asm_fadd_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `fsub v1.2d, v2.2d, v3.2d`
+pub asm_fsub_v1_2d_v2_2d_v3_2d : Assembles (vec_fp_bin binary64 vfsub 3 2 1) 0x4ee3d441
+asm_fsub_v1_2d_v2_2d_v3_2d = (refl, refl)
+
+-- `fmul v1.4s, v2.4s, v3.4s`
+pub asm_fmul_v1_4s_v2_4s_v3_4s : Assembles (vec_fp_bin binary32 vfmul 3 2 1) 0x6e23dc41
+asm_fmul_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `fdiv v1.2d, v2.2d, v3.2d`
+pub asm_fdiv_v1_2d_v2_2d_v3_2d : Assembles (vec_fp_bin binary64 vfdiv 3 2 1) 0x6e63fc41
+asm_fdiv_v1_2d_v2_2d_v3_2d = (refl, refl)
+
+-- `fcmeq v1.4s, v2.4s, v3.4s`
+pub asm_fcmeq_v1_4s_v2_4s_v3_4s : Assembles (vec_fp_bin binary32 vfcmeq 3 2 1) 0x4e23e441
+asm_fcmeq_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `fcmge v1.4s, v2.4s, v3.4s`
+pub asm_fcmge_v1_4s_v2_4s_v3_4s : Assembles (vec_fp_bin binary32 vfcmge 3 2 1) 0x6e23e441
+asm_fcmge_v1_4s_v2_4s_v3_4s = (refl, refl)
+
+-- `fcmgt v1.2d, v2.2d, v3.2d`
+pub asm_fcmgt_v1_2d_v2_2d_v3_2d : Assembles (vec_fp_bin binary64 vfcmgt 3 2 1) 0x6ee3e441
+asm_fcmgt_v1_2d_v2_2d_v3_2d = (refl, refl)
+
+-- `fsqrt v1.2d, v2.2d`
+pub asm_fsqrt_v1_2d_v2_2d : Assembles (vec_fp_sqrt binary64 2 1) 0x6ee1f841
+asm_fsqrt_v1_2d_v2_2d = (refl, refl)
+
+-- `ldp q1, q2, [x3, #32]!`
+pub asm_ldp_q1_q2_x3_32 : Assembles (load_store_pair true true false 16 pair_pre 2 3 1 2) 0xadc10861
+asm_ldp_q1_q2_x3_32 = (refl, refl)
+
+-- `stp q1, q2, [x3], #-32`
+pub asm_stp_q1_q2_x3_32 :
+    Assembles (load_store_pair true false false 16 pair_post (2 ^ 64 - 2) 3 1 2) 0xacbf0861
+asm_stp_q1_q2_x3_32 = (refl, refl)
+
+-- `bfxil x1, x2, #4, #8`
+pub asm_bfxil_x1_x2_4_8 : Assembles (bitfield true bfm 4 11 2 1) 0xb3442c41
+asm_bfxil_x1_x2_4_8 = (refl, refl)
+
+-- `extr x1, x2, x3, #7`
+pub asm_extr_x1_x2_x3_7 : Assembles (extr true 3 7 2 1) 0x93c31c41
+asm_extr_x1_x2_x3_7 = (refl, refl)
+
+-- `bit` and `bif` are not modelled, so they must not decode as `bsl`.
+pub asm_bit_rejected : decode 0x6ea31c41 ≡ none
+asm_bit_rejected = refl
+
+pub asm_bif_rejected : decode 0x6ee31c41 ≡ none
+asm_bif_rejected = refl
