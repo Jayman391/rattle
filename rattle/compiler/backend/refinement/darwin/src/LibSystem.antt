@@ -1,0 +1,343 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal AAPCS64 contracts for `/usr/lib/libSystem.B.dylib` trampoline entries on Darwin arm64.
+-- Covers virtual memory (16 KiB granularity + W^X), pthreads, ulock/os_sync futexes, Darwin's
+-- special TLV calling convention (`X0`/`X16`/`X17`/`NZCV` only), per-thread `*__error()`,
+-- termination, and POSIX syscall dispatch bridged to `darwin_calls` (`-1` + `*errno` ↔ `-errno`).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArm64.Memory use Arm64Memory, is_empty_pending
+from RattleArm64.Step use Registers
+from RattleArm64.Words use read_le, trunc, write_le
+from RattleDarwin.SystemCalls use darwin_calls
+from RattleDarwinProcess.Dyld use
+    LibSysSym, PageProt, prot_none, sym_clock_gettime, sym_close, sym_open, sym_posix, sym_read,
+    sym_write
+from RattleDarwinProcess.MachO use
+    align_up_16k, darwin_page_size, has_prot, vm_prot_exec, vm_prot_read, vm_prot_write
+from RattleDenotation.Platform use Event, Exchange, map_refused, replied, requested, spawn_refused
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## Darwin errno and mmap constants
+
+abbrev pub map_failed : ℕ
+map_failed = 2 ^ 64 - 1
+
+abbrev pub eperm : ℕ
+eperm = 1
+
+abbrev pub enomem : ℕ
+enomem = 12
+
+abbrev pub eacces : ℕ
+eacces = 13
+
+abbrev pub einval : ℕ
+einval = 22
+
+abbrev pub eagain : ℕ
+eagain = 35
+
+abbrev pub etimedout : ℕ
+etimedout = 60
+
+abbrev pub sigpipe : ℕ
+sigpipe = 13
+
+abbrev pub sigabrt : ℕ
+sigabrt = 6
+
+abbrev pub sigkill : ℕ
+sigkill = 9
+
+abbrev pub sigterm : ℕ
+sigterm = 15
+
+abbrev pub map_private : ℕ
+map_private = 0x2
+
+abbrev pub map_anon : ℕ
+map_anon = 0x1000
+
+abbrev pub ul_compare_and_wait : ℕ
+ul_compare_and_wait = 1
+
+abbrev pub ulf_wake_all : ℕ
+ulf_wake_all = 0x100
+
+-- ## AAPCS64 callee-saved and Darwin TLV register preservation
+
+-- Standard AAPCS64 C function call preserves X19..X29, SP, TPIDRRO_EL0, and low 64 bits (D8..D15)
+-- of V8..V15, and returns to `before.x 30`.
+abbrev pub preserves_aapcs64 : Registers → Registers → Bool
+preserves_aapcs64 before after =
+    eqb after.pc (trunc 64 (before.x 30))
+    && eqb after.sp before.sp
+    && eqb after.tpidrro before.tpidrro
+    && eqb (after.x 19) (before.x 19)
+    && eqb (after.x 20) (before.x 20)
+    && eqb (after.x 21) (before.x 21)
+    && eqb (after.x 22) (before.x 22)
+    && eqb (after.x 23) (before.x 23)
+    && eqb (after.x 24) (before.x 24)
+    && eqb (after.x 25) (before.x 25)
+    && eqb (after.x 26) (before.x 26)
+    && eqb (after.x 27) (before.x 27)
+    && eqb (after.x 28) (before.x 28)
+    && eqb (after.x 29) (before.x 29)
+    && eqb (trunc 64 (after.v 8)) (trunc 64 (before.v 8))
+    && eqb (trunc 64 (after.v 9)) (trunc 64 (before.v 9))
+    && eqb (trunc 64 (after.v 10)) (trunc 64 (before.v 10))
+    && eqb (trunc 64 (after.v 11)) (trunc 64 (before.v 11))
+    && eqb (trunc 64 (after.v 12)) (trunc 64 (before.v 12))
+    && eqb (trunc 64 (after.v 13)) (trunc 64 (before.v 13))
+    && eqb (trunc 64 (after.v 14)) (trunc 64 (before.v 14))
+    && eqb (trunc 64 (after.v 15)) (trunc 64 (before.v 15))
+
+-- Darwin arm64 TLV thunk (`_tlv_bootstrap` / `tlv_get_addr`): preserves every register except
+-- `X0`, `X16`, `X17`, and `NZCV` (matching Apple's ABI).
+abbrev pub preserves_tlv_abi : Registers → Registers → Type 0
+preserves_tlv_abi before after =
+    (after.pc ≡ trunc 64 (before.x 30))
+    × (after.sp ≡ before.sp)
+    × (after.tpidrro ≡ before.tpidrro)
+    × ((i : ℕ) → ¬ (i ≡ 0) → ¬ (i ≡ 16) → ¬ (i ≡ 17) → after.x i ≡ before.x i)
+    × ((i : ℕ) → after.v i ≡ before.v i)
+
+-- Convert a Rattle `SystemCall` integer result (`≥ 0` or `-errno`) to Darwin `libSystem` C return
+-- value (`X0`) and optional `errno` value written to `*__error()`.
+abbrev pub to_darwin_c_return : ℤ → ℕ × Option ℕ
+to_darwin_c_return (pos n) = (trunc 64 n, none)
+to_darwin_c_return (negsuc n) = (map_failed, some (n + 1))
+
+-- Set `errno` cell for `tid` in `ram`.
+abbrev pub write_errno : (errno_addr err : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+write_errno errno_addr err ram = write_le 4 err errno_addr ram
+
+-- Check W^X on Darwin `mmap`/`mprotect` protection flags.
+abbrev pub is_valid_darwin_prot : ℕ → Bool
+is_valid_darwin_prot prot = not (has_prot prot vm_prot_write && has_prot prot vm_prot_exec)
+
+abbrev pub prot_of_darwin_flags : ℕ → PageProt
+prot_of_darwin_flags prot = record {
+  readable = has_prot prot vm_prot_read;
+  writable = has_prot prot vm_prot_write;
+  executable = has_prot prot vm_prot_exec;
+}
+
+-- Entry precondition for any external `libSystem.B.dylib` call:
+-- 16-byte aligned `SP`, live stack above the guard page, and all prior plain stores flushed.
+abbrev pub can_call_libsystem : Registers → Arm64Memory → ThreadId → Range → Bool
+can_call_libsystem regs mem tid stack =
+    eqb (regs.sp % 16) 0
+    && is_empty_pending (mem.pending_stores tid)
+    && leb stack.start regs.sp
+    && leb regs.sp (stack.start + stack.size)
+
+-- ## State-independent contracts for individual `libSystem` calls
+
+-- `___error()` returns the thread's 4-byte aligned `errno` cell address in `X0` without mutating RAM.
+pub record ErrorCallEffect (before after : Registers) (errno_addr : ℕ) : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub returns_errno_ptr : after.x 0 ≡ errno_addr
+
+-- Darwin `_tlv_bootstrap(desc)` returns `tls_base + offset` in `X0` with TLV register preservation.
+pub record TlvCallEffect (before after : Registers) (tls_offset : ℕ) : Type 0 where
+  pub abi : preserves_tlv_abi before after
+  pub returns_addr : after.x 0 ≡ trunc 64 (before.tpidrro + tls_offset)
+
+-- `_mmap(0, len, prot, MAP_PRIVATE|MAP_ANON, -1, 0)` at 16 KiB page granularity with W^X.
+pub data MmapOutcome (before after : Registers) (ram_before ram_after : ℕ → ℕ)
+    (perms_before perms_after : ℕ → PageProt) (errno_addr : ℕ) (events : List Event) : Type 0 where
+  mmap_ok : (base aligned_len : ℕ)
+      → (0 < before.x 1)
+      → (aligned_len ≡ align_up_16k (before.x 1))
+      → (base % darwin_page_size ≡ 0)
+      → (2 ^ 32 ≤ base)
+      → (base + aligned_len ≤ 2 ^ 47 - darwin_page_size)
+      → (is_valid_darwin_prot (before.x 2) ≡ true)
+      → ((a : ℕ) → in_range (range base aligned_len) a ≡ true → perms_before a ≡ prot_none)
+      → (after.x 0 ≡ base)
+      → (preserves_aapcs64 before after ≡ true)
+      → ((a : ℕ) → in_range (range base aligned_len) a ≡ true → ram_after a ≡ 0)
+      → ((a : ℕ) → in_range (range base aligned_len) a ≡ false → ram_after a ≡ ram_before a)
+      → ((a : ℕ)
+          → in_range (range base aligned_len) a ≡ true
+          → perms_after a ≡ prot_of_darwin_flags (before.x 2))
+      → ((a : ℕ) → in_range (range base aligned_len) a ≡ false → perms_after a ≡ perms_before a)
+      → (events ≡ [])
+      → MmapOutcome before after ram_before ram_after perms_before perms_after errno_addr events
+  mmap_refused :
+      (after.x 0 ≡ map_failed)
+      → (preserves_aapcs64 before after ≡ true)
+      → (ram_after ≡ write_errno errno_addr enomem ram_before)
+      → (perms_after ≡ perms_before)
+      → (events ≡ [ map_refused (before.x 1) ])
+      → MmapOutcome before after ram_before ram_after perms_before perms_after errno_addr events
+  mmap_invalid_wx :
+      (is_valid_darwin_prot (before.x 2) ≡ false)
+      → (after.x 0 ≡ map_failed)
+      → (preserves_aapcs64 before after ≡ true)
+      → (ram_after ≡ write_errno errno_addr eacces ram_before)
+      → (perms_after ≡ perms_before)
+      → (events ≡ [])
+      → MmapOutcome before after ram_before ram_after perms_before perms_after errno_addr events
+
+-- `_munmap(addr, len)` requires 16 KiB-aligned `addr` and positive `len`.
+pub record MunmapEffect (before after : Registers) (ram_before ram_after : ℕ → ℕ)
+    (perms_before perms_after : ℕ → PageProt) (errno_addr : ℕ) : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub aligned : before.x 0 % darwin_page_size ≡ 0
+  pub positive : 0 < before.x 1
+  pub returns_zero : after.x 0 ≡ 0
+  pub unmapped : (a : ℕ)
+      → in_range (range (before.x 0) (align_up_16k (before.x 1))) a ≡ true
+      → perms_after a ≡ prot_none
+  pub kept_perms : (a : ℕ)
+      → in_range (range (before.x 0) (align_up_16k (before.x 1))) a ≡ false
+      → perms_after a ≡ perms_before a
+  pub kept_ram : ram_after ≡ ram_before
+
+-- `_mprotect(addr, len, prot)` enforces 16 KiB alignment and W^X.
+pub data MprotectOutcome (before after : Registers) (ram_before ram_after : ℕ → ℕ)
+    (perms_before perms_after : ℕ → PageProt) (errno_addr : ℕ) : Type 0 where
+  mprotect_ok :
+      (before.x 0 % darwin_page_size ≡ 0)
+      → (0 < before.x 1)
+      → (is_valid_darwin_prot (before.x 2) ≡ true)
+      → (after.x 0 ≡ 0)
+      → (preserves_aapcs64 before after ≡ true)
+      → (ram_after ≡ ram_before)
+      → ((a : ℕ)
+          → in_range (range (before.x 0) (align_up_16k (before.x 1))) a ≡ true
+          → perms_after a ≡ prot_of_darwin_flags (before.x 2))
+      → ((a : ℕ)
+          → in_range (range (before.x 0) (align_up_16k (before.x 1))) a ≡ false
+          → perms_after a ≡ perms_before a)
+      → MprotectOutcome before after ram_before ram_after perms_before perms_after errno_addr
+  mprotect_wx_denied :
+      (is_valid_darwin_prot (before.x 2) ≡ false)
+      → (after.x 0 ≡ map_failed)
+      → (preserves_aapcs64 before after ≡ true)
+      → (ram_after ≡ write_errno errno_addr eacces ram_before)
+      → (perms_after ≡ perms_before)
+      → MprotectOutcome before after ram_before ram_after perms_before perms_after errno_addr
+
+-- `_pthread_create(thread_out, attr, start_routine, arg)` either spawns a fresh thread with its own
+-- 16 KiB guard page, stack, TLS block, and `errno` cell, or returns `EAGAIN` (35) directly in `X0`.
+pub data PthreadCreateOutcome (before after : Registers) (events : List Event) : Type 0 where
+  spawned : (new_tid : ThreadId) (guard_r stack_r : Range) (tls_base errno_addr : ℕ)
+      → (guard_r.size ≡ darwin_page_size)
+      → (stack_r.start % darwin_page_size ≡ 0)
+      → (stack_r.size % darwin_page_size ≡ 0)
+      → (preserves_aapcs64 before after ≡ true)
+      → (after.x 0 ≡ 0)
+      → (events ≡ [])
+      → PthreadCreateOutcome before after events
+  refused : (asked_stack : ℕ)
+      → (preserves_aapcs64 before after ≡ true)
+      → (after.x 0 ≡ eagain)
+      → (events ≡ [ spawn_refused asked_stack ])
+      → PthreadCreateOutcome before after events
+
+-- `_pthread_detach(thread)` succeeds with 0 and preserves AAPCS64 callee-saved registers.
+pub record PthreadDetachEffect (before after : Registers) : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub returns_zero : after.x 0 ≡ 0
+
+-- `_pthread_self()` returns the calling thread's opaque handle without mutating RAM.
+pub record PthreadSelfEffect (before after : Registers) (self_handle : ℕ) : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub returns_handle : after.x 0 ≡ self_handle
+
+-- `_sched_yield()` yields the CPU and returns 0.
+pub record SchedYieldEffect (before after : Registers) : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub returns_zero : after.x 0 ≡ 0
+
+-- `___ulock_wait`, `___ulock_wait2`, `_os_sync_wait_on_address`, and
+-- `_os_sync_wait_on_address_with_deadline`: 32-bit aligned compare-and-block, wake, or timeout.
+pub data UlockWaitOutcome (addr expected : ℕ) (has_timeout : Bool) (before after : Registers)
+    (ram_before ram_after : ℕ → ℕ) (errno_addr : ℕ) : Type 0 where
+  ulock_mismatch :
+      (addr % 4 ≡ 0)
+      → ¬ (read_le 4 ram_before addr ≡ trunc 32 expected)
+      → (preserves_aapcs64 before after ≡ true)
+      → (after.x 0 ≡ 0)
+      → (ram_after ≡ ram_before)
+      → UlockWaitOutcome addr expected has_timeout before after ram_before ram_after errno_addr
+  ulock_woken :
+      (addr % 4 ≡ 0)
+      → (read_le 4 ram_before addr ≡ trunc 32 expected)
+      → (preserves_aapcs64 before after ≡ true)
+      → (after.x 0 ≡ 0)
+      → (ram_after ≡ ram_before)
+      → UlockWaitOutcome addr expected has_timeout before after ram_before ram_after errno_addr
+  ulock_timed_out :
+      (addr % 4 ≡ 0)
+      → (has_timeout ≡ true)
+      → (preserves_aapcs64 before after ≡ true)
+      → (after.x 0 ≡ map_failed)
+      → (ram_after ≡ write_errno errno_addr etimedout ram_before)
+      → UlockWaitOutcome addr expected has_timeout before after ram_before ram_after errno_addr
+
+-- `___ulock_wake`, `_os_sync_wake_by_address_any`, and `_os_sync_wake_by_address_all`.
+pub record UlockWakeEffect (addr : ℕ) (before after : Registers) : Type 0 where
+  pub aligned : addr % 4 ≡ 0
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub returns_zero : after.x 0 ≡ 0
+
+-- `__exit(code)` and returning from `_main` via `sym_main_return_exit`.
+pub record ExitCallEffect (before : Registers) (code : ℕ) : Type 0 where
+  pub exit_code : code ≡ before.x 0 % 256
+
+-- `__rattle_pthread_exit()` terminates only a non-main worker thread.
+pub record PthreadExitEffect (tid : ThreadId) : Type 0 where
+  pub not_main : ¬ (tid ≡ 0)
+
+-- `_abort()` raises `SIGABRT` (no return).
+pub record AbortCallEffect : Type 0 where
+  pub signal : ℕ
+  pub is_sigabrt : signal ≡ sigabrt
+
+-- Bridge a POSIX `darwin_calls` exchange to Darwin `libSystem` C return (`X0`) and `*__error()`.
+pub record PosixCallEffect (tid : ThreadId) (before after : Registers)
+    (ram_before ram_after : ℕ → ℕ) (errno_addr : ℕ) (ex : Exchange) (events : List Event)
+    : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub retval : after.x 0 ≡ (to_darwin_c_return ex.result).0
+  pub errno_written : elim (to_darwin_c_return ex.result).1 [
+    | some err ↦ ram_after errno_addr ≡ err % 256
+    | none ↦ Unit {0}
+  ]
+  pub logged : events ≡ [ requested tid ex.request, replied tid ex ]
+
+-- Quick theorem: `to_darwin_c_return` maps every `-errno` (`negsuc n`) to `X0 = -1` and `errno = n + 1`.
+pub neg_result_sets_minus_one_and_errno :
+    (n : ℕ) → to_darwin_c_return (negsuc n) ≡ (map_failed, some (n + 1))
+neg_result_sets_minus_one_and_errno _ = refl
+
+-- Map a `LibSysSym` to the corresponding `darwin_calls` table key, if it is a POSIX syscall.
+abbrev pub posix_key_of : LibSysSym → Option String
+posix_key_of sym_clock_gettime = some "clock_gettime"
+posix_key_of sym_read = some "read"
+posix_key_of sym_write = some "write"
+posix_key_of sym_open = some "open"
+posix_key_of sym_close = some "close"
+posix_key_of (sym_posix name) = some name
+posix_key_of _ = none
+
+pub posix_write_maps_to_darwin_calls : elim (posix_key_of sym_write) [
+  | some k ↦ elim (darwin_calls k) [ some _ ↦ Unit {0} | none ↦ ⊥ ]
+  | none ↦ ⊥
+]
+posix_write_maps_to_darwin_calls = tt

@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 64-bit arm64 Mach-O image model with 16 KiB paging, W^X, TLS, GOT, and `LC_CODE_SIGNATURE`.
+
+from Prim.Native.Nat use bit_and, eq, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String, compare
+from RattleLanguage.Bytes use Range, in_range, overlap, range
+from RattleLanguage.Options use all
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ## Mach-O constants (arm64-apple-darwin)
+
+abbrev pub darwin_page_size : ℕ
+darwin_page_size = 16384
+
+abbrev pub mh_magic_64 : ℕ
+mh_magic_64 = 0xfeedfacf
+
+abbrev pub cpu_type_arm64 : ℕ
+cpu_type_arm64 = 0x0100000c
+
+abbrev pub cpu_subtype_arm64_all : ℕ
+cpu_subtype_arm64_all = 0
+
+abbrev pub mh_object : ℕ
+mh_object = 1
+
+abbrev pub mh_execute : ℕ
+mh_execute = 2
+
+-- Required Mach-O header flags for two-level non-interposed PIE executables.
+abbrev pub mh_noundefs : ℕ
+mh_noundefs = 0x1
+
+abbrev pub mh_dyldlink : ℕ
+mh_dyldlink = 0x4
+
+abbrev pub mh_twolevel : ℕ
+mh_twolevel = 0x80
+
+abbrev pub mh_pie : ℕ
+mh_pie = 0x200000
+
+abbrev pub vm_prot_read : ℕ
+vm_prot_read = 1
+
+abbrev pub vm_prot_write : ℕ
+vm_prot_write = 2
+
+abbrev pub vm_prot_exec : ℕ
+vm_prot_exec = 4
+
+abbrev pub libsystem_ordinal : ℕ
+libsystem_ordinal = 1
+
+abbrev pub libsystem_path : String
+libsystem_path = "/usr/lib/libSystem.B.dylib"
+
+abbrev pub dyld_path : String
+dyld_path = "/usr/lib/dyld"
+
+abbrev pub same_str : String → String → Bool
+same_str a b = elim (compare a b) [ eq ↦ true | _ ↦ false ]
+
+-- ## Target destination (`LC_BUILD_VERSION` platform codes)
+
+pub data Destination : Type 0 where
+  mac : Destination
+  device : Destination
+  simulator : Destination
+
+abbrev pub platform_id : Destination → ℕ
+platform_id mac = 1
+platform_id device = 2
+platform_id simulator = 7
+
+-- ## Segments, sections, GOT slots, TLS descriptors, and exports
+
+pub record Section64 : Type 0 where
+  pub segname : String
+  pub sectname : String
+  pub addr : ℕ
+  pub size : ℕ
+  pub fileoff : ℕ
+  pub flags : ℕ
+
+pub record Segment64 : Type 0 where
+  pub segname : String
+  pub vmaddr : ℕ
+  pub vmsize : ℕ
+  pub fileoff : ℕ
+  pub filesize : ℕ
+  pub maxprot : ℕ
+  pub initprot : ℕ
+  pub sections : List Section64
+
+abbrev pub seg_range : Segment64 → Range
+seg_range seg = range seg.vmaddr seg.vmsize
+
+abbrev pub has_prot : (prot bit : ℕ) → Bool
+has_prot prot bit = not (eqb (bit_and prot bit) 0)
+
+abbrev pub is_wx_segment : Segment64 → Bool
+is_wx_segment seg = has_prot seg.maxprot vm_prot_write && has_prot seg.maxprot vm_prot_exec
+
+abbrev pub is_init_wx_segment : Segment64 → Bool
+is_init_wx_segment seg = has_prot seg.initprot vm_prot_write && has_prot seg.initprot vm_prot_exec
+
+pub record GotSlot : Type 0 where
+  pub vmaddr : ℕ
+  pub dylib_ordinal : ℕ
+  pub symbol : String
+
+pub record TlvDescriptor : Type 0 where
+  pub vmaddr : ℕ
+  pub tls_offset : ℕ
+
+pub record ExportSymbol : Type 0 where
+  pub name : String
+  pub vmaddr : ℕ
+
+pub record CodeSignature : Type 0 where
+  pub dataoff : ℕ
+  pub datasize : ℕ
+
+pub record MachOFile : Type 0 where
+  pub magic : ℕ
+  pub cputype : ℕ
+  pub cpusubtype : ℕ
+  pub filetype : ℕ
+  pub flags : ℕ
+  pub destination : Destination
+  pub bytes : List ℕ
+  pub dylinker : String
+  pub dylibs : List String
+  pub pagezero_size : ℕ
+  pub text : Segment64
+  pub data_const : Segment64
+  pub data_seg : Segment64
+  pub linkedit : Segment64
+  pub entryoff : ℕ
+  pub got : List GotSlot
+  pub tlv_descriptors : List TlvDescriptor
+  pub tls_data_off : ℕ
+  pub tls_data_size : ℕ
+  pub tls_bss_size : ℕ
+  pub exports : List ExportSymbol
+  pub function_starts : List ℕ
+  pub code_signature : Option CodeSignature
+
+-- ## Alignment, W^X, and Mach-O well-formedness invariants
+
+abbrev pub align_up_16k : ℕ → ℕ
+align_up_16k n = let rem = n % darwin_page_size in cond (eqb rem 0) n (n + (darwin_page_size - rem))
+
+abbrev pub is_page_aligned_seg : Segment64 → Bool
+is_page_aligned_seg seg =
+    eqb (seg.vmaddr % darwin_page_size) 0
+    && eqb (seg.vmsize % darwin_page_size) 0
+    && ltb 0 seg.vmsize
+    && leb (seg.vmaddr + seg.vmsize) (2 ^ 47 - darwin_page_size)
+
+abbrev pub slice_fits : (total : ℕ) → Segment64 → Bool
+slice_fits total seg = leb seg.filesize seg.vmsize && leb (seg.fileoff + seg.filesize) total
+
+abbrev pub segments_disjoint : Segment64 → Segment64 → Bool
+segments_disjoint a b = not (overlap (seg_range a) (seg_range b))
+
+-- No writable+executable permissions anywhere (W^X enforced on macOS & iOS).
+abbrev pub HasNoWritableCode : MachOFile → Type 0
+HasNoWritableCode f =
+    (is_wx_segment f.text ≡ false)
+    × (is_wx_segment f.data_const ≡ false)
+    × (is_wx_segment f.data_seg ≡ false)
+    × (is_wx_segment f.linkedit ≡ false)
+    × (is_init_wx_segment f.text ≡ false)
+    × (is_init_wx_segment f.data_const ≡ false)
+    × (is_init_wx_segment f.data_seg ≡ false)
+    × (is_init_wx_segment f.linkedit ≡ false)
+
+-- Two-level namespace binding exclusively against `/usr/lib/libSystem.B.dylib` (ordinal 1),
+-- forbidding flat-namespace lookup and interposition.
+abbrev pub is_non_interposed_got : Segment64 → GotSlot → Bool
+is_non_interposed_got dc slot =
+    eqb slot.dylib_ordinal libsystem_ordinal
+    && eqb (slot.vmaddr % 8) 0
+    && in_range (seg_range dc) slot.vmaddr
+    && in_range (seg_range dc) (slot.vmaddr + 7)
+
+-- File-level Mach-O byte lookup.
+abbrev pub read_file_byte : List ℕ → ℕ → ℕ
+read_file_byte bytes off = elim (get_elem? bytes off) [ some b ↦ b | none ↦ 0 ]
+
+abbrev pub is_valid_header : MachOFile → Bool
+is_valid_header f =
+    eqb f.magic mh_magic_64
+    && eqb f.cputype cpu_type_arm64
+    && eqb f.cpusubtype cpu_subtype_arm64_all
+
+abbrev pub is_valid_executable : Destination → MachOFile → Bool
+is_valid_executable dest f =
+    is_valid_header f
+    && eqb (platform_id f.destination) (platform_id dest)
+    && eqb f.filetype mh_execute
+    && has_prot f.flags mh_noundefs
+    && has_prot f.flags mh_dyldlink
+    && has_prot f.flags mh_twolevel
+    && has_prot f.flags mh_pie
+    && same_str f.dylinker dyld_path
+    && eqb (length f.dylibs) 1
+    && elim (get_elem? f.dylibs 0) [ some d ↦ same_str d libsystem_path | none ↦ false ]
+    && leb (2 ^ 32) f.pagezero_size
+    && eqb (f.pagezero_size % darwin_page_size) 0
+    && is_page_aligned_seg f.text
+    && is_page_aligned_seg f.data_const
+    && is_page_aligned_seg f.data_seg
+    && leb f.pagezero_size f.text.vmaddr
+    && segments_disjoint f.text f.data_const
+    && segments_disjoint f.text f.data_seg
+    && segments_disjoint f.data_const f.data_seg
+    && slice_fits (length f.bytes) f.text
+    && slice_fits (length f.bytes) f.data_const
+    && slice_fits (length f.bytes) f.data_seg
+    && ltb f.entryoff f.text.vmsize
+    && eqb (f.entryoff % 4) 0
+    && has_prot f.text.initprot vm_prot_read
+    && has_prot f.text.initprot vm_prot_exec
+    && not (has_prot f.text.initprot vm_prot_write)
+    && not (has_prot f.text.maxprot vm_prot_write)
+    && has_prot f.data_const.initprot vm_prot_read
+    && not (has_prot f.data_const.initprot vm_prot_exec)
+    && not (has_prot f.data_const.maxprot vm_prot_exec)
+    && has_prot f.data_seg.initprot vm_prot_read
+    && has_prot f.data_seg.initprot vm_prot_write
+    && not (has_prot f.data_seg.initprot vm_prot_exec)
+    && not (has_prot f.data_seg.maxprot vm_prot_exec)
+    && all (is_non_interposed_got f.data_const) f.got
+    && all (λ (d : TlvDescriptor). in_range (seg_range f.data_seg) d.vmaddr) f.tlv_descriptors
+
+abbrev pub is_valid_object : MachOFile → Bool
+is_valid_object f =
+    is_valid_header f
+    && eqb f.filetype mh_object
+    && ltb 0 f.text.vmsize
+    && slice_fits (length f.bytes) f.text
+    && all (λ (e : ExportSymbol). in_range (seg_range f.text) e.vmaddr && eqb (e.vmaddr % 4) 0)
+        f.exports
+
+-- ## `LC_CODE_SIGNATURE` preservation
+
+-- Replacing or attaching an `LC_CODE_SIGNATURE` inside `__LINKEDIT` preserves every code/data
+-- segment, GOT binding, TLV descriptor, entry point, and export symbol.
+abbrev pub with_code_signature : MachOFile → CodeSignature → List ℕ → MachOFile
+with_code_signature f sig new_linkedit_bytes = record f {
+  bytes = new_linkedit_bytes;
+  linkedit = record f.linkedit { filesize = sig.dataoff + sig.datasize - f.linkedit.fileoff };
+  code_signature = some sig;
+}
+
+pub codesign_preserves_segments : (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
+    → let signed = with_code_signature f sig new_bytes in
+      (signed.text ≡ f.text)
+      × (signed.data_const ≡ f.data_const)
+      × (signed.data_seg ≡ f.data_seg)
+      × (signed.entryoff ≡ f.entryoff)
+      × (signed.got ≡ f.got)
+      × (signed.tlv_descriptors ≡ f.tlv_descriptors)
+      × (signed.exports ≡ f.exports)
+      × (signed.dylibs ≡ f.dylibs)
+      × (signed.dylinker ≡ f.dylinker)
+      × (signed.flags ≡ f.flags)
+codesign_preserves_segments _ _ _ = (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub codesign_preserves_wx : (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
+    → HasNoWritableCode f
+    → HasNoWritableCode (with_code_signature f sig new_bytes)
+codesign_preserves_wx _ _ _ wx = wx
+
+-- If `new_bytes` preserves the file slices of `__TEXT`, `__DATA_CONST`, and `__DATA`,
+-- then `is_valid_executable` holds after code signing as well.
+pub codesign_preserves_valid_exec :
+    (dest : Destination) (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
+    → leb (length f.bytes) (length new_bytes) ≡ true
+    → is_valid_executable dest f ≡ true
+    → is_valid_executable dest (with_code_signature f sig new_bytes) ≡ true
+codesign_preserves_valid_exec dest f sig new_bytes grew valid = grind_qf only (grew, valid)

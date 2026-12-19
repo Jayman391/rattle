@@ -1,0 +1,8 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Self-contained Darwin system-call table and invariants for `apple_arm64`.
+
+pub mod Rows
+pub mod SystemCalls
+pub mod Proofs

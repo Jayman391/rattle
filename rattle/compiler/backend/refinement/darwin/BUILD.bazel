@@ -1,0 +1,4 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+# AnTT library for the Darwin arm64 Mach-O process refinement model (`RattleDarwinProcess`).
