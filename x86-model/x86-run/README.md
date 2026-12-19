@@ -12,6 +12,8 @@ It runs about a quarter of a million instructions a second on a Sapphire Rapids 
 
 The guest may write files only in the box, a folder named by `--box`. There is none by default, and never more than one. For temporary files set `TMPDIR`, or use `--box /tmp` if the guest calls `tmpfile`. The box must not hold the runner, its libraries or links to them.
 
+`--calls FILE` writes each request of the guest to FILE, one line each in the form of `strace -xx`, such as `read(0, "\x68\x69", 131072) = 2`, with the reply that the guest was given.
+
 `sh check.sh` builds, boots a tiny kernel and compares a few runs with native ones.
 
 `docs/DETAILS.md` says what the runner chooses, what the guest can reach and how a run differs from a native one.
