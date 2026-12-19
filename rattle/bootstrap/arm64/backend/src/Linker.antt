@@ -23,7 +23,7 @@ from RattleMini.Linker use are_adjacent, are_distinct, pack, pointer_bytes
 from RattleMini.Linker.Slots use first_named, is_from_runtime, item_named, named, needed, slot_for
 from RattleMini.Symbols use symbol_at
 from RattleMiniArm64.Directory use
-    Batch, Entry, Hints, batches_before, end_of_image, entries_of, is_defined, offset_of, places,
+    Batch, Entry, Hints, batches_before, calls_made, end_of_image, entries_of, is_defined, offset_of, places,
     start_of
 from RattleMiniArm64.MachO use got_page_bytes, header_page, linkedit_layout
 from native.Bool use eqb, leb, ltb
@@ -149,7 +149,7 @@ mod _ (hints : Hints) where
   unfoldable pub is_whole : (runtime : List Definition) → Bool
   is_whole runtime =
       let entry = offset_of hints (Symbol.Runtime Start) in
-      let le = linkedit_layout hints.sizes entry in
+      let le = linkedit_layout hints.sizes (calls_made hints) entry in
       is_filled Rodata hints.sizes.rodata
       && (is_filled Text hints.sizes.text
           && (is_filled Data hints.sizes.variables
@@ -207,8 +207,8 @@ mod _ (hints : Hints) where
     unfoldable pub bytes_for : Job → Option (List ℕ)
     bytes_for header =
         only_if (is_whole (runtime tt))
-          (header_page dest hints.sizes (offset_of hints (Symbol.Runtime Start)))
-    bytes_for got_page = some got_page_bytes
+          (header_page dest hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start)))
+    bytes_for got_page = some (got_page_bytes (calls_made hints))
     bytes_for (pointers batch) =
         bind (pointer_list (entries_of batch))
           λ bytes. only_if (eqb (length bytes) batch.pointers) bytes
@@ -216,7 +216,7 @@ mod _ (hints : Hints) where
     bytes_for (padding size) =
         some (replicate (RattleMiniArm64.Directory.in_pages_16k size - size) 0)
     bytes_for linkedit =
-        let le = linkedit_layout hints.sizes (offset_of hints (Symbol.Runtime Start)) in
+        let le = linkedit_layout hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start)) in
         some le.bytes
 
     unfoldable pub piece_for : Job → Option (List ℕ)

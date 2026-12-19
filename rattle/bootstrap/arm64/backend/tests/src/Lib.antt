@@ -38,7 +38,8 @@ from RattleMiniArm64.Control use compiled
 from RattleMiniArm64.Directory use
     Batches, Entries, Entry, Hints, Sizes, batch, entry, hash, no_entries, same_symbol, start_of
 from RattleMiniArm64.Linker use piece_count
-from RattleMiniArm64.MachO use got_slot_index, header_page, linkedit_layout, macho_file_from
+from RattleMiniArm64.MachO use
+    bound_names, got_slot_index, header_page, linkedit_layout, macho_file_from
 from RattleMiniArm64.Program use anywhere, piece as program_piece, usual_config
 from RattleMiniArm64.Runtime use
     posix_syscall_code, runtime_definitions, test_success, wait_code, wake_code
@@ -416,23 +417,36 @@ test_sizes = record {
   locals = 0;
 }
 
+-- `test_macho` binds the imports of `write` and the runtime.
+abbrev test_calls : ℕ → Bool
+test_calls = eqb (call_id "write")
+
 abbrev test_macho : MachOFile
 test_macho =
-    let le = linkedit_layout test_sizes 16384 in
+    let le = linkedit_layout test_sizes test_calls 16384 in
     let dummy_bytes =
-      header_page mac test_sizes 16384
+      header_page mac test_sizes test_calls 16384
       ++ replicate
           (RattleMiniArm64.Directory.file_end test_sizes - darwin_page_size + length le.bytes) 0 in
-    macho_file_from mac test_sizes 16384 dummy_bytes
+    macho_file_from mac test_sizes test_calls 16384 dummy_bytes
+
+-- The runtime's 8 imports and `_write`, in slot order.
+pub only_made_calls_are_bound :
+    bound_names test_calls
+    ≡ [ "_mmap", "_munmap", "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
+        "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
+        "_write" ]
+unfolding Rattle.base.specs.Item.child_id
+only_made_calls_are_bound = refl
 
 pub test_macho_valid : is_valid_executable mac test_macho ≡ true
-unfolding header_page linkedit_layout replicate
+unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
 test_macho_valid = refl
 
 pub test_macho_wx_free : HasNoWritableCode test_macho
 test_macho_wx_free = (refl, refl, refl, refl, refl, refl, refl, refl)
 
 pub test_linkedit_fits :
-    leb (length (linkedit_layout test_sizes 16384).bytes) darwin_page_size ≡ true
-unfolding linkedit_layout replicate
+    leb (length (linkedit_layout test_sizes test_calls 16384).bytes) darwin_page_size ≡ true
+unfolding linkedit_layout replicate Rattle.base.specs.Item.child_id
 test_linkedit_fits = refl

@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from Rattle.object.specs.Object use Definition
 from Rattle.object.specs.Types.Contents use Contents
-from Rattle.object.types use contents-Contents as Kinds, symbol-Runtime as Runtime
+from Rattle.object.types use contents-Contents as Kinds
 from RattleBehavior.Budget use RuntimeConfig
 from RattleDarwin.SystemCalls use darwin_calls
 from RattleDarwinProcess.MachO use Destination
@@ -18,12 +18,12 @@ from RattleLanguage.Value use Callee
 from RattleMini.Chunks use contents_of
 from RattleMini.Data use descriptor_datum, local_contents, static_datum, table_datum
 from RattleMini.Item use
-    Item, Places, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+    Item, Places, descriptor_item, function_item, local_item, static_item, table_item
 from RattleMini.Program use are_distinct, is_among, is_like_main, statics_with
 from RattleMini.Source use Source
 from RattleMiniArm64.Code use Code, bytes_of, is_valid
 from RattleMiniArm64.Control use compiled, or_stub
-from RattleMiniArm64.Directory use Hints, places
+from RattleMiniArm64.Directory use Hints, calls_made, places
 from RattleMiniArm64.MachO use stack_size
 use RattleMiniArm64.Linker
 from RattleMiniArm64.Runtime use reserve, runtime_definitions, table_space
@@ -102,7 +102,7 @@ mod _ (source : Source) (ids : List StaticId) where
     abbrev pub runtime : Option (List Definition)
     runtime = bind (places hints (function_item (main_callee source))) λ main_off.
         runtime_definitions hints.sizes (places hints)
-          (λ id. is_some (places hints (routine_item (Runtime.SystemCall id)))) main_off
+          (calls_made hints) main_off
           usual_config.stack_size
 
     abbrev pub runtime_or_nothing : Unit {0} → List Definition

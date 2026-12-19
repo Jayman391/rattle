@@ -8,9 +8,9 @@ from Rattle.link.types use
     Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section
 from Rattle.object.types use
     FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
-    symbol-Marker as Marker, symbol-Symbol as Symbol
+    symbol-Marker as Marker, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from RattleDarwinProcess.MachO use darwin_page_size
-from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Options use bind, is_some, only_if
 from RattleMini.Item use Item, Places, function_item, local_item, routine_item, static_item
 pub from RattleMini.Linker.Directory use
     Batch, Batches, Entries, Entry, Hints, Sizes, batch, batches_before, compare_items,
@@ -88,6 +88,10 @@ mod _ (hints : Hints) where
 
   abbrev pub place_or_zero : Item → ℕ
   place_or_zero item = elim (places item) [ some offset ↦ offset | none ↦ 0 ]
+
+  -- Whether the program makes the system call with this item id, that is, places its wrapper.
+  abbrev pub calls_made : ℕ → Bool
+  calls_made id = is_some (places (routine_item (Runtime.SystemCall id)))
 
   abbrev pub claimed_offset : Symbol → ℕ
   claimed_offset (Symbol.Function offset) = offset
