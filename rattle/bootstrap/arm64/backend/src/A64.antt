@@ -1,0 +1,336 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 code for `RattleMini.Words`.
+-- Working registers: `x0..x7`, `x9`, `x10` (`x0` accumulator, `x1` secondary).
+-- Micro-scratch: `x16`, `x17`. Special callee-saved: `x27` stack limit, `x28` TLS, `x29` FP, `x30` LR.
+-- Temporaries live at `[sp + 8 * depth]` (strictly at or above `sp`, zero red-zone usage).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
+from RattleArm64.Syntax use
+    Instr, a1, a8, add_sub_carry, add_sub_imm, add_sub_shift, bit_op1, bitfield, clz, cond_select,
+    csinc, div, load_store, load_u, logical_shift, mov_wide, movz, mul_add_sub, mul_high, op_and,
+    op_eor, op_orr, rbit, sbfm, shift_var, ubfm, unsigned_off
+from RattleArm64.Words use Condition, asr, eq, hi, lsl, lsr, lt, ne
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
+    count_ones, divide, high, is_below, is_equal, is_less, leading_zeros, load, long_quotient,
+    long_remainder, low, multiply, multiply_high, number, or, remainder, shift_left, shift_right,
+    shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
+    zero_extend
+from RattleMiniArm64.Code use
+    Code, assemble, emit, given, invalid, jump, jump_back, jump_if, jump_if_size, jump_size,
+    lea_below, load_at, load_below, mention, mov64, mov64_fixed, mov_reg, nothing, scratch0,
+    scratch1, size_of, store_at, ◌++◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub r_acc : ℕ
+r_acc = 0
+
+abbrev pub r_sec : ℕ
+r_sec = 1
+
+abbrev pub r_fp : ℕ
+r_fp = 29
+
+abbrev pub r_sp : ℕ
+r_sp = 31
+
+abbrev pub r_tp : ℕ
+r_tp = 28
+
+abbrev pub r_limit : ℕ
+r_limit = 27
+
+abbrev pub is_working : ℕ → Bool
+is_working r = ltb r 8 || eqb r 9 || eqb r 10
+
+-- ---- Temporaries (strictly >= SP)
+
+unfoldable pub spill : (depth : ℕ) → Code
+spill depth = given (leb (8 * depth + 8) temporary_bytes) (store_at Bits64 r_sp (8 * depth) r_acc)
+
+unfoldable pub reload : (r depth : ℕ) → Code
+reload r depth = load_at Bits64 false r_sp (8 * depth) r
+
+-- ---- Operands that need no code
+
+unfoldable pub small_number : Word → Option ℕ
+small_number (number n) = only_if (ltb n 4096) n
+small_number _ = none
+
+unfoldable pub displacement : Binary → Word → Option ℕ
+displacement add b = small_number b
+displacement _ _ = none
+
+-- ---- Operators
+
+-- Count set bits in `r` using `scratch0` and `scratch1` (preserves all other working regs).
+unfoldable pub popcount_code : (r : ℕ) → Code
+popcount_code r =
+    let body =
+      emit (add_sub_imm 1 1 0 0 1 r scratch1)
+      ++ emit (logical_shift true op_and false lsl scratch1 0 r r)
+      ++ emit (add_sub_imm 1 0 0 0 1 scratch0 scratch0) in
+    let test = emit (add_sub_imm 1 1 1 0 0 r 31) in
+    emit (mov_wide true movz 0 0 scratch0)
+    ++ test
+    ++ jump_if eq (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+    ++ mov_reg r scratch0
+
+unfoldable pub unary_code : Unary → (r : ℕ) → Code
+unary_code (zero_extend Bits8) r = emit (bitfield true ubfm 0 7 r r)
+unary_code (zero_extend Bits16) r = emit (bitfield true ubfm 0 15 r r)
+unary_code (zero_extend Bits32) r = emit (bitfield true ubfm 0 31 r r)
+unary_code (zero_extend Bits64) _ = nothing
+unary_code (sign_extend_from Bits8) r = emit (bitfield true sbfm 0 7 r r)
+unary_code (sign_extend_from Bits16) r = emit (bitfield true sbfm 0 15 r r)
+unary_code (sign_extend_from Bits32) r = emit (bitfield true sbfm 0 31 r r)
+unary_code (sign_extend_from Bits64) _ = nothing
+unary_code leading_zeros r = emit (bit_op1 true clz r r)
+unary_code trailing_zeros r = assemble [ bit_op1 true rbit r r, bit_op1 true clz r r ]
+unary_code count_ones r = popcount_code r
+
+-- `cset rd, cond` = `csinc rd, xzr, xzr, invert(cond)`
+abbrev pub cset : (rd : ℕ) → Condition → Instr
+cset rd c = cond_select true csinc 31 (RattleMiniArm64.Code.invert_cond c) 31 rd
+
+abbrev pub flag_reg : Condition → (rd rn rm : ℕ) → Code
+flag_reg c rd rn rm = assemble [ add_sub_shift true true true lsl rm 0 rn 31, cset rd c ]
+
+abbrev pub flag_imm : Condition → (rd rn imm12 : ℕ) → Code
+flag_imm c rd rn imm12 = assemble [ add_sub_imm 1 1 1 0 imm12 rn 31, cset rd c ]
+
+unfoldable pub direct : Binary → (b : Word) → Option (ℕ → Code)
+direct add b = bind (small_number b) λ n. some λ r. emit (add_sub_imm 1 0 0 0 n r r)
+direct subtract b = bind (small_number b) λ n. some λ r. emit (add_sub_imm 1 1 0 0 n r r)
+direct shift_left b =
+    bind (small_number b)
+      λ n. some λ r. emit (bitfield true ubfm ((64 - n % 64) % 64) (63 - n % 64) r r)
+direct shift_right b =
+    bind (small_number b) λ n. some λ r. emit (bitfield true ubfm (n % 64) 63 r r)
+direct shift_right_signed b =
+    bind (small_number b) λ n. some λ r. emit (bitfield true sbfm (n % 64) 63 r r)
+direct is_equal b = bind (small_number b) λ n. some λ r. flag_imm eq r r n
+direct is_below b = bind (small_number b) λ n. some λ r. flag_imm Condition.cc r r n
+direct is_less b = bind (small_number b) λ n. some λ r. flag_imm lt r r n
+direct _ _ = none
+
+-- Operands are in `x0` and `x1`, result in `x0`.
+unfoldable pub on_registers : Binary → Code
+on_registers add = emit (add_sub_shift true false false lsl r_sec 0 r_acc r_acc)
+on_registers subtract = emit (add_sub_shift true true false lsl r_sec 0 r_acc r_acc)
+on_registers multiply = emit (mul_add_sub true false r_sec 31 r_acc r_acc)
+on_registers multiply_high = emit (mul_high true r_sec r_acc r_acc)
+on_registers divide = emit (div true false r_sec r_acc r_acc)
+on_registers remainder =
+    assemble
+      [ div true false r_sec r_acc scratch0, mul_add_sub true true r_sec r_acc scratch0 r_acc ]
+on_registers and = emit (logical_shift true op_and false lsl r_sec 0 r_acc r_acc)
+on_registers or = emit (logical_shift true op_orr false lsl r_sec 0 r_acc r_acc)
+on_registers xor = emit (logical_shift true op_eor false lsl r_sec 0 r_acc r_acc)
+on_registers shift_left = emit (shift_var true lsl r_sec r_acc r_acc)
+on_registers shift_right = emit (shift_var true lsr r_sec r_acc r_acc)
+on_registers shift_right_signed = emit (shift_var true asr r_sec r_acc r_acc)
+on_registers is_equal = flag_reg eq r_acc r_acc r_sec
+on_registers is_below = flag_reg Condition.cc r_acc r_acc r_sec
+on_registers is_less = flag_reg lt r_acc r_acc r_sec
+
+-- Condition under which `cmp` fails (word is zero).
+unfoldable pub fails_if : Binary → Option Condition
+fails_if is_equal = some ne
+fails_if is_below = some Condition.cs
+fails_if is_less = some Condition.ge
+fails_if _ = none
+
+-- ---- Loops
+
+-- Runs `body` until register `r` is zero.
+unfoldable pub until_zero : (r : ℕ) (body : Code) → Code
+until_zero r body =
+    let test = emit (add_sub_imm 1 1 1 0 0 r 31) in
+    test
+    ++ jump_if eq (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+-- Bit-by-bit unsigned 128-bit division: dividend `(x2:x0)` / divisor `(x4:x1)`.
+-- Quotient in `(x2:x0)`, remainder in `(x5:x3)`. Uses `x6` as bit counter and `x7` as temp.
+abbrev pub double_128 : Code
+double_128 = assemble [ add_sub_shift true false true lsl 0 0 0 0,
+    add_sub_carry true false true 2 2 2, add_sub_carry true false true 3 3 3,
+    add_sub_carry true false false 5 5 5 ]
+
+abbrev pub compare_128 : Code
+compare_128 =
+    assemble [ add_sub_shift true true true lsl 1 0 3 7, add_sub_carry true true true 4 5 7 ]
+
+abbrev pub take_divisor_128 : Code
+take_divisor_128 = assemble [ add_sub_shift true true true lsl 1 0 3 3,
+    add_sub_carry true true false 4 5 5, add_sub_imm 1 0 0 0 1 0 0 ]
+
+unfoldable pub division_step : Code
+division_step =
+    double_128
+    ++ compare_128
+    ++ jump_if Condition.cc (size_of take_divisor_128)
+    ++ take_divisor_128
+    ++ emit (add_sub_imm 1 1 0 0 1 6 6)
+
+unfoldable pub long_division : Code
+long_division =
+    assemble [ mov_wide true movz 0 0 3, mov_wide true movz 0 0 5, mov_wide true movz 0 128 6 ]
+    ++ until_zero 6 division_step
+
+abbrev pub in_half : Half → (low_reg high_reg : ℕ) → Code
+in_half low r _ = mov_reg r_acc r
+in_half high _ r = mov_reg r_acc r
+
+-- Byte comparison: left in `x0`, count in `x1`, right in `x3` (result -1 / 0 / 1 in `x0`).
+abbrev pub cmp_next_byte : Code
+cmp_next_byte = assemble [ mov_wide true movz 0 0 0, add_sub_imm 1 0 0 0 1 4 4,
+    add_sub_imm 1 0 0 0 1 3 3, add_sub_imm 1 1 0 0 1 1 1 ]
+
+unfoldable pub comparison_step : Code
+comparison_step =
+    let unless_above = jump_if hi (size_of cmp_next_byte + jump_size) ++ cmp_next_byte in
+    let unless_below = emit (mov_wide true movz 0 1 0) ++ unless_above in
+    assemble [ load_store a1 load_u (unsigned_off 0) 4 2, load_store a1 load_u (unsigned_off 0) 3 5,
+      add_sub_shift true true true lsl 5 0 2 31 ]
+    ++ mov64 0 (2 ^ 64 - 1)
+    ++ jump_if Condition.cc (size_of unless_below + jump_size)
+    ++ unless_below
+
+abbrev pub cmp_next_word : Code
+cmp_next_word =
+    assemble [ add_sub_imm 1 0 0 0 8 4 4, add_sub_imm 1 0 0 0 8 3 3, add_sub_imm 1 1 0 0 8 1 1 ]
+
+unfoldable pub skip_equal_words : Code
+skip_equal_words =
+    let test = emit (add_sub_imm 1 1 1 0 8 1 31) in
+    let body =
+      assemble [ load_store a8 load_u (unsigned_off 0) 4 2,
+        load_store a8 load_u (unsigned_off 0) 3 5, add_sub_shift true true true lsl 5 0 2 31 ]
+      ++ jump_if ne (size_of cmp_next_word + jump_size)
+      ++ cmp_next_word in
+    test
+    ++ jump_if Condition.cc (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+unfoldable pub comparison : Code
+comparison =
+    mov_reg 4 0
+    ++ emit (mov_wide true movz 0 0 0)
+    ++ skip_equal_words
+    ++ until_zero 1 comparison_step
+
+-- ---- Words
+
+unfoldable pub is_chain : Word → Bool
+is_chain (load _ address) = is_chain address
+is_chain (unary _ a) = is_chain a
+is_chain (binary op a b) = is_some (direct op b) && is_chain a
+is_chain (choose _ _ _) = false
+is_chain (long_quotient _ _ _ _ _) = false
+is_chain (long_remainder _ _ _ _ _) = false
+is_chain (compare_bytes _ _ _) = false
+is_chain _ = true
+
+abbrev pub Target : Type 0
+Target = (r depth : ℕ) → Code
+
+unfoldable pub operands : (first second : Target) (second_is_chain : Bool) (depth : ℕ) → Code
+operands first second true depth = first r_acc depth ++ second r_sec depth
+operands first second false depth =
+    (second r_acc depth ++ spill depth) ++ first r_acc (depth + 1) ++ reload r_sec depth
+
+unfoldable pub long_operands : (a b c d : Target) (depth : ℕ) → Code
+long_operands a b c d depth =
+    (d r_acc depth ++ spill depth)
+    ++ (c r_acc (depth + 1) ++ spill (depth + 1))
+    ++ (b r_acc (depth + 2) ++ spill (depth + 2))
+    ++ a r_acc (depth + 3)
+    ++ reload 4 depth
+    ++ reload 1 (depth + 1)
+    ++ reload 2 (depth + 2)
+
+unfoldable pub comparing : (first second : Target) → Word → (depth : ℕ) → Code
+comparing first second b depth = elim (small_number b) [
+  | some n ↦ first r_acc depth ++ emit (add_sub_imm 1 1 1 0 n r_acc 31)
+  | none ↦
+      operands first second (is_chain b) depth
+      ++ emit (add_sub_shift true true true lsl r_sec 0 r_acc 31)
+]
+
+unfoldable pub skipping : Option (Code × Condition) → Target → (depth distance : ℕ) → Code
+skipping (some compared) _ _ distance = compared.0 ++ jump_if compared.1 distance
+skipping none test depth distance =
+    test r_acc depth ++ emit (add_sub_imm 1 1 1 0 0 r_acc 31) ++ jump_if eq distance
+
+mod _ (places : Places) where
+  unfoldable pub item_address : (r : ℕ) → Item → Code
+  item_address r item = mention item ++ elim (places item) [
+    | some offset ↦
+        load_below Bits64 r_fp image_depth r
+        ++ mov64_fixed scratch0 offset
+        ++ emit (add_sub_shift true false false lsl scratch0 0 r r)
+    | none ↦ invalid
+  ]
+
+  unfoldable mutual
+    pub into : Word → Target
+    into (number n) r _ = mov64 r n
+    into (below offset) r _ = lea_below r_fp offset r
+    into (above offset) r _ = RattleMiniArm64.Code.lea_above r_fp offset r
+    into (address_of item) r _ = item_address r item
+    into thread_pointer r _ = mov_reg r r_tp
+    into (load w address) r depth = elim (based address r depth) [
+      | some it ↦ it.0 ++ load_at w false r it.1 r
+      | none ↦ into address r depth ++ load_at w false r 0 r
+    ]
+    into (unary op a) r depth = into a r depth ++ unary_code op r
+    into (binary op a b) r depth = elim (direct op b) [
+      | some code ↦ into a r depth ++ code r
+      | none ↦ operands (into a) (into b) (is_chain b) depth ++ on_registers op
+    ]
+    into (choose test a b) _ depth =
+        let first = into a r_acc depth in
+        let second = into b r_acc depth in
+        skipping (compared test depth) (into test) depth (size_of first + jump_size)
+        ++ first
+        ++ jump (size_of second)
+        ++ second
+    into (long_quotient half a b c d) _ depth =
+        long_operands (into a) (into b) (into c) (into d) depth ++ long_division ++ in_half half 0 2
+    into (long_remainder half a b c d) _ depth =
+        long_operands (into a) (into b) (into c) (into d) depth ++ long_division ++ in_half half 3 5
+    into (compare_bytes left right count) _ depth =
+        (into right r_acc depth ++ spill depth)
+        ++ operands (into left) (into count) (is_chain count) (depth + 1)
+        ++ reload 3 depth
+        ++ comparison
+
+    pub based : Word → (r depth : ℕ) → Option (Code × ℕ)
+    based (binary op a b) r depth = bind (displacement op b) λ n. some (into a r depth, n)
+    based _ _ _ = none
+
+    pub compared : Word → (depth : ℕ) → Option (Code × Condition)
+    compared (binary op a b) depth =
+        bind (fails_if op) λ c. some (comparing (into a) (into b) b depth, c)
+    compared _ _ = none
+
+  abbrev pub word_code : Word → (depth : ℕ) → Code
+  word_code word = into word r_acc
+
+  abbrev pub jump_if_zero : Word → (depth distance : ℕ) → Code
+  jump_if_zero test depth = skipping (compared test depth) (into test) depth

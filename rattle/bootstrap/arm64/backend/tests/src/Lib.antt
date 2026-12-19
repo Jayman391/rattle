@@ -1,0 +1,392 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal and executable smoke tests for `RattleMiniArm64`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs.Item use item_id
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
+from Rattle.object.specs.Contents use size_of as contents_size
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.types use
+    MapPages, Overflow, Panic, RemapPages, Spawn, Start, UnmapPages, Wait, Wake,
+    symbol-Runtime as Runtime
+from RattleDarwinProcess.MachO use
+    HasNoWritableCode, MachOFile, darwin_page_size, is_valid_executable, mac
+from RattleLanguage.Syntax use
+    Constants, Function, Generics, Static, StaticId, ThreadLocal, Ty, add, aggregate_constant, arm,
+    assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, deref, eq, exit,
+    function, int, intrinsic, load, loop, map_pages, ne, next_constant, no_constants, operand,
+    otherwise, raw_pointer, return, scalar_constant, skip, static_constant, static_pointer, store,
+    switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u64, u8, unary,
+    unmap_pages, wrapping, ◌⨾◌
+from RattleLanguage.Target use apple_arm64
+from RattleLemmas.Text use codes
+from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
+from RattleMini.Linker.Slots use slot_for
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at
+from RattleMiniArm64.Code use is_valid, jump_back, mov64_fixed, size_of
+from RattleMiniArm64.Control use compiled
+from RattleMiniArm64.Directory use
+    Batches, Entries, Entry, Hints, Sizes, batch, entry, hash, no_entries, same_symbol, start_of
+from RattleMiniArm64.Linker use piece_count
+from RattleMiniArm64.MachO use got_slot_index, header_page, linkedit_layout, macho_file_from
+from RattleMiniArm64.Program use anywhere, piece as program_piece, usual_config
+from RattleMiniArm64.Runtime use runtime_definitions
+from RattleMiniArm64.Survey use dummy_sizes
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ---- GOT lookup checks
+
+pub got_mmap_ok : got_slot_index "_mmap" ≡ some 0
+got_mmap_ok = refl
+
+pub got_munmap_ok : got_slot_index "_munmap" ≡ some 1
+got_munmap_ok = refl
+
+pub got_mprotect_ok : got_slot_index "_mprotect" ≡ some 2
+got_mprotect_ok = refl
+
+pub got_pthread_create_ok : got_slot_index "_pthread_create" ≡ some 3
+got_pthread_create_ok = refl
+
+pub got_pthread_detach_ok : got_slot_index "_pthread_detach" ≡ some 4
+got_pthread_detach_ok = refl
+
+pub got_ulock_wait2_ok : got_slot_index "___ulock_wait2" ≡ some 5
+got_ulock_wait2_ok = refl
+
+pub got_ulock_wake_ok : got_slot_index "___ulock_wake" ≡ some 6
+got_ulock_wake_ok = refl
+
+pub got_error_ok : got_slot_index "___error" ≡ some 7
+got_error_ok = refl
+
+pub got_exit_ok : got_slot_index "__exit" ≡ some 8
+got_exit_ok = refl
+
+pub got_abort_ok : got_slot_index "_abort" ≡ some 9
+got_abort_ok = refl
+
+pub got_write_is_bound : got_slot_index "_write" ≡ some 11
+got_write_is_bound = refl
+
+-- ---- Multi-function smoke test program
+
+abbrev no_generics : Generics
+no_generics = record { parameter_count = 0; terms = [] }
+
+abbrev msg_bytes : List ℕ
+msg_bytes = codes "ARM64_STAGE0_OK\n"
+
+abbrev const_bytes : List ℕ → Constants
+const_bytes [] = no_constants
+const_bytes (b ∷ rest) = next_constant (scalar_constant (int u8) b) (const_bytes rest)
+
+abbrev msg_static : Static
+msg_static =
+    let ty = Ty.array (int u8) 16 in
+    record {
+      id = 10;
+      terms = [];
+      type = ty;
+      initial = aggregate_constant ty 0 (const_bytes msg_bytes);
+      writable = false;
+    }
+
+abbrev msg_ptr_static : Static
+msg_ptr_static = record {
+  id = 11;
+  terms = [];
+  type = raw_pointer;
+  initial = static_constant 10 0;
+  writable = true;
+}
+
+abbrev tls_counter : ThreadLocal
+tls_counter = record { terms = []; type = int u64 }
+
+-- `fn add8(a..h: u64) -> u64 { a + b + c + d + e + f + g + h }`
+abbrev fn_add8 : Function
+fn_add8 = record {
+  generics = no_generics;
+  parameters = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64, int u64 ];
+  result = int u64;
+  variables = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64 ];
+  body =
+      assign 8 (binary (add wrapping) (int u64) (copy 0) (copy 1))
+      ⨾ assign 9 (binary (add wrapping) (int u64) (copy 8) (copy 2))
+      ⨾ assign 10 (binary (add wrapping) (int u64) (copy 9) (copy 3))
+      ⨾ assign 11 (binary (add wrapping) (int u64) (copy 10) (copy 4))
+      ⨾ assign 12 (binary (add wrapping) (int u64) (copy 11) (copy 5))
+      ⨾ assign 13 (binary (add wrapping) (int u64) (copy 12) (copy 6))
+      ⨾ assign 14 (binary (add wrapping) (int u64) (copy 13) (copy 7))
+      ⨾ return (copy 14)
+      ⨾ skip;
+}
+
+-- `fn math_test(x: u64) -> u64` exercising `count_ones`, `trailing_zeros`, `loop`, and `switch`.
+-- Expects `x = 0x3f` -> `count_ones(0x3f) = 6`, `trailing_zeros(0x40) = 6`, loop returns `6`.
+abbrev fn_math_test : Function
+fn_math_test = record {
+  generics = no_generics;
+  parameters = [ int u64 ];
+  result = int u64;
+  variables = [ int u64, int u64, int u64, int u64, Ty.bool, Ty.bool, Ty.bool ];
+  body =
+      assign 1 (unary count_ones (int u64) (copy 0))
+      ⨾ assign 2 (unary trailing_zeros (int u64) (constant (int u64) 64))
+      ⨾ assign 3 (operand (constant (int u64) 0))
+      ⨾ assign 4 (operand (constant (int u64) 0))
+      ⨾ block (
+          loop (
+            assign 5 (binary eq (int u64) (copy 4) (constant (int u64) 3))
+            ⨾ mir_cond (copy 5) (exit 1 ⨾ skip) skip
+            ⨾ assign 4 (binary (add wrapping) (int u64) (copy 4) (constant (int u64) 1))
+            ⨾ assign 3 (binary (add wrapping) (int u64) (copy 3) (copy 4))
+            ⨾ skip)
+          ⨾ skip)
+      ⨾ assign 6 (binary eq (int u64) (copy 1) (copy 2))
+      ⨾ assign 7 (binary eq (int u64) (copy 2) (copy 3))
+      ⨾ mir_cond (copy 6)
+          (mir_cond (copy 7)
+              (switch (copy 1) (
+                  arm [ 6 ] (return (copy 1) ⨾ skip)
+                    (otherwise (return (constant (int u64) 99) ⨾ skip)))
+                ⨾ skip)
+              (return (constant (int u64) 98) ⨾ skip)
+            ⨾ skip)
+          (return (constant (int u64) 97) ⨾ skip)
+      ⨾ skip;
+}
+
+-- `fn main() -> u8`:
+-- 1. Loads relocated pointer from static 11 -> static 10 ("ARM64_STAGE0_OK\n").
+-- 2. Calls `write(1, msg_ptr, 16)` and checks return == 16.
+-- 3. Calls `add8(1,2,3,4,5,6,7,8)` (= 36) and `math_test(0x3f)` (= 6).
+-- 4. Stores `36 + 6 = 42` in thread-local 20 and reads it back.
+-- 5. Calls `map_pages(16384)`, stores `42u8`, reads back, calls `unmap_pages(page, 16384)`.
+-- 6. Returns 42.
+abbrev fn_main : Function
+fn_main = record {
+  generics = no_generics;
+  parameters = [];
+  result = int u8;
+  variables = [ raw_pointer, raw_pointer, int u64, Ty.bool, int u64, int u64, int u64, raw_pointer,
+      int u64, raw_pointer, int u8, int u8, Ty.unit ];
+  body =
+      assign 0 (static_pointer 11)
+      ⨾ assign 1 (load (deref (copy 0) raw_pointer))
+      ⨾ assign 2
+          (intrinsic (system_call "write") [ constant (int u64) 1, copy 1, constant (int u64) 16 ])
+      ⨾ assign 3 (binary ne (int u64) (copy 2) (constant (int u64) 16))
+      ⨾ mir_cond (copy 3) (return (constant (int u8) 1) ⨾ skip) skip
+      ⨾ call 4 (function 1 []) [ constant (int u64) 1, constant (int u64) 2, constant (int u64) 3,
+          constant (int u64) 4, constant (int u64) 5, constant (int u64) 6, constant (int u64) 7,
+          constant (int u64) 8 ]
+      ⨾ call 5 (function 2 []) [ constant (int u64) 0x3f ]
+      ⨾ assign 6 (binary (add wrapping) (int u64) (copy 4) (copy 5))
+      ⨾ assign 7 (thread_local_pointer 20)
+      ⨾ store (deref (copy 7) (int u64)) (copy 6)
+      ⨾ assign 8 (load (deref (copy 7) (int u64)))
+      ⨾ assign 9 (intrinsic map_pages [ constant (int u64) 16384 ])
+      ⨾ assign 10 (truncating_cast (int u64) (int u8) (copy 8))
+      ⨾ store (deref (copy 9) (int u8)) (copy 10)
+      ⨾ assign 11 (load (deref (copy 9) (int u8)))
+      ⨾ assign 12 (intrinsic unmap_pages [ copy 9, constant (int u64) 16384 ])
+      ⨾ return (copy 11)
+      ⨾ skip;
+}
+
+abbrev smoke_source : Source
+smoke_source = record {
+  declarations = record {
+    target = apple_arm64;
+    limits = record { max_type_depth = 64 };
+    types = λ _. none;
+    impls = λ _. none;
+    any_trait = 0;
+    thread_locals = λ id. cond (eqb id 20) (some tls_counter) none;
+  };
+  functions = elim [
+    | zero ↦ some fn_main
+    | suc zero ↦ some fn_add8
+    | suc (suc zero) ↦ some fn_math_test
+    | _ ↦ none
+  ];
+  statics = λ id. cond (eqb id 10) (some msg_static) (cond (eqb id 11) (some msg_ptr_static) none);
+  main = 0;
+}
+
+abbrev smoke_ids : List StaticId
+smoke_ids = [ 10, 11 ]
+
+abbrev write_id : ℕ
+write_id = item_id [ codes "write" ]
+
+abbrev smoke_wanted : ℕ → Bool
+smoke_wanted = eqb write_id
+
+-- ---- Exact 1-pass layout (position-invariant via `mov64_fixed`)
+
+abbrev insert_item : (Item × ℕ) → List (Item × ℕ) → List (Item × ℕ)
+insert_item x [] = [ x ]
+insert_item x (y ∷ rest) = cond (ltb (hash x.0) (hash y.0)) (x ∷ y ∷ rest) (y ∷ insert_item x rest)
+
+abbrev sort_items : List (Item × ℕ) → List (Item × ℕ)
+sort_items [] = []
+sort_items (x ∷ rest) = insert_item x (sort_items rest)
+
+abbrev place_seq : (cursor : ℕ) → List (Item × ℕ) → List Entry × ℕ
+place_seq cursor [] = ([], cursor)
+place_seq cursor ((item, sz) ∷ rest) =
+    let step = slot_for sz 1 in
+    let (tail, end) = place_seq (cursor + step) rest in
+    (record { item = item; offset = cursor } ∷ tail, end)
+
+abbrev tree_of_entries : List Entry → Entries
+tree_of_entries [] = no_entries
+tree_of_entries (e ∷ rest) = entry no_entries (hash e.item) e (tree_of_entries rest)
+
+abbrev single_batch : (start end ptrs : ℕ) → List Entry → Batches
+single_batch start end ptrs es =
+    batch (record { start = start; end = end; pointers = ptrs; entries = λ _. tree_of_entries es })
+
+abbrev find_rt_size : Item → List Definition → ℕ
+find_rt_size _ [] = 0
+find_rt_size item (d ∷ rest) =
+    cond (same_symbol (symbol_of d) (symbol_at item 0)) (contents_size d.contents)
+      (find_rt_size item rest)
+
+abbrev smoke_rt_defs : List Definition
+smoke_rt_defs =
+    elim (runtime_definitions dummy_sizes anywhere smoke_wanted 0 usual_config.stack_size) [
+      | some ds ↦ ds
+      | none ↦ []
+    ]
+
+abbrev fn_size : (id : ℕ) → ℕ
+fn_size id = size_of (
+    compiled smoke_source.declarations anywhere (smoke_source.functions id)
+      (record { id = id; generic_args = [] }) 0)
+
+abbrev rt_size : Item → ℕ
+rt_size item = find_rt_size item smoke_rt_defs
+
+abbrev smoke_text_items : List (Item × ℕ)
+smoke_text_items = sort_items [
+  (function_item (record { id = 0; generic_args = [] }), fn_size 0),
+  (function_item (record { id = 1; generic_args = [] }), fn_size 1),
+  (function_item (record { id = 2; generic_args = [] }), fn_size 2),
+  (routine_item Start, rt_size (routine_item Start)),
+  (routine_item Panic, rt_size (routine_item Panic)),
+  (routine_item Overflow, rt_size (routine_item Overflow)),
+  (routine_item MapPages, rt_size (routine_item MapPages)),
+  (routine_item UnmapPages, rt_size (routine_item UnmapPages)),
+  (routine_item RemapPages, rt_size (routine_item RemapPages)),
+  (routine_item Spawn, rt_size (routine_item Spawn)),
+  (routine_item Wait, rt_size (routine_item Wait)),
+  (routine_item Wake, rt_size (routine_item Wake)),
+  (routine_item (Runtime.SystemCall write_id),
+      rt_size (routine_item (Runtime.SystemCall write_id))),
+]
+
+abbrev total_text_size : List (Item × ℕ) → ℕ
+total_text_size [] = 0
+total_text_size ((_, sz) ∷ rest) = slot_for sz 1 + total_text_size rest
+
+abbrev smoke_sizes : Sizes
+smoke_sizes = record {
+  pointers = 24;
+  rodata = 16;
+  text = total_text_size smoke_text_items;
+  variables = 16;
+  bss = 64;
+  locals = 16;
+}
+
+abbrev smoke_hints : Hints
+smoke_hints =
+    let (ts, t_end) = place_seq (start_of smoke_sizes Text) smoke_text_items in
+    record {
+      sizes = smoke_sizes;
+      rodata =
+          single_batch (start_of smoke_sizes Rodata) (start_of smoke_sizes Rodata + 16) 0
+            [ record { item = static_item 10; offset = start_of smoke_sizes Rodata } ];
+      text = single_batch (start_of smoke_sizes Text) t_end 0 ts;
+      variables =
+          single_batch (start_of smoke_sizes Data) (start_of smoke_sizes Data + 16) 24
+            [ record { item = static_item 11; offset = start_of smoke_sizes Data } ];
+      bss =
+          single_batch (start_of smoke_sizes Bss) (start_of smoke_sizes Bss + 64) 0
+            [ record { item = static_item 2001; offset = start_of smoke_sizes Bss } ];
+      locals =
+          single_batch (start_of smoke_sizes ThreadLocals) (start_of smoke_sizes ThreadLocals + 16)
+            0 [ record { item = local_item 20; offset = start_of smoke_sizes ThreadLocals } ];
+    }
+
+-- ---- Focused `Code` position-invariance checks
+
+pub mov64_fixed_zero_size : size_of (mov64_fixed 0 0) ≡ 16
+unfolding mov64_fixed RattleMiniArm64.Code.emit RattleMini.Code.◌++◌
+mov64_fixed_zero_size = refl
+
+pub mov64_fixed_full_size : size_of (mov64_fixed 0 0x1234_5678_9abc_def0) ≡ 16
+unfolding mov64_fixed RattleMiniArm64.Code.emit RattleMini.Code.◌++◌
+mov64_fixed_full_size = refl
+
+pub mov64_fixed_full_valid : is_valid (mov64_fixed 0 0x1234_5678_9abc_def0) ≡ true
+unfolding mov64_fixed RattleMiniArm64.Code.emit RattleMini.Code.◌++◌ RattleMini.Code.is_valid
+    RattleMini.Code.parts_of RattleMini.Code.before
+mov64_fixed_full_valid = refl
+
+pub jump_back_valid : is_valid (jump_back 16) ≡ true
+unfolding jump_back RattleMiniArm64.Code.emit RattleMini.Code.given RattleMini.Code.is_valid
+jump_back_valid = refl
+
+-- ---- Exports for live Mach-O extraction & execution
+
+pub smoke_piece_count : ℕ
+smoke_piece_count = piece_count smoke_hints
+
+pub smoke_piece : (index : ℕ) → Option (List ℕ)
+smoke_piece = program_piece smoke_source smoke_ids smoke_hints mac
+
+-- ---- Mach-O header & metadata validity checks
+
+abbrev test_sizes : Sizes
+test_sizes = record {
+  pointers = 24;
+  rodata = 16;
+  text = 16000;
+  variables = 16;
+  bss = 64;
+  locals = 0;
+}
+
+abbrev test_macho : MachOFile
+test_macho =
+    let le = linkedit_layout test_sizes 16384 in
+    let dummy_bytes =
+      header_page mac test_sizes 16384
+      ++ replicate
+          (RattleMiniArm64.Directory.file_end test_sizes - darwin_page_size + length le.bytes) 0 in
+    macho_file_from mac test_sizes 16384 dummy_bytes
+
+pub test_macho_valid : is_valid_executable mac test_macho ≡ true
+unfolding header_page linkedit_layout replicate
+test_macho_valid = refl
+
+pub test_macho_wx_free : HasNoWritableCode test_macho
+test_macho_wx_free = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub test_linkedit_fits :
+    leb (length (linkedit_layout test_sizes 16384).bytes) darwin_page_size ≡ true
+unfolding linkedit_layout replicate
+test_linkedit_fits = refl

@@ -1,0 +1,26 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Fast lookups for `apple_arm64` bootstrap `Source` values.
+
+from RattleGuarantees.Crates use any_trait_id
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use apple_arm64
+from RattleMini.Index use Indices, find
+from RattleMini.Source use Source
+
+abbrev pub source_of : CompilationConfig → Indices → (main : FunctionId) → Source
+source_of limits it main = record {
+  declarations = record {
+    target = apple_arm64;
+    limits = limits;
+    types = find it.types;
+    impls = find it.impls;
+    any_trait = any_trait_id;
+    thread_locals = find it.thread_locals;
+  };
+  functions = find it.functions;
+  statics = find it.statics;
+  main = main;
+}
