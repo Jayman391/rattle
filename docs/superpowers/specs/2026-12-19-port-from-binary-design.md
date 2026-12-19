@@ -138,3 +138,4 @@ Piece 2 is a separate change with its own review, since it touches trusted code 
 - Example package: `//tools/port/example/cat`, target `cat`.
 - `--calls` hooks into `handOut` in `Main.lean`. Piece 2 waits for a native x86-64 Linux host and gets its own plan.
 - Tested: a closed output makes no kept call and exits 1; file-to-file copying uses only `copy_file_range`.
+- Piece 2, decided with the user: a line shows the reply the guest was given, not the host's raw answer; an error is a bare negative number, which the converter accepts as one extra result form (so "the converter needs no change" above no longer holds); requests the converter cannot represent are written in forms it refuses; the file is opened before the program loads; the test is a new `calls_check.sh`. The PC (WSL2, native x86-64, Landlock on) is the machine for it.
