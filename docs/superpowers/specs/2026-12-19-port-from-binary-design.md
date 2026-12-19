@@ -132,7 +132,7 @@ Piece 2 is a separate change with its own review, since it touches trusted code 
 
 ## Decided after review (2026-12-19)
 
-- The user builds in Docker on an arm64 Mac. `strace` records nothing under x86-64 emulation there (tested), so the example's recordings are of arm64 GNU `cat` 9.4, made in a native arm64 container. The README says so.
+- `strace` records nothing under x86-64 emulation on the arm64 Mac (tested), so the example's recordings were made natively on an x86-64 Linux PC (WSL2, Ubuntu 22.04.3): GNU `cat` 8.32, `strace` 5.16. The README says so. (This replaces an earlier decision to record arm64 `cat` 9.4 in a container.)
 - Unit tests: an `sh_test` that runs `python3 -m unittest`. Must-not-build: a second crate tagged `manual` and a script outside Bazel.
 - The bound: a named constant `buffer = 131072`, the size argument of the recorded reads.
 - Example package: `//tools/port/example/cat`, target `cat`.

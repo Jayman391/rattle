@@ -31,3 +31,5 @@ version=$(cat --version | head -1)
 case $version in "cat (GNU coreutils)"*) ;; *) echo "not GNU cat: $version" >&2; exit 1 ;; esac
 echo "$version"
 uname -m
+strace -V | head -1
+grep '^PRETTY_NAME=' /etc/os-release 2> /dev/null || true
