@@ -84,6 +84,8 @@ def parse_run(text, keep):
             if m.group(7) not in LINUX_ERRNO:
                 raise Refusal("unknown error " + m.group(7) + " in: " + line)
             result = -LINUX_ERRNO[m.group(7)]
+        if name == "read" and result < 0:
+            raise Refusal("failed read on kept descriptor not supported yet: " + line)
         data = bytes.fromhex(m.group(3).replace("\\x", ""))
         if name == "write" and len(data) != size:
             raise Refusal("write buffer has %d bytes but size is %d: %s" % (len(data), size, line))

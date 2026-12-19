@@ -140,6 +140,18 @@ class PortTest(unittest.TestCase):
     def test_refuses_failed_read(self):
         self.refused(self.FAILED_READ % 0, ["failed read"])
 
+    def test_bare_error_number(self):
+        text = FULL.replace("= -1 ENOSPC (No space left on device)", "= -28")
+        self.assertEqual(port.parse_run(text, KEEP).calls[1], port.Call("write", 1, 2, b"hi", -28))
+
+    def test_bare_minus_one(self):
+        # From the model, `= -1` is error number 1; strace always adds a name.
+        text = FULL.replace("= -1 ENOSPC (No space left on device)", "= -1")
+        self.assertEqual(port.parse_run(text, KEEP).calls[1].result, -1)
+
+    def test_bare_failed_read_refused(self):
+        self.refused('read(0, "", 131072) = -5\n+++ exited with 0 +++\n', ["failed read"])
+
     def test_drops_failed_read_on_unkept_fd(self):
         run = port.parse_run(self.FAILED_READ % 3, KEEP)
         self.assertEqual((run.calls, run.dropped), ([], {"read": 1}))
