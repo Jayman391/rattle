@@ -89,7 +89,12 @@ No file in the repo changes. This is the baseline that every later check is comp
 - [ ] **Step 3:** Discard the scratch change (`git checkout -- X86Run/Run/Main.lean`), confirm `git status` is clean.
 - [ ] **Stop rule:** if `read` or `write` does not reach `handOut` as a `Request.syscall` with its buffer and size, stop and report what was seen. The line format above cannot be met from `Main.lean` and the design needs another look.
 
-**Spike findings:** (filled in by Task 3)
+**Spike findings:** (run on the PC, 2026-12-19, `printf 'hi' | x86-run /bin/cat > /dev/null`, 38 requests: 23 system calls and 15 others)
+
+- `read` reaches `handOut` as `Request.syscall read [value 0, output 131072, value 131072]`, not cut. The reply has `result = 2` and `outputs = [[104, 105]]`; at end of input, `result = 0` and `outputs = [[]]`.
+- `write` reaches `handOut` as `Request.syscall write [value 1, input [104, 105], value 2]`, not cut. The reply has `result = 2` and `outputs = []`.
+- The arguments are in the order of `strace` (descriptor, buffer, size); the size is a `value` after the buffer; a read's bytes are the one entry of the reply's `outputs`. The stop rule does not apply.
+- Found later by `calls_check.sh`: the model starts a thread itself and only tells the host with a notice, so no `clone` request passes `loop`. `--calls` writes `[pid N] +++ started +++` at that notice.
 
 ### Task 4: `--calls FILE`
 
