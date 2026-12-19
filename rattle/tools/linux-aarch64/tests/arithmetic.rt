@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub fn compute(a: u64, b: u64) -> u64 {
+    let x: u64 = a & 4294967295u64;
+    let y: u64 = b & 4294967295u64;
+    (x + 1u64) * 4294967295u64 - y
+}

@@ -1,0 +1,11 @@
+{
+  "name": "Aarch64",
+  "mounts": {
+    "Rattle.limits.specs": "../../reference/mounts/limits",
+    "Rattle.syntax.specs": "../../reference/mounts/syntax",
+    "RattleLanguage": "../../logic/semantics/language",
+    "RattleReference": "../../reference",
+    "std": "../../antt/lib"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

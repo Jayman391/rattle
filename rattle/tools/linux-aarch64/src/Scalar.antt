@@ -1,0 +1,163 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A leaf function uses only x0..x15. The parameters arrive in x0..x7.
+-- Each computed value keeps its register until the function returns.
+use RattleLanguage.Syntax as Mir
+from Prim.Native.Nat use ◌≤◌
+from RattleReference.Prelude use
+    Action, Bool, List, Result, [], all, any, count_from, expect, false, filter, find, get, invalid,
+    length, map, modify, not, pure, require, starting_from, suc, true, zero, ℕ, if◌then◌else◌, ◌%◌,
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌/◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev Bindings : Type 0
+Bindings = List (ℕ × ℕ)
+
+record State : Type 0 where
+  next : ℕ
+  values : Bindings
+  slots : List ℕ
+  contents : Bindings
+  code : List ℕ
+
+abbrev Build : Type 0 → Type 0
+Build = Action State
+
+abbrev fresh : (ℕ → List ℕ) → Build ℕ
+fresh encode = do
+  old ← get
+  require (old.next < 16) "out of registers for this leaf function"
+  modify λ s. record s { next = s.next + 1; code = s.code ++ encode s.next }
+  pure old.next
+
+abbrev word : Mir.Ty → Bool
+word (Mir.int Mir.u64) = true
+word _ = false
+
+-- MOVZ sets the low halfword and clears the others. MOVK replaces one
+-- halfword, leaving the rest of the register alone.
+abbrev half : (n index : ℕ) → ℕ
+half n index = n / (65536 ^ index) % 65536
+
+-- Bits 31:23 select MOVZ (421) or MOVK (485), and bits 22:21 select
+-- the halfword. The two lemmas below concern the arithmetic of encoding.
+abbrev wide : (op rd n index : ℕ) → ℕ
+wide op rd n index = op * 8388608 + index * 2097152 + half n index * 32 + rd
+
+wide_fields : (op rd n index : ℕ)
+    → op ≤ 511
+    → rd ≤ 31
+    → index ≤ 3
+    → let w = wide op rd n index in
+      (w ≤ 4294967295)
+      × (w / 8388608 ≡ op)
+      × (w / 2097152 % 4 ≡ index)
+      × (w / 32 % 65536 ≡ half n index)
+      × (w % 32 ≡ rd)
+wide_fields op rd n index h r i = (omega, omega, omega, omega, omega)
+
+reassemble : (n : ℕ)
+    → n ≤ 18446744073709551615
+    → half n 0 + 65536 * (half n 1 + 65536 * (half n 2 + 65536 * half n 3)) ≡ n
+reassemble n bound = omega
+
+abbrev keep : (rd n index : ℕ) → List ℕ
+keep rd n index = if half n index == 0 then [] else [ wide 485 rd n index ]
+
+abbrev immediate : (rd n : ℕ) → List ℕ
+immediate rd n = [ wide 421 rd n 0 ] ++ keep rd n 1 ++ keep rd n 2 ++ keep rd n 3
+
+-- The register forms have Rm at bit 16, Rn at bit 5, Rd at bit 0.
+-- MUL is MADD with Ra = XZR. Strict arithmetic requires inputs on
+-- which MIR does not fault. No overflow check is inserted here.
+abbrev opcode : Mir.BinaryOp → Build ℕ
+opcode Mir.bit_and = pure 2315255808
+opcode Mir.bit_or = pure 2852126720
+opcode Mir.bit_xor = pure 3388997632
+opcode (Mir.add Mir.strict) = pure 2332033024
+opcode (Mir.sub Mir.strict) = pure 3405774848
+opcode (Mir.mul Mir.strict) = pure 2600500224
+opcode _ = invalid "unsupported binary operation"
+
+abbrev lookup : Bindings → ℕ → Build ℕ
+lookup bindings n = do
+  pair ← expect "read of an uninitialized value" (find (λ it. it.0 == n) bindings)
+  pure pair.1
+
+abbrev read : Mir.Operand → Build ℕ
+read (Mir.copy n) = do s ← get; lookup s.values n
+read (Mir.constant (Mir.int Mir.u64) n) = do
+  require (n < 2 ^ 64) "constant out of range"
+  fresh λ rd. immediate rd n
+read _ = invalid "expected a u64 operand"
+
+-- Only direct accesses to a live with_storage slot are allowed. Its
+-- address cannot escape, so a store simply records a register number.
+abbrev slot : Mir.Place → Build ℕ
+slot (Mir.deref (Mir.copy p) (Mir.int Mir.u64)) = do
+  s ← get
+  require (any (λ i. i == p) s.slots) "expected a live local slot"
+  pure p
+slot _ = invalid "expected a direct u64 local access"
+
+abbrev compute : Mir.Rvalue → Build ℕ
+compute (Mir.operand value) = read value
+compute (Mir.load place) = do s ← get; lookup s.contents (← slot place)
+compute (Mir.binary op (Mir.int Mir.u64) a b) = do
+  base ← opcode op
+  rn ← read a
+  rm ← read b
+  fresh λ rd. [ base + rm * 65536 + rn * 32 + rd ]
+compute _ = invalid "unsupported MIR expression"
+
+-- The reference lowers even an ordinary let to nested blocks and an
+-- unconditional exit. Storage scopes do not count towards exit depth.
+data Flow : Type 0 where
+  next : Flow
+  leave : ℕ → Flow
+  returned : ℕ → Flow
+
+abbrev body : Mir.Body → Build Flow
+body Mir.skip = pure next
+body (Mir.seq (Mir.assign n rhs) rest) = do
+  reg ← compute rhs
+  modify λ s. record s { values = (n, reg) ∷ s.values }
+  body rest
+body (Mir.seq (Mir.store place operand) rest) = do
+  p ← slot place
+  reg ← read operand
+  modify λ s. record s { contents = (p, reg) ∷ s.contents }
+  body rest
+body (Mir.seq (Mir.with_storage p (Mir.int Mir.u64) inner) rest) = do
+  outer ← get
+  require (not (any (λ i. i == p) outer.slots)) "overlapping storage slots"
+  modify λ s. record s { slots = p ∷ s.slots }
+  flow ← body inner
+  modify λ s. record s { slots = outer.slots; contents = filter (λ it. not (it.0 == p)) s.contents }
+  elim flow [ next ↦ body rest | other ↦ pure other ]
+body (Mir.seq (Mir.block inner) rest) = do
+  flow ← body inner
+  elim flow [ leave (suc n) ↦ pure (leave n) | returned reg ↦ pure (returned reg) | _ ↦ body rest ]
+body (Mir.seq (Mir.exit n) _) = pure (leave n)
+body (Mir.seq (Mir.return value) _) = do pure (returned (← read value))
+body _ = invalid "unsupported MIR statement"
+
+pub emit : Mir.Function → Result (List ℕ)
+emit f = do
+  let args = length f.parameters
+  require (f.generics.parameter_count == 0 && args < 9 && all word f.parameters && word f.result)
+      "expected zero to eight u64 arguments and a u64 result"
+  let initial : State = record {
+    next = args;
+    values = map (λ n. (n, n)) (count_from 0 args);
+    slots = [];
+    contents = [];
+    code = [];
+  }
+  (flow, final) ← starting_from initial (body f.body)
+  -- MOV X0, Xm (ORR X0, XZR, Xm) when needed, then RET X30.
+  elim flow [
+    | returned zero ↦ pure (final.code ++ [ 3596551104 ])
+    | returned reg ↦ pure (final.code ++ [ 2852127712 + reg * 65536, 3596551104 ])
+    | _ ↦ invalid "no return from this function"
+  ]

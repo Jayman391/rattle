@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub fn compute(a: u64, b: u64) -> u64 {
+    let tagged: u64 = a ^ 11400714819323198485u64;
+    (tagged & b) | (a & 81985529216486895u64)
+}
