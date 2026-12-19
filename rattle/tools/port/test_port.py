@@ -96,13 +96,25 @@ class PortTest(unittest.TestCase):
         self.refused('1234 read(0, "", 1) = 0\n+++ exited with 0 +++\n', ["more than one process"])
 
     def test_refuses_unfinished(self):
-        self.refused("read(0,  <unfinished ...>\n+++ exited with 0 +++\n", ["unfinished"])
+        self.refused("read(0,  <unfinished ...>\n+++ exited with 0 +++\n", ["unfinished or resumed call"])
 
     def test_refuses_resumed(self):
-        self.refused("<... read resumed>\n+++ exited with 0 +++\n", ["unfinished"])
+        self.refused("<... read resumed>\n+++ exited with 0 +++\n", ["unfinished or resumed call"])
 
     def test_refuses_signal(self):
-        self.refused("+++ killed by SIGKILL +++\n", ["killed by SIGKILL"])
+        self.refused("+++ killed by SIGKILL +++\n", ["did not exit normally", "killed by SIGKILL"])
+
+    def test_refuses_core_dump(self):
+        self.refused("+++ killed by SIGSEGV (core dumped) +++\n", ["did not exit normally", "killed by SIGSEGV"])
+
+    def test_refuses_pid_bracket(self):
+        self.refused('[pid 1234] read(0, "", 1) = 0\n+++ exited with 0 +++\n', ["more than one process"])
+
+    def test_refuses_unkept_unfinished(self):
+        self.refused('openat(AT_FDCWD, "/x",  <unfinished ...>\n+++ exited with 0 +++\n', ["unfinished or resumed call"])
+
+    def test_refuses_unkept_other_process(self):
+        self.refused('1234 openat(AT_FDCWD, "/x", O_RDONLY) = 3\n+++ exited with 0 +++\n', ["more than one process"])
 
     def test_refuses_cut_buffer(self):
         self.refused('write(1, "\\x68"..., 2) = 2\n+++ exited with 0 +++\n', ["cut short", "-s"])
@@ -118,10 +130,10 @@ class PortTest(unittest.TestCase):
                      port.parse_keep("openat"))
 
     def test_refuses_write_length(self):
-        self.refused('write(1, "\\x68", 2) = 2\n+++ exited with 0 +++\n', ["write"])
+        self.refused('write(1, "\\x68", 2) = 2\n+++ exited with 0 +++\n', ["bytes but size is"])
 
     def test_refuses_read_length(self):
-        self.refused('read(0, "\\x68", 4096) = 2\n+++ exited with 0 +++\n', ["read"])
+        self.refused('read(0, "\\x68", 4096) = 2\n+++ exited with 0 +++\n', ["bytes but result is"])
 
     FAILED_READ = "read(%d, 0x7ffc1234, 4096) = -1 EAGAIN (Resource temporarily unavailable)\n+++ exited with 0 +++\n"
 
@@ -136,21 +148,48 @@ class PortTest(unittest.TestCase):
         with self.assertRaises(port.Refusal):
             port.parse_keep("read:x")
 
-    def convert(self, name, text, *extra):
-        d = tempfile.mkdtemp()
-        src, out = os.path.join(d, name), os.path.join(d, "out.antt")
-        with open(src, "w") as f:
-            f.write(text)
+    def test_refuses_non_ascii_digit(self):
+        with self.assertRaises(port.Refusal):
+            port.parse_keep("read:\u00b2")
+
+    def convert_all(self, files, *extra):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = tmp.name
+        out = os.path.join(d, "out.antt")
+        paths = []
+        for name, text in files:
+            src = os.path.join(d, name)
+            os.makedirs(os.path.dirname(src), exist_ok=True)
+            with open(src, "w") as f:
+                f.write(text)
+            paths.append(src)
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            status = port.main(["convert", src, "--keep", "read:0,write:1", "--module", "Runs",
+            status = port.main(["convert", *paths, "--keep", "read:0,write:1", "--module", "Runs",
                                 "--output", out, *extra])
         return status, err.getvalue(), out
+
+    def convert(self, name, text, *extra):
+        return self.convert_all([(name, text)], *extra)
 
     def test_refuses_bad_name(self):
         status, err, out = self.convert("My Run.strace", SMALL)
         self.assertEqual(status, 1)
         self.assertIn("My Run", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_refuses_duplicate_name(self):
+        status, err, out = self.convert_all([("a/x.strace", SMALL), ("b/x.strace", SMALL)])
+        self.assertEqual(status, 1)
+        self.assertIn("same name", err)
+        self.assertIn("x", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_refuses_parse_error_through_main(self):
+        status, err, out = self.convert("bad.strace", "+++ killed by SIGKILL +++\n")
+        self.assertEqual(status, 1)
+        self.assertTrue(err.startswith("port: "))
         self.assertFalse(os.path.exists(out))
 
     def test_header(self):
@@ -161,6 +200,15 @@ class PortTest(unittest.TestCase):
         self.assertIn("-- source: small.strace sha256 " + hashlib.sha256(SMALL.encode()).hexdigest(), text)
         self.assertIn("-- --keep read:0,write:1", text)
         self.assertIn("dropped: read 1", text)
+
+    def test_header_two_runs(self):
+        clean = SMALL.replace("read(3", "read(0")
+        status, err, out = self.convert_all([("small.strace", SMALL), ("clean.strace", clean)])
+        self.assertEqual((status, err), (0, ""))
+        with open(out) as f:
+            text = f.read()
+        self.assertIn("-- clean dropped: none", text)
+        self.assertIn("-- small dropped: read 1", text)
 
 
 if __name__ == "__main__":

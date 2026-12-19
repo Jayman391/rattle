@@ -26,7 +26,8 @@ HEAD = re.compile(r"(\w+)\((\d+), ")
 CALL = re.compile(r'(\w+)\((\d+), "((?:\\x[0-9a-f]{2})*)"(\.\.\.)?, (\d+)\)\s*= (-?\d+)(?: (\w+) \(.*\))?')
 FAILED_READ = re.compile(r"read\(\d+, 0x[0-9a-f]+, \d+\)\s*= -\d+ .*")
 EXIT = re.compile(r"\+\+\+ exited with (\d+) \+\+\+")
-SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+ \+\+\+")
+SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+(?: \(core dumped\))? \+\+\+")
+PID = re.compile(r"(?:\d+ |\[pid +\d+\] )")
 RUN_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
@@ -34,7 +35,7 @@ def parse_keep(text):
     out = []
     for item in text.split(","):
         name, _, fd = item.partition(":")
-        if fd and not fd.isdigit():
+        if fd and not (fd.isascii() and fd.isdigit()):
             raise Refusal("bad --keep item (descriptor must be a number): " + item)
         out.append((name, int(fd) if fd else None))
     return out
@@ -43,12 +44,12 @@ def parse_keep(text):
 def parse_run(text, keep):
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     for line in lines:  # run-level refusals, before the kept/unkept split
-        if re.match(r"\d+ ", line):
+        if PID.match(line):
             raise Refusal("more than one process (pid prefix) in: " + line)
         if "<unfinished ...>" in line or line.startswith("<..."):
             raise Refusal("unfinished or resumed call in: " + line)
         if SIGNAL.fullmatch(line):
-            raise Refusal(line)
+            raise Refusal("run did not exit normally: " + line)
     calls, dropped, status = [], {}, None
     for line in lines:
         m = EXIT.fullmatch(line)
@@ -127,11 +128,14 @@ def emit(module, runs, header):
 
 def convert(args):
     keep = parse_keep(args.keep)
-    runs, header = [], []
+    runs, header, seen = [], [], set()
     for path in args.files:
         name = os.path.splitext(os.path.basename(path))[0]
         if not RUN_NAME.fullmatch(name):
             raise Refusal("bad run name '%s' (file stem must match [a-z][a-z0-9-]*)" % name)
+        if name in seen:
+            raise Refusal("two input files have the same name '%s'" % name)
+        seen.add(name)
         with open(path, "rb") as f:
             raw = f.read()
         header.append("-- source: %s sha256 %s" % (os.path.basename(path), hashlib.sha256(raw).hexdigest()))
