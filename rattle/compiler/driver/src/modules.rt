@@ -355,6 +355,8 @@ impl Session {
         }];
         let (old, configuration) = (contents_by_id(&self.modules), self.configuration.clone());
         let (mut loaded, mut edited, mut ids) = (Vec::new(), Vec::new(), HashSet::new());
+        let records_edits = self.edited.is_some();
+        let (mut saw_edit, mut has_uncertain_edit) = (false, false);
         let (mut declared, mut wanted, asked) = (Declared::new(), 1usize, &self.asked_modules);
 
         while !next.is_empty() {
@@ -378,7 +380,11 @@ impl Session {
                     continue;
                 };
                 if is_new {
-                    edited.push(module.id());
+                    saw_edit = true;
+                    if records_edits {
+                        has_uncertain_edit |= !module.is_certain();
+                        edited.push(module.id());
+                    }
                 }
                 level.push(module);
             }
@@ -403,7 +409,7 @@ impl Session {
         }
 
         self.has_every_file = loaded.len() == wanted;
-        self.set_modules(loaded, &edited);
+        self.set_modules(loaded, edited, saw_edit, has_uncertain_edit);
         Ok(())
     }
 
@@ -435,7 +441,13 @@ impl Session {
         self.note_edit(module);
     }
 
-    fn set_modules(&mut self, modules: Vec<Module>, edited: &[ItemId]) {
+    fn set_modules(
+        &mut self,
+        modules: Vec<Module>,
+        edited: Vec<ItemId>,
+        saw_edit: bool,
+        has_uncertain_edit: bool,
+    ) {
         // A file's extension can change its submodules' settings too.
         if modules.len() != self.modules.len()
             || modules
@@ -447,13 +459,35 @@ impl Session {
             self.has_news = true;
         }
         self.modules = modules;
-        for &module in edited {
-            self.note_edit(module);
+        self.has_news |= saw_edit;
+        if has_uncertain_edit {
+            self.edited = None;
+        }
+        let Some(earlier) = &mut self.edited else { return };
+        if earlier.is_empty() {
+            // The load has already rejected repeated module ids.
+            *earlier = edited;
+        } else if edited.len() <= 4 {
+            for module in edited {
+                if !earlier.contains(&module) {
+                    earlier.push(module);
+                }
+            }
+        } else {
+            let mut seen: HashSet<ItemId> = earlier.iter().copied().collect();
+            for module in edited {
+                if seen.insert(module) {
+                    earlier.push(module);
+                }
+            }
         }
     }
 
     fn note_edit(&mut self, module: ItemId) {
         self.has_news = true;
+        if self.edited.is_none() {
+            return;
+        }
         if self
             .modules
             .iter()
