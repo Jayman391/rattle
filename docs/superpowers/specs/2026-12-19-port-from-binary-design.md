@@ -115,19 +115,14 @@ It links to the `rattle` and `antt` skills and does not repeat them.
 
 Piece 2 is a separate change with its own review, since it touches trusted code and needs the Lean build. It may change only `Main.lean` and add the test script. If a call's buffers can't be reached from there, it stops and comes back with what it would need. It needs a native x86-64 Linux machine: `x86-run` requires Linux 6.7 or later, Landlock and a Haswell-class processor, and is not expected to run under emulation.
 
-### Piece 3: one program, six languages
+### Converter options for a runtime with threads and signals
 
-Added 2026-12-19 at the user's request. The recorder watches system calls, so the source language of the binary should not matter. This piece tests that claim.
+Added 2026-12-19 at the user's request, so that a binary from a managed runtime (Java, Go) can be recorded. Both are opt-in; without them the converter is as it was, so the x86 model's `[pid N]` lines are refused as before and `calls_check.sh` stands.
 
-- A second example, `rattle/tools/port/example/hello/`: one Rattle program that writes `Hello, world!` and a newline to descriptor 1 and exits with 0.
-- Six recordings as its evidence, one each of a hello world in C, Rust, Fortran, Go, Python and Java, each made with `strace -f -xx` and converted with `--keep write:1`.
-- The spec says that the bytes written to descriptor 1, joined in order, are the expected text, and that the status is 0. It does not fix the number of `write` calls, since a runtime may split its output. A language whose text differs (Fortran's list-directed `print` starts with a space) is recorded from a program written to print exactly the expected bytes; if that is not possible the difference is stated and the language is left out, not hidden in the spec.
-- **The single-thread rule.** Java runs `main` on a second thread and Go starts several, so a recording needs `strace -f`, which the converter refused. The converter gains `--threads`: it accepts pid prefixes when every kept call comes from one thread, takes the status from the process `strace` was given, and counts a dropped call that another thread's line split in two. It still refuses a kept call from a second thread, a split kept call and a run killed by a signal. Without `--threads` nothing changes, so the x86 model's `[pid N]` lines are refused as before and `calls_check.sh` stands.
-- What it shows: the recording and conversion path is independent of the language. It does not test Rattle harder than one hello world would, and like every recording it is evidence about those runs only.
+- `--threads` takes a `strace -f` recording when every kept call comes from one thread. Java runs `main` on a second thread and Go starts several. The status is that of the process `strace` was given, and a dropped call that another thread's line split in two is counted. It still refuses a kept call from a second thread and a split kept call.
+- `--signals` drops a signal that the program took and survived, and counts it in the header as `(signal)`. A Java runtime takes one `SIGSEGV` as it starts. A run killed by a signal is still refused.
 
-Unknown until recorded: whether a run includes signal lines (`--- SIGSEGV ... ---` at JVM start, `SIGURG` in Go), which the converter refuses as unrecognised. If one does, that comes back to the user as a new decision; the rule is not widened without it.
-
-Decided 2026-12-19, after recording: the Java run took one `SIGSEGV` as the runtime started and exited with 0; the other five converted as they were. The user chose a second opt-in option, `--signals`, which drops a signal the program took and survived and counts it in the header as `(signal)`. A run killed by a signal is still refused.
+Tried once on a hello world in C, Rust, Fortran, Go, Python and Java (PC, 2026-12-19): all six converted to the same single `write` of 14 bytes. The user judged that a six-language example adds nothing to the feature, so it is not in the tree; the options are covered by unit tests only.
 
 ## Risks
 
