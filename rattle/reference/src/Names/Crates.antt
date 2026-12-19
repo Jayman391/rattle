@@ -249,11 +249,11 @@ add_files platform earlier crate files = do
 abbrev pub add_crate : Platform → Items → Crate → Result Items
 add_crate platform earlier crate = add_files platform earlier crate (parsed crate.files)
 
--- Only the exported entry loses its ABI. The normal placement checks still reject every
+-- Only root exported entries lose their ABI. Placement checks still reject every
 -- other foreign declaration, including ones in modules, macro expansions or function bodies.
-abbrev export_in : List Written → Result (Text × List Written)
-export_in [] = invalid "expected a public #[unsafe(no_mangle)] extern \"C\" function"
-export_in
+abbrev exports_in : List Written → Result (List Text × List Written)
+exports_in [] = pure ([], [])
+exports_in
       ((Ast.declared
             (Ast.cons
               (Ast.attribute_named false safety Ast.none (Ast.cons (Ast.named mark) Ast.nil))
@@ -273,30 +273,39 @@ export_in
       require (spells "\"C\"" abi && spells "unsafe" safety && is_just (text "no_mangle") mark)
           "expected #[unsafe(no_mangle)] and the C ABI"
       -- The lexer accepts ASCII identifiers and r# escapes. External symbols cannot be escaped.
-      require (not (any (◌== b'#') name)) "invalid export name"
+      require (not (is_empty name) && not (any (◌== b'#') name)) "invalid export name"
       let function = Ast.function_item none name Ast.nil inputs result Ast.nil Ast.nil (some body)
-      pure (name, (Ast.declared Ast.nil Ast.public no_modifiers function, source) ∷ rest)
-export_in (first ∷ rest) = do (name, later) ← export_in rest; pure (name, first ∷ later)
+      (names, later) ← exports_in rest
+      pure (name ∷ names, (Ast.declared Ast.nil Ast.public no_modifiers function, source) ∷ later)
+exports_in (first ∷ rest) = do (names, later) ← exports_in rest; pure (names, first ∷ later)
 
-abbrev pub add_export : Platform → Items → Crate → Result (Item × Items)
-add_export linux _ _ = invalid "C exports require an Apple target"
-add_export platform earlier crate = do
-  (contents, size) ← elim (parsed crate.files) [
-    | [ ([], root) ] ↦ root
-    | _ ↦ invalid "expected a single source file"
-  ]
-  (name, lowered) ← export_in contents
-  items ← add_files platform earlier crate [ ([], pure (lowered, size)) ]
+abbrev replace_root : Files → Result (List Text × Files)
+replace_root [] = invalid "expected a root source file"
+replace_root (([], root) ∷ rest) = do
+  (contents, size) ← root
+  (names, lowered) ← exports_in contents
+  require (not (is_empty names)) "expected a public #[unsafe(no_mangle)] extern \"C\" function"
+  require (length (distinct same_text names) == length names) "duplicate export name"
+  pure (names, ([], pure (lowered, size)) ∷ rest)
+replace_root (other ∷ rest) = do (names, later) ← replace_root rest; pure (names, other ∷ later)
+
+abbrev pub add_exports : Platform → Items → Crate → Result (List Item × Items)
+add_exports linux _ _ = invalid "C exports require an Apple target"
+add_exports platform earlier crate = do
+  (names, files) ← replace_root (parsed crate.files)
+  items ← add_files platform earlier crate files
   let root = item items earlier.count
   require (is_empty (lookup_here items root values (text "main"))) "an object cannot define main"
   for_each (since root.id items) λ it.
       require (not (it.is_extern || is_some (attribute it "unsafe"))) "unexpected foreign item"
-  entry ← the_one (lookup_here items root values name)
-  let function = item_of items entry
-  elim function.kind [
-    | a_function record { has_self = false; .. } ↦ pure (function, items)
-    | _ ↦ invalid "expected a free function"
-  ]
+  entries ← try_map names λ name. do
+    entry ← the_one (lookup_here items root values name)
+    let function = item_of items entry
+    elim function.kind [
+      | a_function record { has_self = false; .. } ↦ pure function
+      | _ ↦ invalid "expected a free function"
+    ]
+  pure (entries, items)
 
 abbrev items_in : Item → List Text
 items_in it = elim it.kind [

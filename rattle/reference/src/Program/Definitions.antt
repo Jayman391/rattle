@@ -27,16 +27,15 @@ from RattleReference.Names.Externs use defined_by
 from RattleReference.Names.Items use
     Id, Item, Items, Variant, a_constant, a_data_type, a_function, a_static, an_impl, attribute,
     derived, is_lang, lang, missing, written
-from RattleReference.Names.Queries use has_written_body, member, parameter_types, trait_of
+from RattleReference.Names.Queries use has_written_body, member, trait_of
 from RattleReference.Prelude use
-    Bool, List, Option, Result, String, Text, [], all, any, count_from, false, filter, filter_map,
-    find, flat_map, internal_error, is_empty, is_some, length, map, max, none, not, pure, skip,
-    some, spells, starting_from, take, true, try_flat_map, try_map, undecided, unwrap, unwrap_or,
-    when, ℕ, if◌then◌else◌, ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌||◌, ◌∷◌
+    Bool, List, Option, Result, String, Text, [], any, count_from, false, filter, filter_map, find,
+    flat_map, internal_error, is_empty, length, map, max, none, numbered, pure, skip, some, spells,
+    starting_from, take, true, try_flat_map, try_map, unwrap, unwrap_or, when, ℕ, if◌then◌else◌,
+    ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌||◌, ◌∷◌
 from RattleReference.Traits use Closure, ParamEnv, param_env
 from RattleReference.Types use Bound, Ty, fuel, has_head, leaf, of_closure, of_scalar, parts
 from RattleReference.Typing.Bodies use type_body
-from RattleReference.Typing.Literals use is_scalar
 from RattleReference.Typing.Tree use TypedFunction
 from RattleTypeCheck.Scalars use resolved
 
@@ -49,7 +48,7 @@ largest_alignment ((name, token) ∷ rest) =
     ] in
     max written (largest_alignment rest)
 
-mod _ (env : ParamEnv) (owner : Item) (register_entry : Option Id) where
+mod _ (env : ParamEnv) (owner : Item) (prefer_registers : Bool) where
   abbrev items : Items
   items = env.items
 
@@ -67,25 +66,33 @@ mod _ (env : ParamEnv) (owner : Item) (register_entry : Option Id) where
     | false ↦ is_well_formed core f false
   ]
 
-  -- Only the entry must fit. Helpers that take a local's address keep their
-  -- storage, so the backend can reject a call without rejecting unused code.
-  abbrev lower : Option Id → Code.Function → Result Mir.Function
-  lower root f = do
-    let required : Bool = elim root [ some id ↦ owner.id == id | none ↦ false ]
-    let helper = is_some root && is_empty owner.generics.parameters && elim owner.kind [
-      | a_function fn ↦ all is_scalar (fn.result ∷ parameter_types owner)
-      | _ ↦ false
-    ]
-    let local = record f {
+  -- Try moving all variables to registers first; otherwise promote one at a time
+  -- so addressable buffers stay on the stack while scalar locals stay in registers.
+  abbrev promote_each : Code.Function → List ℕ → Code.Function
+  promote_each f [] = f
+  promote_each f (index ∷ rest) =
+      let vars =
+        map (λ (i, v). if i == index then record v { home = Code.in_local } else v)
+          (numbered f.variables) in
+      let candidate = record f { variables = vars } in
+      promote_each (if passes candidate then candidate else f) rest
+
+  abbrev lower : Bool → Code.Function → Result Mir.Function
+  lower registers f = do
+    let all_local = record f {
       variables = map (λ (v : Code.Declaration). record v { home = Code.in_local }) f.variables;
     }
-    let registers = (required || helper) && passes local
-    when (required && not registers) (undecided "entry function needs addressable storage")
-    lowered (registers || passes f) (lower_function core (if registers then local else f))
+    let chosen =
+        if registers
+        then if passes all_local
+          then all_local
+          else promote_each f (count_from 0 (length f.variables))
+        else f
+    lowered (passes chosen) (lower_function core chosen)
 
   abbrev lower_closure : List Closure → Ty × Code.Function → Result (List Definition)
   lower_closure known (τ, f) = do
-    code ← lower none f
+    code ← lower false f
     own ←
         unwrap "not a closure" (find (λ (other : Closure). has_head (of_closure other.id) τ) known)
     pure (
@@ -96,7 +103,8 @@ mod _ (env : ParamEnv) (owner : Item) (register_entry : Option Id) where
 
   -- An `async fn` only builds a frame, whose type has the function's id.
   abbrev lower_own : Elaborated → Result (List Definition)
-  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower register_entry f) ]
+  lower_own (plain f) = do
+    pure [ of_code (← defined_by items owner).id (← lower prefer_registers f) ]
   lower_own (asynchronous body) = do
     machine ← lowered (is_well_formed_coroutine core body) (lower_coroutine core body)
     let implement = λ (trait : String). impl_by owner.id (lang items trait) machine.poll.generics
@@ -215,21 +223,23 @@ mod _ (env : ParamEnv) (owner : Item) (register_entry : Option Id) where
     | _ ↦ pure []
   ]
 
-abbrev with_body :
-    (looks_for_rivals is_known_valid : Bool) → Option Id → Items → Item → Result (List Definition)
-with_body looks_for_rivals is_known_valid register_entry outer owner = do
+abbrev with_body : (looks_for_rivals is_known_valid prefer_registers : Bool)
+    → Items
+    → Item
+    → Result (List Definition)
+with_body looks_for_rivals is_known_valid prefer_registers outer owner = do
   (items, inner) ← add_body outer owner
   try_flat_map (owner ∷ inner) λ it. do
     env ← param_env items it.generics
     define_in (record env { looks_for_rivals = looks_for_rivals; is_known_valid = is_known_valid })
-        it register_entry
+        it prefer_registers
 
 abbrev pub translate : Items → Item → Result (List Definition)
-translate = with_body false true none
+translate = with_body false true false
 
 -- This is `translate` with the checks that only refuse. Core relies on its assumptions winning.
-abbrev pub define : Option Id → Items → Item → Result (List Definition)
-define register_entry items owner = do
+abbrev pub define : Bool → Items → Item → Result (List Definition)
+define prefer_registers items owner = do
   check_item items owner
   when (is_constant owner && has_written_body owner) (check_constant items fuel [] owner)
-  with_body (0 < owner.crate) false register_entry items owner
+  with_body (0 < owner.crate) false prefer_registers items owner

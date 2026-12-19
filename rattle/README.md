@@ -22,7 +22,7 @@ The final `rattle` executable is not verified, since it statically links AnTT an
 
 ## Limitations
 
-The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) handles closed programs, a single Darwin call, and single-function arm64 objects. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
+The self-hosted compiler and standard library target x86-64 Linux. A separate [Apple bootstrap](#apple-bootstrap) builds and verifies arm64 Mach-O executables (with `getpid`, `write` and `close`) and multi-function scalar C/Swift exports for macOS and iOS. The language and standard library are [incomplete](docs/GUIDE.md#what-is-missing).
 
 A verified program can still abort by running out of stack or heap, and the backend's theorem allows a stack overflow at any call. [The threat model](docs/THREAT_MODEL.md) enumerates the trusted base and lists known holes.
 
@@ -51,20 +51,19 @@ fn main() -> u8 {
     if n == 19 { 0 } else if n == -1 { 2 } else { 1 }
 }
 PROGRAM
-bootstrap/apple/build.sh --runtime macos build/hello.rt build/hello
+bootstrap/apple/build.sh macos build/hello.rt build/hello
 build/hello
 ```
 
 ### Executables
 
-Without `--runtime`, the [MIR evaluator](logic/semantics/machine/tests/src/Run.antt) must find a run of `fn main() -> u8` with no visible events. The executable returns that constant byte.
+`build.sh` compiles single-file or multi-file (`mod` declaration) crates against the bodyless [Apple core](bootstrap/apple/core.rt) and selects either a leaf or a framed `fn main() -> u8`.
 
-With `--runtime`, `main` makes one [Darwin call](bootstrap/apple/core.rt), directly or through a local helper.
+- Leaf `main` runs with no visible events and returns the verified exit byte.
+- Framed `main` can issue multiple [Darwin calls](bootstrap/apple/core.rt) (`getpid`, `write`, `close`), directly or through local helpers, structs, enums, `Option`, `Result`, generics, and bounded loops including partial-write retry loops advancing `&raw const buf[done]`.
+- `getpid` checks every positive signed 32-bit PID. `write` compares the exact outgoing bytes with MIR and covers `-1` and `0..=len` replies (returning `-1` or bytes written). `close` covers `-1` and `0` replies.
 
-- `write` takes a fixed buffer. The descriptor and count must fit unsigned 16-bit immediates. The [checker](bootstrap/apple/src/Write.antt) compares the exact outgoing bytes with MIR and verifies a table of exit statuses for every count from zero through the buffer length and for `-1`. The example returns 1 on a short write and 2 on error.
-- `getpid` can be followed by arithmetic and unsigned comparisons. AnTT checks every positive signed 32-bit PID. For example, `unsafe { (core::darwin::getpid() & 255isize) as u8 }` fits in a byte.
-
-Running on an iPhone requires packaging and signing. To check the signed executable, use `bootstrap/apple/build.sh --verify --runtime ios build/hello.rt Example.app/Example`. A crate can restrict its targets with `#![targets("aarch64-macos", "aarch64-ios")]`.
+Running on an iPhone requires packaging and signing. To check the signed executable, use `bootstrap/apple/build.sh --verify ios build/hello.rt Example.app/Example`. A crate can restrict its targets with `#![targets("aarch64-macos", "aarch64-ios")]`.
 
 ### C and Swift
 
@@ -79,21 +78,21 @@ PROGRAM
 bootstrap/apple/build.sh --object ios build/distance.rt build/distance.o
 ```
 
-Link the object into your app. Declare `uint32_t distance(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header.
+Link the object into your app. Declare `uint32_t distance(uint32_t, uint32_t);` in a C header with `<stdint.h>`. Swift can import it through a bridging header (`swiftc -import-objc-header`).
 
-The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one export with a single `u8` or one to eight `u32` or `u64` arguments. All arguments and the result must have the same type. It supports addition, subtraction, multiplication, bitwise operations, shifts, nested `if` expressions, `while` and `loop` with `break` and `continue`, and early returns.
+The [scalar compiler](bootstrap/apple/src/Scalar.antt) accepts one or more `#[unsafe(no_mangle)] pub extern "C"` exports across modules. Each export takes zero to eight scalar arguments (`bool`, `u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`, `i64`, `isize`, freely mixed) and returns a scalar or `()`. It supports arithmetic (including signed division/remainder and wrapping operations), bitwise operations, shifts, rotates, `abs`/`wrapping_abs`, `min`/`max`, `black_box`, `select_unpredictable`, strict `as` and `truncating_cast`, nested `if`/`match`, `while` and `loop` with `break` and `continue`, and early returns.
 
-Direct calls to local scalar helpers are inlined. The proof follows the original MIR calls, loops and returns. Arguments, loop-carried values and temporaries share sixteen registers, with parallel register moves before backward branches. The scalar compiler rejects recursion, indirect calls, addressable locals and word loops whose trip count depends on symbolic inputs.
+Direct calls to local helpers (including structs, enums, `Option`, `Result`, and generics) are inlined. The proof follows the original MIR calls, loops and returns. Arguments, loop-carried values and temporaries share sixteen registers, with parallel register moves before backward branches. The scalar compiler rejects recursion, indirect calls, addressable locals and word loops whose trip count depends on symbolic inputs.
 
-AnTT checks all 256 byte inputs (including data-dependent loops within the step budget) or a [symbolic proof](bootstrap/apple/src/Word.antt) for words and fixed-count word loops. In `distance`, the comparison proves each subtraction safe on the path that executes it. The compiler emits a separate return path for each arm, so several successive conditions can produce large functions.
+AnTT checks all 256 inputs for single-argument `u8 -> u8` and `i8 -> i8` data-dependent loops (including entry sub-register masking) or a [symbolic proof](bootstrap/apple/src/Word.antt) for words, mixed widths, signed operations, and fixed-count loops. In `distance`, the comparison proves each subtraction safe on the path that executes it.
 
-Use `--verify --object` to check an existing object. To check linked instructions, keep the symbol exported and run `bootstrap/apple/build.sh --verify --linked ios build/distance.rt Example.app/Example`. The [Mach-O reader](bootstrap/apple/src/MachO.antt) requires a strong export in the [dyld trie](bootstrap/apple/src/Dyld.antt) and a matching entry in `LC_FUNCTION_STARTS`.
+Use `--verify --object` to check an existing object; `MachO.antt` verifies the exact exported symbol count and `__TEXT,__text` size so unverified extra definitions are rejected. To check linked instructions, keep the symbols exported and run `bootstrap/apple/build.sh --verify --linked ios build/distance.rt Example.app/Example`. The [Mach-O reader](bootstrap/apple/src/MachO.antt) requires strong exports in the [dyld trie](bootstrap/apple/src/Dyld.antt) and matching entries in `LC_FUNCTION_STARTS`.
 
 ### Proof scope
 
-[AnTT](bootstrap/apple/src/Lib.antt) checks that the selected entry or export returns a result permitted by the MIR. For a runtime call it also checks the stack frame, branch, import stub, arguments and reply. [The exit proof](bootstrap/apple/src/Darwin.antt) gives a fair MIR run and carries over any separately proved postcondition.
+[AnTT](bootstrap/apple/src/Lib.antt) checks that the selected `main` or exported symbols return results permitted by the MIR. For framed runtime calls it also checks the 96-byte stack frame, branches, import stubs, arguments and replies. [The exit proof](bootstrap/apple/src/Darwin.antt) gives a fair MIR run and carries over any separately proved postcondition.
 
-The proofs trust the reference front end, the script passing MIR and file words to [AnTT](../antt/README.md#trusted-base), and the loader mapping the checked bytes unchanged. Object-only checks also trust the linker. They assume 16 KiB pages, [Apple's arm64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms), a valid return address and no guarded control stack. Runtime calls need 16 writable bytes below the aligned stack pointer, disjoint from the image. They assume dyld binds the checked pointer without interposition and libSystem honors the call. The checks exclude startup, signing, caller behavior, signals, `errno` and blocked calls.
+The proofs trust the reference front end, the script passing MIR and file words to [AnTT](../antt/README.md#trusted-base), and the loader mapping the checked bytes unchanged. Object-only checks also trust the linker. They assume 16 KiB pages, [Apple's arm64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms), a valid return address and no guarded control stack. Runtime calls need 96 writable bytes below the aligned stack pointer, disjoint from the image. They assume dyld binds the checked pointers without interposition and libSystem honors the calls. The checks exclude startup, signing, caller behavior, signals, `errno` and blocked calls.
 
 Run `bootstrap/apple/check.sh SIMULATOR_UDID` to exercise the Mac and simulator builds and cross-compile for iPhone.
 

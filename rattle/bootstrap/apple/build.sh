@@ -1,21 +1,21 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 
-# Compile a main or a C export, or check the bytes in an existing file.
+# Compile a main or exported C functions, or verify bytes in an existing Mach-O file.
 set -euo pipefail
 
 verify=false
 if [ "${1:-}" = --verify ]; then verify=true; shift; fi
-product=closed
+mode=main
+artifact=
 case "${1:-}" in
-  --runtime) product=runtime; shift ;;
-  --object) artifact=relocatable; product=object; shift ;;
+  --object) mode=exports; artifact=relocatable; shift ;;
   --linked)
     if ! "$verify"; then echo "--linked requires --verify" >&2; exit 2; fi
-    artifact=linked; product=object; shift ;;
+    mode=exports; artifact=linked; shift ;;
 esac
 if [ "$#" != 3 ]; then
-  echo "usage: $0 [--verify] [--object|--linked|--runtime] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
+  echo "usage: $0 [--verify] [--object|--linked] macos|ios|ios-simulator SOURCE.rt OUTPUT" >&2
   exit 2
 fi
 case "$1" in
@@ -24,7 +24,13 @@ case "$1" in
   ios-simulator) destination=simulator; sdk=iphonesimulator; target=arm64-apple-ios14.0-simulator ;;
   *) echo "unsupported Apple target: $1" >&2; exit 2 ;;
 esac
-if [ "$2" -ef "$3" ] || [ -d "$3" ]; then
+source_path=$2
+output_path=$3
+if [ ! -f "$source_path" ]; then
+  echo "missing source file: $source_path" >&2
+  exit 2
+fi
+if [ "$source_path" -ef "$output_path" ] || [ -d "$output_path" ]; then
   echo "expected a separate output path" >&2
   exit 2
 fi
@@ -52,8 +58,9 @@ cat > "$work/antt-project.json" <<'PROJECT'
 }
 PROJECT
 module=$work/src/Lib.antt
-# Pass raw bytes, never source syntax, through the generated module.
-source_bytes() {
+
+# Pass raw bytes, never source syntax, through the generated AnTT module.
+byte_list() {
   od -An -v -tu1 < "$1" | awk '
     BEGIN { printf "[" }
     { for (i=1; i<=NF; i++) printf " %s,", $i }
@@ -61,19 +68,143 @@ source_bytes() {
   '
 }
 
-source=$(source_bytes "$2")
-input=$product
-if [ "$product" = runtime ]; then input="runtime $(source_bytes "$here/core.rt")"; fi
+string_bytes() {
+  printf '%s' "$1" | od -An -v -tu1 | awk '
+    BEGIN { printf "[" }
+    { for (i=1; i<=NF; i++) printf " %s,", $i }
+    END { print (NR ? " ]" : "]") }
+  '
+}
+
+# Print out-of-line `mod <ident>;` declarations after stripping comments and string/char literals.
+scan_mods() {
+  awk '
+    BEGIN { block = 0; str = 0; chr = 0; raw = "" }
+    {
+      line = $0
+      out = ""
+      n = length(line)
+      for (i = 1; i <= n; i++) {
+        c = substr(line, i, 1)
+        nx = (i < n) ? substr(line, i + 1, 1) : ""
+        if (block > 0) {
+          if (c == "/" && nx == "*") { block++; i++ }
+          else if (c == "*" && nx == "/") { block--; i++ }
+        } else if (str) {
+          if (c == "\\" && i < n) { i++ }
+          else if (c == "\"") { str = 0 }
+        } else if (chr) {
+          if (c == "\\" && i < n) { i++ }
+          else if (c == "\047") { chr = 0 }
+        } else {
+          if (c == "/" && nx == "/") { break }
+          else if (c == "/" && nx == "*") { block = 1; i++ }
+          else if (c == "\"") { str = 1; out = out " " }
+          else if (c == "\047") { chr = 1; out = out " " }
+          else { out = out c }
+        }
+      }
+      raw = raw out "\n"
+    }
+    END {
+      while (match(raw, /(^|[^A-Za-z0-9_])(pub[ \t\r\n]+(\([^)]*\)[ \t\r\n]+)?)?mod[ \t\r\n]+[A-Za-z_][A-Za-z0-9_]*[ \t\r\n]*;/)) {
+        chunk = substr(raw, RSTART, RLENGTH)
+        raw = substr(raw, RSTART + RLENGTH)
+        sub(/.*mod[ \t\r\n]+/, "", chunk)
+        sub(/[ \t\r\n]*;$/, "", chunk)
+        print chunk
+      }
+    }
+  ' "$1"
+}
+
+canonical_file() {
+  local target=$1 dir base link
+  while [ -L "$target" ]; do
+    dir=$(cd -P "$(dirname "$target")" && pwd -P)
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target=$link ;;
+      *) target=$dir/$link ;;
+    esac
+  done
+  dir=$(cd -P "$(dirname "$target")" && pwd -P)
+  base=$(basename "$target")
+  printf '%s/%s' "$dir" "$base"
+}
+
+crate_entries=""
+visited_file=$work/visited
+: > "$visited_file"
+
+collect_modules() {
+  local file=$1 child_dir=$2 segs=$3
+  local canon
+  canon=$(canonical_file "$file")
+  if grep -Fxq "$canon" "$visited_file"; then
+    echo "cyclic mod declaration reaching $canon" >&2
+    exit 1
+  fi
+  printf '%s\n' "$canon" >> "$visited_file"
+  crate_entries="${crate_entries}  (${segs}, $(byte_list "$canon")),"$'\n'
+  local mod_name f1 f2 next_file next_dir next_segs
+  while IFS= read -r mod_name; do
+    [ -n "$mod_name" ] || continue
+    f1="$child_dir/$mod_name.rt"
+    f2="$child_dir/$mod_name/mod.rt"
+    if [ -f "$f1" ] && [ -f "$f2" ]; then
+      echo "ambiguous module $mod_name: both $f1 and $f2 exist" >&2
+      exit 1
+    elif [ -f "$f1" ]; then
+      next_file=$f1
+    elif [ -f "$f2" ]; then
+      next_file=$f2
+    else
+      echo "missing module $mod_name declared in $canon (checked $f1 and $f2)" >&2
+      exit 1
+    fi
+    next_dir="$child_dir/$mod_name"
+    if [ "$segs" = "[]" ]; then
+      next_segs="[ $(string_bytes "$mod_name") ]"
+    else
+      next_segs="${segs% ]}, $(string_bytes "$mod_name") ]"
+    fi
+    collect_modules "$next_file" "$next_dir" "$next_segs"
+  done < <(scan_mods "$canon")
+}
+
+root_dir=$(cd "$(dirname "$source_path")" && pwd)
+collect_modules "$source_path" "$root_dir" "[]"
+core_bytes=$(byte_list "$here/core.rt")
+
+if [ "$mode" = exports ]; then
+  lower_fn=lower_exports
+  lower_type='Outcome (List (List ℕ × ℕ) × List Definition)'
+  mir_type='List (List ℕ × ℕ) × List Definition'
+  render_expr="RattleApple.render_exports RattleApple.MachO.$artifact $destination mir"
+  claim=ImplementsExports
+  subject="RattleApple.MachO.$artifact file"
+else
+  lower_fn=lower_main
+  lower_type='Outcome (ℕ × List Definition)'
+  mir_type='ℕ × List Definition'
+  render_expr="RattleApple.render_main $destination mir"
+  claim=ImplementsMain
+  subject="file"
+fi
+
 cat > "$module" <<SOURCE
 from Prim.Native.Nat use ℕ
-from RattleApple use lower, $product
+from RattleApple use $lower_fn
 from RattleApple.MachO use $destination
 from RattleReference.Encoding.BuiltIn use Definition
 from RattleReference.Prelude use Outcome, accepted
 from std.List use List, [], ◌∷◌
+from std.Logic use ◌×◌
 
-abbrev pub result : Outcome (List ℕ × ℕ × List Definition)
-result = lower $destination ($input) $source
+abbrev pub result : $lower_type
+result = $lower_fn $destination $core_bytes [
+$crate_entries]
 SOURCE
 
 evaluate=("$antt" nf --no-cache --whole "$module" result)
@@ -83,148 +214,143 @@ if [[ "$lowered" != "accepted "* ]]; then
   exit 1
 fi
 
-# As in stage 0, the trusted reference front end hands the proof checker concrete MIR.
-symbol=main
-if [ "$product" = runtime ]; then
-  claim=ImplementsRuntime
-  emit=emit_runtime
-  output='RattleApple.Emission'
-elif [ "$product" = object ]; then
-  claim=ImplementsExport
-  emit=emit_object
-  output='RattleLanguage.Syntax.IntTy × List N.ℕ × Prim.Native.String.String'
-  symbol=$(grep -Eo '[0-9]+' <<< "${lowered%%,*}" | awk '{ printf "%c", $1 }')
-  if [[ ! "$symbol" =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]]; then
-    echo "invalid C symbol" >&2
-    exit 1
-  fi
-else
-  claim=ImplementsMain
-  emit=emit
-  output='List N.ℕ'
+export_names=""
+if [ "$mode" = exports ]; then
+  export_names=$(printf '%s' "${lowered#accepted }" | LC_ALL=C awk '
+    { raw = raw $0 "\n" }
+    END {
+      cut = index(raw, "RattleReference.Encoding.BuiltIn")
+      head = (cut > 0) ? substr(raw, 1, cut - 1) : raw
+      out = ""
+      while (match(head, /\([0-9][^()]*\[\],[ \t]*[0-9]+\)/)) {
+        item = substr(head, RSTART, RLENGTH)
+        head = substr(head, RSTART + RLENGTH)
+        sub(/,[ \t]*[0-9]+\)$/, "", item)
+        name = ""
+        while (match(item, /[0-9]+/)) {
+          name = name sprintf("%c", substr(item, RSTART, RLENGTH) + 0)
+          item = substr(item, RSTART + RLENGTH)
+        }
+        out = (out == "" ? name : out "," name)
+      }
+      printf "%s", out
+    }
+  ')
 fi
+
 cat > "$module" <<SOURCE
-use Prim.Native.Nat as N
-from RattleApple use $claim, $emit
-from RattleApple.MachO use File, $destination
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleApple.MachO use $destination
 from RattleReference.Encoding.BuiltIn use Definition
 from std.List use List, [], ◌∷◌
+from std.Logic use ◌×◌
 from std.Option use Option
-from std.Path use refl
 
-abbrev entry : List N.ℕ × N.ℕ × List Definition
-entry = ${lowered#accepted }
-abbrev mir : N.ℕ × List Definition
-mir = (entry.1, entry.2)
-abbrev pub result : Option ($output)
-result = $emit $destination mir
+abbrev mir : $mir_type
+mir = ${lowered#accepted }
+abbrev pub result : Option (String × String)
+result = $render_expr
 SOURCE
-result=$("${evaluate[@]}")
 
-# Convert a checked list of decimal byte literals to assembler syntax.
-assembly_bytes() {
-  if [ "$1" != '[]' ]; then grep -Eo '[0-9]+' <<< "$1" | paste -sd, -; fi
-}
+rendered=$("${evaluate[@]}")
+if [[ "$rendered" != "some ("* && "$rendered" != "std.Option.some ("* ]]; then
+  if [ "$mode" = exports ]; then
+    echo "unsupported export ${export_names:-unknown}, got std.Option.none" >&2
+  else
+    echo "expected a supported fn main() -> u8, got std.Option.none" >&2
+  fi
+  exit 1
+fi
+
+asm_file=$work/program.s
+proof_file=$work/proof.txt
+printf '%s' "$rendered" | LC_ALL=C awk -v asm_out="$asm_file" -v proof_out="$proof_file" '
+  function parse_str(    res, c, esc) {
+    while (pos <= len && substr(raw, pos, 1) ~ /[ \t\r\n]/) pos++
+    if (substr(raw, pos, 1) != "\"") exit 1
+    pos++
+    res = ""
+    while (pos <= len) {
+      c = substr(raw, pos, 1); pos++
+      if (c == "\"") return res
+      if (c == "\\") {
+        esc = substr(raw, pos, 1); pos++
+        if (esc == "n") res = res "\n"
+        else if (esc == "t") res = res "\t"
+        else if (esc == "r") res = res "\r"
+        else if (esc == "\"" || esc == "\\") res = res esc
+        else res = res "\\" esc
+      } else {
+        res = res c
+      }
+    }
+    exit 1
+  }
+  { raw = raw $0 "\n" }
+  END {
+    sub(/^[ \t\r\n]+/, "", raw)
+    sub(/[ \t\r\n]+$/, "", raw)
+    if (substr(raw, 1, 17) == "std.Option.some (") inner_start = 18
+    else if (substr(raw, 1, 6) == "some (") inner_start = 7
+    else exit 1
+    if (substr(raw, length(raw), 1) != ")") exit 1
+    raw = substr(raw, inner_start, length(raw) - inner_start)
+    pos = 1; len = length(raw)
+    asm = parse_str()
+    while (pos <= len && substr(raw, pos, 1) ~ /[ \t\r\n]/) pos++
+    if (substr(raw, pos, 1) != ",") exit 1
+    pos++
+    proof = parse_str()
+    while (pos <= len && substr(raw, pos, 1) ~ /[ \t\r\n]/) pos++
+    if (pos <= len) exit 1
+    printf "%s", asm > asm_out
+    close(asm_out)
+    printf "%s", proof > proof_out
+    close(proof_out)
+  }
+'
+proof=$(< "$proof_file")
 
 compile_only=
-subject="file"
-if [ "$product" = runtime ]; then
-  list='\(([0-9]+ ∷ )+\[\]\)'
-  scalar='^std\.Option\.some \(RattleApple\.scalar_code ('"$list"') "([^"]+)"\)$'
-  write='^std\.Option\.some \(RattleApple\.write_code ([0-9]+) ('"$list"'|\[\]) ('"$list"')\)$'
-  if [[ "$result" =~ $scalar ]]; then
-    service=getpid
-    hint="refl, refl, ${BASH_REMATCH[3]}"
-    routine="RattleApple.getpid ${BASH_REMATCH[1]}"
-    bytes=$(assembly_bytes "${BASH_REMATCH[1]}")
-  elif [[ "$result" =~ $write ]]; then
-    service="write"
-    fd=${BASH_REMATCH[1]}
-    routine="RattleApple.output $fd ${BASH_REMATCH[2]}"
-    buffer=$(assembly_bytes "${BASH_REMATCH[2]}")
-    bytes=$(assembly_bytes "${BASH_REMATCH[4]}")
-    hint="refl, refl, refl, refl"
-  else
-    echo "expected one getpid or write call with a byte result, got $result" >&2
-    exit 1
-  fi
-  proof="record {
-    target = refl; valid_target = RattleApple.valid; routine = $routine;
-    offset = _; stub = _; pointer = _;
-    entry = refl; binding = refl; call = refl; aligned = refl; dispatch = refl; load = refl;
-    checked = ($hint);
-  }"
-elif [ "$product" = object ]; then
-  pattern='^std\.Option\.some \(RattleLanguage\.Syntax\.(u8|u32|u64), (([0-9]+ ∷ )+\[\]), "([^"]+)"\)$'
-  if [[ ! "$result" =~ $pattern ]]; then
-    echo "unsupported export $symbol, got $result" >&2
-    exit 1
-  fi
-  ty=${BASH_REMATCH[1]}
-  hint=${BASH_REMATCH[4]}
-  code=${BASH_REMATCH[2]}
-  bytes=$(assembly_bytes "$code")
-  compile_only=-c
-  subject="RattleApple.MachO.$artifact RattleLanguage.Syntax.$ty entry.0 file"
-  proof="RattleApple.verified_object $destination mir $subject ($code)
-    refl _ refl refl refl _ refl refl ($hint)"
-else
-  if ! grep -Exq 'std\.Option\.some \(([0-9]+ ∷ ){9}\[\]\)' <<< "$result"; then
-    echo "expected a closed fn main() -> u8 with an empty trace, got $result" >&2
-    exit 1
-  fi
-  bytes=$(assembly_bytes "$result")
-  proof="RattleApple.verified $destination mir file ${bytes%%,*} refl refl omega _ refl refl"
-  bytes=${bytes#*,}
-fi
+if [ "$artifact" = relocatable ]; then compile_only=-c; fi
 if "$verify"; then
-  image=$3
+  image=$output_path
 else
   image=$work/linked
-  {
-    printf '.text\n.p2align 2\n.globl _%s\n_%s:\n' "$symbol" "$symbol"
-    if [ "$product" = runtime ]; then
-      printf '%s\n' 'stp x29, x30, [sp, #-16]!' 'mov x29, sp'
-      if [ "$service" = write ]; then
-        count=$(awk -F, '{ print NF }' <<< "$buffer")
-        printf '%s\n' "movz w0, #$fd" 'adr x1, Lbytes' "movz x2, #$count"
-      fi
-      printf '%s\n' "bl _$service" 'ldp x29, x30, [sp], #16'
-      if [ "$service" = write ]; then
-        printf '%s\n' 'add x0, x0, #1' 'adr x1, Lresults' 'ldrb w0, [x1, x0]' 'ret' 'Lresults:'
-      fi
-    fi
-    printf '.byte %s\n' "$bytes"
-    if [ "$product" = runtime ] && [ "$service" = write ]; then
-      printf 'Lbytes:\n'
-      if [ -n "$buffer" ]; then printf '.byte %s\n' "$buffer"; fi
-      printf '.p2align 2,0\n'
-    fi
-  } |
-    xcrun --sdk "$sdk" clang -target "$target" ${compile_only:+"$compile_only"} -x assembler - -o "$image"
+  xcrun --sdk "$sdk" clang -target "$target" ${compile_only:+"$compile_only"} -x assembler "$asm_file" -o "$image"
 fi
 
-# Check the bytes at LC_MAIN or the exported symbol, including on --verify.
+# Verify the exact Mach-O bytes against the lowered MIR.
 if (( $(wc -c < "$image") % 4 )); then
   echo "incomplete Mach-O word" >&2
   exit 1
 fi
-{
-  printf 'abbrev file : File\nfile = [\n'
-  od -An -v -tu4 < "$image" | awk '
-    { for (i=1; i<=NF; i++) {
-        if (n % 64 == 0) printf "  [ "
-        printf "%s, ", $i
-        if (++n % 64 == 0) print "],"
-      }
+cat > "$module" <<SOURCE
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ
+from RattleApple use $claim
+from RattleApple.MachO use File, $destination
+from RattleReference.Encoding.BuiltIn use Definition
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+abbrev mir : $mir_type
+mir = ${lowered#accepted }
+abbrev file : File
+file = [
+$(od -An -v -tu4 < "$image" | awk '
+  { for (i=1; i<=NF; i++) {
+      if (n % 64 == 0) printf "  [ "
+      printf "%s, ", $i
+      if (++n % 64 == 0) print "],"
     }
-    END { if (n % 64) print "]," }
-  '
-  cat <<SOURCE
+  }
+  END { if (n % 64) print "]," }
+')
 ]
 pub compiled : $claim $destination mir $subject
 compiled = $proof
 SOURCE
-} >> "$module"
 "$antt" check --no-cache "$module"
-if ! "$verify"; then mv -- "$image" "$3"; fi
+if ! "$verify"; then mv -- "$image" "$output_path"; fi

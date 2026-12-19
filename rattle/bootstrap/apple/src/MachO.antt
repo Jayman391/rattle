@@ -277,21 +277,24 @@ symbol_name file strings name = do
   some λ at.
       leb (at + length wanted) strings.size && matches (byte_at file) 1 (strings.start + at) wanted
 
--- LC_DYSYMTAB must name just one definition after the locals, with no undefined
--- symbols, indirect entries or relocations. Check its partition against every nlist_64.
-abbrev symbol : File → (symbols dynamic after_text address : ℕ) → List ℕ → Option ℕ
-symbol file symbols dynamic after_text address name = do
+abbrev unique : {A : Type 0} → List A → (A → Option Bool) → Option A
+unique candidates test = do
+  found ← traverse (λ it. do keep ← test it; some (only_if keep it)) candidates
+  elim (filter_map (λ it. it) found) [ [ it ] ↦ some it | _ ↦ none ]
+
+-- LC_DYSYMTAB must partition the table into locals followed by 1..N external
+-- definitions, with no undefined symbols, indirect entries or relocations.
+-- Each external definition must lie in __TEXT,__text and not overlap `name`.
+abbrev symbol : File → (symbols dynamic after_text address size bytes : ℕ) → List ℕ → Option ℕ
+symbol file symbols dynamic after_text address size bytes name = do
   table ← symbol_table file symbols after_text
-  let locals = table.count - 1
-  let partition = [ 0, locals, locals, 1, table.count ] ++ repeat 13 0
+  locals ← word file (dynamic + 12)
+  definitions ← word file (dynamic + 20)
+  _ ← only_if (ltb 0 definitions && eqb (locals + definitions) table.count) tt
+  let partition = [ 0, locals, locals, definitions, table.count ] ++ repeat 13 0
   _ ← only_if (matches (word file) 4 (dynamic + 8) partition) tt
-  let exported = table.entries + 16 * locals
-  index ← word file exported
-  info ← word file (exported + 4)
-  value ← wide file (exported + 8)
-  -- N_SECT | N_EXT, section 1, no descriptor flags. Names carry a leading underscore.
+  _ ← only_if (ltb 0 bytes && eqb (bytes % 4) 0) tt
   named ← symbol_name file table.strings name
-  _ ← only_if (eqb info 0x10f && ltb 0 index && named index) tt
   _ ←
       traverse
         (λ i. do
@@ -300,14 +303,34 @@ symbol file symbols dynamic after_text address name = do
           kind ← word file (local + 4)
           start ← wide file (local + 8)
           _ ← only_if (ltb at table.strings.size && not (named at)) tt
-          only_if (eqb kind 0x10e && leb address start && leb start value) tt)
+          only_if (eqb kind 0x10e && leb address start && leb start (address + size)) tt)
         (count_from 0 locals)
+  let ext_indices = count_from locals definitions
+  hit ← unique ext_indices λ i. do
+    at ← word file (table.entries + 16 * i)
+    only_if (ltb 0 at && ltb at table.strings.size) (named at)
+  let exported = table.entries + 16 * hit
+  info ← word file (exported + 4)
+  value ← wide file (exported + 8)
+  -- N_SECT | N_EXT, section 1, no descriptor flags. Names carry a leading underscore.
+  _ ← only_if (eqb info 0x10f) tt
+  _ ← only_if (leb address value && leb (value + bytes) (address + size) && eqb (value % 4) 0) tt
+  _ ←
+      traverse
+        (λ j. do
+          let other = table.entries + 16 * j
+          other_info ← word file (other + 4)
+          other_val ← wide file (other + 8)
+          _ ←
+              only_if
+                (eqb other_info 0x10f
+                  && leb address other_val
+                  && ltb other_val (address + size)
+                  && eqb (other_val % 4) 0)
+                tt
+          only_if (eqb j hit || leb (other_val + 4) value || leb (value + bytes) other_val) tt)
+        ext_indices
   some value
-
-abbrev unique : {A : Type 0} → List A → (A → Option Bool) → Option A
-unique candidates test = do
-  found ← traverse (λ it. do keep ← test it; some (only_if keep it)) candidates
-  elim (filter_map (λ it. it) found) [ [ it ] ↦ some it | _ ↦ none ]
 
 -- Only an ordinary LC_LOAD_DYLIB can provide the binding. The other kinds
 -- of dependency still occupy their slots, in load-command order.
@@ -472,6 +495,14 @@ export_offset relocatable destination name file bytes = do
   _ ←
       only_if (eqb base address && eqb span size && has_words (segment + 40) [ offset, 0, size, 0 ])
         tt
-  value ← symbol file symbols dynamic (offset + size) address name
-  _ ← only_if (leb address value && ltb value (address + size) && eqb (value % 4) 0) tt
-  only_if (eqb (value + bytes) (address + size)) (offset + value - address)
+  value ← symbol file symbols dynamic (offset + size) address size bytes name
+  some (offset + value - address)
+
+abbrev pub object_info : Destination → File → Option (ℕ × ℕ)
+object_info destination file = do
+  found ← commands file (object_command file destination) 1 empty
+  segment ← found.1.segment
+  dynamic ← found.1.dynamic
+  definitions ← word file (dynamic + 20)
+  size ← wide file (segment + 72 + 40)
+  some (definitions, size)
