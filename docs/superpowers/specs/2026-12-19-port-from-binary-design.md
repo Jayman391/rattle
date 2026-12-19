@@ -127,6 +127,8 @@ Added 2026-12-19 at the user's request. The recorder watches system calls, so th
 
 Unknown until recorded: whether a run includes signal lines (`--- SIGSEGV ... ---` at JVM start, `SIGURG` in Go), which the converter refuses as unrecognised. If one does, that comes back to the user as a new decision; the rule is not widened without it.
 
+Decided 2026-12-19, after recording: the Java run took one `SIGSEGV` as the runtime started and exited with 0; the other five converted as they were. The user chose a second opt-in option, `--signals`, which drops a signal the program took and survived and counts it in the header as `(signal)`. A run killed by a signal is still refused.
+
 ## Risks
 
 - **Evidence may be laborious.** `cat`'s spec has "there exists" parts (`Copying`, `EndsWith`), so a statement about a run needs its witnesses written out, with `refl` for the parts that compute. For short runs this should be a few lines each, but it is unproven. The plan's first step is a spike: state and prove one run against the existing `cat` spec. If one run takes more than about twenty lines, stop and bring that back before building the rest.

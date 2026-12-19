@@ -133,6 +133,23 @@ class PortTest(unittest.TestCase):
         with self.assertRaises(port.Refusal):
             port.parse_run(self.JAVA + "100 +++ killed by SIGKILL +++\n", [("write", 1)], threads=True)
 
+    SEGV = "100 --- SIGSEGV {si_signo=SIGSEGV, si_code=SEGV_MAPERR, si_addr=NULL} ---\n"
+
+    def test_signals_dropped_and_counted(self):
+        run = port.parse_run(self.SEGV + self.JAVA, [("write", 1)], threads=True, signals=True)
+        self.assertEqual(run.dropped["(signal)"], 1)
+        self.assertEqual(len(run.calls), 1)
+
+    def test_signals_off_still_refuses(self):
+        with self.assertRaises(port.Refusal) as cm:
+            port.parse_run(self.JAVA + self.SEGV, [("write", 1)], threads=True)
+        self.assertIn("unrecognised line", str(cm.exception))
+
+    def test_signals_still_refuses_killed(self):
+        with self.assertRaises(port.Refusal) as cm:
+            port.parse_run(self.JAVA + "100 +++ killed by SIGSEGV (core dumped) +++\n", [("write", 1)], threads=True, signals=True)
+        self.assertIn("did not exit normally", str(cm.exception))
+
     def test_refuses_unfinished(self):
         self.refused("read(0,  <unfinished ...>\n+++ exited with 0 +++\n", ["unfinished or resumed call"])
 

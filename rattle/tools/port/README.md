@@ -23,6 +23,8 @@ It refuses, with a message and status 1:
 
 With `--threads` it takes a `strace -f` recording, in which each line starts with a process number, when every kept call comes from one thread. Java needs this, since it runs `main` on a second thread. The status is that of the process `strace` was given. A dropped call that another thread's line split in two is counted once; a split kept call, or kept calls from two threads, is refused. The header comment records the option.
 
+With `--signals` it drops a line for a signal that the program took and survived, such as `--- SIGSEGV {...} ---` (a Java runtime takes one as it starts), and counts it in the header as `(signal)`. A run that a signal killed is still refused. A signal's effect on the program is then no part of the evidence.
+
 ## Tests
 
     python3 -m unittest                  # in this folder; no Bazel

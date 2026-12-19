@@ -46,7 +46,7 @@
 
 ### Task 3: Convert (PC or Mac)
 
-- [ ] Run from `rattle/`: `python3 tools/port/port.py convert tools/port/example/hello/runs/*.strace --keep write:1 --threads --module Runs --output tools/port/example/hello/proofs/Runs.antt`
+- [ ] Run from `rattle/`: `python3 tools/port/port.py convert tools/port/example/hello/runs/*.strace --keep write:1 --threads --signals --module Runs --output tools/port/example/hello/proofs/Runs.antt`
 - [ ] Expected: status 0 and six `NAME-calls`, each of whose written bytes join to `Hello, world!\n`. Report every refusal with its line; do not work around one.
 
 ### Task 4: The crate (PC, after the bootstrap and after `example/cat` builds)

@@ -29,4 +29,4 @@ Never end a session with a passing proof of a spec that no recorded run was chec
 
 - `strace` outside the model is evidence from the host. A second recording from `x86-run --calls` answers that only for the program as the model runs it.
 - `LINUX_ERRNO` in `port.py` has only the errors that `read` and `write` return. It grows by hand when a recording shows another. A descriptor number alone can keep calls that are not the program's, such as the loader's `read(1, ...)` when output is closed.
-- The converter refuses more than one process or thread (with `--threads`, kept calls from more than one thread), unfinished calls, a run killed by a signal and a buffer that `strace` cut short. Each is a limit of this skill, not a fault to work around.
+- The converter refuses more than one process or thread (with `--threads`, kept calls from more than one thread), unfinished calls, a signal the program took (unless `--signals` drops and counts it), a run killed by a signal and a buffer that `strace` cut short. Each is a limit of this skill, not a fault to work around.

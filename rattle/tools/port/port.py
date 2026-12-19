@@ -29,6 +29,7 @@ EXIT = re.compile(r"\+\+\+ exited with (\d+) \+\+\+")
 SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+(?: \(core dumped\))? \+\+\+")
 PID = re.compile(r"(?:(\d+) |\[pid +(\d+)\] )")
 SPLIT = re.compile(r"(?:(\w+)\(.*<unfinished \.\.\.>|<\.\.\. (\w+) resumed>.*)")
+DELIVERY = re.compile(r"--- SIG\w+ \{.*\} ---")
 RUN_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
@@ -42,8 +43,10 @@ def parse_keep(text):
     return out
 
 
-def parse_run(text, keep, threads=False):
-    """With threads (a `strace -f` recording), every kept call must come from one thread."""
+def parse_run(text, keep, threads=False, signals=False):
+    """With threads (a `strace -f` recording), every kept call must come from one thread.
+
+    With signals, a signal the program took and survived is dropped and counted as (signal)."""
     names = {k for k, _ in keep}
     lines, calls, dropped, status, owner = [], [], {}, None, None
     for line in (l.strip() for l in text.splitlines() if l.strip()):  # run-level refusals first
@@ -54,6 +57,9 @@ def parse_run(text, keep, threads=False):
             pid, line = m.group(1) or m.group(2), line[m.end():]
         if SIGNAL.fullmatch(line):
             raise Refusal("run did not exit normally: " + line)
+        if signals and DELIVERY.fullmatch(line):
+            dropped["(signal)"] = dropped.get("(signal)", 0) + 1
+            continue
         if "<unfinished ...>" in line or line.startswith("<..."):
             s = SPLIT.fullmatch(line)
             # ponytail: a kept call split by another thread is refused, not joined; record again.
@@ -158,8 +164,8 @@ def convert(args):
         with open(path, "rb") as f:
             raw = f.read()
         header.append("-- source: %s sha256 %s" % (os.path.basename(path), hashlib.sha256(raw).hexdigest()))
-        runs.append((name, parse_run(raw.decode("utf-8"), keep, args.threads)))
-    header.append("-- --keep " + args.keep + (" --threads" if args.threads else ""))
+        runs.append((name, parse_run(raw.decode("utf-8"), keep, args.threads, args.signals)))
+    header.append("-- --keep " + args.keep + (" --threads" if args.threads else "") + (" --signals" if args.signals else ""))
     for name, run in runs:
         counts = ", ".join("%s %d" % kv for kv in sorted(run.dropped.items())) or "none"
         header.append("-- %sdropped: %s" % (name + " " if len(runs) > 1 else "", counts))
@@ -175,6 +181,7 @@ def main(argv):
     c.add_argument("files", nargs="+")
     c.add_argument("--keep", required=True)
     c.add_argument("--threads", action="store_true", help="accept a strace -f recording whose kept calls all come from one thread")
+    c.add_argument("--signals", action="store_true", help="drop and count signals that the program took and survived")
     c.add_argument("--module", default="Runs")
     c.add_argument("--output", required=True)
     args = ap.parse_args(argv)
