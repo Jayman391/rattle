@@ -17,7 +17,7 @@
 - Never weaken a contract, and never add `proved = False`, `unproved` or `axioms`, to get a build to pass.
 - Read `skills/rattle/SKILL.md` and `skills/antt/SKILL.md` before writing any `.rt` or `.antt`.
 - Every new file starts with the repo's two-line copyright and SPDX header, in that file type's comment syntax.
-- Two containers are used. **Recording** runs in a native arm64 container (`--platform linux/arm64`), because `strace` records nothing under x86-64 emulation on this machine. **Building** runs in an x86-64 container (`--platform linux/amd64`). Bazel commands below are run from `rattle/` inside the build container.
+- Two machines are used. The **Mac** (arm64) runs the converter and its unit tests, including `bazel test //tools/port:port_test` with `USE_BAZEL_VERSION=9.3.3`. The **PC** (WSL2 Ubuntu 22.04, native x86-64, clone at `~/rattle`) makes the recordings and builds every Rattle crate; "the build machine" below means the PC, and Bazel commands are run from `~/rattle/rattle` there. `strace` records nothing under x86-64 emulation on the Mac, and the Mac has no compiler.
 - Commit after each task. Do not push.
 
 ## Review Focus
@@ -32,11 +32,12 @@
 
 ### Task 0: Build environment (no deliverable in the repo)
 
-- [ ] **Step 1:** Start the build container with the repo mounted:
-  `docker run -d --name rattle-build --platform linux/amd64 -v <repo root>:/work -w /work/rattle ubuntu:24.04 sleep infinity`
-- [ ] **Step 2:** In it, run `grep -c avx2 /proc/cpuinfo`. Expected: a number above 0. If 0, stop and report: the bootstrap needs AVX2 and the emulator does not offer it.
-- [ ] **Step 3:** Install what `rattle/README.md` "Building from source" lists (gcc, rustup, Bazelisk as `bazel`, GNU tools), then run `./bootstrap.sh`. It takes 4–6 hours natively and longer here; it can be silent for an hour. Expected: `build/rattle` exists.
-- [ ] **Step 4:** Run `bazel test //tests/programs/cat:all`. Expected: PASS. This proves the environment before anything new is built. If the bootstrap or this test fails, stop and report the output.
+Changed 2026-12-19: this runs on the PC, not in Docker on the Mac. The bootstrap was started there at 15:05 with 13 GB of memory and 24 GB of swap (the README asks for 32 GiB), with the user's own services stopped for its duration.
+
+- [x] **Step 1:** Clone at `~/rattle` (commit `3237c1496`), rustup with the pinned toolchain, `./bootstrap.sh` started with a log at `~/bootstrap.log`.
+- [ ] **Step 2:** `~/rattle/rattle/build/rattle` exists and `~/bootstrap.exit` records status 0. If the build was killed for memory or disk, stop and report; do not retry with other settings.
+- [ ] **Step 3:** Install Bazelisk as `bazel` in the home folder (the repo pins 9.3.1), fetch this branch from the user's fork, and run `bazel test //tests/programs/cat:all`. Expected: PASS. If it fails, stop and report the output.
+- [ ] **Step 4:** `bazel test //tools/port:port_test`. Expected: PASS (it already passes on the Mac).
 
 ### Task 1: Converter, parsing and output
 
@@ -168,7 +169,7 @@ Run names are the file stem and must match `[a-z][a-z0-9-]*`.
 - [ ] **Step 3: Implement** the refusals and `main` (`argparse`). Supported kept calls are `read` and `write` only.
 - [ ] **Step 4:** Run the tests. Expected: PASS.
 - [ ] **Step 5:** Add the Bazel wrapper, following `rattle/tools/float-constants/tests/BUILD.bazel`: an `sh_test` named `port_test`, `size = "small"`, `srcs = ["port_test.sh"]`, `data = ["port.py", "test_port.py"]`. The script is `exec python3 -m unittest discover -s "$(dirname "$0")" -p 'test_port.py'`.
-- [ ] **Step 6:** In the build container: `bazel test //tools/port:port_test`. Expected: PASS.
+- [ ] **Step 6:** `USE_BAZEL_VERSION=9.3.3 bazel test //tools/port:port_test` from `rattle/` on the Mac. Expected: PASS. (Done: 22 tests.)
 - [ ] **Step 7:** Commit: `port.py: refusals, command line, Bazel test`.
 
 ### Task 3: Recordings of GNU cat
@@ -177,12 +178,12 @@ Run names are the file stem and must match `[a-z][a-z0-9-]*`.
 - Create: `rattle/tools/port/example/cat/runs/{empty,small,full}.strace`
 - Create: `rattle/tools/port/example/cat/runs/record.sh`
 
-- [ ] **Step 1:** Write `record.sh`. Run inside `docker run --rm --platform linux/arm64 --cap-add SYS_PTRACE -v …:/out ubuntu:24.04`, it installs `strace` and writes three recordings with `strace -xx -s 200000 -o FILE -- cat`:
+- [ ] **Step 1:** Write `record.sh`. Run in an empty folder on native x86-64 Linux with `strace` installed, it writes three recordings with `strace -xx -s 200000 -o FILE -- cat`:
   - `empty`: `printf '' |` (so the input is a pipe), output `| cat >/dev/null`.
   - `small`: `printf 'hello\n' |`, output `| cat >/dev/null`.
   - `full`: `printf 'hi' |`, output `> /dev/full`.
   It then prints `cat --version | head -1` and `uname -m`.
-- [ ] **Step 2:** Run it. Expected: three files; `small.strace` contains `read(0, "\x68\x65\x6c\x6c\x6f\x0a", 131072) = 6`; `full.strace` contains `= -1 ENOSPC` and `+++ exited with 1 +++`. Expected version line: `cat (GNU coreutils) 9.4`, `aarch64`.
+- [ ] **Step 2:** Run it on the PC and copy the three files into `runs/`. (Recorded 2026-12-19 into `~/cat-runs` on the PC: GNU coreutils 8.32, Ubuntu 22.04.3, strace 5.16, x86_64; sha256 `0f5b2189…` empty, `871c8907…` small, `a3693a9c…` full. Kept calls: 1, 3 and 2.) Expected: `small.strace` contains `read(0, "\x68\x65\x6c\x6c\x6f\x0a", 131072) = 6`; `full.strace` contains `= -1 ENOSPC` and `+++ exited with 1 +++`; `uname -m` is `x86_64`. Record the `cat` version printed; the example's README names it.
 - [ ] **Step 3:** Add a test `test_recorded_runs` to `test_port.py`: `parse_run` with `read:0,write:1` on each file gives 1, 3 and 2 calls and statuses 0, 0 and 1.
 - [ ] **Step 4:** Run the unit tests. Expected: PASS.
 - [ ] **Step 5:** Commit: `Record GNU cat for the port example`.
@@ -245,7 +246,7 @@ by recursion on the list, and prove only `small-ends : specs.Exits Runs.small-st
 
 - [ ] **Step 1:** `cat_planted/proofs/Runs.antt` is `cat`'s with one byte of `small`'s `write` changed (`104` → `105`). Its `BUILD.bazel` is `cat`'s with `tags = ["manual"]`, so `bazel test //...` skips it.
 - [ ] **Step 2:** `must_not_build.sh` runs `bazel build //tools/port/example/cat_planted:cat`, and exits 0 only if that build fails and its output names `Evidence`. A failure anywhere else, or a success, is exit 1 with the output shown.
-- [ ] **Step 3:** Run it in the build container. Expected: exit 0. Then temporarily restore the byte and run again. Expected: exit 1. Put the changed byte back.
+- [ ] **Step 3:** Run it on the build machine. Expected: exit 0. Then temporarily restore the byte and run again. Expected: exit 1. Put the changed byte back.
 - [ ] **Step 4:** Commit: `Port example: a planted recording that the build refuses`.
 
 ### Task 7: The skill and the documents
@@ -257,9 +258,9 @@ by recursion on the list, and prove only `small-ends : specs.Exits Runs.small-st
 
 - [ ] **Step 1:** Write `skills/port/SKILL.md` with front matter `name: port`, a `description` saying when to use it, `license: Apache-2.0`, and the design's eight steps. Add what the recordings taught: record on a machine where `strace` works natively and say which; a descriptor number alone can keep calls that are not the program's (the loader's `read(1, …)` when output is closed); `LINUX_ERRNO` grows by hand. It links to the `rattle` and `antt` skills and does not repeat them.
 - [ ] **Step 2:** `rattle/tools/port/README.md`: what the tool is for, the `convert` command, what is refused, how to run the tests (`python3 -m unittest`, `bazel test //tools/port/...`, `example/must_not_build.sh`).
-- [ ] **Step 3:** `example/cat/README.md`: the binary recorded (GNU coreutils 9.4, Ubuntu 24.04, **arm64**), the three runs, the `--keep` list, and under "Not covered": closed output (exits 1 with no kept call), copying between regular files (`copy_file_range` only), and the bound itself (taken from the read size; no recording is longer than a few bytes).
+- [ ] **Step 3:** `example/cat/README.md`: the binary recorded (the GNU coreutils version and Ubuntu release that `record.sh` printed, x86-64), the three runs, the `--keep` list, and under "Not covered": closed output (exits 1 with no kept call), copying between regular files (`copy_file_range` only), and the bound itself (taken from the read size; no recording is longer than a few bytes).
 - [ ] **Step 4:** Add to the table in `AGENTS.md`: `| A Rattle port of an existing Linux binary | [skills/port/SKILL.md](skills/port/SKILL.md), then the two above |`.
-- [ ] **Step 5:** Run every check once more: unit tests on the Mac; in the build container `bazel test //tools/port/...` and `tools/port/example/must_not_build.sh`. Expected: all pass.
+- [ ] **Step 5:** Run every check once more: unit tests on the Mac; on the build machine `bazel test //tools/port/...` and `tools/port/example/must_not_build.sh`. Expected: all pass.
 - [ ] **Step 6:** Commit: `Add the port skill and its documents`.
 
 ---
