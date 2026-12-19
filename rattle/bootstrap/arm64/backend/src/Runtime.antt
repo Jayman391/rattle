@@ -218,7 +218,7 @@ wake_code sizes here_off =
     ++ emit (mov_wide true movz 0 0 0)
     ++ pop_fp_lr_ret
 
--- Placeholder thread spawn stub until Milestone 3 TLS/thread-entry trampoline is wired.
+-- Refuses every spawn by returning 0, which MIR allows as a refusal. There are no threads yet.
 unfoldable pub spawn_code : Code
 spawn_code = emit (mov_wide true movz 0 0 0) ++ emit (branch_reg ret 30)
 

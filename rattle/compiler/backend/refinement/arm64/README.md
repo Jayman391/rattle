@@ -1,15 +1,19 @@
 # User-space AArch64 model
 
-This library defines a user-space ARMv8-A (A64) processor model for `apple_arm64`:
+A model of user-space ARMv8-A (A64) for `apple_arm64`. Nothing here is tested against hardware yet, so it is part of the trusted base and may be wrong.
 
-- `Words.antt`: fixed-width integer arithmetic, shifts, bitfields, bitmask immediates, widening multiplies, divides, condition flags, and little-endian byte packing.
-- `Simd.antt`: 128-bit `V0..V31` vector lanes, scalar IEEE-754 `f32`/`f64` operations via `RattleIeee`, and NEON 128-bit integer, bitwise, shift, compare, permute, and floating-point operations.
-- `Syntax.antt` and `Decode.antt`: typed A64 AST with 32-bit instruction decoding and encoding. `svc #imm16` is explicitly rejected so Darwin user-space code cannot issue raw kernel syscalls.
-- `Step.antt` and `Processor.antt`: single-thread execution enforcing `X31` (`XZR` vs `SP`), 32-bit `W` upper-half zeroing, 16-byte `SP` base alignment, 4-byte `PC` alignment, and `RattleFunction.Processor` rights (`plain` and `atomic`).
-- `Memory.antt` (added in Checkpoint 1B): multi-threaded weak-memory state with out-of-order plain stores, exclusive monitors, acquire/release, LL/SC, LSE atomics, and `dmb ish` proved sound against `RattleMachine.{History,World}`.
+| Module | Contents |
+|---|---|
+| `Words` | Fixed-width arithmetic, shifts, bitfields, bitmask immediates, widening multiplies, divides, condition flags, and little-endian byte packing |
+| `Simd` | `V0..V31`, scalar `f32`/`f64` through `RattleIeee`, and NEON integer, bitwise, shift, compare, permute and float operations |
+| `Syntax`, `Decode` | The instruction AST and 32-bit encoding and decoding. `svc` doesn't decode, so code can't make raw system calls |
+| `Step`, `Processor` | One thread's step, an instance of `RattleFunction.Processor` |
+| `Memory` | Stores buffered per thread, exclusive monitors, acquire and release, LSE atomics and `dmb ish` |
 
-Assumptions:
+## What is proved
 
-- Little-endian 64-bit user-space execution (`EL0`), default IEEE-754 rounding (round-to-nearest-even, no trapping FP exceptions), and `TPIDRRO_EL0` read-only thread pointer supplied by Darwin.
-- Unaligned `SP` used as a load/store base faults and is rejected by `MayRun`.
-- Raw supervisor calls (`svc`) are rejected by `decode` and `MayRun`; OS services enter through `dyld`-bound `libSystem.B.dylib` trampolines modeled in `RattleDarwinProcess`.
+That `decode` inverts `encode` on the instructions that `encode` produces. `Memory` defines `Coupled`, a relation to MIR's `RattleMachine.World`, but no transition is proved to keep it. The model isn't yet shown to allow every behavior that ARMv8 allows: loads are never reordered, for example.
+
+## What is assumed
+
+Little-endian EL0, round-to-nearest-even with no trapping floating-point exceptions, and a read-only thread pointer in `TPIDRRO_EL0`. An instruction the model can't decode or execute has no step.

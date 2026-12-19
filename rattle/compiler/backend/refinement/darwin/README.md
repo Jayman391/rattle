@@ -1,33 +1,22 @@
-# Darwin arm64 process refinement model
+# Darwin process model
 
-This library defines the formal 64-bit arm64 Mach-O loader, `dyld` non-interposed binding,
-`libSystem.B.dylib` AAPCS64 contracts (including Darwin's special TLV calling convention and
-thread-local `*__error()` errno model), multi-threaded Darwin process semantics coupled to
-`RattleArm64.Memory`, and the top-level refinement statements for `apple_arm64` targeting macOS
-(`1`), iOS device (`2`), and iOS Simulator (`7`).
+A model of an arm64 Mach-O process on macOS (platform 1), iOS (2) and the iOS simulator (7), and the statements that a compiler for it would prove. It is part of the trusted base and isn't tested against Darwin.
 
-## Modules
+| Module | Contents |
+|---|---|
+| `MachO` | A 16 KiB-paged image as a record of its parsed fields, and the W^X check |
+| `Dyld` | Binding of GOT and thread-local slots without interposition |
+| `LibSystem` | The calling convention and results of the `libSystem.B.dylib` calls that the runtime makes |
+| `Behavior`, `Traces` | What a run shows, reusing `RattleBehavior` |
+| `Process` | Threads, steps and fair runs, over `RattleArm64` |
+| `Executable`, `Claim`, `Library` | `IsCompiledFrom`, `MeetsClaim` and `IsCompiledLibraryFrom` |
+| `Threads` | `darwin_threads_are_correct` |
 
-- `MachO`: 16 KiB-paged 64-bit arm64 Mach-O image model (`MH_EXECUTE` / `MH_OBJECT`), W^X checks,
-  exports, and `LC_CODE_SIGNATURE` preservation lemmas.
-- `Dyld`: Non-interposed `dyld` GOT and TLV binding into `TrampolineTable` and `LoadedMachO`.
-- `LibSystem`: AAPCS64 contracts for `libSystem.B.dylib` calls (`read`, `write`, `open`, `close`,
-  `mmap`, `munmap`, `mprotect`, `pthread_create`, `pthread_detach`, `pthread_self`, `pthread_exit`,
-  `sched_yield`, `__ulock_wait`, `__ulock_wake`, `clock_gettime`, `_exit`, `abort`, `__error`, TLV).
-- `Behavior`: 16 KiB `DarwinRuntimeConfig`, `darwin_bytes_for`, `DarwinSource`, `Explains`,
-  `Allows`, `MayReach`, and `IsSafe` (reusing page-independent definitions from `RattleBehavior`).
-- `Traces`: Trace projection and pre-exit event ordering helpers (`only_grows`, `count_grows`,
-  `logs_request`, `HeldBeforeExit`, `before_exit`).
-- `Process`: Multi-threaded `DarwinTask`, `DarwinLaunch`, `DarwinProcess`, `MemStep` (coupled to
-  `RattleArm64.Memory`), `DarwinStep`, `DarwinFairRun`, `darwin_process_preserves_wx`, and
-  `run_unkilled_when_alive`.
-- `Executable`: `MayShow`, `RunsAs`, `IsExecutableOf`, `IsCompiledFrom`, and `codesign` transport
-  (`LoadedSlicesPreserved`, `codesign_preserves_executable`, `codesign_preserves_compiled`).
-- `Threads`: `DarwinBuild`, `DarwinStubs`, `IsDarwinLinked`, `HasFairSimulation`, and
-  `darwin_threads_are_correct` (`HasFairSimulation → RunsAs`). The general
-  `IsDarwinLinked → HasFairSimulation` lowering proof will be discharged by the arm64 backends in
-  Milestones 2 and 4.
-- `Claim`: `ShowsOnly`, `KeepsClaim`, `RunsWell`, `MeetsClaim`, `executable_meets_claim`, and
-  `codesign_preserves_claim`.
-- `Library`: `is_declared_export`, `IsCompiledLibraryFrom`, `library_implements_exports`, and
-  `codesign_preserves_library` for verified `MH_OBJECT` / linked `extern "C"` Mach-O outputs.
+## What these statements are worth today
+
+They are weaker than their Linux counterparts, and no compiler proves them yet.
+
+- `RunsAs` has no `is_defined`, and an instruction with no step makes the process stop silently. So a file that hangs at once meets `IsCompiledFrom` for any program.
+- A store's address and value, and the memory after a POSIX call or at a thread's start, aren't tied to the registers. LSE atomics can't step.
+- A `MachOFile` is a record, not parsed from bytes, so the code-signing lemmas only show that fields no one reads don't matter.
+- `darwin_threads_are_correct` takes the simulation that it concludes from as a premise.
