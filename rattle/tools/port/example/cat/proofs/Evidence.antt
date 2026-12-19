@@ -1,0 +1,71 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each recording in `Runs` meets the spec: its calls meet `Copying` after each call, as `main`'s
+-- `always io` claims, and its status and calls meet `Exits`, as `main`'s `ensures io` claims.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌≤◌
+use Rattle.cat.crate.proofs.Runs as Runs
+use Rattle.cat.specs as specs
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from native.Bool use leb, leb-eq-true_iff
+from native.List use drop, get_or, length, take
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- `Claim` holds of every prefix of `calls`, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall _ [] = Unit {0}
+AtEachCall Claim (call ∷ rest) = Claim [ call ] × AtEachCall (λ later. Claim (call ∷ later)) rest
+
+-- What is read but not yet written, if the output so far is a prefix of the input.
+abbrev pub lag : List Exchange → List ℕ
+lag calls = drop (length (bytes_out 1 calls)) (bytes_in 0 calls)
+
+-- So that each step of a recording is checked by computing: pass `refl` three times.
+pub copying_at : (calls : List Exchange)
+    → all specs.is_copying calls ≡ true
+    → bytes_out 1 calls ++ lag calls ≡ bytes_in 0 calls
+    → leb (length (lag calls)) specs.buffer ≡ true
+    → specs.Copying calls
+copying_at calls copies lags fits = (lag calls, (copies, lags), (leb-eq-true_iff _ _).0 fits)
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+-- empty: one read, of 0 bytes.
+pub empty-ends : specs.Exits Runs.empty-status Runs.empty-calls
+empty-ends = inl (refl, ((take 0 Runs.empty-calls, get_or Runs.empty-calls 0 nothing, refl, (refl, refl)),
+  ((refl, refl), refl)))
+
+pub empty-always : AtEachCall specs.Copying Runs.empty-calls
+empty-always = (copying_at (take 1 Runs.empty-calls) refl refl refl, tt)
+
+-- small: a read of "hello\n", its write, and a read of 0 bytes.
+pub small-ends : specs.Exits Runs.small-status Runs.small-calls
+small-ends = inl (refl, ((take 2 Runs.small-calls, get_or Runs.small-calls 2 nothing, refl, (refl, refl)),
+  ((refl, refl), refl)))
+
+pub small-always : AtEachCall specs.Copying Runs.small-calls
+small-always = (copying_at (take 1 Runs.small-calls) refl refl refl,
+  (copying_at (take 2 Runs.small-calls) refl refl refl,
+    (copying_at (take 3 Runs.small-calls) refl refl refl, tt)))
+
+-- full: a read of "hi", and its write to /dev/full, which fails with ENOSPC (28).
+pub full-ends : specs.Exits Runs.full-status Runs.full-calls
+full-ends = inr (refl, (take 1 Runs.full-calls, get_or Runs.full-calls 1 nothing, refl, (refl, 27, refl)))
+
+pub full-always : AtEachCall specs.Copying Runs.full-calls
+full-always = (copying_at (take 1 Runs.full-calls) refl refl refl,
+  (copying_at (take 2 Runs.full-calls) refl refl refl, tt))
