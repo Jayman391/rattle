@@ -31,9 +31,18 @@ same_str a b = elim (compare a b) [ Prim.Native.Nat.eq ↦ true | _ ↦ false ]
 
 -- ---- Fixed `libSystem.B.dylib` GOT import table (two-level ordinal 1)
 
+-- Rattle's stack. The program's limit lies this far below `sp` at entry.
+abbrev pub stack_size : ℕ
+stack_size = 8 * 1024 * 1024
+
+-- What `LC_MAIN` asks for: room above `sp` for argv, envp and their strings, at most `ARG_MAX`
+-- (1 MiB), Rattle's stack, and 64 KiB below its limit for libSystem's own frames.
+abbrev pub main_stack_size : ℕ
+main_stack_size = 1024 * 1024 + stack_size + 64 * 1024
+
 abbrev pub core_imports : List String
-core_imports = [ "_mmap", "_munmap", "_mprotect", "_pthread_create", "_pthread_detach",
-    "___ulock_wait2", "___ulock_wake", "___error", "__exit", "_abort" ]
+core_imports = [ "_mmap", "_munmap", "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
+    "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit" ]
 
 -- `_exit`/`exit_group` route to `__exit`, `report` routes to `_write` (stderr),
 -- and `getdirentries64` is absent from arm64 macOS/iOS `libSystem.B.tbd`.
@@ -270,7 +279,7 @@ load_commands dest sizes entryoff le =
     ++ flat_map (to_le_bytes w32) [ 0x1b, 24, 0x52415454, 0x4c454136, 0x344d4143, 0x484f3031 ]
     ++ flat_map (to_le_bytes w32) [ 0x32, 32, platform_id dest, ver, ver, 1, 3, 0 ]
     ++ flat_map (to_le_bytes w32) [ 0x2a, 16, 0, 0 ]
-    ++ (flat_map (to_le_bytes w32) [ 0x80000028, 24 ] ++ flat_map (to_le_bytes w64) [ entryoff, 0 ])
+    ++ (flat_map (to_le_bytes w32) [ 0x80000028, 24 ] ++ flat_map (to_le_bytes w64) [ entryoff, main_stack_size ])
     ++ dylib_cmd
 
 unfoldable pub header_page : Destination → Sizes → (entryoff : ℕ) → List ℕ

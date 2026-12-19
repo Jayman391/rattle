@@ -3,7 +3,8 @@
 
 -- Formal and executable smoke tests for `RattleMiniArm64`.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
 from Rattle.base.specs.Item use item_id
 from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
 from Rattle.object.specs.Contents use size_of as contents_size
@@ -11,6 +12,8 @@ from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     MapPages, Overflow, Panic, RemapPages, Spawn, Start, UnmapPages, Wait, Wake,
     symbol-Runtime as Runtime
+from RattleDarwin.Rows use DarwinRow, darwin_rows, pointer_r, wide_r, zero_r
+from RattleDarwin.SystemCalls use same_name
 from RattleDarwinProcess.MachO use
     HasNoWritableCode, MachOFile, darwin_page_size, is_valid_executable, mac
 from RattleLanguage.Syntax use
@@ -20,62 +23,94 @@ from RattleLanguage.Syntax use
     otherwise, raw_pointer, return, scalar_constant, skip, static_constant, static_pointer, store,
     switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u64, u8, unary,
     unmap_pages, wrapping, ◌⨾◌
+from RattleLanguage.Options use all, any, bind, find, is_some
 from RattleLanguage.Target use apple_arm64
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
 from RattleLemmas.Text use codes
+from RattleLemmas.Widths use w32
 from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
 from RattleMini.Linker.Slots use slot_for
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at
-from RattleMiniArm64.Code use is_valid, jump_back, mov64_fixed, size_of
+from RattleMiniArm64.Code use bytes_of, is_valid, jump_back, mov64_fixed, size_of
 from RattleMiniArm64.Control use compiled
 from RattleMiniArm64.Directory use
     Batches, Entries, Entry, Hints, Sizes, batch, entry, hash, no_entries, same_symbol, start_of
 from RattleMiniArm64.Linker use piece_count
 from RattleMiniArm64.MachO use got_slot_index, header_page, linkedit_layout, macho_file_from
 from RattleMiniArm64.Program use anywhere, piece as program_piece, usual_config
-from RattleMiniArm64.Runtime use runtime_definitions
+from RattleMiniArm64.Runtime use
+    posix_syscall_code, runtime_definitions, test_success, wait_code, wake_code
 from RattleMiniArm64.Survey use dummy_sizes
 from native.Bool use eqb, leb, ltb
-from native.List use length, replicate
+from native.List use length, replicate, take
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
--- ---- GOT lookup checks
+-- ---- Imports
 
-pub got_mmap_ok : got_slot_index "_mmap" ≡ some 0
-got_mmap_ok = refl
+-- The runtime calls each of these through its GOT slot.
+pub runtime_imports_are_bound :
+    all (λ (name : String). is_some (got_slot_index name))
+      [ "_mmap", "_munmap", "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
+        "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
+        "_write", "_open", "_fcntl", "_getcwd" ]
+    ≡ true
+runtime_imports_are_bound = refl
 
-pub got_munmap_ok : got_slot_index "_munmap" ≡ some 1
-got_munmap_ok = refl
+-- Only public libSystem symbols are bound.
+pub private_ulock_is_not_bound : got_slot_index "___ulock_wait2" ≡ none
+private_ulock_is_not_bound = refl
 
-pub got_mprotect_ok : got_slot_index "_mprotect" ≡ some 2
-got_mprotect_ok = refl
+-- ---- Instruction bytes, as clang assembles them
 
-pub got_pthread_create_ok : got_slot_index "_pthread_create" ≡ some 3
-got_pthread_create_ok = refl
+abbrev words : List ℕ → List ℕ
+words = flat_map (to_le_bytes w32)
 
-pub got_pthread_detach_ok : got_slot_index "_pthread_detach" ≡ some 4
-got_pthread_detach_ok = refl
+-- `sxtw x0, w0; cmn x0, #1`
+pub int_failure_is_sign_extended :
+    bytes_of (test_success zero_r) ≡ words [ 0x93407c00, 0xb100041f ]
+unfolding RattleMini.Code.bytes_before RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before Rattle.object.specs.Code.little_endian
+int_failure_is_sign_extended = refl
 
-pub got_ulock_wait2_ok : got_slot_index "___ulock_wait2" ≡ some 5
-got_ulock_wait2_ok = refl
+-- `cmn x0, #1`
+pub long_failure_is_minus_one : bytes_of (test_success wide_r) ≡ words [ 0xb100041f ]
+unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit Rattle.object.specs.Code.little_endian
+long_failure_is_minus_one = refl
 
-pub got_ulock_wake_ok : got_slot_index "___ulock_wake" ≡ some 6
-got_ulock_wake_ok = refl
+-- `cmp x0, #0`
+pub pointer_failure_is_null : bytes_of (test_success pointer_r) ≡ words [ 0xf100001f ]
+unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit Rattle.object.specs.Code.little_endian
+pointer_failure_is_null = refl
 
-pub got_error_ok : got_slot_index "___error" ≡ some 7
-got_error_ok = refl
+abbrev opening : Option (List ℕ)
+opening = bind (find (λ (r : DarwinRow). same_name r.name "open") darwin_rows) λ r.
+    some (take 16 (bytes_of (posix_syscall_code dummy_sizes 0 r)))
 
-pub got_exit_ok : got_slot_index "__exit" ≡ some 8
-got_exit_ok = refl
+-- The frame, then `sub sp, sp, #16; str x2, [sp]`: `open`'s mode is variadic.
+pub open_mode_is_on_the_stack :
+    opening ≡ some (words [ 0xd10043ff, 0xa9007bfd, 0xd10043ff, 0xf90003e2 ])
+unfolding RattleMini.Code.bytes_before posix_syscall_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.sub_imm RattleMiniArm64.Code.store_at RattleMiniArm64.Runtime.load_got_at RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.add_imm RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Code.jump Rattle.object.specs.Code.little_endian
+open_mode_is_on_the_stack = refl
 
-pub got_abort_ok : got_slot_index "_abort" ≡ some 9
-got_abort_ok = refl
+-- The frame, then `mov x5, x3; uxtb w6, w2; ubfx x1, x1, #0, #32; mov x2, #4; mov x3, #0;
+-- mov x4, #32; cmp x6, #0`.
+pub wait_passes_a_32_bit_value :
+    take 36 (bytes_of (wait_code dummy_sizes 0))
+    ≡ words [ 0xd10043ff, 0xa9007bfd, 0xaa0303e5, 0x53001c46, 0xd3407c21, 0xd2800082, 0xd2800003,
+        0xd2800404, 0xf10000df ]
+unfolding RattleMini.Code.bytes_before wait_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump Rattle.object.specs.Code.little_endian
+wait_passes_a_32_bit_value = refl
 
-pub got_write_is_bound : got_slot_index "_write" ≡ some 11
-got_write_is_bound = refl
+-- The frame, then `cmp x1, #1; mov x1, #4; mov x2, #0`.
+pub wake_passes_a_32_bit_size :
+    take 20 (bytes_of (wake_code dummy_sizes 0))
+    ≡ words [ 0xd10043ff, 0xa9007bfd, 0xf100043f, 0xd2800081, 0xd2800002 ]
+unfolding RattleMini.Code.bytes_before wake_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump Rattle.object.specs.Code.little_endian
+wake_passes_a_32_bit_size = refl
 
 -- ---- Multi-function smoke test program
 
@@ -172,14 +207,16 @@ fn_math_test = record {
 -- 3. Calls `add8(1,2,3,4,5,6,7,8)` (= 36) and `math_test(0x3f)` (= 6).
 -- 4. Stores `36 + 6 = 42` in thread-local 20 and reads it back.
 -- 5. Calls `map_pages(16384)`, stores `42u8`, reads back, calls `unmap_pages(page, 16384)`.
--- 6. Returns 42.
+-- 6. Calls `fcntl(1, F_DUPFD, 100)`, whose variadic 100 is read from the stack, and checks 100.
+-- 7. Calls `dup(9999)` and checks `-EBADF`.
+-- 8. Returns 42.
 abbrev fn_main : Function
 fn_main = record {
   generics = no_generics;
   parameters = [];
   result = int u8;
   variables = [ raw_pointer, raw_pointer, int u64, Ty.bool, int u64, int u64, int u64, raw_pointer,
-      int u64, raw_pointer, int u8, int u8, Ty.unit ];
+      int u64, raw_pointer, int u8, int u8, Ty.unit, int u64, Ty.bool, int u64, Ty.bool ];
   body =
       assign 0 (static_pointer 11)
       ⨾ assign 1 (load (deref (copy 0) raw_pointer))
@@ -200,6 +237,13 @@ fn_main = record {
       ⨾ store (deref (copy 9) (int u8)) (copy 10)
       ⨾ assign 11 (load (deref (copy 9) (int u8)))
       ⨾ assign 12 (intrinsic unmap_pages [ copy 9, constant (int u64) 16384 ])
+      ⨾ assign 13 (intrinsic (system_call "fcntl")
+          [ constant (int u64) 1, constant (int u64) 0, constant (int u64) 100 ])
+      ⨾ assign 14 (binary ne (int u64) (copy 13) (constant (int u64) 100))
+      ⨾ mir_cond (copy 14) (return (constant (int u8) 2) ⨾ skip) skip
+      ⨾ assign 15 (intrinsic (system_call "dup") [ constant (int u64) 9999 ])
+      ⨾ assign 16 (binary ne (int u64) (copy 15) (constant (int u64) (2 ^ 64 - 9)))
+      ⨾ mir_cond (copy 16) (return (constant (int u8) 3) ⨾ skip) skip
       ⨾ return (copy 11)
       ⨾ skip;
 }
@@ -227,11 +271,14 @@ smoke_source = record {
 abbrev smoke_ids : List StaticId
 smoke_ids = [ 10, 11 ]
 
-abbrev write_id : ℕ
-write_id = item_id [ codes "write" ]
+abbrev call_id : String → ℕ
+call_id name = item_id [ codes name ]
+
+abbrev smoke_calls : List ℕ
+smoke_calls = [ call_id "write", call_id "fcntl", call_id "dup" ]
 
 abbrev smoke_wanted : ℕ → Bool
-smoke_wanted = eqb write_id
+smoke_wanted id = any (eqb id) smoke_calls
 
 -- ---- Exact 1-pass layout (position-invariant via `mov64_fixed`)
 
@@ -280,7 +327,7 @@ abbrev rt_size : Item → ℕ
 rt_size item = find_rt_size item smoke_rt_defs
 
 abbrev smoke_text_items : List (Item × ℕ)
-smoke_text_items = sort_items [
+smoke_text_items = sort_items ([
   (function_item (record { id = 0; generic_args = [] }), fn_size 0),
   (function_item (record { id = 1; generic_args = [] }), fn_size 1),
   (function_item (record { id = 2; generic_args = [] }), fn_size 2),
@@ -293,9 +340,8 @@ smoke_text_items = sort_items [
   (routine_item Spawn, rt_size (routine_item Spawn)),
   (routine_item Wait, rt_size (routine_item Wait)),
   (routine_item Wake, rt_size (routine_item Wake)),
-  (routine_item (Runtime.SystemCall write_id),
-      rt_size (routine_item (Runtime.SystemCall write_id))),
-]
+] ++ map (λ id. (routine_item (Runtime.SystemCall id), rt_size (routine_item (Runtime.SystemCall id))))
+  smoke_calls)
 
 abbrev total_text_size : List (Item × ℕ) → ℕ
 total_text_size [] = 0

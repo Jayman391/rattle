@@ -7,7 +7,7 @@ from Prim.Native.Nat use eq, zero, ℕ, ◌*◌, ◌+◌, ◌^◌
 from Prim.Native.String use String, compare
 from RattleDarwin.Rows use
     DarwinRow, ParamKind, ResultKind, darwin_rows, exit_r, in_buf, in_fixed, in_iov, inout_fixed,
-    out_buf, out_fixed, out_iov, path, pollfds, small_r, wide_r, zero_r
+    out_buf, out_fixed, out_iov, path, pointer_r, pollfds, small_r, wide_r, zero_r
 from RattleDenotation.Intrinsics use null
 from RattleDenotation.Platform use Buffer, Footprint, SystemCall
 from RattleIntegers.Integer use negsuc, pos, ℤ
@@ -42,6 +42,8 @@ is_valid_result small_r (pos n) = ltb n (2 ^ 31)
 is_valid_result small_r r = is_errno r
 is_valid_result wide_r (pos n) = ltb n (2 ^ 63)
 is_valid_result wide_r r = is_errno r
+is_valid_result pointer_r (pos n) = ltb n (2 ^ 63)
+is_valid_result pointer_r r = is_errno r
 
 abbrev pub extract_nat : Value → Option ℕ
 extract_nat (Value.int ty z) = some (to_bits ty z)
@@ -179,6 +181,7 @@ to_system_call r = record {
     go_ans zero_r = refl
     go_ans small_r = refl
     go_ans wide_r = refl
+    go_ans pointer_r = refl
 
 abbrev pub darwin_calls : String → Option SystemCall
 darwin_calls name = elim (find (λ (r : DarwinRow). same_name r.name name) darwin_rows) [

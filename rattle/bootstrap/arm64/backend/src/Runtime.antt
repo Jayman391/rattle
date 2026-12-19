@@ -16,18 +16,20 @@ from Rattle.object.types use
 from Rattle.runtime.specs.Inputs use bounds_symbol
 from RattleArm64.Syntax use
     add_sub_imm, add_sub_shift, bitfield, blr, br, branch_cond, branch_reg, brk, load_store,
-    load_store_pair, load_u, mov_wide, movz, pair_offset, ret, trap, ubfm, udf, unsigned_off
+    load_store_pair, load_u, mov_wide, movz, pair_offset, ret, sbfm, trap, ubfm, udf, unsigned_off
 from RattleArm64.Words use Condition, eq, lsl, ne
-from RattleDarwin.Rows use DarwinRow, darwin_rows
+from RattleDarwin.Rows use DarwinRow, ResultKind, darwin_rows, pointer_r, wide_r
 from RattleLanguage.Options use bind, only_if, ◌>>=◌
 from RattleLemmas.Text use codes
 from RattleMini.Item use Places, routine_item, static_item
 from RattleMiniArm64.Code use
-    Code, bytes_of, emit, invalid, is_valid, jump_back, jump_if, jump_if_size, jump_size, load_at,
-    mov64, mov64_fixed, mov_from_sp, mov_reg, scratch0, scratch1, size_of, store_at, sub_imm, ◌++◌
+    Code, add_imm, bytes_of, emit, invalid, is_valid, jump, jump_back, jump_if, jump_if_size, jump_size,
+    load_at, mov64, mov64_fixed, mov_from_sp, mov_reg, nothing, scratch0, scratch1, size_of, store_at,
+    sub_imm, ◌++◌
 from RattleMiniArm64.Directory use Sizes, marker_offset
 from RattleMiniArm64.MachO use got_slot_index, got_slot_offset, same_str
 from RattleMiniArm64.Statements.Calls use image_base_at
+from native.List use length
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -38,6 +40,10 @@ reserve = 4112
 
 abbrev pub table_space : ℕ
 table_space = 16384
+
+-- `OS_CLOCK_MACH_ABSOLUTE_TIME` of `<os/clock.h>`.
+abbrev pub os_clock_mach_absolute_time : ℕ
+os_clock_mach_absolute_time = 32
 
 abbrev pub definition : Symbol → Contents → Definition
 definition symbol contents = record {
@@ -181,40 +187,54 @@ unmap_pages_code sizes here_off =
 unfoldable pub remap_pages_code : Code
 remap_pages_code = emit (mov_wide true movz 0 0 0) ++ emit (branch_reg ret 30)
 
--- `Wait(addr, expected, has_timeout, ns)` -> `___ulock_wait2(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, addr, expected, timeout, 0)`
+-- `Wait(addr, expected, has_timeout, ns)`: a 32-bit compare-and-wait, as Linux's futex. A timeout of
+-- 0 fails at once with EINVAL, which makes it a poll. Every outcome returns 0, as a spurious wake may.
 unfoldable pub wait_code : Sizes → (here_off : ℕ) → Code
 wait_code sizes here_off =
     let head =
       push_fp_lr
-      ++ emit (add_sub_imm 1 1 1 0 0 2 31)
-      ++ emit (branch_cond 2 ne)
+      ++ mov_reg 5 3
+      ++ emit (bitfield false ubfm 0 7 2 6)
+      ++ emit (bitfield true ubfm 0 31 1 1)
+      ++ emit (mov_wide true movz 0 4 2)
       ++ emit (mov_wide true movz 0 0 3)
-      ++ mov_reg 2 1
-      ++ mov_reg 1 0
-      ++ mov64 0 0x01000001
-      ++ emit (mov_wide true movz 0 0 4) in
+      ++ emit (mov_wide true movz 0 os_clock_mach_absolute_time 4)
+      ++ emit (add_sub_imm 1 1 1 0 0 6 31) in
+    let timed_off = here_off + size_of head + jump_if_size in
+    let timed =
+      load_got_at sizes timed_off "_os_sync_wait_on_address_with_timeout"
+      ++ emit (branch_reg blr scratch0) in
+    let untimed =
+      load_got_at sizes (timed_off + size_of timed + jump_size) "_os_sync_wait_on_address"
+      ++ emit (branch_reg blr scratch0) in
     head
-    ++ load_got_at sizes (here_off + size_of head) "___ulock_wait2"
-    ++ emit (branch_reg blr scratch0)
+    ++ jump_if eq (size_of timed + jump_size)
+    ++ timed
+    ++ jump (size_of untimed)
+    ++ untimed
     ++ emit (mov_wide true movz 0 0 0)
     ++ pop_fp_lr_ret
 
--- `Wake(addr, count)` -> `___ulock_wake(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO | [ULF_WAKE_ALL], addr, 0)`
+-- `Wake(addr, count)`: wakes one waiter if `count` is 1 and every waiter otherwise. Waking more
+-- than asked is a spurious wake, which MIR allows.
 unfoldable pub wake_code : Sizes → (here_off : ℕ) → Code
 wake_code sizes here_off =
-    let wake_one = mov64 0 0x01000001 in
     let head =
       push_fp_lr
       ++ emit (add_sub_imm 1 1 1 0 1 1 31)
-      ++ mov_reg 2 1
-      ++ mov_reg 1 0
-      ++ mov64 0 0x01000101
-      ++ jump_if ne (size_of wake_one)
-      ++ wake_one
+      ++ emit (mov_wide true movz 0 4 1)
       ++ emit (mov_wide true movz 0 0 2) in
+    let one_off = here_off + size_of head + jump_if_size in
+    let one =
+      load_got_at sizes one_off "_os_sync_wake_by_address_any" ++ emit (branch_reg blr scratch0) in
+    let every =
+      load_got_at sizes (one_off + size_of one + jump_size) "_os_sync_wake_by_address_all"
+      ++ emit (branch_reg blr scratch0) in
     head
-    ++ load_got_at sizes (here_off + size_of head) "___ulock_wake"
-    ++ emit (branch_reg blr scratch0)
+    ++ jump_if ne (size_of one + jump_size)
+    ++ one
+    ++ jump (size_of every)
+    ++ every
     ++ emit (mov_wide true movz 0 0 0)
     ++ pop_fp_lr_ret
 
@@ -238,12 +258,27 @@ report_code sizes here_off =
     ++ emit (mov_wide true movz 0 0 0)
     ++ pop_fp_lr_ret
 
-unfoldable pub posix_syscall_code : Sizes → (here_off : ℕ) → String → Code
-posix_syscall_code sizes here_off sym =
-    let head = push_fp_lr in
+-- Sets the flags to `ne` exactly when the call succeeded. A C `int` is first sign-extended, since
+-- the callee leaves the upper half of `x0` undefined.
+abbrev pub test_success : ResultKind → Code
+test_success pointer_r = emit (add_sub_imm 1 1 1 0 0 0 31)
+test_success wide_r = emit (add_sub_imm 1 0 1 0 1 0 31)
+test_success _ = emit (bitfield true sbfm 0 31 0 0) ++ emit (add_sub_imm 1 0 1 0 1 0 31)
+
+-- Calls `_name` and turns a failure into `-errno`. A variadic last argument is also copied to
+-- `[sp]`, where Apple arm64 reads it.
+unfoldable pub posix_syscall_code : Sizes → (here_off : ℕ) → DarwinRow → Code
+posix_syscall_code sizes here_off row =
+    let head =
+      push_fp_lr
+      ++ cond row.last_is_variadic
+          (sub_imm 31 31 16 scratch0 ++ store_at Bits64 31 0 (length row.params - 1))
+          nothing in
     let call_sym =
-      load_got_at sizes (here_off + size_of head) sym ++ emit (branch_reg blr scratch0) in
-    let check_err = emit (add_sub_imm 1 0 1 0 1 0 31) in
+      load_got_at sizes (here_off + size_of head) (str_append "_" row.name)
+      ++ emit (branch_reg blr scratch0)
+      ++ cond row.last_is_variadic (add_imm 31 31 16 scratch0) nothing in
+    let check_err = test_success row.result in
     let err_off = here_off + size_of head + size_of call_sym + size_of check_err + jump_if_size in
     let handle_err =
       load_got_at sizes err_off "___error"
@@ -262,7 +297,7 @@ row_definition sizes places row =
           (cond (same_str row.name "report") (report_code sizes off) (
             cond (same_str row.name "getdirentries64")
               (mov64 0 (2 ^ 64 - 78) ++ emit (branch_reg ret 30))
-              (posix_syscall_code sizes off (str_append "_" row.name)))) in
+              (posix_syscall_code sizes off row))) in
       as_def sym code
 
 unfoldable pub calls_among :

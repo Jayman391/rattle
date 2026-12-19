@@ -3,7 +3,7 @@
 
 -- Top-level entry point for `RattleMiniArm64`: compiles a `Source` to 16 KiB Mach-O pieces.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
 from Rattle.object.specs.Object use Definition
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use contents-Contents as Kinds, symbol-Runtime as Runtime
@@ -24,6 +24,7 @@ from RattleMini.Source use Source
 from RattleMiniArm64.Code use Code, bytes_of, is_valid
 from RattleMiniArm64.Control use compiled, or_stub
 from RattleMiniArm64.Directory use Hints, places
+from RattleMiniArm64.MachO use stack_size
 use RattleMiniArm64.Linker
 from RattleMiniArm64.Runtime use reserve, runtime_definitions, table_space
 from native.Bool use eqb
@@ -33,7 +34,7 @@ from std.Option use Option, none, some
 
 abbrev pub usual_config : RuntimeConfig
 usual_config = record {
-  stack_size = 8 * 1024 * 1024;
+  stack_size = stack_size;
   thread_overhead = reserve + 16;
   uses_avx512 = false;
   table_space = table_space;

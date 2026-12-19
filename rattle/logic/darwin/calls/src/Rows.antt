@@ -9,8 +9,10 @@ from Prim.Native.String use String
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 
+-- `zero_r` and `small_r` are C `int`s, `wide_r` a `long`, and `pointer_r` a pointer that is NULL on
+-- failure; all but `pointer_r` are -1 on failure.
 pub data ResultKind : Type 0 where
-  exit_r zero_r small_r wide_r : ResultKind
+  exit_r zero_r small_r wide_r pointer_r : ResultKind
 
 pub data ParamKind : Type 0 where
   narrow wide : ParamKind
@@ -29,12 +31,23 @@ pub record DarwinRow : Type 0 where
   pub result : ResultKind
   pub params : List ParamKind
   pub exits : Bool
+  -- Apple arm64 passes a variadic argument on the stack, not in a register.
+  pub last_is_variadic : Bool
 
 abbrev row : String → ResultKind → List ParamKind → DarwinRow
-row name result params = record { name = name; result = result; params = params; exits = false }
+row name result params = record {
+  name = name;
+  result = result;
+  params = params;
+  exits = false;
+  last_is_variadic = false;
+}
+
+abbrev variadic_row : String → ResultKind → List ParamKind → DarwinRow
+variadic_row name result params = record (row name result params) { last_is_variadic = true }
 
 abbrev exit_row : String → DarwinRow
-exit_row name = record { name = name; result = exit_r; params = [ narrow ]; exits = true }
+exit_row name = record (row name exit_r [ narrow ]) { exits = true }
 
 -- Fixed Darwin ABI structure sizes (arm64-apple-darwin).
 abbrev stat_size : ℕ
@@ -68,12 +81,12 @@ darwin_rows = [
   row "writev" wide_r [ narrow, in_iov 2, narrow ],
   row "preadv" wide_r [ narrow, out_iov 2, narrow, wide ],
   row "pwritev" wide_r [ narrow, in_iov 2, narrow, wide ],
-  row "open" small_r [ path, narrow, narrow ],
-  row "openat" small_r [ narrow, path, narrow, narrow ],
+  variadic_row "open" small_r [ path, narrow, narrow ],
+  variadic_row "openat" small_r [ narrow, path, narrow, narrow ],
   row "close" zero_r [ narrow ],
   row "dup" small_r [ narrow ],
   row "dup2" small_r [ narrow, narrow ],
-  row "fcntl" wide_r [ narrow, narrow, wide ],
+  variadic_row "fcntl" small_r [ narrow, narrow, wide ],
   row "fsync" zero_r [ narrow ],
   row "ftruncate" zero_r [ narrow, wide ],
   row "lseek" wide_r [ narrow, wide, narrow ],
@@ -85,7 +98,7 @@ darwin_rows = [
   row "fstatat" zero_r [ narrow, path, out_fixed stat_size false, narrow ],
   row "readlink" wide_r [ path, out_buf 2 true, wide ],
   row "readlinkat" wide_r [ narrow, path, out_buf 3 true, wide ],
-  row "getcwd" wide_r [ out_buf 1 true, wide ],
+  row "getcwd" pointer_r [ out_buf 1 true, wide ],
   row "chdir" zero_r [ path ],
   row "mkdir" zero_r [ path, narrow ],
   row "mkdirat" zero_r [ narrow, path, narrow ],
