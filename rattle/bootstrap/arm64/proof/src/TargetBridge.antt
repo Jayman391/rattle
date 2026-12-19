@@ -1,0 +1,669 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Equivalence between `apple_arm64` and `x86_64` across MIR layout, encoding, expressions,
+-- and target-independent `RattleMini` lowering (`target.page_size` is never read in any of them).
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌^◌
+from Rattle.x64_refinement.specs.Convention use Holds, type_of
+from RattleDenotation.Context use Action, Context, concrete, has_type
+from RattleDenotation.Denotation use can_start, context_of, run_rvalue
+from RattleDenotation.Expressions use Locals, evaluate, impl_of, read, scalar_value
+from RattleFunction.Processor use Encoding
+from RattleLanguage.Layout use extent_of, layout_of
+from RattleLanguage.Layout.Rules use Arrangement, Extent
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Constant, Constants, Function, Generics, Impl, Operand, Rvalue, Static, StaticId, Term, Ty,
+    aggregate_constant, function_constant, int, next_constant, no_constants, repeat_constant,
+    scalar_constant, static_constant, table_constant, type_term
+from RattleLanguage.Target use apple_arm64, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, add_terms, concrete_term, environment_by, instantiate,
+    maybe_uninit_of, part_of, same_type, scalar, variants_of
+from RattleLanguage.Value use Value
+from RattleMini.Chunks use Chunk, lay, repeated, sorted, zeros
+from RattleMini.Data use
+    all_closed, as_elements, by_semantics, chunks_of, closed, closed_context, elements_of,
+    fields_of, is_restricted, local_contents, method_word, part_word, rows, scalar_chunks,
+    static_datum, table_datum, tag_pieces, word
+from RattleMini.Item use Places
+from RattleMini.Layouts use arrange_by, arrangement, extent, extent_by, level, unless_known, usual
+from RattleMini.Objects use alignment, size
+from RattleMini.Settled use settled
+from RattleMiniProof.Objects.Layouts use extent_agrees
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Replace `target` with `x86_64` while keeping all declarations identical.
+abbrev pub as_x86 : Declarations → Declarations
+as_x86 d = record d { target = x86_64 }
+
+abbrev pub ctx_as_x86 : Context → Context
+ctx_as_x86 c = record c { declarations = as_x86 c.declarations }
+
+pub as_x86_target : (d : Declarations) → (as_x86 d).target ≡ x86_64
+as_x86_target _ = refl
+
+pub as_arm64_eq :
+    (d : Declarations) → d.target ≡ apple_arm64 → record d { target = apple_arm64 } ≡ d
+as_arm64_eq d is_arm64 = ap (λ t. record d { target = t }) (sym is_arm64)
+
+pub ctx_as_arm64_eq : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → record c { declarations = record c.declarations { target = apple_arm64 } } ≡ c
+ctx_as_arm64_eq c is_arm64 =
+    ap (λ d. record c { declarations = d }) (as_arm64_eq c.declarations is_arm64)
+
+bind_congr : {A B : Type 0} (opt : Option A) (f g : A → Option B)
+    → ((x : A) → f x ≡ g x)
+    → bind opt f ≡ bind opt g
+bind_congr none _ _ _ = refl
+bind_congr (some x) _ _ same = same x
+
+bind_congr_eq : {A B : Type 0} (opt : Option A) (f g : A → Option B)
+    → ((x : A) → opt ≡ some x → f x ≡ g x)
+    → bind opt f ≡ bind opt g
+bind_congr_eq {A} {B} opt f g same = go opt refl
+  where
+    go : (o : Option A) → opt ≡ o → bind o f ≡ bind o g
+    go none _ = refl
+    go (some x) eq = same x eq
+
+bind_map : {A B C : Type 0} (opt : Option A) (f : A → B) (g : B → Option C)
+    → bind (bind opt λ x. some (f x)) g ≡ bind opt λ x. g (f x)
+bind_map none _ _ = refl
+bind_map (some _) _ _ = refl
+
+-- ---- Layout, value encoding, and MIR object metadata
+
+pub layout_of_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) → layout_of (as_x86 d) ty ≡ layout_of d ty
+layout_of_as_x86 d is_arm64 ty =
+    subst (λ it. layout_of (as_x86 d) ty ≡ layout_of it ty) (as_arm64_eq d is_arm64) refl
+
+pub holds_as_x86 : {d : Declarations} {Stands : Encoding} {v : Value} {actual : ℕ → ℕ}
+    → d.target ≡ apple_arm64
+    → Holds (as_x86 d) Stands v actual
+    → Holds d Stands v actual
+holds_as_x86 {d} {v = v} is_arm64 h = record {
+  layout = h.layout;
+  nans = h.nans;
+  bytes = h.bytes;
+  has_layout = sym (layout_of_as_x86 d is_arm64 (type_of v)) ∙ h.has_layout;
+  encodes = h.encodes;
+  each = h.each;
+}
+
+pub holds_to_x86 : {d : Declarations} {Stands : Encoding} {v : Value} {actual : ℕ → ℕ}
+    → d.target ≡ apple_arm64
+    → Holds d Stands v actual
+    → Holds (as_x86 d) Stands v actual
+holds_to_x86 {d} {v = v} is_arm64 h = record {
+  layout = h.layout;
+  nans = h.nans;
+  bytes = h.bytes;
+  has_layout = layout_of_as_x86 d is_arm64 (type_of v) ∙ h.has_layout;
+  encodes = h.encodes;
+  each = h.each;
+}
+
+pub extent_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) → extent (as_x86 d) ty ≡ extent d ty
+extent_as_x86 d is_arm64 ty =
+    extent_agrees (as_x86 d) ty
+    ∙ ap (λ opt. bind opt λ l. some (extent_of l)) (layout_of_as_x86 d is_arm64 ty)
+    ∙ sym (extent_agrees d ty)
+
+arrange_by_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (f : Concrete → Option Extent) (ty : Concrete)
+    → arrange_by (as_x86 d) f ty ≡ arrange_by d f ty
+arrange_by_as_x86 d is_arm64 f ty =
+    subst (λ it. arrange_by (as_x86 d) f ty ≡ arrange_by it f ty) (as_arm64_eq d is_arm64) refl
+
+extent_by_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (inner : Concrete → Option Extent) (arr : Concrete → Option Arrangement) (ty : Concrete)
+    → extent_by (as_x86 d) inner arr ty ≡ extent_by d inner arr ty
+extent_by_as_x86 d is_arm64 inner arr ty =
+    subst (λ it. extent_by (as_x86 d) inner arr ty ≡ extent_by it inner arr ty)
+      (as_arm64_eq d is_arm64) refl
+
+level_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (depth : ℕ)
+    → ((level (as_x86 d) depth).extent ≡ (level d depth).extent)
+      × ((level (as_x86 d) depth).arrangement ≡ (level d depth).arrangement)
+unfolding level
+level_as_x86 d is_arm64 zero = (refl, fun_ext (arrange_by_as_x86 d is_arm64 λ _. none))
+level_as_x86 d is_arm64 (suc depth) =
+    let (ih_e, ih_a) = level_as_x86 d is_arm64 depth in
+    let ext_eq : unless_known (as_x86 d) (level (as_x86 d) depth).extent (
+          extent_by (as_x86 d) (level (as_x86 d) depth).extent (level (as_x86 d) depth).arrangement)
+        ≡ unless_known d (level d depth).extent
+            (extent_by d (level d depth).extent (level d depth).arrangement) =
+      rw (ih_e, ih_a)
+        (ap (unless_known d (level d depth).extent) (
+          fun_ext
+            (extent_by_as_x86 d is_arm64 (level d depth).extent (level d depth).arrangement))) in
+    let arr_eq : unless_known (as_x86 d) (level (as_x86 d) depth).arrangement (
+          arrange_by (as_x86 d) (
+            settled (
+              unless_known (as_x86 d) (level (as_x86 d) depth).extent (
+                extent_by (as_x86 d) (level (as_x86 d) depth).extent
+                  (level (as_x86 d) depth).arrangement))))
+        ≡ unless_known d (level d depth).arrangement (
+            arrange_by d (
+              settled (
+                unless_known d (level d depth).extent
+                  (extent_by d (level d depth).extent (level d depth).arrangement)))) =
+      rw (ext_eq, ih_a)
+        (ap (unless_known d (level d depth).arrangement) (
+          fun_ext (
+            arrange_by_as_x86 d is_arm64 (
+              settled (
+                unless_known d (level d depth).extent
+                  (extent_by d (level d depth).extent (level d depth).arrangement)))))) in
+    (ext_eq, arr_eq)
+
+pub arrangement_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) → arrangement (as_x86 d) ty ≡ arrangement d ty
+unfolding arrangement settled
+arrangement_as_x86 d is_arm64 ty =
+    let u = (level_as_x86 d is_arm64 (usual d d.limits.max_type_depth)).1 in
+    let f = (level_as_x86 d is_arm64 d.limits.max_type_depth).1 in rw (u, f)
+
+pub size_as_x86 :
+    (d : Declarations) → d.target ≡ apple_arm64 → (ty : Concrete) → size (as_x86 d) ty ≡ size d ty
+unfolding size
+size_as_x86 d is_arm64 ty = rw (extent_as_x86 d is_arm64 ty)
+
+pub alignment_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) → alignment (as_x86 d) ty ≡ alignment d ty
+unfolding alignment
+alignment_as_x86 d is_arm64 ty = rw (extent_as_x86 d is_arm64 ty)
+
+-- ---- Denotation and `RattleMini` data lowering
+
+wrap_ctx_eq : (d : Declarations) (opt : Option Environment)
+    → bind {B = Context}
+        (bind opt λ e. some (record { declarations = d; environment = e }))
+        (λ (c : Context). some (ctx_as_x86 c))
+      ≡ bind opt λ e. some (record { declarations = as_x86 d; environment = e })
+wrap_ctx_eq _ none = refl
+wrap_ctx_eq _ (some _) = refl
+
+pub part_of_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (depth : ℕ) → part_of (as_x86 d) depth ≡ part_of d depth
+part_of_as_x86 _ _ zero = refl
+part_of_as_x86 d is_arm64 (suc depth) =
+    let ih = part_of_as_x86 d is_arm64 depth in
+    fun_ext λ w. fun_ext λ idx.
+      subst (λ it. part_of (as_x86 d) (suc depth) w idx ≡ part_of it (suc depth) w idx)
+        (as_arm64_eq d is_arm64) (rw (part_of, ih) refl)
+
+concrete_term_as_x86 : (p : Concrete → ℕ → Option Concrete) (env : Environment) (term : Term)
+    → concrete_term x86_64 p env term ≡ concrete_term apple_arm64 p env term
+concrete_term_as_x86 _ _ (type_term _) = refl
+concrete_term_as_x86 _ _ _ = refl
+
+add_terms_as_x86 : (p : Concrete → ℕ → Option Concrete) (terms : List Term) (env : Environment)
+    → add_terms x86_64 p terms env ≡ add_terms apple_arm64 p terms env
+add_terms_as_x86 _ [] _ = refl
+add_terms_as_x86 p (term ∷ rest) env =
+    rw (concrete_term_as_x86 p env term)
+      (add_terms_as_x86 p rest (env ++ [ concrete_term apple_arm64 p env term ]))
+
+environment_by_as_x86 : (p : Concrete → ℕ → Option Concrete) (g : Generics) (args : List Concrete)
+    → environment_by x86_64 p g args ≡ environment_by apple_arm64 p g args
+environment_by_as_x86 p g args = rw (add_terms_as_x86 p g.terms (map some args))
+
+pub instantiate_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (g : Generics) (args : List Concrete) → instantiate (as_x86 d) g args ≡ instantiate d g args
+instantiate_as_x86 d is_arm64 g args =
+    subst (λ it. instantiate (as_x86 d) g args ≡ instantiate it g args) (as_arm64_eq d is_arm64)
+      (ap (λ p. environment_by x86_64 p g args) (part_of_as_x86 d is_arm64 d.limits.max_type_depth)
+        ∙ ap (λ p. environment_by x86_64 p g args)
+            (sym (ap (λ it. part_of it d.limits.max_type_depth) (as_arm64_eq d is_arm64)))
+        ∙ environment_by_as_x86
+            (part_of (record d { target = apple_arm64 }) d.limits.max_type_depth) g args)
+
+pub variants_of_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) → variants_of (as_x86 d) ty ≡ variants_of d ty
+variants_of_as_x86 d is_arm64 ty =
+    subst (λ it. variants_of (as_x86 d) ty ≡ variants_of it ty) (as_arm64_eq d is_arm64) refl
+
+pub context_of_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (f : Function) (args : List Concrete)
+    → context_of (as_x86 d) f args ≡ bind (context_of d f args) λ c. some (ctx_as_x86 c)
+context_of_as_x86 d is_arm64 f args =
+    ap (λ opt. bind opt λ e. some (record { declarations = as_x86 d; environment = e }))
+      (instantiate_as_x86 d is_arm64 f.generics args)
+    ∙ sym (wrap_ctx_eq d (instantiate d f.generics args))
+
+pub closed_context_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (terms : List Term)
+    → closed_context (as_x86 d) terms ≡ bind (closed_context d terms) λ c. some (ctx_as_x86 c)
+closed_context_as_x86 d is_arm64 terms =
+    ap (λ opt. bind opt λ e. some (record { declarations = as_x86 d; environment = e }))
+      (instantiate_as_x86 d is_arm64 (record { parameter_count = 0; terms = terms }) [])
+    ∙ sym (wrap_ctx_eq d (instantiate d (record { parameter_count = 0; terms = terms }) []))
+
+pub closed_context_decl : (d : Declarations) (terms : List Term) (c : Context)
+    → closed_context d terms ≡ some c
+    → c.declarations ≡ d
+closed_context_decl d terms c found =
+    let (env, _, same) =
+      bind_found (instantiate d (record { parameter_count = 0; terms = terms }) [])
+        (λ x. some (record { declarations = d; environment = x })) found in
+    sym (
+      ap (λ (it : Context). it.declarations)
+        (some-injective (record { declarations = d; environment = env }) c same))
+
+pub concrete_as_x86 : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (ty : Ty) → concrete (ctx_as_x86 c) ty ≡ concrete c ty
+concrete_as_x86 c is_arm64 ty =
+    subst (λ it. concrete (ctx_as_x86 c) ty ≡ concrete it ty) (ctx_as_arm64_eq c is_arm64) refl
+
+pub has_type_as_x86 : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (v : Value) (ty : Ty) → has_type (ctx_as_x86 c) v ty ≡ has_type c v ty
+has_type_as_x86 c is_arm64 v ty =
+    subst (λ it. has_type (ctx_as_x86 c) v ty ≡ has_type it v ty) (ctx_as_arm64_eq c is_arm64) refl
+
+pub can_start_as_x86 : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (f : Function) → can_start (ctx_as_x86 c) f ≡ can_start c f
+can_start_as_x86 c is_arm64 f =
+    subst (λ it. can_start (ctx_as_x86 c) f ≡ can_start it f) (ctx_as_arm64_eq c is_arm64) refl
+
+pub read_as_x86 : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (locals : Locals) (op : Operand) → read (ctx_as_x86 c) locals op ≡ read c locals op
+read_as_x86 c is_arm64 locals op =
+    subst (λ it. read (ctx_as_x86 c) locals op ≡ read it locals op) (ctx_as_arm64_eq c is_arm64)
+      refl
+
+pub evaluate_as_x86 : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (locals : Locals) (rv : Rvalue) → evaluate (ctx_as_x86 c) locals rv ≡ evaluate c locals rv
+evaluate_as_x86 c is_arm64 locals rv =
+    subst (λ it. evaluate (ctx_as_x86 c) locals rv ≡ evaluate it locals rv)
+      (ctx_as_arm64_eq c is_arm64) refl
+
+pub run_rvalue_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (rv : Rvalue) (act : Option Action)
+    → run_rvalue (as_x86 d).target rv act ≡ run_rvalue d.target rv act
+run_rvalue_as_x86 d is_arm64 rv act =
+    subst (λ it. run_rvalue (as_x86 d).target rv act ≡ run_rvalue it.target rv act)
+      (as_arm64_eq d is_arm64) refl
+
+pub scalar_value_as_x86 : (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (ty : Ty) (bits : ℕ) → scalar_value (ctx_as_x86 c) ty bits ≡ scalar_value c ty bits
+scalar_value_as_x86 c is_arm64 ty bits =
+    subst (λ it. scalar_value (ctx_as_x86 c) ty bits ≡ scalar_value it ty bits)
+      (ctx_as_arm64_eq c is_arm64) refl
+
+mutual
+  closed_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+      → c.declarations.target ≡ apple_arm64
+      → (init : Constant) → closed listed places (ctx_as_x86 c) init ≡ closed listed places c init
+  closed_as_x86 _ _ c is_arm64 (scalar_constant ty bits) = scalar_value_as_x86 c is_arm64 ty bits
+  closed_as_x86 listed places c is_arm64 (aggregate_constant ty _ fs) =
+      rw (concrete_as_x86 c is_arm64 ty, all_closed_as_x86 listed places c is_arm64 fs)
+  closed_as_x86 _ _ _ _ (repeat_constant _ _ _) = refl
+  closed_as_x86 _ _ _ _ (function_constant _ _) = refl
+  closed_as_x86 _ _ _ _ (table_constant _) = refl
+  closed_as_x86 _ _ _ _ (static_constant _ _) = refl
+
+  all_closed_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+      → c.declarations.target ≡ apple_arm64
+      → (fs : Constants)
+      → all_closed listed places (ctx_as_x86 c) fs ≡ all_closed listed places c fs
+  all_closed_as_x86 _ _ _ _ no_constants = refl
+  all_closed_as_x86 listed places c is_arm64 (next_constant first rest) =
+      rw (closed_as_x86 listed places c is_arm64 first,
+        all_closed_as_x86 listed places c is_arm64 rest)
+
+by_semantics_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (ty : Concrete) (init : Constant)
+    → by_semantics listed places (ctx_as_x86 c) ty init ≡ by_semantics listed places c ty init
+by_semantics_as_x86 listed places c is_arm64 ty init =
+    rw (layout_of_as_x86 c.declarations is_arm64 ty, closed_as_x86 listed places c is_arm64 init)
+
+scalar_chunks_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+    → c.declarations.target ≡ apple_arm64
+    → (ty : Concrete) (src : Ty) (bits : ℕ)
+    → scalar_chunks listed places (ctx_as_x86 c) ty src bits
+      ≡ scalar_chunks listed places c ty src bits
+scalar_chunks_as_x86 listed places c is_arm64 (maybe_uninit_of inner) src bits =
+    rw (concrete_as_x86 c is_arm64 src, extent_as_x86 c.declarations is_arm64 inner)
+scalar_chunks_as_x86 listed places c is_arm64 (scalar (int _)) src _ =
+    rw (concrete_as_x86 c is_arm64 src)
+scalar_chunks_as_x86 listed places c is_arm64 (scalar own) src bits =
+    rw (by_semantics_as_x86 listed places c is_arm64 (scalar own) (scalar_constant src bits))
+scalar_chunks_as_x86 _ _ _ _ _ _ _ = refl
+
+mutual
+  pub chunks_of_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+      → c.declarations.target ≡ apple_arm64
+      → (ty : Concrete) (init : Constant)
+      → chunks_of listed places (ctx_as_x86 c) ty init ≡ chunks_of listed places c ty init
+  chunks_of_as_x86 listed places c is_arm64 ty (scalar_constant src bits) =
+      scalar_chunks_as_x86 listed places c is_arm64 ty src bits
+  chunks_of_as_x86 listed places c is_arm64 ty (aggregate_constant src v fs) =
+      let body : Option (Concrete × ℕ) → Option (List Chunk) = λ opt. elim opt [
+        | some (el, cnt) ↦ elim (eqb v 0) [
+          | true ↦ elements_of listed places (ctx_as_x86 c) el cnt fs
+          | false ↦ none
+        ]
+        | none ↦ elim (is_restricted listed places (ctx_as_x86 c) ty) [
+          | true ↦ by_semantics listed places (ctx_as_x86 c) ty (aggregate_constant src v fs)
+          | false ↦ bind (arrangement (ctx_as_x86 c).declarations ty) λ shape.
+              bind (get_elem? shape.offsets v) λ offsets.
+                bind (bind (variants_of (ctx_as_x86 c).declarations ty) λ all. get_elem? all v)
+                  λ types. bind (fields_of listed places (ctx_as_x86 c) offsets types fs) λ pieces.
+                    bind (tag_pieces shape v)
+                      λ tag. lay 0 shape.extent.size (sorted (tag ++ pieces))
+        ]
+      ] in
+      let body_c : Option (Concrete × ℕ) → Option (List Chunk) = λ opt. elim opt [
+        | some (el, cnt) ↦ elim (eqb v 0) [
+          | true ↦ elements_of listed places c el cnt fs
+          | false ↦ none
+        ]
+        | none ↦ elim (is_restricted listed places c ty) [
+          | true ↦ by_semantics listed places c ty (aggregate_constant src v fs)
+          | false ↦ bind (arrangement c.declarations ty) λ shape.
+              bind (get_elem? shape.offsets v) λ offsets.
+                bind (bind (variants_of c.declarations ty) λ all. get_elem? all v) λ types.
+                  bind (fields_of listed places c offsets types fs) λ pieces.
+                    bind (tag_pieces shape v)
+                      λ tag. lay 0 shape.extent.size (sorted (tag ++ pieces))
+        ]
+      ] in
+      let same_body : body (as_elements ty) ≡ body_c (as_elements ty) =
+        elim (as_elements ty) as (λ o. body o ≡ body_c o) [
+          | some (el, cnt) ↦
+              elim (eqb v 0)
+                as (λ b.
+                  elim b [
+                    | true ↦ elements_of listed places (ctx_as_x86 c) el cnt fs
+                    | false ↦ none
+                  ]
+                  ≡ elim b [ true ↦ elements_of listed places c el cnt fs | false ↦ none ]) [
+                    | true ↦ elements_of_as_x86 listed places c is_arm64 el cnt fs
+                    | false ↦ refl
+                  ]
+          | none ↦
+              elim (is_restricted listed places c ty)
+                as (λ b.
+                  elim b [
+                    | true ↦
+                        by_semantics listed places (ctx_as_x86 c) ty (aggregate_constant src v fs)
+                    | false ↦ bind (arrangement (ctx_as_x86 c).declarations ty) λ shape.
+                        bind (get_elem? shape.offsets v) λ offsets.
+                          bind
+                            (bind (variants_of (ctx_as_x86 c).declarations ty)
+                              λ all. get_elem? all v)
+                            λ types.
+                              bind (fields_of listed places (ctx_as_x86 c) offsets types fs)
+                                λ pieces.
+                                  bind (tag_pieces shape v)
+                                    λ tag. lay 0 shape.extent.size (sorted (tag ++ pieces))
+                  ]
+                  ≡ elim b [
+                    | true ↦ by_semantics listed places c ty (aggregate_constant src v fs)
+                    | false ↦ bind (arrangement c.declarations ty) λ shape.
+                        bind (get_elem? shape.offsets v) λ offsets.
+                          bind (bind (variants_of c.declarations ty) λ all. get_elem? all v)
+                            λ types. bind (fields_of listed places c offsets types fs) λ pieces.
+                              bind (tag_pieces shape v)
+                                λ tag. lay 0 shape.extent.size (sorted (tag ++ pieces))
+                  ]) [
+                    | true ↦
+                        by_semantics_as_x86 listed places c is_arm64 ty
+                          (aggregate_constant src v fs)
+                    | false ↦
+                        rw (arrangement_as_x86 c.declarations is_arm64 ty,
+                            variants_of_as_x86 c.declarations is_arm64 ty)
+                          (bind_congr (arrangement c.declarations ty) _ _ λ shape.
+                            bind_congr (get_elem? shape.offsets v) _ _ λ offsets.
+                              bind_congr
+                                (bind (variants_of c.declarations ty) λ all. get_elem? all v) _ _
+                                λ types.
+                                  ap
+                                    (λ opt. bind opt λ pieces.
+                                      bind (tag_pieces shape v)
+                                        λ tag. lay 0 shape.extent.size (sorted (tag ++ pieces)))
+                                    (fields_of_as_x86 listed places c is_arm64 offsets types fs))
+                  ]
+        ] in
+      ap
+        (λ opt.
+          bind opt λ own. elim (same_type own ty) [ true ↦ body (as_elements ty) | false ↦ none ])
+        (concrete_as_x86 c is_arm64 src)
+      ∙ bind_congr (concrete c src) _ _ λ own.
+        elim (same_type own ty)
+          as (λ b.
+            elim b [ true ↦ body (as_elements ty) | false ↦ none ]
+            ≡ elim b [ true ↦ body_c (as_elements ty) | false ↦ none ]) [
+              | true ↦ same_body
+              | false ↦ refl
+            ]
+  chunks_of_as_x86 listed places c is_arm64 ty (repeat_constant src count e) =
+      ap
+        (λ opt. bind opt λ own. elim (same_type own ty) [
+          | true ↦ bind (as_elements ty) λ (el, len). elim (eqb count len) [
+            | true ↦
+                bind (chunks_of listed places (ctx_as_x86 c) el e) λ one. some (repeated count one)
+            | false ↦ none
+          ]
+          | false ↦ none
+        ])
+        (concrete_as_x86 c is_arm64 src)
+      ∙ bind_congr (concrete c src) _ _ λ own.
+        elim (same_type own ty)
+          as (λ b.
+            elim b [
+              | true ↦ bind (as_elements ty) λ (el, len). elim (eqb count len) [
+                | true ↦
+                    bind (chunks_of listed places (ctx_as_x86 c) el e)
+                      λ one. some (repeated count one)
+                | false ↦ none
+              ]
+              | false ↦ none
+            ]
+            ≡ elim b [
+              | true ↦ bind (as_elements ty) λ (el, len). elim (eqb count len) [
+                | true ↦ bind (chunks_of listed places c el e) λ one. some (repeated count one)
+                | false ↦ none
+              ]
+              | false ↦ none
+            ]) [
+              | false ↦ refl
+              | true ↦ bind_congr (as_elements ty) _ _ λ (el, len).
+                  elim (eqb count len)
+                    as (λ b'.
+                      elim b' [
+                        | true ↦
+                            bind (chunks_of listed places (ctx_as_x86 c) el e)
+                              λ one. some (repeated count one)
+                        | false ↦ none
+                      ]
+                      ≡ elim b' [
+                        | true ↦
+                            bind (chunks_of listed places c el e) λ one. some (repeated count one)
+                        | false ↦ none
+                      ]) [
+                        | false ↦ refl
+                        | true ↦
+                            ap (λ opt. bind opt λ one. some (repeated count one))
+                              (chunks_of_as_x86 listed places c is_arm64 el e)
+                      ]
+            ]
+  chunks_of_as_x86 _ _ _ _ _ (function_constant _ _) = refl
+  chunks_of_as_x86 _ _ _ _ _ (table_constant _) = refl
+  chunks_of_as_x86 _ _ _ _ _ (static_constant _ _) = refl
+
+  elements_of_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+      → c.declarations.target ≡ apple_arm64
+      → (ty : Concrete) (count : ℕ) (fs : Constants)
+      → elements_of listed places (ctx_as_x86 c) ty count fs
+        ≡ elements_of listed places c ty count fs
+  elements_of_as_x86 _ _ _ _ _ _ no_constants = refl
+  elements_of_as_x86 listed places c is_arm64 ty (suc k) (next_constant first rest) =
+      rw (chunks_of_as_x86 listed places c is_arm64 ty first,
+        elements_of_as_x86 listed places c is_arm64 ty k rest)
+  elements_of_as_x86 _ _ _ _ _ zero (next_constant _ _) = refl
+
+  fields_of_as_x86 : (listed : StaticId → Bool) (places : Places) (c : Context)
+      → c.declarations.target ≡ apple_arm64
+      → (offs : List ℕ) (tys : List Concrete) (fs : Constants)
+      → fields_of listed places (ctx_as_x86 c) offs tys fs ≡ fields_of listed places c offs tys fs
+  fields_of_as_x86 _ _ _ _ _ _ no_constants = refl
+  fields_of_as_x86 _ _ _ _ [] _ (next_constant _ _) = refl
+  fields_of_as_x86 _ _ _ _ (_ ∷ _) [] (next_constant _ _) = refl
+  fields_of_as_x86 listed places c is_arm64 (_ ∷ os) (t ∷ ts) (next_constant first rest) =
+      rw (chunks_of_as_x86 listed places c is_arm64 t first,
+        fields_of_as_x86 listed places c is_arm64 os ts rest)
+
+pub static_datum_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (listed : StaticId → Bool) (places : Places) (s : Static)
+    → static_datum (as_x86 d) listed places s ≡ static_datum d listed places s
+unfolding static_datum
+static_datum_as_x86 d is_arm64 listed places s =
+    ap
+      (λ opt. bind opt λ c. bind (concrete c s.type) λ own. bind (extent (as_x86 d) own) λ room.
+        bind (chunks_of listed places c own s.initial)
+          λ cs. some (record { chunks = cs; align = room.align; is_writable = s.writable }))
+      (closed_context_as_x86 d is_arm64 s.terms)
+    ∙ bind_map (closed_context d s.terms) ctx_as_x86 (λ c. bind (concrete c s.type) λ own.
+      bind (extent (as_x86 d) own) λ room.
+        bind (chunks_of listed places c own s.initial)
+          λ cs. some (record { chunks = cs; align = room.align; is_writable = s.writable }))
+    ∙ bind_congr_eq (closed_context d s.terms) _ _ λ c found.
+      let ct : c.declarations.target ≡ apple_arm64 =
+        ap (λ (it : Declarations). it.target) (closed_context_decl d s.terms c found) ∙ is_arm64 in
+      ap
+        (λ opt. bind opt λ own. bind (extent (as_x86 d) own) λ room.
+          bind (chunks_of listed places (ctx_as_x86 c) own s.initial)
+            λ cs. some (record { chunks = cs; align = room.align; is_writable = s.writable }))
+        (concrete_as_x86 c ct s.type)
+      ∙ bind_congr (concrete c s.type) _ _ λ own.
+        ap
+          (λ opt. bind opt λ room.
+            bind (chunks_of listed places (ctx_as_x86 c) own s.initial)
+              λ cs. some (record { chunks = cs; align = room.align; is_writable = s.writable }))
+          (extent_as_x86 d is_arm64 own)
+        ∙ bind_congr (extent d own) _ _ λ room.
+          ap
+            (λ opt.
+              bind opt
+                λ cs. some (record { chunks = cs; align = room.align; is_writable = s.writable }))
+            (chunks_of_as_x86 listed places c ct own s.initial)
+
+rows_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) (impl : Impl) (count from : ℕ)
+    → rows (as_x86 d) ty impl count from ≡ rows d ty impl count from
+rows_as_x86 _ _ _ _ zero _ = refl
+rows_as_x86 d is_arm64 ty impl (suc count) from =
+    let ih = rows_as_x86 d is_arm64 ty impl count (suc from) in
+    let mw : method_word (as_x86 d) ty impl from ≡ method_word d ty impl from =
+      subst (λ it. method_word (as_x86 d) ty impl from ≡ method_word it ty impl from)
+        (as_arm64_eq d is_arm64) refl in
+    let pw : part_word (as_x86 d) ty impl from ≡ part_word d ty impl from =
+      subst (λ it. part_word (as_x86 d) ty impl from ≡ part_word it ty impl from)
+        (as_arm64_eq d is_arm64) refl in
+    rw (mw, pw, ih)
+
+pub table_datum_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (ty : Concrete) → table_datum (as_x86 d) ty ≡ table_datum d ty
+unfolding table_datum
+table_datum_as_x86 d is_arm64 ty =
+    ap (λ opt. bind opt λ cs. some (record { chunks = cs; align = 8; is_writable = false }))
+      (elim (impl_of (as_x86 d) ty)
+        as (λ opt.
+          elim opt [
+            | some impl ↦
+                rows (as_x86 d) ty impl (suc (max (length impl.methods) (length impl.parts))) 0
+            | none ↦ elim (extent (as_x86 d) ty) [
+              | some found ↦
+                  only_if (ltb found.size (2 ^ 64) && ltb found.align (2 ^ 64))
+                    [ word found.size, word found.align ]
+              | none ↦ some [ zeros 16 ]
+            ]
+          ]
+          ≡ elim opt [
+            | some impl ↦ rows d ty impl (suc (max (length impl.methods) (length impl.parts))) 0
+            | none ↦ elim (extent d ty) [
+              | some found ↦
+                  only_if (ltb found.size (2 ^ 64) && ltb found.align (2 ^ 64))
+                    [ word found.size, word found.align ]
+              | none ↦ some [ zeros 16 ]
+            ]
+          ]) [
+            | some impl ↦
+                rows_as_x86 d is_arm64 ty impl (suc (max (length impl.methods) (length impl.parts)))
+                  0
+            | none ↦
+                ap
+                  (λ ext. elim ext [
+                    | some found ↦
+                        only_if (ltb found.size (2 ^ 64) && ltb found.align (2 ^ 64))
+                          [ word found.size, word found.align ]
+                    | none ↦ some [ zeros 16 ]
+                  ])
+                  (extent_as_x86 d is_arm64 ty)
+          ])
+
+pub local_contents_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (id : StaticId) → local_contents (as_x86 d) id ≡ local_contents d id
+unfolding local_contents
+local_contents_as_x86 d is_arm64 id = bind_congr (d.thread_locals id) _ _ λ item.
+    ap
+      (λ opt. bind opt λ c. bind (concrete c item.type) λ ty.
+        bind (extent (as_x86 d) ty)
+          λ it. some (Rattle.object.types.contents-Contents.ThreadLocal it.size it.align))
+      (closed_context_as_x86 d is_arm64 item.terms)
+    ∙ bind_map (closed_context d item.terms) ctx_as_x86 (λ c. bind (concrete c item.type) λ ty.
+      bind (extent (as_x86 d) ty)
+        λ it. some (Rattle.object.types.contents-Contents.ThreadLocal it.size it.align))
+    ∙ bind_congr_eq (closed_context d item.terms) _ _ λ c found.
+      let ct : c.declarations.target ≡ apple_arm64 =
+        ap (λ (it : Declarations). it.target) (closed_context_decl d item.terms c found)
+        ∙ is_arm64 in
+      ap
+        (λ opt. bind opt λ ty.
+          bind (extent (as_x86 d) ty)
+            λ it. some (Rattle.object.types.contents-Contents.ThreadLocal it.size it.align))
+        (concrete_as_x86 c ct item.type)
+      ∙ bind_congr (concrete c item.type) _ _ λ ty.
+        ap
+          (λ opt.
+            bind opt
+              λ it. some (Rattle.object.types.contents-Contents.ThreadLocal it.size it.align))
+          (extent_as_x86 d is_arm64 ty)
