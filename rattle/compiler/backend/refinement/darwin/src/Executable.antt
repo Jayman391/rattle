@@ -1,0 +1,557 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Top-level Darwin arm64 refinement statement (`IsExecutableOf`, `IsCompiledFrom`) and
+-- proved `LC_CODE_SIGNATURE` preservation (`codesign_preserves_compiled`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Snapshot
+from RattleBehavior.Locals use LocalsNeed
+from RattleDarwin.SystemCalls use darwin_calls
+from RattleDarwinProcess.Behavior use
+    Allows, DarwinRuntimeConfig, DarwinSource, Explains, IsSafe, StartsIn, darwin_bytes_for
+from RattleDarwinProcess.Dyld use LoadedMachO, bind_got_slots, load_segment_bytes
+from RattleDarwinProcess.MachO use
+    CodeSignature, Destination, GotSlot, HasNoWritableCode, MachOFile, Segment64, align_up_16k,
+    codesign_preserves_valid_exec, codesign_preserves_wx, is_valid_executable, read_file_byte,
+    with_code_signature
+from RattleDarwinProcess.Process use
+    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, HasWxFreePerms,
+    IsDarwinStart, IsNeverKilled, Reachable, init_process, inputs_of_launch, is_valid_launch,
+    snapshot, stays, step_then
+from RattleDenotation.Operations use call
+from RattleDenotation.Program use Program
+from RattleGuarantees.Guarantee use main_call
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Types use scalar
+use RattleMachine.Fairness as Mir
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Observable MIR match and process soundness
+
+abbrev pub MayShow : DarwinSource → Snapshot → Type 0
+MayShow source seen = ∥ (
+    (run : Mir.Run source.program) × (time : ℕ) × StartsIn source (run.state 0)
+    × Explains source run time seen) ∥₁
+
+pub record RunsAs (source : DarwinSource) (may_hang : HangingCalls) (start : DarwinProcess)
+    : Type 0 where
+  pub wx_free : (now : DarwinProcess) → Reachable start now → HasWxFreePerms now
+  pub is_explained : (now : DarwinProcess) → Reachable start now → MayShow source (snapshot now)
+  pub is_allowed : (run : DarwinRun start)
+      → DarwinFairRun may_hang run
+      → IsNeverKilled run.state
+      → Allows source may_hang λ time. snapshot (run.state time)
+
+-- ## Launch configuration
+
+abbrev pub darwin_config_at :
+    DarwinLaunch → (locals_size : ℕ) → DarwinRuntimeConfig → DarwinRuntimeConfig
+darwin_config_at launch locals_size defaults = record defaults {
+  stack_size = align_up_16k launch.stack_size;
+  thread_overhead = darwin_bytes_for defaults.thread_overhead + darwin_bytes_for locals_size;
+  inputs = some (inputs_of_launch launch);
+}
+
+abbrev pub darwin_launched : DarwinLaunch → (locals_size : ℕ) → DarwinSource → DarwinSource
+darwin_launched launch locals_size source = record source {
+  config = darwin_config_at launch locals_size source.config;
+}
+
+abbrev pub darwin_source_of : DarwinRuntimeConfig → Program → FunctionId → DarwinSource
+darwin_source_of config program main = record {
+  program = program;
+  main = main_call main;
+  config = config;
+}
+
+-- ## Top-level executable and compiler theorem statements
+
+pub record IsExecutableOf (source : DarwinSource) (dest : Destination) (file : MachOFile)
+    : Type 0 where
+  pub valid_exec : is_valid_executable dest file ≡ true
+  pub no_writable_code : HasNoWritableCode file
+  pub locals_size : ℕ
+  pub locals_need_it : LocalsNeed source.program.declarations locals_size
+  pub runs : (launch : DarwinLaunch) (may_hang : HangingCalls) (start : DarwinProcess)
+      → IsSafe (darwin_launched launch locals_size source)
+      → IsDarwinStart dest file launch start
+      → RunsAs (darwin_launched launch locals_size source) may_hang start
+
+pub record IsCompiledFrom (defaults : DarwinRuntimeConfig) (program : Program) (main : FunctionId)
+    (dest : Destination) (file : MachOFile) : Type 0 where
+  pub is_for_darwin :
+      (program.declarations.target ≡ apple_arm64) × (program.system_calls ≡ darwin_calls)
+  pub has_signature : (f : Function)
+      → program.functions main ≡ some f
+      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  pub is_executable :
+      IsExecutableOf
+        (record {
+          program = program;
+          main = call (record { id = main; generic_args = [] }) [] (scalar (Ty.int u8));
+          config = defaults;
+        })
+        dest file
+
+-- ## `LC_CODE_SIGNATURE` preservation across `load_macho` and `DarwinStep`
+
+-- Signing rewrites `__LINKEDIT` and grows `bytes` without modifying the loaded segment/TLS prefix.
+pub record LoadedSlicesPreserved (f : MachOFile) (new_bytes : List ℕ) : Type 0 where
+  pub grew : leb (length f.bytes) (length new_bytes) ≡ true
+  pub prefix_same :
+      (off : ℕ) → off < length f.bytes → read_file_byte new_bytes off ≡ read_file_byte f.bytes off
+  pub tls_fits : f.tls_data_off + f.tls_data_size ≤ length f.bytes
+
+same_load_segment : (b1 b2 : List ℕ) (seg : Segment64) (slide : ℕ) (r1 r2 : ℕ → ℕ)
+    → leb (seg.fileoff + seg.filesize) (length b1) ≡ true
+    → ((off : ℕ) → off < length b1 → read_file_byte b2 off ≡ read_file_byte b1 off)
+    → ((a : ℕ) → r2 a ≡ r1 a)
+    → (a : ℕ) → load_segment_bytes b2 seg slide r2 a ≡ load_segment_bytes b1 seg slide r1 a
+same_load_segment b1 b2 seg slide r1 r2 fits same prev a =
+    by_in (in_range (range (slide + seg.vmaddr) seg.vmsize) a) refl
+  where
+    by_lt : (in_r : Bool)
+        → in_range (range (slide + seg.vmaddr) seg.vmsize) a ≡ in_r
+        → (lt_f : Bool) → ltb (a - (slide + seg.vmaddr)) seg.filesize ≡ lt_f
+        → load_segment_bytes b2 seg slide r2 a ≡ load_segment_bytes b1 seg slide r1 a
+    by_lt true in_r true lt_f =
+        let vm = slide + seg.vmaddr in
+        let bound : seg.fileoff + (a - vm) < length b1 = grind_qf only (fits, in_r, lt_f) in
+        let eq_b = same (seg.fileoff + (a - vm)) bound in
+        let h : load_segment_bytes b2 seg slide r2 a ≡ read_file_byte b2 (seg.fileoff + (a - vm)) =
+          subst
+            (λ b.
+              cond b
+                (cond (ltb (a - vm) seg.filesize) (read_file_byte b2 (seg.fileoff + (a - vm))) 0)
+                (r2 a)
+              ≡ read_file_byte b2 (seg.fileoff + (a - vm)))
+            (sym in_r)
+            (subst
+              (λ b.
+                cond b (read_file_byte b2 (seg.fileoff + (a - vm))) 0
+                ≡ read_file_byte b2 (seg.fileoff + (a - vm)))
+              (sym lt_f) refl) in
+        let h' : load_segment_bytes b1 seg slide r1 a ≡ read_file_byte b1 (seg.fileoff + (a - vm)) =
+          subst
+            (λ b.
+              cond b
+                (cond (ltb (a - vm) seg.filesize) (read_file_byte b1 (seg.fileoff + (a - vm))) 0)
+                (r1 a)
+              ≡ read_file_byte b1 (seg.fileoff + (a - vm)))
+            (sym in_r)
+            (subst
+              (λ b.
+                cond b (read_file_byte b1 (seg.fileoff + (a - vm))) 0
+                ≡ read_file_byte b1 (seg.fileoff + (a - vm)))
+              (sym lt_f) refl) in
+        h ∙ eq_b ∙ sym h'
+    by_lt true in_r false lt_f =
+        let vm = slide + seg.vmaddr in
+        let h : load_segment_bytes b2 seg slide r2 a ≡ 0 =
+          subst
+            (λ b.
+              cond b
+                (cond (ltb (a - vm) seg.filesize) (read_file_byte b2 (seg.fileoff + (a - vm))) 0)
+                (r2 a)
+              ≡ 0)
+            (sym in_r)
+            (subst (λ b. cond b (read_file_byte b2 (seg.fileoff + (a - vm))) 0 ≡ 0) (sym lt_f)
+              refl) in
+        let h' : load_segment_bytes b1 seg slide r1 a ≡ 0 =
+          subst
+            (λ b.
+              cond b
+                (cond (ltb (a - vm) seg.filesize) (read_file_byte b1 (seg.fileoff + (a - vm))) 0)
+                (r1 a)
+              ≡ 0)
+            (sym in_r)
+            (subst (λ b. cond b (read_file_byte b1 (seg.fileoff + (a - vm))) 0 ≡ 0) (sym lt_f)
+              refl) in
+        h ∙ sym h'
+    by_lt false out_r _ _ =
+        let vm = slide + seg.vmaddr in
+        subst
+          (λ b.
+            cond b (cond (ltb (a - vm) seg.filesize) (read_file_byte b2 (seg.fileoff + (a - vm))) 0)
+              (r2 a)
+            ≡ cond b
+                (cond (ltb (a - vm) seg.filesize) (read_file_byte b1 (seg.fileoff + (a - vm))) 0)
+                (r1 a))
+          (sym out_r) (prev a)
+
+    by_in : (in_r : Bool)
+        → in_range (range (slide + seg.vmaddr) seg.vmsize) a ≡ in_r
+        → load_segment_bytes b2 seg slide r2 a ≡ load_segment_bytes b1 seg slide r1 a
+    by_in in_r eq = by_lt in_r eq (ltb (a - (slide + seg.vmaddr)) seg.filesize) refl
+
+same_bind_got :
+    (table : RattleDarwinProcess.Dyld.TrampolineTable) (slide : ℕ) (got : List GotSlot)
+    (r1 r2 : ℕ → ℕ)
+    → r2 ≡ r1
+    → bind_got_slots table slide got r2 ≡ bind_got_slots table slide got r1
+same_bind_got table slide got _ _ eq = ap (bind_got_slots table slide got) eq
+
+pub same_loaded_after_codesign :
+    (dest : Destination) (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
+    (launch : DarwinLaunch)
+    → is_valid_executable dest f ≡ true
+    → LoadedSlicesPreserved f new_bytes
+    → let l1 = (init_process f launch).loaded in
+      let l2 = (init_process (with_code_signature f sig new_bytes) launch).loaded in
+      (l2.slide ≡ l1.slide)
+      × (l2.table ≡ l1.table)
+      × (l2.ram ≡ l1.ram)
+      × (l2.perms ≡ l1.perms)
+      × (l2.entry_pc ≡ l1.entry_pc)
+      × (l2.tls_template ≡ l1.tls_template)
+      × (l2.tls_size ≡ l1.tls_size)
+      × (l2.stack_guard ≡ l1.stack_guard)
+      × (l2.stack ≡ l1.stack)
+      × (l2.main_tls_base ≡ l1.main_tls_base)
+      × (l2.main_errno_addr ≡ l1.main_errno_addr)
+      × (l2.file.text ≡ l1.file.text)
+same_loaded_after_codesign dest f sig new_bytes launch valid kept =
+    let s1 =
+      same_load_segment f.bytes new_bytes f.text launch.slide (λ _. 0) (λ _. 0)
+        (grind_qf only valid) kept.prefix_same λ _. refl in
+    let s2 =
+      same_load_segment f.bytes new_bytes f.data_const launch.slide _ _ (grind_qf only valid)
+        kept.prefix_same s1 in
+    let s3 =
+      same_load_segment f.bytes new_bytes f.data_seg launch.slide _ _ (grind_qf only valid)
+        kept.prefix_same s2 in
+    let ram_eq = same_bind_got launch.table launch.slide f.got _ _ (fun_ext s3) in
+    let tls_eq : (init_process (with_code_signature f sig new_bytes) launch).loaded.tls_template
+        ≡ (init_process f launch).loaded.tls_template =
+      fun_ext λ off. by_tls off (ltb off f.tls_data_size) refl in
+    (refl, refl, ram_eq, refl, refl, tls_eq, refl, refl, refl, refl, refl, refl)
+  where
+    by_tls : (off : ℕ) (lt_t : Bool)
+        → ltb off f.tls_data_size ≡ lt_t
+        → cond (ltb off f.tls_data_size) (read_file_byte new_bytes (f.tls_data_off + off)) 0
+          ≡ cond (ltb off f.tls_data_size) (read_file_byte f.bytes (f.tls_data_off + off)) 0
+    by_tls off true lt_t =
+        let eq_b = kept.prefix_same (f.tls_data_off + off) (grind_qf only (kept.tls_fits, lt_t)) in
+        grind_qf only (lt_t, eq_b)
+    by_tls off false lt_t = grind_qf only lt_t
+
+-- Replace `loaded` metadata in a process while keeping all runtime state intact.
+abbrev pub with_loaded : LoadedMachO → DarwinProcess → DarwinProcess
+with_loaded ld p = record p { loaded = ld }
+
+same_table_step : (ld : LoadedMachO) {a b : DarwinProcess} {lbl : DarwinLabel}
+    → a.loaded.slide ≡ ld.slide
+    → a.loaded.table ≡ ld.table
+    → a.loaded.file.text ≡ ld.file.text
+    → DarwinStep a lbl b
+    → DarwinStep (with_loaded ld a) lbl (with_loaded ld b)
+same_table_step ld {a} sl tb tx
+      (DarwinStep.exec_user tid regs w instr after_cpu nm e task_r res fc dc step ms) =
+    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
+        ≡ RattleDarwinProcess.Process.image_of_process a =
+      ap
+        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
+          record (RattleDarwinProcess.Process.image_of_process a) {
+            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
+          })
+        λ i. (sym sl i, sym tx i) in
+    DarwinStep.exec_user tid regs w instr after_cpu nm e task_r
+      (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res)
+      (subst
+        (λ im.
+          cond (RattleDarwinProcess.Process.is_exec_pc a.perms regs.pc)
+            (RattleArm64.Step.fetch_word im regs.pc) none
+          ≡ some w)
+        (sym img_eq) fc)
+      dc
+      (subst
+        (λ im.
+          RattleArm64.Step.Step im (RattleDarwinProcess.Process.rights_of_perms a.perms)
+            (record { registers = regs; bytes = RattleArm64.Memory.seen_by a.mem tid }) after_cpu)
+        (sym img_eq) step)
+      ms
+same_table_step _ _ _ _ (DarwinStep.flush_store tid idx nm e fl) =
+    DarwinStep.flush_store tid idx nm e fl
+same_table_step ld {a} sl tb tx (DarwinStep.trap_panic tid regs w imm e task_r res fc dc) =
+    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
+        ≡ RattleDarwinProcess.Process.image_of_process a =
+      ap
+        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
+          record (RattleDarwinProcess.Process.image_of_process a) {
+            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
+          })
+        λ i. (sym sl i, sym tx i) in
+    DarwinStep.trap_panic tid regs w imm e task_r (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res)
+      (subst
+        (λ im.
+          cond (RattleDarwinProcess.Process.is_exec_pc a.perms regs.pc)
+            (RattleArm64.Step.fetch_word im regs.pc) none
+          ≡ some w)
+        (sym img_eq) fc)
+      dc
+same_table_step ld {a} sl tb tx (DarwinStep.trap_overflow tid regs w imm e task_r res fc dc) =
+    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
+        ≡ RattleDarwinProcess.Process.image_of_process a =
+      ap
+        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
+          record (RattleDarwinProcess.Process.image_of_process a) {
+            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
+          })
+        λ i. (sym sl i, sym tx i) in
+    DarwinStep.trap_overflow tid regs w imm e task_r (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res)
+      (subst
+        (λ im.
+          cond (RattleDarwinProcess.Process.is_exec_pc a.perms regs.pc)
+            (RattleArm64.Step.fetch_word im regs.pc) none
+          ≡ some w)
+        (sym img_eq) fc)
+      dc
+same_table_step ld {a} sl tb tx (DarwinStep.trap_fault tid regs e task_r reason) =
+    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
+        ≡ RattleDarwinProcess.Process.image_of_process a =
+      ap
+        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
+          record (RattleDarwinProcess.Process.image_of_process a) {
+            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
+          })
+        λ i. (sym sl i, sym tx i) in
+    DarwinStep.trap_fault tid regs e task_r (map_fault tid regs img_eq reason)
+  where
+    map_fault :
+        (t_id : RattleMemory.Memory.ThreadId) (r_regs : RattleArm64.Step.Registers)
+        (ie : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
+          ≡ RattleDarwinProcess.Process.image_of_process a)
+        → (((a.loaded.table.resolve r_regs.pc ≡ none)
+              × (RattleDarwinProcess.Process.fetch_exec_word a r_regs.pc ≡ none))
+            ⊎ ((a.loaded.table.resolve r_regs.pc ≡ none)
+                × (w : ℕ) × (RattleDarwinProcess.Process.fetch_exec_word a r_regs.pc ≡ some w)
+                × (RattleArm64.Decode.decode w ≡ none))
+            ⊎ ((s : RattleDarwinProcess.Dyld.LibSysSym) × (a.loaded.table.resolve r_regs.pc
+                  ≡ some s)
+                × (RattleDarwinProcess.LibSystem.can_call_libsystem r_regs a.mem t_id
+                      (a.envs t_id).stack
+                    ≡ false)))
+        → ((ld.table.resolve r_regs.pc ≡ none)
+            × (RattleDarwinProcess.Process.fetch_exec_word (with_loaded ld a) r_regs.pc ≡ none))
+          ⊎ ((ld.table.resolve r_regs.pc ≡ none)
+              × (w : ℕ) × (RattleDarwinProcess.Process.fetch_exec_word (with_loaded ld a) r_regs.pc
+                  ≡ some w)
+              × (RattleArm64.Decode.decode w ≡ none))
+          ⊎ ((s : RattleDarwinProcess.Dyld.LibSysSym) × (ld.table.resolve r_regs.pc ≡ some s)
+              × (RattleDarwinProcess.LibSystem.can_call_libsystem r_regs a.mem t_id
+                    (a.envs t_id).stack
+                  ≡ false))
+    map_fault _ r_regs ie (std.Logic.inl (res, nf)) =
+        std.Logic.inl (ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ res,
+          subst
+            (λ im.
+              cond (RattleDarwinProcess.Process.is_exec_pc a.perms r_regs.pc)
+                (RattleArm64.Step.fetch_word im r_regs.pc) none
+              ≡ none)
+            (sym ie) nf)
+    map_fault _ r_regs ie (std.Logic.inr (std.Logic.inl (res, w, fw, dw))) = std.Logic.inr (
+        std.Logic.inl (ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ res, w,
+          subst
+            (λ im.
+              cond (RattleDarwinProcess.Process.is_exec_pc a.perms r_regs.pc)
+                (RattleArm64.Step.fetch_word im r_regs.pc) none
+              ≡ some w)
+            (sym ie) fw,
+          dw))
+    map_fault _ r_regs _ (std.Logic.inr (std.Logic.inr (s, rs, nc))) =
+        std.Logic.inr (std.Logic.inr (s, ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ rs, nc))
+same_table_step _ _ tb _ (DarwinStep.call_error tid b af e task_r res can eff) =
+    DarwinStep.call_error tid b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _ (DarwinStep.call_tlv tid b af off e task_r res can eff) =
+    DarwinStep.call_tlv tid b af off e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _ (DarwinStep.call_mmap tid b af nr np evs e task_r res can out) =
+    DarwinStep.call_mmap tid b af nr np evs e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can
+      out
+same_table_step _ _ tb _ (DarwinStep.call_munmap tid b af nr np e task_r res can eff) =
+    DarwinStep.call_munmap tid b af nr np e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _ (DarwinStep.call_mprotect tid b af nr np e task_r res can out) =
+    DarwinStep.call_mprotect tid b af nr np e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can
+      out
+same_table_step _ _ tb _
+      (DarwinStep.call_pthread_create_ok tid b af cr g s tls er ask e task_r res can out hg hs1
+        hs2) =
+    DarwinStep.call_pthread_create_ok tid b af cr g s tls er ask e task_r
+      (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can out hg hs1 hs2
+same_table_step _ _ tb _
+      (DarwinStep.call_pthread_create_refused tid b af ask e task_r res can out) =
+    DarwinStep.call_pthread_create_refused tid b af ask e task_r
+      (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can out
+same_table_step _ _ tb _ (DarwinStep.call_pthread_detach tid b af e task_r res can eff) =
+    DarwinStep.call_pthread_detach tid b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can
+      eff
+same_table_step _ _ tb _ (DarwinStep.call_pthread_self tid b af e task_r res can eff) =
+    DarwinStep.call_pthread_self tid b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _ (DarwinStep.call_pthread_exit tid b e task_r res can eff) =
+    DarwinStep.call_pthread_exit tid b e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _ (DarwinStep.call_sched_yield tid b af e task_r res can eff) =
+    DarwinStep.call_sched_yield tid b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _
+      (DarwinStep.call_ulock_wait_mismatch tid s b af addr ex nr e task_r res iw can out) =
+    DarwinStep.call_ulock_wait_mismatch tid s b af addr ex nr e task_r
+      (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) iw can out
+same_table_step _ _ tb _
+      (DarwinStep.call_ulock_wait_sleep tid s b addr ex e task_r res iw can al rd) =
+    DarwinStep.call_ulock_wait_sleep tid s b addr ex e task_r
+      (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) iw can al rd
+same_table_step _ _ _ _ (DarwinStep.wake_ulock_woken tid addr ex ht b af nr e task_r out) =
+    DarwinStep.wake_ulock_woken tid addr ex ht b af nr e task_r out
+same_table_step _ _ tb _ (DarwinStep.call_ulock_wake tid s b af addr e task_r res iw can eff) =
+    DarwinStep.call_ulock_wake tid s b af addr e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) iw
+      can eff
+same_table_step _ _ tb _
+      (DarwinStep.call_posix_request tid s k row b req e task_r res pk dc can acc) =
+    DarwinStep.call_posix_request tid s k row b req e task_r
+      (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) pk dc can acc
+same_table_step _ _ _ _
+      (DarwinStep.call_posix_reply tid k row req er b af nr ex evs e task_r dc eqr all eff) =
+    DarwinStep.call_posix_reply tid k row req er b af nr ex evs e task_r dc eqr all eff
+same_table_step _ _ tb _ (DarwinStep.call_exit tid s b code e task_r res ie can eff) =
+    DarwinStep.call_exit tid s b code e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) ie can eff
+same_table_step _ _ tb _ (DarwinStep.call_abort tid b e task_r res can eff) =
+    DarwinStep.call_abort tid b e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ _ _ (DarwinStep.external_kill e) = DarwinStep.external_kill e
+same_table_step _ _ _ _ (DarwinStep.ended_stays st e) = DarwinStep.ended_stays st e
+
+step_keeps_loaded :
+    {a b : DarwinProcess} {lbl : DarwinLabel} → DarwinStep a lbl b → b.loaded ≡ a.loaded
+step_keeps_loaded (DarwinStep.exec_user _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.flush_store _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.trap_panic _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.trap_overflow _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.trap_fault _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_error _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_tlv _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_mmap _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_munmap _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_mprotect _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_pthread_create_refused _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_pthread_detach _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_pthread_self _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_pthread_exit _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_sched_yield _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_ulock_wake _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_posix_request _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_exit _ _ _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_abort _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.external_kill _) = refl
+step_keeps_loaded (DarwinStep.ended_stays _ _) = refl
+
+same_table_reachable : (ld : LoadedMachO) {a b : DarwinProcess}
+    → a.loaded.slide ≡ ld.slide
+    → a.loaded.table ≡ ld.table
+    → a.loaded.file.text ≡ ld.file.text
+    → Reachable a b
+    → Reachable (with_loaded ld a) (with_loaded ld b)
+same_table_reachable _ _ _ _ stays = stays
+same_table_reachable ld sl tb tx (step_then st rest) =
+    let keep = step_keeps_loaded st in
+    step_then (same_table_step ld sl tb tx st) (
+      same_table_reachable ld (ap (λ l. l.slide) keep ∙ sl) (ap (λ l. l.table) keep ∙ tb)
+        (ap (λ l. l.file.text) keep ∙ tx) rest)
+
+run_keeps_loaded :
+    {start : DarwinProcess} (run : DarwinRun start) (t : ℕ) → (run.state t).loaded ≡ start.loaded
+run_keeps_loaded run zero = ap (λ p. p.loaded) run.starts
+run_keeps_loaded run (suc t) = step_keeps_loaded (run.step t) ∙ run_keeps_loaded run t
+
+same_table_run : (ld : LoadedMachO) {start : DarwinProcess}
+    → start.loaded.slide ≡ ld.slide
+    → start.loaded.table ≡ ld.table
+    → start.loaded.file.text ≡ ld.file.text
+    → DarwinRun start
+    → DarwinRun (with_loaded ld start)
+same_table_run ld sl tb tx run = record {
+  state = λ t. with_loaded ld (run.state t);
+  label = run.label;
+  starts = ap (with_loaded ld) run.starts;
+  step = λ t.
+      let keep = run_keeps_loaded run t in
+      same_table_step ld (ap (λ l. l.slide) keep ∙ sl) (ap (λ l. l.table) keep ∙ tb)
+        (ap (λ l. l.file.text) keep ∙ tx) (run.step t);
+}
+
+same_table_fair :
+    (ld : LoadedMachO) {start : DarwinProcess} {may_hang : HangingCalls}
+    (sl : start.loaded.slide ≡ ld.slide) (tb : start.loaded.table ≡ ld.table)
+    (tx : start.loaded.file.text ≡ ld.file.text) (run : DarwinRun start)
+    → DarwinFairRun may_hang run
+    → DarwinFairRun may_hang (same_table_run ld sl tb tx run)
+unfolding same_table_run
+same_table_fair _ _ _ _ _ fair = record { to_threads = fair.to_threads; to_stores = fair.to_stores }
+
+-- Attaching/updating `LC_CODE_SIGNATURE` in `__LINKEDIT` preserves `IsExecutableOf` and
+-- `IsCompiledFrom` whenever loaded segment and TLS file slices are preserved.
+pub codesign_preserves_executable :
+    {source : DarwinSource} {dest : Destination} {f : MachOFile} (sig : CodeSignature)
+    (new_bytes : List ℕ)
+    → LoadedSlicesPreserved f new_bytes
+    → IsExecutableOf source dest f
+    → IsExecutableOf source dest (with_code_signature f sig new_bytes)
+unfolding same_table_run
+codesign_preserves_executable {source} {dest} {f} sig new_bytes kept exec = record {
+  valid_exec = codesign_preserves_valid_exec dest f sig new_bytes kept.grew exec.valid_exec;
+  no_writable_code = codesign_preserves_wx f sig new_bytes exec.no_writable_code;
+  locals_size = exec.locals_size;
+  locals_need_it = exec.locals_need_it;
+  runs = λ launch may_hang start safe is_start.
+      let signed = with_code_signature f sig new_bytes in
+      let ld_orig = (init_process f launch).loaded in
+      let ld_sign = (init_process signed launch).loaded in
+      let eqs = same_loaded_after_codesign dest f sig new_bytes launch exec.valid_exec kept in
+      let orig_start = init_process f launch in
+      let valid_orig : is_valid_launch dest f launch ≡ true =
+        grind_qf only (exec.valid_exec, is_start.0) in
+      let orig_runs = exec.runs launch may_hang orig_start safe (valid_orig, refl) in
+      let start_eq : with_loaded ld_sign orig_start ≡ start =
+        subst (λ p. with_loaded ld_sign orig_start ≡ p) (sym is_start.1)
+          λ i. record (init_process signed launch) {
+            mem = record (init_process signed launch).mem { ram = sym eqs.2 i };
+          } in
+      let lift_runs : RunsAs (darwin_launched launch exec.locals_size source) may_hang
+          (with_loaded ld_sign orig_start) =
+        record {
+          wx_free = λ now reach.
+              let back = same_table_reachable ld_orig (sym eqs.0) (sym eqs.1) (sym eqs.11) reach in
+              orig_runs.wx_free (with_loaded ld_orig now) back;
+          is_explained = λ now reach.
+              let back = same_table_reachable ld_orig (sym eqs.0) (sym eqs.1) (sym eqs.11) reach in
+              orig_runs.is_explained (with_loaded ld_orig now) back;
+          is_allowed = λ run fair unkilled.
+              let back_run = same_table_run ld_orig (sym eqs.0) (sym eqs.1) (sym eqs.11) run in
+              let back_fair =
+                same_table_fair ld_orig (sym eqs.0) (sym eqs.1) (sym eqs.11) run fair in
+              orig_runs.is_allowed back_run back_fair unkilled;
+        } in
+      subst (RunsAs (darwin_launched launch exec.locals_size source) may_hang) start_eq lift_runs;
+}
+
+pub codesign_preserves_compiled :
+    {defaults : DarwinRuntimeConfig} {program : Program} {main : FunctionId} {dest : Destination}
+    {f : MachOFile} (sig : CodeSignature) (new_bytes : List ℕ)
+    → LoadedSlicesPreserved f new_bytes
+    → IsCompiledFrom defaults program main dest f
+    → IsCompiledFrom defaults program main dest (with_code_signature f sig new_bytes)
+codesign_preserves_compiled sig new_bytes kept compiled = record {
+  is_for_darwin = compiled.is_for_darwin;
+  has_signature = compiled.has_signature;
+  is_executable = codesign_preserves_executable sig new_bytes kept compiled.is_executable;
+}

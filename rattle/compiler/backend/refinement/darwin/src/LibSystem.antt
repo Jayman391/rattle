@@ -11,9 +11,10 @@ from Prim.Native.String use String
 from RattleArm64.Memory use Arm64Memory, is_empty_pending
 from RattleArm64.Step use Registers
 from RattleArm64.Words use read_le, trunc, write_le
+from RattleDarwin.Rows use darwin_rows
 from RattleDarwin.SystemCalls use darwin_calls
 from RattleDarwinProcess.Dyld use
-    LibSysSym, PageProt, prot_none, sym_clock_gettime, sym_close, sym_open, sym_posix, sym_read,
+    LibSysSym, PageProt, prot_none, sym_clock_gettime, sym_close, sym_open, sym_posix_row, sym_read,
     sym_write
 from RattleDarwinProcess.MachO use
     align_up_16k, darwin_page_size, has_prot, vm_prot_exec, vm_prot_read, vm_prot_write
@@ -22,6 +23,7 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use Range, in_range, range
 from RattleMemory.Memory use ThreadId
 from native.Bool use eqb, leb
+from native.List use get_elem?
 from std.Bool use Bool, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -333,7 +335,10 @@ posix_key_of sym_read = some "read"
 posix_key_of sym_write = some "write"
 posix_key_of sym_open = some "open"
 posix_key_of sym_close = some "close"
-posix_key_of (sym_posix name) = some name
+posix_key_of (sym_posix_row idx) = elim (get_elem? darwin_rows idx) [
+  | some r ↦ some r.name
+  | none ↦ none
+]
 posix_key_of _ = none
 
 pub posix_write_maps_to_darwin_calls : elim (posix_key_of sym_write) [

@@ -47,6 +47,7 @@ from RattleInstances.Thread use reserves
 from RattleLanguage.Bytes use Bytes, byte_number, digits, in_range, range, read_digits
 from RattleLanguage.MemoryOp use load, store
 from RattleLanguage.Options use any, bind
+from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Value use
     Byte, Pointer, Provenance, Value, byte, no_provenance, ptr, uninit, unit
 from RattleMachine.Thread use Computation, at_node
@@ -425,14 +426,14 @@ neon_vfadd_4xf32 = (refl, refl)
 -- ## Non-vacuous `RattleFunction.Implements (arm64 test_abi) setting 0`
 
 -- Leaf function: ldrb w2, [x0]; strb w2, [x1]; ret
-abbrev copy_code : List ℕ
+abbrev pub copy_code : List ℕ
 copy_code = [
   0x02, 0x00, 0x40, 0x39,  -- ldrb w2, [x0]
   0x22, 0x00, 0x00, 0x39,  -- strb w2, [x1]
   0xc0, 0x03, 0x5f, 0xd6,  -- ret
 ]
 
-abbrev copy_body : List Value → Computation
+abbrev pub copy_body : List Value → Computation
 copy_body = takes_two λ from to. elim from [
   | ptr p_from ↦ elim to [
     | ptr p_to ↦ load_byte p_from λ b. store_byte p_to b (pure unit)
@@ -441,8 +442,9 @@ copy_body = takes_two λ from to. elim from [
   | _ ↦ node fault
 ]
 
-abbrev test_setting : Setting
+abbrev pub test_setting : Setting
 test_setting = record (setting_for [ (4096, copy_body) ]) {
+  program.declarations.target = apple_arm64;
   image.bytes = λ a. cond (in_range (range 4096 12) a) (some (get_or copy_code (a - 4096) 0)) none;
   image.code = range 4096 12;
 }
@@ -457,7 +459,7 @@ pub record PassesTwoPtrs (encoding : Encoding) (arguments : List Value) (cpu : C
   pub sp_aligned : cpu.registers.sp % 16 ≡ 0
   pub lr_mapped : cpu.registers.x 30 < 2 ^ 47
 
-abbrev test_abi : Abi
+abbrev pub test_abi : Abi
 test_abi = record {
   Tables = Unit {0};
   cache = λ _. no_cache;

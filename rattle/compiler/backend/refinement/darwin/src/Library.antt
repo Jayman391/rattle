@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Verified exported `extern "C"` Mach-O object and library claims (`MH_OBJECT` / linked Mach-O).
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArm64.Processor use Abi, arm64
+from RattleDarwinProcess.MachO use
+    CodeSignature, ExportSymbol, MachOFile, codesign_preserves_segments, is_valid_object,
+    read_file_byte, same_str, seg_range, with_code_signature
+from RattleDenotation.Program use Program
+from RattleFunction.Function use Implements
+from RattleFunction.Processor use Image, Routine, Setting
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use FunctionId
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Types use Concrete
+from native.Bool use eqb
+from native.List use length
+from std.Bool use true, ◌&&◌
+from std.List use List, []
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- Membership in the declared `extern "C"` export list.
+abbrev pub is_declared_export :
+    List (String × FunctionId) → (name : String) (fid : FunctionId) → std.Bool.Bool
+is_declared_export exports name fid =
+    any (λ (e : String × FunctionId). same_str e.0 name && eqb e.1 fid) exports
+
+-- Byte-and-entry fidelity of a linked host `Image` to a Mach-O object's `__TEXT` slice and export.
+pub record EmbedsExport (file : MachOFile) (sym : ExportSymbol) (fid : FunctionId) (slide : ℕ)
+    (image : Image) : Type 0 where
+  pub text_loaded : (off : ℕ)
+      → off < file.text.filesize
+      → (in_range image.code (slide + file.text.vmaddr + off) ≡ true)
+        × (image.bytes (slide + file.text.vmaddr + off)
+            ≡ some (read_file_byte file.bytes (file.text.fileoff + off)))
+  pub entry_placed : (result : Concrete) (way : ℕ)
+      → image.entry (Routine.function (record { id = fid; generic_args = [] }) result way)
+        ≡ some (slide + sym.vmaddr)
+
+-- A Mach-O object/library exports a verified implementation for every listed `(name, FunctionId)`
+-- across valid host embeddings, with a concrete host-setting non-vacuity witness.
+pub record IsCompiledLibraryFrom (abi : Abi) (program : Program)
+    (exports : List (String × FunctionId)) (file : MachOFile) : Type 1 where
+  pub is_for_darwin : program.declarations.target ≡ apple_arm64
+  pub valid_object : is_valid_object file ≡ true
+  pub IsHostSetting : (slide : ℕ) → Setting → Type 0
+  pub has_host_setting :
+      (slide : ℕ) × (setting : Setting) × (setting.program ≡ program) × IsHostSetting slide setting
+  pub export_entry : (name : String) (fid : FunctionId)
+      → is_declared_export exports name fid ≡ true
+      → (sym : ExportSymbol) × (sym.name ≡ name)
+        × (in_range (seg_range file.text) sym.vmaddr ≡ true)
+        × (sym.vmaddr % 4 ≡ 0)
+        × EmbedsExport file sym fid has_host_setting.0 has_host_setting.1.image
+        × ((slide : ℕ) (setting : Setting)
+            → setting.program ≡ program
+            → EmbedsExport file sym fid slide setting.image
+            → IsHostSetting slide setting
+            → Implements (arm64 abi) setting fid)
+
+-- Every declared export in a compiled Mach-O library satisfies `RattleFunction.Implements`
+-- at its witnessed host setting.
+pub library_implements_exports :
+    {abi : Abi} {program : Program} {exports : List (String × FunctionId)} {file : MachOFile}
+    (lib : IsCompiledLibraryFrom abi program exports file) (name : String) (fid : FunctionId)
+    → is_declared_export exports name fid ≡ true
+    → (sym : ExportSymbol) × (sym.name ≡ name)
+      × (in_range (seg_range file.text) sym.vmaddr ≡ true)
+      × (sym.vmaddr % 4 ≡ 0)
+      × Implements (arm64 abi) lib.has_host_setting.1 fid
+library_implements_exports lib name fid mem =
+    let (sym_e, name_eq, in_text, aligned, embeds, impl) = lib.export_entry name fid mem in
+    (sym_e, name_eq, in_text, aligned,
+      impl lib.has_host_setting.0 lib.has_host_setting.1 lib.has_host_setting.2 embeds
+        lib.has_host_setting.3)
+
+-- Attaching `LC_CODE_SIGNATURE` preserves `is_valid_object`, `EmbedsExport`, and all
+-- `export_entry` proofs when `__TEXT` bytes remain unchanged.
+pub codesign_preserves_library :
+    {abi : Abi} {program : Program} {exports : List (String × FunctionId)} {file : MachOFile}
+    (sig : CodeSignature) (new_bytes : List ℕ)
+    → (file.text.fileoff + file.text.filesize ≤ length new_bytes)
+    → ((off : ℕ)
+        → off < file.text.fileoff + file.text.filesize
+        → read_file_byte new_bytes off ≡ read_file_byte file.bytes off)
+    → IsCompiledLibraryFrom abi program exports file
+    → IsCompiledLibraryFrom abi program exports (with_code_signature file sig new_bytes)
+codesign_preserves_library {file} sig new_bytes text_fits text_same lib =
+    let segs = codesign_preserves_segments file sig new_bytes in
+    let valid_signed : is_valid_object (with_code_signature file sig new_bytes) ≡ true =
+      grind_qf only (lib.valid_object, text_fits) in
+    let to_signed : (sym_e : ExportSymbol) (fid : FunctionId) (slide : ℕ) (image : Image)
+        → EmbedsExport file sym_e fid slide image
+        → EmbedsExport (with_code_signature file sig new_bytes) sym_e fid slide image =
+      λ _ _ _ _ emb. record {
+        text_loaded = λ off lt.
+            let (in_c, b_eq) = emb.text_loaded off lt in
+            (in_c, b_eq ∙ ap some (sym (text_same (file.text.fileoff + off) (omega only lt))));
+        entry_placed = emb.entry_placed;
+      } in
+    let from_signed : (sym_e : ExportSymbol) (fid : FunctionId) (slide : ℕ) (image : Image)
+        → EmbedsExport (with_code_signature file sig new_bytes) sym_e fid slide image
+        → EmbedsExport file sym_e fid slide image =
+      λ _ _ _ _ emb. record {
+        text_loaded = λ off lt.
+            let (in_c, b_eq) = emb.text_loaded off lt in
+            (in_c, b_eq ∙ ap some (text_same (file.text.fileoff + off) (omega only lt)));
+        entry_placed = emb.entry_placed;
+      } in
+    record {
+      is_for_darwin = lib.is_for_darwin;
+      valid_object = valid_signed;
+      IsHostSetting = lib.IsHostSetting;
+      has_host_setting = lib.has_host_setting;
+      export_entry = λ name fid mem.
+          let (sym_e, name_eq, in_text, aligned, embeds, impl) = lib.export_entry name fid mem in
+          (sym_e, name_eq,
+            subst (λ t. in_range (seg_range t) sym_e.vmaddr ≡ true) (sym segs.0) in_text, aligned,
+            to_signed sym_e fid lib.has_host_setting.0 lib.has_host_setting.1.image embeds,
+            λ slide setting same emb_s is_host.
+              impl slide setting same (from_signed sym_e fid slide setting.image emb_s) is_host);
+    }

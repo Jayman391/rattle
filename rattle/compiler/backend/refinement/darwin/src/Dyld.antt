@@ -4,19 +4,21 @@
 -- Darwin `dyld` 16 KiB-slid image loading, `__DATA_CONST` sealing, non-interposed
 -- `/usr/lib/libSystem.B.dylib` trampoline island, stack guard page, and main thread entry state.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Prim.Native.String use String
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String, ◌++◌
 from RattleArm64.Step use Registers
 from RattleArm64.Words use empty_flags, write_le
+from RattleDarwin.Rows use DarwinRow, darwin_rows
 from RattleDarwinProcess.MachO use
     GotSlot, MachOFile, Segment64, align_up_16k, darwin_page_size, has_prot, read_file_byte,
-    vm_prot_exec, vm_prot_read, vm_prot_write
+    same_str, vm_prot_exec, vm_prot_read, vm_prot_write
 from RattleLanguage.Bytes use Range, in_range, overlap, range
 from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ◌≡◌
+from std.Path use refl, ◌≡◌
 
 -- ## Page permissions (enforcing W^X)
 
@@ -75,7 +77,7 @@ pub data LibSysSym : Type 0 where
   sym_write : LibSysSym
   sym_open : LibSysSym
   sym_close : LibSysSym
-  sym_posix : (name : String) → LibSysSym
+  sym_posix_row : (idx : ℕ) → LibSysSym
 
 abbrev pub libsys_name : LibSysSym → String
 libsys_name sym_main_return_exit = "__rattle_main_exit"
@@ -103,7 +105,53 @@ libsys_name sym_read = "_read"
 libsys_name sym_write = "_write"
 libsys_name sym_open = "_open"
 libsys_name sym_close = "_close"
-libsys_name (sym_posix name) = name
+libsys_name (sym_posix_row idx) = elim (get_elem? darwin_rows idx) [
+  | some r ↦ "_" ++ r.name
+  | none ↦ ""
+]
+
+abbrev pub is_valid_libsys_sym : LibSysSym → Bool
+is_valid_libsys_sym (sym_posix_row idx) = ltb idx (length darwin_rows)
+is_valid_libsys_sym _ = true
+
+abbrev pub find_posix_row : ℕ → List DarwinRow → String → Option LibSysSym
+find_posix_row _ [] _ = none
+find_posix_row idx (r ∷ rest) name =
+    cond (same_str name ("_" ++ r.name)) (some (sym_posix_row idx))
+      (find_posix_row (suc idx) rest name)
+
+abbrev pub lookup_libsys_name : String → Option LibSysSym
+lookup_libsys_name name = cond (same_str name "__rattle_main_exit") (some sym_main_return_exit) (
+    cond (same_str name "__rattle_pthread_exit") (some sym_pthread_exit) (
+      cond (same_str name "_mmap") (some sym_mmap) (
+        cond (same_str name "_munmap") (some sym_munmap) (
+          cond (same_str name "_mprotect") (some sym_mprotect) (
+            cond (same_str name "_pthread_create") (some sym_pthread_create) (
+              cond (same_str name "_pthread_detach") (some sym_pthread_detach) (
+                cond (same_str name "_pthread_self") (some sym_pthread_self) (
+                  cond (same_str name "___ulock_wait") (some sym_ulock_wait) (
+                    cond (same_str name "___ulock_wait2") (some sym_ulock_wait2) (
+                      cond (same_str name "___ulock_wake") (some sym_ulock_wake) (
+                        cond (same_str name "_os_sync_wait_on_address") (some sym_os_sync_wait) (
+                          cond (same_str name "_os_sync_wait_on_address_with_deadline")
+                            (some sym_os_sync_wait_deadline)
+                            (cond (same_str name "_os_sync_wake_by_address_any")
+                              (some sym_os_sync_wake_any)
+                              (cond (same_str name "_os_sync_wake_by_address_all")
+                                (some sym_os_sync_wake_all)
+                                (cond (same_str name "_sched_yield") (some sym_sched_yield) (
+                                  cond (same_str name "__tlv_bootstrap") (some sym_tlv_bootstrap) (
+                                    cond (same_str name "___error") (some sym_error) (
+                                      cond (same_str name "__exit") (some sym_exit) (
+                                        cond (same_str name "_abort") (some sym_abort) (
+                                          cond (same_str name "_clock_gettime")
+                                            (some sym_clock_gettime)
+                                            (cond (same_str name "_read") (some sym_read) (
+                                              cond (same_str name "_write") (some sym_write) (
+                                                cond (same_str name "_open") (some sym_open) (
+                                                  cond (same_str name "_close") (some sym_close) (
+                                                    find_posix_row 0 darwin_rows
+                                                      name)))))))))))))))))))))))))
 
 pub record TrampolineTable : Type 0 where
   pub island : Range  -- 16 KiB-aligned R-X region disjoint from user segments
@@ -114,10 +162,11 @@ pub record TrampolineTable : Type 0 where
       × (island.size % darwin_page_size ≡ 0)
       × (0 < island.size)
       × (island.start + island.size ≤ 2 ^ 47 - darwin_page_size)
-  pub in_island : (s : LibSysSym) → in_range island (addr_of s) ≡ true
-  pub aligned_addr : (s : LibSysSym) → addr_of s % 4 ≡ 0
-  pub round_trip : (s : LibSysSym) → resolve (addr_of s) ≡ some s
-  pub lookup_name : String → Option LibSysSym
+  pub in_island :
+      (s : LibSysSym) → is_valid_libsys_sym s ≡ true → in_range island (addr_of s) ≡ true
+  pub aligned_addr : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → addr_of s % 4 ≡ 0
+  pub round_trip : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → resolve (addr_of s) ≡ some s
+  pub outside_island : (addr : ℕ) → in_range island addr ≡ false → resolve addr ≡ none
 
 -- ## ASLR slide & segment loading
 
@@ -147,7 +196,10 @@ load_segment_bytes file_bytes seg slide base addr =
 abbrev pub bind_got_slots : TrampolineTable → (slide : ℕ) → List GotSlot → (ℕ → ℕ) → ℕ → ℕ
 bind_got_slots _ _ [] base = base
 bind_got_slots table slide (slot ∷ rest) base =
-    let target : ℕ = elim (table.lookup_name slot.symbol) [ some s ↦ table.addr_of s | none ↦ 0 ] in
+    let target : ℕ = elim (lookup_libsys_name slot.symbol) [
+      | some s ↦ table.addr_of s
+      | none ↦ 0
+    ] in
     bind_got_slots table slide rest (write_le 8 target (slide + slot.vmaddr) base)
 
 -- Initial loaded image state before `_main` executes: `__DATA_CONST` is already sealed `R--`!
@@ -250,4 +302,4 @@ dyld_guard_is_none f table slide stack_top stack_size tls_base errno_addr addr d
 pub main_returns_to_exit_trampoline : (loaded : LoadedMachO) (argc argv envp sp_init : ℕ)
     → loaded.table.resolve ((main_registers loaded argc argv envp sp_init).x 30)
       ≡ some sym_main_return_exit
-main_returns_to_exit_trampoline loaded _ _ _ _ = loaded.table.round_trip sym_main_return_exit
+main_returns_to_exit_trampoline loaded _ _ _ _ = loaded.table.round_trip sym_main_return_exit refl

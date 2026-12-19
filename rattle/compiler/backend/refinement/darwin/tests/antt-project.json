@@ -1,0 +1,31 @@
+{
+  "name": "RattleDarwinProcessTests",
+  "mounts": {
+    "RattleArm64": "../../arm64",
+    "RattleArm64Tests": "../../arm64/tests",
+    "RattleBehavior": "../../behavior",
+    "RattleDarwin": "../../../../../logic/darwin/calls",
+    "RattleDarwinInputs": "../../../../../logic/darwin/inputs",
+    "RattleDarwinProcess": "..",
+    "RattleDenotation": "../../../../../logic/semantics/denotation",
+    "RattleFunction": "../../function",
+    "RattleGuarantees": "../../../../../logic/guarantees",
+    "RattleIeee": "../../../../../logic/semantics/ieee",
+    "RattleInstances": "../../instances",
+    "RattleIntegers": "../../../../../logic/semantics/integers",
+    "RattleLanguage": "../../../../../logic/semantics/language",
+    "RattleMachine": "../../../../../logic/semantics/machine",
+    "RattleMachineTests": "../../../../../logic/semantics/machine/tests",
+    "RattleMemory": "../../../../../logic/semantics/memory",
+    "RattleTrees": "../../../../../logic/semantics/trees",
+    "RattleTypeCheck": "../../../../../logic/guarantees/typecheck",
+    "native": "../../../../../antt/lib/native",
+    "std": "../../../../../antt/lib",
+    "text": "../../../../../antt/lib/native-text"
+  },
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
+}
