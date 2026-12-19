@@ -129,3 +129,12 @@ Piece 2 is a separate change with its own review, since it touches trusted code 
 - The spec's exact wording for GNU `cat`'s bound.
 - The Lean code for `--calls`, and how it prints buffers.
 - The name of the example's Bazel package.
+
+## Decided after review (2026-12-19)
+
+- The user builds in Docker on an arm64 Mac. `strace` records nothing under x86-64 emulation there (tested), so the example's recordings are of arm64 GNU `cat` 9.4, made in a native arm64 container. The README says so.
+- Unit tests: an `sh_test` that runs `python3 -m unittest`. Must-not-build: a second crate tagged `manual` and a script outside Bazel.
+- The bound: a named constant `buffer = 131072`, the size argument of the recorded reads.
+- Example package: `//tools/port/example/cat`, target `cat`.
+- `--calls` hooks into `handOut` in `Main.lean`. Piece 2 waits for a native x86-64 Linux host and gets its own plan.
+- Tested: a closed output makes no kept call and exits 1; file-to-file copying uses only `copy_file_range`.
