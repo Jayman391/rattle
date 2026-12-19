@@ -3,24 +3,24 @@
 
 -- Invariance proofs for `darwin_calls`: refusal-independence and provenance-independence.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
 from Prim.Native.String use String
 from RattleDarwin.Rows use
     DarwinRow, ParamKind, darwin_rows, in_buf, in_fixed, in_iov, inout_fixed, out_buf, out_fixed,
     out_iov, path, pollfds
 from RattleDarwin.SystemCalls use
-    arg_nat_at, build_param, collect_params, darwin_calls, extract_nat, max_iosize, same_name,
-    to_system_call
+    arg_nat_at, build_param, collect_params, darwin_calls, extract_nat, is_path, max_iosize,
+    same_name, to_system_call
 from RattleDenotation.Platform use Buffer, Event, Exchange, Footprint, SystemCall, calls_in
 from RattleLanguage.Bytes use Bytes
-from RattleLanguage.Options use find
+from RattleLanguage.Options use find, only_if
 from RattleLanguage.Value use Value, ptr
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?
+from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use Option, none, some
-from std.Path use ap, refl, subst, subst⁻¹, ◌≡◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌
 
 -- A Darwin system call's allowed replies never depend on allocation/spawn refusals in the trace.
 pub darwin_ignores_refusals :
@@ -122,10 +122,10 @@ same_buf_append [] (_ ∷ _) _ _ never _ = absurd never
 same_buf_append (_ ∷ _) [] _ _ never _ = absurd never
 
 -- Helper: prove `build_param` agrees when given equal `arg_nat_at` and matching head values.
-with_head : (ops1 ops2 : List Value) (idx : ℕ) (p : ParamKind)
+with_head : (ops1 ops2 : List Value) (idx path_size : ℕ) (p : ParamKind)
     → SameAddresses ops1 ops2
-    → same_part (build_param ops1 idx p) (build_param ops2 idx p)
-with_head ops1 ops2 idx p same = go_p p
+    → same_part (build_param ops1 idx path_size p) (build_param ops2 idx path_size p)
+with_head ops1 ops2 idx path_size p same = go_p p
   where
     eq_nat : (j : ℕ) → arg_nat_at ops1 j ≡ arg_nat_at ops2 j
     eq_nat j = same_arg_nat_at ops1 ops2 j same
@@ -214,7 +214,8 @@ with_head ops1 ops2 idx p same = go_p p
               ]))
           (eq_nat sz_idx) s1
 
-    go_p : (pk : ParamKind) → same_part (build_param ops1 idx pk) (build_param ops2 idx pk)
+    go_p : (pk : ParamKind)
+        → same_part (build_param ops1 idx path_size pk) (build_param ops2 idx path_size pk)
     go_p ParamKind.narrow =
         let body : Option ℕ → Option (List ℕ × List Buffer × List Buffer) = elim [
           | some n ↦ cond (ltb n (2 ^ 32)) (some ([ n ], [], [])) none
@@ -230,7 +231,7 @@ with_head ops1 ops2 idx p same = go_p p
         subst⁻¹ (λ o. same_part (body o) (body (arg_nat_at ops2 idx))) (eq_nat idx)
           (refl_part (body (arg_nat_at ops2 idx)))
     go_p path =
-        same_opt_eq (idx + 1)
+        same_opt_eq path_size
           (λ sz q.
             cond (ltb 0 sz && leb sz 4096)
               (some ([ q.address ], [ record { start = q; size = sz } ], [])) none)
@@ -389,23 +390,44 @@ with_head ops1 ops2 idx p same = go_p p
               (λ _. none) (λ _ _ e. (ap (λ x. [ x ]) e, (e, refl, tt), (e, refl, tt))) (λ _ _ _. tt)
               a b eq_a
 
-pub collect_params_ignores_block_ids : (ops1 ops2 : List Value) (idx : ℕ) (ps : List ParamKind)
+same_length : (ops1 ops2 : List Value) → SameAddresses ops1 ops2 → length ops1 ≡ length ops2
+same_length [] [] _ = refl
+same_length [] (_ ∷ _) same = absurd (none-ne-some _ (sym (same 0)))
+same_length (_ ∷ _) [] same = absurd (same 0)
+same_length (_ ∷ r1) (_ ∷ r2) same = ap suc (same_length r1 r2 λ i. same (suc i))
+
+empty_fp_addrs : (b : Bool)
+    → same_fp_addrs
+        (only_if b (record { arguments = []; sent = []; filled = [] }))
+        (only_if b (record { arguments = []; sent = []; filled = [] }))
+empty_fp_addrs true = (refl, tt, tt)
+empty_fp_addrs false = tt
+
+pub collect_params_ignores_block_ids :
+    (ops1 ops2 : List Value) (idx size_idx : ℕ) (ps : List ParamKind)
     → SameAddresses ops1 ops2
-    → same_fp_addrs (collect_params ops1 idx ps) (collect_params ops2 idx ps)
-collect_params_ignores_block_ids _ _ _ [] _ = (refl, tt, tt)
-collect_params_ignores_block_ids ops1 ops2 idx (p ∷ rest) same =
-    go (build_param ops1 idx p) (build_param ops2 idx p) refl refl (with_head ops1 ops2 idx p same)
-      (collect_params ops1 (idx + 1) rest) (collect_params ops2 (idx + 1) rest) refl refl
-      (collect_params_ignores_block_ids ops1 ops2 (idx + 1) rest same)
+    → same_fp_addrs (collect_params ops1 idx size_idx ps) (collect_params ops2 idx size_idx ps)
+collect_params_ignores_block_ids ops1 ops2 _ size_idx [] same =
+    rw (same_length ops1 ops2 same) (empty_fp_addrs (eqb (length ops2) size_idx))
+collect_params_ignores_block_ids ops1 ops2 idx size_idx (p ∷ rest) same =
+    go (build_param ops1 idx size_idx p) (build_param ops2 idx size_idx p) refl refl
+      (with_head ops1 ops2 idx size_idx p same)
+      (collect_params ops1 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest)
+      (collect_params ops2 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest) refl refl
+      (collect_params_ignores_block_ids ops1 ops2 (idx + 1)
+        (cond (is_path p) (size_idx + 1) size_idx) rest same)
   where
     go : (o1 o2 : Option (List ℕ × List Buffer × List Buffer))
-        → build_param ops1 idx p ≡ o1
-        → build_param ops2 idx p ≡ o2
+        → build_param ops1 idx size_idx p ≡ o1
+        → build_param ops2 idx size_idx p ≡ o2
         → same_part o1 o2
-        → (f1 f2 : Option Footprint) → collect_params ops1 (idx + 1) rest ≡ f1
-        → collect_params ops2 (idx + 1) rest ≡ f2
+        → (f1 f2 : Option Footprint)
+        → collect_params ops1 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest ≡ f1
+        → collect_params ops2 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest ≡ f2
         → same_fp_addrs f1 f2
-        → same_fp_addrs (collect_params ops1 idx (p ∷ rest)) (collect_params ops2 idx (p ∷ rest))
+        → same_fp_addrs
+            (collect_params ops1 idx size_idx (p ∷ rest))
+            (collect_params ops2 idx size_idx (p ∷ rest))
     go none none e1 e2 _ _ _ _ _ _ = grind_qf only (e1, e2)
     go none (some _) _ _ never _ _ _ _ _ = absurd never
     go (some _) none _ _ never _ _ _ _ _ = absurd never
@@ -414,21 +436,21 @@ collect_params_ignores_block_ids ops1 ops2 idx (p ∷ rest) same =
     go (some _) (some _) _ _ _ (some _) none _ _ never = absurd never
     go (some (a1, s1, l1)) (some (a2, s2, l2)) e1 e2 (ea, es, el) (some fp1) (some fp2) ef1 ef2
           (eaf, esf, elf) =
-        let eq1 : collect_params ops1 idx (p ∷ rest)
+        let eq1 : collect_params ops1 idx size_idx (p ∷ rest)
             ≡ some (record {
               arguments = a1 ++ fp1.arguments;
               sent = s1 ++ fp1.sent;
               filled = l1 ++ fp1.filled;
             }) =
           grind_qf only (e1, ef1) in
-        let eq2 : collect_params ops2 idx (p ∷ rest)
+        let eq2 : collect_params ops2 idx size_idx (p ∷ rest)
             ≡ some (record {
               arguments = a2 ++ fp2.arguments;
               sent = s2 ++ fp2.sent;
               filled = l2 ++ fp2.filled;
             }) =
           grind_qf only (e2, ef2) in
-        subst⁻¹ (λ x. same_fp_addrs x (collect_params ops2 idx (p ∷ rest))) eq1
+        subst⁻¹ (λ x. same_fp_addrs x (collect_params ops2 idx size_idx (p ∷ rest))) eq1
           (subst⁻¹
             (λ y.
               same_fp_addrs
@@ -488,4 +510,4 @@ darwin_footprint_ignores_block_ids name row h1 h2 l1 l2 ops1 ops2 found same =
     go (some r) eq_opt ok =
         let eq_row : to_system_call r ≡ row = grind_qf only (eq_opt, ok) in
         subst (λ (c : SystemCall). same_fp_addrs (c.footprint h1 l1 ops1) (c.footprint h2 l2 ops2))
-          eq_row (collect_params_ignores_block_ids ops1 ops2 0 r.params same)
+          eq_row (collect_params_ignores_block_ids ops1 ops2 0 (length r.params) r.params same)

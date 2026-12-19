@@ -57,7 +57,7 @@ abbrev timespec_size : ℕ
 timespec_size = 16
 
 abbrev sigaction_size : ℕ
-sigaction_size = 24
+sigaction_size = 16
 
 -- Darwin `kevent` struct is 32 bytes; `sockaddr_storage` fits within 128 bytes.
 abbrev pub kevent_size : ℕ

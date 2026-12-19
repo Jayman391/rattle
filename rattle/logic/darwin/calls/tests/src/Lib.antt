@@ -5,11 +5,13 @@
 
 from Prim.Native.String use String
 from RattleDarwin.SystemCalls use darwin_calls
-from RattleDenotation.Platform use map_refused
+from RattleDenotation.Platform use SystemCall, map_refused
 from RattleIntegers.Integer use negsuc, pos
-from RattleLanguage.Options use is_some
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Value use Pointer, Value, no_provenance, ptr, uninit
 from std.Bool use false, true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
@@ -115,3 +117,40 @@ pub write_ignores_refusal_witness : elim (darwin_calls "write") [
       })
 ]
 write_ignores_refusal_witness = refl
+
+-- ## `open`'s footprint
+
+abbrev path_at : Pointer
+path_at = record { address = 4096; provenance = no_provenance }
+
+-- `open(path, flags, mode)`, then the path's size, which `open` doesn't take.
+abbrev open_operands : List Value
+open_operands =
+    [ ptr path_at, Value.int u64 (pos 0), Value.int u64 (pos 420), Value.int u64 (pos 6) ]
+
+pub open_sends_its_path :
+    bind (darwin_calls "open") (λ (call : SystemCall). call.footprint (λ _. uninit) (λ _. uninit) open_operands)
+    ≡ some (record {
+      arguments = [ 4096, 0, 420 ];
+      sent = [ record { start = path_at; size = 6 } ];
+      filled = [];
+    })
+open_sends_its_path = refl
+
+-- Without the size after the arguments, the call has no footprint.
+pub open_needs_the_path_size :
+    bind (darwin_calls "open") (λ (call : SystemCall). call.footprint (λ _. uninit) (λ _. uninit) [ ptr path_at ])
+    ≡ none
+open_needs_the_path_size = refl
+
+pub open_accepts_a_path_ending_in_zero :
+    elim (darwin_calls "open") [
+      | some call ↦ call.accepts [ [ 47, 116, 109, 112, 0 ] ]
+      | none ↦ false
+    ]
+    ≡ true
+open_accepts_a_path_ending_in_zero = refl
+
+pub open_refuses_a_path_without_its_zero :
+    elim (darwin_calls "open") [ some call ↦ call.accepts [ [ 47, 116, 109, 112 ] ] | none ↦ true ] ≡ false
+open_refuses_a_path_without_its_zero = refl
