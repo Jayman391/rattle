@@ -103,9 +103,11 @@ def callLine (thread : Nat) (q : Request) (reply : Option SyscallReply) : String
   let pid := if thread == 0 then "" else s!"[pid {thread}] "
   let shown := shownArgs ((reply.map (·.outputs)).getD []) args
   let start := s!"{pid}{name}({", ".intercalate shown}"
+  -- A signal that the call brings on its caller, in the form that `port.py` refuses or counts.
+  let taken := ((reply.bind (·.signal)).map fun s => s!"\n{pid}--- SIG{s} \{} ---").getD ""
   match reply.filter fun _ => !q.cut with
-  | some a => s!"{start}) = {a.result.toInt}"
-  | none => s!"{start} <unfinished ...>"
+  | some a => s!"{start}) = {a.result.toInt}{taken}"
+  | none => s!"{start} <unfinished ...>{taken}"
 
 /-- The line at the end of a process, but none for `execve`. -/
 def exitLine : ExitStatus → Option String
@@ -276,6 +278,14 @@ partial def listen (x : Reached setup Start) : IO (Reached setup Start) := do
   unless changes.isEmpty do return ← listen (access x changes (finds := false))
   let data := bytesOf (← Outside.newSignals)
   let made ← makers.get
+  -- Only writes lines. It reads the state before the signals are applied, so it does not see a
+  -- disposition that an earlier signal of the same batch has reset.
+  for k in List.range (data.length / 128) do
+    let (all, info) := (x.state.kernel, data.drop (128 * k))
+    for y in all.focus all.spaces (·.pid == u64At info 120) <|> rootOf all do
+      let g := toMaker made y (signalOf y info)
+      unless g.signo == 0 || y.disposition g.signo == .stop do
+        writeCall calls s!"--- SIG{g.signo} \{} ---"
   return (List.range (data.length / 128)).foldl (init := x) fun x k =>
     let (all, info) := (x.state.kernel, data.drop (128 * k))
     (all.focus all.spaces (·.pid == u64At info 120) <|> rootOf all).elim x fun y =>
@@ -371,13 +381,13 @@ partial def loop (x : Reached setup Start) (waiting : List Waiting) (exposed : B
       if last.isSome && !waiting.any sleeps then
         die "a child of vfork waits after the program of its parent has ended"
       if waiting.isEmpty then IO.sleep 1
-      let (x, waiting) ← handOut calls x 200 (listen makers) waiting
+      let (x, waiting) ← handOut calls x 200 (listen makers calls) waiting
       loop x waiting exposed seed last
   let length := uniform (if setup.fast then 20000 else 200) (seed + 1)
   let deadline := x.time + if parent.isSome then 2 ^ 20 else 1 + length
   let shares := exposed && x.state.kernel.writesFiles
   if shares then Outside.sharedMemoryTurn true
-  let x ← if shares && parent.isNone then listen makers x else pure x
+  let x ← if shares && parent.isNone then listen makers calls x else pure x
   -- Computed now, so that the turn can overwrite the state.
   let pending ← IO.lazyPure fun _ => rootPending x.state.kernel
   let x := x.forget.runSlice i (splitmix64 seed) deadline (overrule (← sealed.get))
@@ -414,7 +424,7 @@ partial def loop (x : Reached setup Start) (waiting : List Waiting) (exposed : B
     return ← loop x others true (nextSeed seed) last (guardThen (reply.any (!isErrno ·.result)) i)
   -- Listening uses the last line, so a reply that waits there is taken first.
   let (first, later) := asked.partition (·.call.line + 1 == (← Outside.newChild))
-  let (x, still) ← handOut calls x 0 (listen makers) (first ++ others ++ later)
+  let (x, still) ← handOut calls x 0 (listen makers calls) (first ++ others ++ later)
   let sets := asked.any ([.alarm, .setitimer, .timer_settime].contains ·.request.call)
   loop x still (exposed || sets) (nextSeed seed) last
 
@@ -480,6 +490,11 @@ def startHost (options : Options) : IO Unit := do
     unless ← box.isDir do die s!"the box {box} is not a folder"
     if box.components.isPrefixOf (← IO.appDir).components then
       die s!"the box {box} contains x86-run; choose another folder"
+    unless options.calls.isEmpty do
+      let folder := ((System.FilePath.mk options.calls).parent.filter (·.toString != "")).getD "."
+      if let .ok folder ← (IO.FS.realPath folder).toBaseIO then
+        if box.components.isPrefixOf folder.components then
+          die s!"the box {box} contains the file of --calls, which the program could change"
   let program ← IO.FS.realPath path
   Outside.start options.box program.toString options.stack.toUInt64 options.net
     options.threads.toUInt64 options.cpus.toUInt64

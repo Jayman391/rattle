@@ -97,6 +97,9 @@ class PortTest(unittest.TestCase):
 
     # --threads: a `strace -f` recording, kept calls from one thread only (Java runs main on a second thread).
     JAVA = ('100 execve("/usr/bin/java", ["java"], 0x7ffd /* 9 vars */) = 0\n'
+            '100 clone3({flags=CLONE_VM|CLONE_THREAD, stack=0x7f00}, 88) = 101\n'
+            '101   clone3({flags=CLONE_VM|CLONE_THREAD, stack=0x7f10} <unfinished ...>\n'
+            '101   <... clone3 resumed> => {parent_tid=[102]}, 88) = 102\n'
             '100 futex(0x7f00, FUTEX_WAIT, 2, NULL <unfinished ...>\n'
             '101 write(1, "\\x68\\x69", 2) = 2\n'
             '102 write(5, "\\x00", 1) = 1\n'
@@ -108,7 +111,7 @@ class PortTest(unittest.TestCase):
         run = port.parse_run(self.JAVA, [("write", 1)], threads=True)
         self.assertEqual([(c.name, c.fd, c.data, c.result) for c in run.calls], [("write", 1, b"hi", 2)])
         self.assertEqual(run.status, 0)
-        self.assertEqual(run.dropped, {"execve": 1, "futex": 1, "write": 1})
+        self.assertEqual(run.dropped, {"execve": 1, "clone3": 2, "futex": 1, "write": 1})
 
     def test_threads_off_still_refuses(self):
         self.refused(self.JAVA, ["more than one process"], keep=[("write", 1)])
@@ -124,6 +127,17 @@ class PortTest(unittest.TestCase):
         with self.assertRaises(port.Refusal) as cm:
             port.parse_run(text, [("write", 1)], threads=True)
         self.assertIn("unfinished or resumed call", str(cm.exception))
+
+    def test_threads_refuses_forked_child(self):
+        text = self.JAVA.replace("CLONE_VM|CLONE_THREAD, stack=0x7f00", "CLONE_VM, stack=0x7f00")
+        with self.assertRaises(port.Refusal) as cm:
+            port.parse_run(text, [("write", 1)], threads=True)
+        self.assertIn("another process", str(cm.exception))
+
+    def test_emit_no_calls(self):
+        text = port.emit("Runs", [("none", port.Run([], 0, {}))], [])
+        self.assertIn("none-calls = []\n", text)
+        self.assertNotIn("[\n]", text)
 
     def test_threads_status_is_first_process(self):
         text = self.JAVA.replace("101 +++ exited with 0 +++", "101 +++ exited with 7 +++")

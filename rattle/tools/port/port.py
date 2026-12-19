@@ -27,7 +27,9 @@ CALL = re.compile(r'(\w+)\((\d+), "((?:\\x[0-9a-f]{2})*)"(\.\.\.)?, (\d+)\)\s*= 
 FAILED_READ = re.compile(r"read\(\d+, 0x[0-9a-f]+, \d+\)\s*= -\d+ .*")
 EXIT = re.compile(r"\+\+\+ exited with (\d+) \+\+\+")
 SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+(?: \(core dumped\))? \+\+\+")
-PID = re.compile(r"(?:(\d+) |\[pid +(\d+)\] )")
+PID = re.compile(r"(?:(\d+) +|\[pid +(\d+)\] +)")
+CLONE = re.compile(r"(?:clone3?\(|<\.\.\. clone3? resumed>)")
+MADE = re.compile(r"= (\d+)$")
 SPLIT = re.compile(r"(?:(\w+)\(.*<unfinished \.\.\.>|<\.\.\. (\w+) resumed>.*)")
 DELIVERY = re.compile(r"--- SIG\w+ \{.*\} ---")
 RUN_NAME = re.compile(r"[a-z][a-z0-9-]*")
@@ -49,6 +51,7 @@ def parse_run(text, keep, threads=False, signals=False):
     With signals, a signal the program took and survived is dropped and counted as (signal)."""
     names = {k for k, _ in keep}
     lines, calls, dropped, status, owner = [], [], {}, None, None
+    made, pending = [], {}  # (maker, thread) for each clone with CLONE_THREAD
     for line in (l.strip() for l in text.splitlines() if l.strip()):  # run-level refusals first
         pid, m = None, PID.match(line)
         if m and not threads:
@@ -57,6 +60,13 @@ def parse_run(text, keep, threads=False, signals=False):
             pid, line = m.group(1) or m.group(2), line[m.end():]
         if SIGNAL.fullmatch(line):
             raise Refusal("run did not exit normally: " + line)
+        if CLONE.match(line):  # the flags are on the call's first line, the new id on its last
+            thread = pending.pop(pid, False) or "CLONE_THREAD" in line
+            m = MADE.search(line)
+            if m and thread:
+                made.append((pid, m.group(1)))
+            elif not m:
+                pending[pid] = thread
         if signals and DELIVERY.fullmatch(line):
             dropped["(signal)"] = dropped.get("(signal)", 0) + 1
             continue
@@ -70,6 +80,9 @@ def parse_run(text, keep, threads=False, signals=False):
             continue
         lines.append((pid, line))
     first = lines[0][0] if lines else None  # strace starts with the process it was given
+    group = {first}  # its threads; a child of fork or vfork is another process
+    while any(a in group and b not in group for a, b in made):
+        group |= {b for a, b in made if a in group}
     for pid, line in lines:
         m = EXIT.fullmatch(line)
         if m:
@@ -111,6 +124,8 @@ def parse_run(text, keep, threads=False, signals=False):
             raise Refusal("write buffer has %d bytes but size is %d: %s" % (len(data), size, line))
         if name == "read" and result >= 0 and len(data) != result:
             raise Refusal("read buffer has %d bytes but result is %d: %s" % (len(data), result, line))
+        if pid not in group:
+            raise Refusal("kept call from another process: " + line)
         if calls and pid != owner:
             raise Refusal("kept calls come from more than one thread: " + line)
         owner = pid
@@ -145,9 +160,12 @@ def emit(module, runs, header):
            "from RattleIntegers.Integer use negsuc, pos",
            "from std.List use List, [], ◌∷◌"]
     for name, run in runs:
-        out += ["", "abbrev pub %s-calls : List Exchange" % name, "%s-calls = [" % name]
-        out += [_exchange(c) for c in run.calls]
-        out += ["]", "", "abbrev pub %s-status : ℕ" % name, "%s-status = %d" % (name, run.status)]
+        out += ["", "abbrev pub %s-calls : List Exchange" % name]
+        if run.calls:
+            out += ["%s-calls = [" % name] + [_exchange(c) for c in run.calls] + ["]"]
+        else:
+            out += ["%s-calls = []" % name]  # empty brackets are not the empty list in AnTT
+        out += ["", "abbrev pub %s-status : ℕ" % name, "%s-status = %d" % (name, run.status)]
     return "\n".join(out) + "\n"
 
 

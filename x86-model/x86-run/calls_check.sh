@@ -58,4 +58,11 @@ out=$(timeout 600 "$runner" --calls /nonexistent/dir/calls "$examples/hello" 2> 
 [ "$status" != 0 ] || { echo "differs: unwritable calls file: status 0"; exit 1; }
 [ -z "$out" ] || { echo "differs: unwritable calls file: output: $out"; exit 1; }
 grep -q "cannot write the calls to" "$tmp/err" || { echo "differs: unwritable calls file: stderr: $(cat "$tmp/err")"; exit 1; }
+
+# A --calls file inside the box is refused, since the program could change it.
+status=0
+out=$(timeout 600 "$runner" --box "$tmp" --calls "$tmp/boxed.strace" "$examples/hello" 2> "$tmp/err") || status=$?
+[ "$status" != 0 ] || { echo "differs: calls file in the box: status 0"; exit 1; }
+[ -z "$out" ] || { echo "differs: calls file in the box: output: $out"; exit 1; }
+grep -q "contains the file of --calls" "$tmp/err" || { echo "differs: calls file in the box: stderr: $(cat "$tmp/err")"; exit 1; }
 echo ok
