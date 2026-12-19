@@ -1,6 +1,12 @@
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import hashlib
+import io
+import os
+import re
+import tempfile
 import unittest
 
 import port
@@ -64,7 +70,8 @@ class PortTest(unittest.TestCase):
         self.assertEqual((run.status, run.dropped), (1, {"write": 1}))
 
     def test_padding(self):
-        tight = SMALL.replace("   =", " =").replace("  =", " =")
+        tight = re.sub(r"\s+=", " =", SMALL)
+        self.assertNotEqual(tight, SMALL)
         self.assertEqual(port.parse_run(tight, KEEP), port.parse_run(SMALL, KEEP))
 
     def test_unkept_name_not_parsed(self):
@@ -78,6 +85,82 @@ class PortTest(unittest.TestCase):
     def test_emit_error(self):
         run = port.Run([port.Call("write", 1, 2, b"hi", -28)], 1, {})
         self.assertIn("result = negsuc 27 }", port.emit("Runs", [("f", run)], []))
+
+    def refused(self, text, words, keep=KEEP):
+        with self.assertRaises(port.Refusal) as cm:
+            port.parse_run(text, keep)
+        for w in words:
+            self.assertIn(w, str(cm.exception))
+
+    def test_refuses_other_process(self):
+        self.refused('1234 read(0, "", 1) = 0\n+++ exited with 0 +++\n', ["more than one process"])
+
+    def test_refuses_unfinished(self):
+        self.refused("read(0,  <unfinished ...>\n+++ exited with 0 +++\n", ["unfinished"])
+
+    def test_refuses_resumed(self):
+        self.refused("<... read resumed>\n+++ exited with 0 +++\n", ["unfinished"])
+
+    def test_refuses_signal(self):
+        self.refused("+++ killed by SIGKILL +++\n", ["killed by SIGKILL"])
+
+    def test_refuses_cut_buffer(self):
+        self.refused('write(1, "\\x68"..., 2) = 2\n+++ exited with 0 +++\n', ["cut short", "-s"])
+
+    def test_refuses_unknown_error(self):
+        self.refused('write(1, "\\x68", 1) = -1 EDQUOT (x)\n+++ exited with 0 +++\n', ["EDQUOT"])
+
+    def test_refuses_no_exit(self):
+        self.refused(SMALL.replace("+++ exited with 0 +++\n", ""), ["no exit line"])
+
+    def test_refuses_unsupported_kept_call(self):
+        self.refused('openat(AT_FDCWD, "/x", O_RDONLY) = 3\n+++ exited with 0 +++\n', ["openat"],
+                     port.parse_keep("openat"))
+
+    def test_refuses_write_length(self):
+        self.refused('write(1, "\\x68", 2) = 2\n+++ exited with 0 +++\n', ["write"])
+
+    def test_refuses_read_length(self):
+        self.refused('read(0, "\\x68", 4096) = 2\n+++ exited with 0 +++\n', ["read"])
+
+    FAILED_READ = "read(%d, 0x7ffc1234, 4096) = -1 EAGAIN (Resource temporarily unavailable)\n+++ exited with 0 +++\n"
+
+    def test_refuses_failed_read(self):
+        self.refused(self.FAILED_READ % 0, ["failed read"])
+
+    def test_drops_failed_read_on_unkept_fd(self):
+        run = port.parse_run(self.FAILED_READ % 3, KEEP)
+        self.assertEqual((run.calls, run.dropped), ([], {"read": 1}))
+
+    def test_refuses_bad_keep(self):
+        with self.assertRaises(port.Refusal):
+            port.parse_keep("read:x")
+
+    def convert(self, name, text, *extra):
+        d = tempfile.mkdtemp()
+        src, out = os.path.join(d, name), os.path.join(d, "out.antt")
+        with open(src, "w") as f:
+            f.write(text)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status = port.main(["convert", src, "--keep", "read:0,write:1", "--module", "Runs",
+                                "--output", out, *extra])
+        return status, err.getvalue(), out
+
+    def test_refuses_bad_name(self):
+        status, err, out = self.convert("My Run.strace", SMALL)
+        self.assertEqual(status, 1)
+        self.assertIn("My Run", err)
+        self.assertFalse(os.path.exists(out))
+
+    def test_header(self):
+        status, err, out = self.convert("small.strace", SMALL)
+        self.assertEqual((status, err), (0, ""))
+        with open(out) as f:
+            text = f.read()
+        self.assertIn("-- source: small.strace sha256 " + hashlib.sha256(SMALL.encode()).hexdigest(), text)
+        self.assertIn("-- --keep read:0,write:1", text)
+        self.assertIn("dropped: read 1", text)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,14 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "port_test",
+    size = "small",
+    srcs = ["port_test.sh"],
+    data = [
+        "port.py",
+        "test_port.py",
+    ],
+)

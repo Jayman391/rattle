@@ -3,7 +3,11 @@
 
 """Turn `strace -xx` recordings of a Linux binary into an AnTT module."""
 
+import argparse
+import hashlib
+import os
 import re
+import sys
 from collections import namedtuple
 
 # ponytail: only the errors read and write return; add a name when a recording needs it.
@@ -18,49 +22,73 @@ class Refusal(Exception):
 Call = namedtuple("Call", "name fd size data result")
 Run = namedtuple("Run", "calls status dropped")
 
-NAME = re.compile(r"(\w+)\(")
-CALL = re.compile(r'(\w+)\((\d+), "((?:\\x[0-9a-f]{2})*)"(?:\.\.\.)?, (\d+)\)\s*= (-?\d+)(?: (\w+) \(.*\))?')
+HEAD = re.compile(r"(\w+)\((\d+), ")
+CALL = re.compile(r'(\w+)\((\d+), "((?:\\x[0-9a-f]{2})*)"(\.\.\.)?, (\d+)\)\s*= (-?\d+)(?: (\w+) \(.*\))?')
+FAILED_READ = re.compile(r"read\(\d+, 0x[0-9a-f]+, \d+\)\s*= -\d+ .*")
 EXIT = re.compile(r"\+\+\+ exited with (\d+) \+\+\+")
+SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+ \+\+\+")
+RUN_NAME = re.compile(r"[a-z][a-z0-9-]*")
 
 
 def parse_keep(text):
     out = []
     for item in text.split(","):
         name, _, fd = item.partition(":")
+        if fd and not fd.isdigit():
+            raise Refusal("bad --keep item (descriptor must be a number): " + item)
         out.append((name, int(fd) if fd else None))
     return out
 
 
 def parse_run(text, keep):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    for line in lines:  # run-level refusals, before the kept/unkept split
+        if re.match(r"\d+ ", line):
+            raise Refusal("more than one process (pid prefix) in: " + line)
+        if "<unfinished ...>" in line or line.startswith("<..."):
+            raise Refusal("unfinished or resumed call in: " + line)
+        if SIGNAL.fullmatch(line):
+            raise Refusal(line)
     calls, dropped, status = [], {}, None
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
+    for line in lines:
         m = EXIT.fullmatch(line)
         if m:
             status = int(m.group(1))
             continue
-        n = NAME.match(line)
+        h = HEAD.match(line)
+        n = re.match(r"(\w+)\(", line)
         if not n:
             raise Refusal("unrecognised line: " + line)
         name = n.group(1)
         if name not in {k for k, _ in keep}:
             dropped[name] = dropped.get(name, 0) + 1
             continue
-        m = CALL.fullmatch(line)
-        if not m:
+        if name not in ("read", "write"):
+            raise Refusal("cannot convert kept call " + name + " (only read and write): " + line)
+        if not h:
             raise Refusal("cannot parse " + name + " line: " + line)
-        fd, result = int(m.group(2)), int(m.group(5))
+        fd = int(h.group(2))
         if (name, fd) not in keep and (name, None) not in keep:
             dropped[name] = dropped.get(name, 0) + 1
             continue
-        if m.group(6):
-            if m.group(6) not in LINUX_ERRNO:
-                raise Refusal("unknown error " + m.group(6) + " in: " + line)
-            result = -LINUX_ERRNO[m.group(6)]
+        m = CALL.fullmatch(line)
+        if not m:
+            if FAILED_READ.fullmatch(line):
+                raise Refusal("failed read on kept descriptor not supported yet: " + line)
+            raise Refusal("cannot parse " + name + " line: " + line)
+        if m.group(4):
+            raise Refusal("buffer cut short; rerun strace with a larger -s: " + line)
+        size, result = int(m.group(5)), int(m.group(6))
+        if m.group(7):
+            if m.group(7) not in LINUX_ERRNO:
+                raise Refusal("unknown error " + m.group(7) + " in: " + line)
+            result = -LINUX_ERRNO[m.group(7)]
         data = bytes.fromhex(m.group(3).replace("\\x", ""))
-        calls.append(Call(name, fd, int(m.group(4)), data, result))
+        if name == "write" and len(data) != size:
+            raise Refusal("write buffer has %d bytes but size is %d: %s" % (len(data), size, line))
+        if name == "read" and result >= 0 and len(data) != result:
+            raise Refusal("read buffer has %d bytes but result is %d: %s" % (len(data), result, line))
+        calls.append(Call(name, fd, size, data, result))
     if status is None:
         raise Refusal("no exit line")
     return Run(calls, status, dropped)
@@ -95,3 +123,44 @@ def emit(module, runs, header):
         out += [_exchange(c) for c in run.calls]
         out += ["]", "", "abbrev pub %s-status : ℕ" % name, "%s-status = %d" % (name, run.status)]
     return "\n".join(out) + "\n"
+
+
+def convert(args):
+    keep = parse_keep(args.keep)
+    runs, header = [], []
+    for path in args.files:
+        name = os.path.splitext(os.path.basename(path))[0]
+        if not RUN_NAME.fullmatch(name):
+            raise Refusal("bad run name '%s' (file stem must match [a-z][a-z0-9-]*)" % name)
+        with open(path, "rb") as f:
+            raw = f.read()
+        header.append("-- source: %s sha256 %s" % (os.path.basename(path), hashlib.sha256(raw).hexdigest()))
+        runs.append((name, parse_run(raw.decode("utf-8"), keep)))
+    header.append("-- --keep " + args.keep)
+    for name, run in runs:
+        counts = ", ".join("%s %d" % kv for kv in sorted(run.dropped.items())) or "none"
+        header.append("-- %sdropped: %s" % (name + " " if len(runs) > 1 else "", counts))
+    text = emit(args.module, runs, header)
+    with open(args.output, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="port.py")
+    sub = ap.add_subparsers(dest="command", required=True)
+    c = sub.add_parser("convert")
+    c.add_argument("files", nargs="+")
+    c.add_argument("--keep", required=True)
+    c.add_argument("--module", default="Runs")
+    c.add_argument("--output", required=True)
+    args = ap.parse_args(argv)
+    try:
+        convert(args)
+    except (Refusal, OSError, UnicodeDecodeError) as e:
+        print("port: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
