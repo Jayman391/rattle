@@ -4,25 +4,32 @@
 -- Start the function proof with the registers actually reached by Darwin
 -- and the memory of the thread that has just entered main in MIR.
 
-from Prim.Native.Nat use ℕ, ◌<◌
-from RattleArm64.Step use Registers
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+from RattleArm64.Step use Registers, all_read, all_write
 from RattleBehavior.Behavior use Shows, exited, has_returned
 from RattleBehavior.Proofs.Behavior use last_step
 from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, IsSafe, StartsIn
 from RattleDarwinProcess.Process use
-    DarwinProcess, Reachable, init_process, reachable_unkilled_when_alive, snapshot
+    DarwinProcess, Reachable, init_process, reachable_unkilled_when_alive, rights_of_perms, snapshot
 from RattleDenotation.Platform use calls_in
+from RattleFunction.Agreement use has_byte
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use call_frame
-from RattleFunction.Function use Implements, IsEntry, IsExit, Simulation
-from RattleFunction.Simulation use IsValid, State
+from RattleFunction.Function use Implements, IsEntry, IsExit
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleFunction.Proofs.Compose use WholeSimulation, functions_compose
+from RattleFunction.Simulation use IsValid, State, plain_rights
 from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use Value
 from RattleMachine.Machine use
     Step, Steps, first_step, halted, halts, is_asleep, moves, returned, running, schedules
 from RattleMachine.Thread use Thread, ThreadStep, at_node, new_thread, returns
 from RattleMachine.World use World
+from RattleMemory.Memory use Block
+from RattleMiniArm64Proof.A64.State use may_read_at, may_write_at
 from RattleMiniArm64Proof.Exit use Returned
 from RattleMiniArm64Proof.InitialMemory use Blocks, encode, launched, program
 from RattleMiniArm64Proof.Linker use Loaded, cpu, file, host, main_site
@@ -37,7 +44,8 @@ from RattleThreads.Proofs.Steps.Mir use shows_exit_code
 from RattleTrees.Node use ret
 from RattleTrees.Proofs.Tree use root-node
 from RattleTrees.Tree use pure
-from std.Bool use false
+from native.Bool use all_below_of_forall, of_all_below
+from std.Bool use false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ∥∥₁_map
 from std.Option use none-ne-some, some
@@ -79,14 +87,12 @@ mod _ (link : Loaded) where
           IsEntry (cpu link) (host link).setting (main_site link) (entry_state entry blocks)
       pub runs :
           let now = entry_state entry blocks in
-          Simulation
+          WholeSimulation
             (cpu link)
             (host link).setting
             now
             (IsExit (cpu link) (host link).setting (main_site link) now)
 
-    -- Given matching executions up to the return, safety forces a u8
-    -- result. The remaining MIR and Darwin steps preserve the trace.
     mod _ (run : Invocation) where
       abbrev start : State (cpu link)
       start = entry_state run.entry run.blocks
@@ -97,6 +103,49 @@ mod _ (link : Loaded) where
       abbrev process : DarwinProcess
       process = init_process (file link) link.launch
 
+      -- No MIR access has happened yet. Only the stack is writable under
+      -- plain rights. Reads may also use the image and immutable blocks.
+      stack_access : (a : ℕ)
+          → in_range (host link).setting.stack a ≡ true
+          → ((process.perms a).readable ≡ true) × ((process.perms a).writable ≡ true)
+      stack_access a within =
+          let stack : in_range process.loaded.stack a ≡ true = grind_qf only (within, link.valid) in
+          grind_qf only stack
+
+      readable : (a : ℕ)
+          → may_read_at (host link).setting start a ≡ true
+          → (process.perms a).readable ≡ true
+      readable a allowed =
+          let fixed = λ (b : Block). has_byte a b && not b.writable in
+          by_test (in_range (host link).setting.stack a) (λ within. (stack_access a within).0)
+            λ outside.
+              by_test (any fixed start.memory)
+                (λ present.
+                  let (index, b, found, here) = any_found fixed start.memory present in
+                  (run.memory.permissions index b a found (grind_qf only here)).0)
+                λ absent. grind_qf only (allowed, outside, absent)
+
+      pub entry_access : (address size : ℕ)
+          → let rights = plain_rights (cpu link) (host link).setting start in
+            let actual = rights_of_perms process.perms in
+            (all_read rights address size ≡ true → all_read actual address size ≡ true)
+            × (all_write rights address size ≡ true → all_write actual address size ≡ true)
+      entry_access address size =
+          (λ allowed.
+              let each =
+                of_all_below size (λ i. may_read_at (host link).setting start (address + i))
+                  allowed in
+              all_below_of_forall size (λ i. (process.perms (address + i)).readable)
+                λ i inside. readable (address + i) (each i inside),
+            λ allowed.
+              let each =
+                of_all_below size (λ i. may_write_at (host link).setting start (address + i))
+                  allowed in
+              all_below_of_forall size (λ i. (process.perms (address + i)).writable)
+                λ i inside. (stack_access (address + i) (grind_qf only (each i inside))).1)
+
+      -- Given matching executions up to the return, safety forces a u8
+      -- result. The remaining MIR and Darwin steps preserve the trace.
       pub matches_return :
           IsSafe source
           → (after : State (cpu link))
@@ -186,5 +235,5 @@ mod _ (link : Loaded) where
         called = call_main link now.memory;
         valid = (agreement.well_formed, no_updates, λ _ never. absurd (grind_qf only never));
         entered = at_entry;
-        runs = implements link.source.main site now refl at_entry;
+        runs = functions_compose implements site now at_entry;
       }

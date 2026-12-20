@@ -48,7 +48,7 @@ The [input proof](../../../../bootstrap/arm64/proof/src/InputBytes.antt) checks 
 
 [`observe`](../../../../bootstrap/arm64/proof/src/Relocations.antt) matches either startup outcome to MIR. At `main`, MIR is about to [reserve the first frame](../../../../bootstrap/arm64/proof/src/Entering.antt). For the trap, MIR declines that reservation. Both paths have an empty trace and satisfy the resource bounds.
 
-With enough stack space, [`runs_main`](../../../../bootstrap/arm64/proof/src/Main.antt) starts the function simulation with the registers and memory reached by startup. The first MIR step enters `main` with a caller waiting for its return value.
+With enough stack space, [`runs_main`](../../../../bootstrap/arm64/proof/src/Main.antt) starts the simulation with the registers and memory reached by startup. At that point every memory range the simulation allows a plain instruction to read or write has the corresponding Darwin page permissions. [`functions_compose`](../function/src/Proofs/Compose.antt) follows nested and recursive calls into their callees. Runtime calls still rely on their contracts.
 
 The [launch model](src/Process.antt) follows [XNU’s stack layout](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exec.c#L5484-L5604). It assumes adjacent null-terminated `argv` and `envp` vectors above SP, followed by a possibly separate block of consecutive argument and environment strings. `argv_word`, `envp_word` and `string_byte` prove what the process reads there. The smoke tests inspect all six bounds at `main` with both lists empty, either list empty, and both populated.
 
