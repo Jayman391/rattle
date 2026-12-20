@@ -19,7 +19,7 @@ from RattleArm64.Syntax use brk, trap, udf
 from RattleBehavior.Locals use layout_of_local
 from RattleDarwin.Rows use DarwinRow, darwin_rows
 from RattleDarwinProcess.Dyld use prot_rw, slid_range
-from RattleDarwinProcess.MachO use Destination, MachOFile, darwin_page_size, read_signature
+from RattleDarwinProcess.MachO use Destination, MachOFile, darwin_page_size
 from RattleDarwinProcess.Process use
     DarwinLaunch, fetch_text_word, image_of_process, init_process, is_valid_launch, zero_filled
 from RattleFunction.Processor use Image, function
@@ -77,7 +77,6 @@ from RattleMiniProof.Link.Pieces use
 from RattleMiniProof.Link.Sections use padded
 from RattleMiniProof.Link.Slots use IsRun, contents_at
 from RattleMiniProof.Machine.Placed use has_size
-from RattleMiniProof.Operands.Places use by_option
 from native.Bool use eqb
 from native.List use get_elem?, get_or, length, length-append, length-replicate, replicate
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -239,7 +238,7 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
   InFile file section =
       (bytes : List ℕ) × layout section bytes × HasAt file (start_of hints.sizes section) bytes
 
-  abbrev relocations : List ℕ
+  abbrev pub relocations : List ℕ
   relocations =
       flat_map (pointers_at hints runtime (define source ids (places hints)) (macho hints))
         (entries_in hints Data)
@@ -557,19 +556,6 @@ mod _ (hints : Hints) (dest : Destination) (published : List ℕ) where
       macho_file_from dest hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start))
         published
 
-  -- The signature can resize __LINKEDIT without moving the code and data segments.
-  pub file_layout :
-      (executable.bytes ≡ published)
-      × (executable.text.filesize ≡ text_end hints.sizes)
-      × (executable.text.vmaddr + end_of_image hints.sizes
-          ≡ executable.data_seg.vmaddr + executable.data_seg.vmsize)
-      × (executable.entryoff ≡ offset_of hints (Symbol.Runtime Start))
-      × (executable.data_seg.vmaddr + executable.data_seg.filesize
-          ≡ executable.text.vmaddr + start_of hints.sizes Bss)
-  file_layout =
-      by_option (read_signature published) (λ absent. rw absent (refl, refl, omega, refl, omega))
-        λ _ present. rw present (refl, refl, omega, refl, omega)
-
 -- A signed image may have a new header and link-edit segment. The instructions
 -- from the successful build must still occupy the same range.
 pub record Loaded : Type 0 where
@@ -595,13 +581,13 @@ data_end : (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
 data_end _ _ _ valid = grind_qf only valid
 
 mod _ (link : Loaded) where
-  abbrev file : MachOFile
+  abbrev pub file : MachOFile
   file = executable link.hints link.dest link.published
 
   abbrev pub base : ℕ
   base = link.launch.slide + file.text.vmaddr
 
-  abbrev checked :
+  abbrev pub checked :
       Sections link.source link.ids link.hints link.dest (bytes_from_pieces link.pieces)
   checked = sections link.source link.ids link.hints link.dest link.pieces link.built
 
@@ -636,9 +622,8 @@ mod _ (link : Loaded) where
       → offset < 2 ^ 31 × base + offset + 8 < 2 ^ 47
   places_fit item offset found =
       let within = (fits link.source link.ids link.hints link.dest checked item offset found).2 in
-      let end = (file_layout link.hints link.dest link.published).2 in
       let low = data_end link.dest file link.launch link.valid in
-      omega only (within, link.small, low, end)
+      omega only (within, link.small, low)
 
   -- Stage 0 initializes X28 to zero for the main thread.
   abbrev pub host : Host base
@@ -701,9 +686,8 @@ mod _ (link : Loaded) where
       → let process = init_process file link.launch in
         (process.mem.ram (base + offset) ≡ 0) × (process.perms (base + offset) ≡ prot_rw)
   zero_byte offset low high =
-      let info = file_layout link.hints link.dest link.published in
-      zero_filled link.dest file link.launch link.valid (base + offset) (omega only (low, info.4))
-        (omega only (high, info.2))
+      zero_filled link.dest file link.launch link.valid (base + offset) (omega only low)
+        (omega only high)
 
   pub local_zero : (id : StaticId) (offset : ℕ) (layout : Layout)
       → places link.hints (local_item id) ≡ some offset
@@ -735,12 +719,10 @@ mod _ (link : Loaded) where
   pub loaded_at :
       (offset : ℕ) (body : Code) → Present offset body → AtArm64 image body (base + offset)
   loaded_at offset body (ok, aligned, lo, hi, has) =
-      let (same, size, _, _, _) = file_layout link.hints link.dest link.published in
       loaded_code link.dest file link.launch link.valid image same_code body offset ok aligned
-        (omega only (hi, size))
+        (omega only hi)
         λ i inside.
-          ap (λ bs. get_or bs (offset + i) 0) same
-          ∙ link.text (offset + i) (omega only lo) (omega only (hi, inside))
+          link.text (offset + i) (omega only lo) (omega only (hi, inside))
           ∙ has.byte i (omega only (inside, has_size body ok))
 
   pub system_call_placed : (row : DarwinRow) (offset : ℕ)
@@ -759,8 +741,7 @@ mod _ (link : Loaded) where
       let offset =
         (fits link.source link.ids link.hints link.dest checked (routine_item Start) core.start.0
           core.start.1).0 in
-      let entryoff = (file_layout link.hints link.dest link.published).3 ∙ offset in
-      rw entryoff (loaded_at core.start.0 _ core.start.2)
+      rw offset (loaded_at core.start.0 _ core.start.2)
 
   pub main_address :
       image.entry (function (Program.main_callee link.source) (scalar (int u8)) 1)
@@ -773,7 +754,7 @@ mod _ (link : Loaded) where
       → link.launch.table.resolve (base + offset) ≡ none
   in_text offset body present size =
       (fetch_text_word link.dest file link.launch link.valid offset present.1
-        (omega only (present.3, size, (file_layout link.hints link.dest link.published).1))).0
+        (omega only (present.3, size))).0
 
   pub function_placed : (callee : Callee) (offset : ℕ)
       → places link.hints (function_item callee) ≡ some offset

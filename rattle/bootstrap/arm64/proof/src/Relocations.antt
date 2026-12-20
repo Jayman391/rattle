@@ -1,0 +1,230 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Data seen by the relocation loop after dyld has bound the imports.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Lemmas.Lists use flat_map-map
+from Rattle.link.specs.Memory use pointer_entries
+from Rattle.link.specs.Placement use start_of_item
+from Rattle.link.types use Data, Pointers, Rodata
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use MayBeFilled, entries_of, lists_items
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed
+from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw
+from RattleDarwinProcess.MachO use GotSlot, darwin_page_size
+from RattleDarwinProcess.Process use DarwinProcess, init_process, loaded_constant, loaded_variable
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use all
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Proofs.Quantifiers use All-map, All_of_all
+from RattleMini.Linker.Slots use is_pointer
+from RattleMiniArm64.Directory use
+    Sizes, calls_made, end_of_image, file_end, offset_of, places, start_of, text_end
+from RattleMiniArm64.Linker use bytes_from_pieces
+from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names, payload
+from RattleMiniArm64.Program use define, runtime_or_nothing
+from RattleMiniArm64Proof.Linker use Loaded, base, checked, file, relocations
+from RattleMiniProof.Link.Claim use definition_for
+from RattleMiniProof.Link.Entries use entries_in
+from native.Bool use leb
+from native.List use drop, get_or, get_or-drop, get_or-take, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub same_byte : (end : ℕ) (assembled published : List ℕ)
+    → payload end assembled ≡ payload end published
+    → (a : ℕ) → darwin_page_size ≤ a
+    → a < end
+    → get_or published a 0 ≡ get_or assembled a 0
+same_byte end assembled published same a low high =
+    sym (at_offset published)
+    ∙ ap (λ bytes. get_or bytes (a - darwin_page_size) 0) (sym same)
+    ∙ at_offset assembled
+  where
+    at_offset : (raw : List ℕ) → get_or (payload end raw) (a - darwin_page_size) 0 ≡ get_or raw a 0
+    at_offset raw =
+        let i = a - darwin_page_size in
+        get_or-take (end - darwin_page_size) (drop darwin_page_size raw) i 0
+          (omega only (low, high))
+        ∙ get_or-drop darwin_page_size raw i 0
+        ∙ ap (λ n. get_or raw n 0) (omega only low)
+
+-- Imports keep their original indices even when some slots are unused.
+slots_before : (start limit index : ℕ) (used : List Bool) (names : List String)
+    → start + 8 * (index + length used) ≤ limit
+    → all (λ (slot : GotSlot). leb (slot.vmaddr + 8) limit) (got_slots_of start index used names)
+      ≡ true
+slots_before _ _ _ [] _ _ = refl
+slots_before _ _ _ (_ ∷ _) [] _ = refl
+slots_before start limit index (false ∷ rest) (_ ∷ names) fits =
+    slots_before start limit (suc index) rest names (omega only fits)
+slots_before start limit index (true ∷ rest) (_ ∷ names) fits =
+    let tail = slots_before start limit (suc index) rest names (omega only fits) in
+    rw tail (grind_qf only fits)
+
+mod _ (link : Loaded) where
+  abbrev sizes : Sizes
+  sizes = link.hints.sizes
+
+  abbrev process : DarwinProcess
+  process = init_process (file link) link.launch
+
+  abbrev raw : List ℕ
+  raw = bytes_from_pieces link.pieces
+
+  abbrev pub Mapped : ℕ → List ℕ → PageProt → Type 0
+  Mapped start bytes prot =
+      (i : ℕ)
+      → i < length bytes
+      → let addr = base link + start + i in
+        (process.mem.ram addr ≡ get_or bytes i 0) × (process.perms addr ≡ prot)
+
+  pub record LoadedData : Type 0 where
+    pub pointers :
+        Mapped
+          (start_of sizes Pointers)
+          (relocations link.source link.ids link.hints link.dest)
+          prot_ro
+    pub constants : Mapped (start_of sizes Rodata) (checked link).rodata.0 prot_ro
+    pub variables : Mapped (start_of sizes Data) (checked link).variables.0 prot_rw
+
+  pub data_loaded :
+      payload (file_end sizes) raw ≡ payload (file_end sizes) link.published → LoadedData
+  data_loaded preserved =
+      let sections = checked link in
+      record {
+        pointers =
+            constant (start_of sizes Pointers) _ sections.pointers.0 (omega only)
+              (omega only sections.pointers.1);
+        constants =
+            constant (start_of sizes Rodata) _ sections.rodata.2 (omega only)
+              (omega only (sections.rodata.1.in_file refl).0);
+        variables =
+            variables _ sections.variables.2 (omega only (sections.variables.1.in_file refl).0);
+      }
+    where
+      same : (a : ℕ)
+          → darwin_page_size ≤ a
+          → a < file_end sizes
+          → get_or link.published a 0 ≡ get_or raw a 0
+      same = same_byte (file_end sizes) raw link.published preserved
+
+      constant : (start : ℕ) (bytes : List ℕ)
+          → HasAt raw start bytes
+          → start_of sizes Pointers ≤ start
+          → start + length bytes ≤ start_of sizes Data
+          → Mapped start bytes prot_ro
+      constant start bytes has low high i inside =
+          let dc = (file link).data_const in
+          let off = start + i - text_end sizes in
+          let room : 8 * length (bound_imports (calls_made link.hints)) ≤ darwin_page_size =
+            omega in
+          let after =
+            slots_before dc.vmaddr (dc.vmaddr + off) 0 (bound_imports (calls_made link.hints))
+              import_names (omega only (room, low)) in
+          let (loaded, perm) =
+            loaded_constant link.dest (file link) link.launch link.valid off
+              (omega only (inside, high)) after in
+          let address : link.launch.slide + dc.vmaddr + off ≡ base link + start + i =
+            omega only low in
+          let offset : dc.fileoff + off ≡ start + i = omega only low in
+          ((rw (address, offset) at loaded)
+              ∙ same (start + i) (omega only low) (omega only (high, inside))
+              ∙ has.byte i inside,
+            rw address at perm)
+
+      variables : (bytes : List ℕ)
+          → HasAt raw (start_of sizes Data) bytes
+          → length bytes ≤ sizes.variables
+          → Mapped (start_of sizes Data) bytes prot_rw
+      variables bytes has high i inside =
+          let (loaded, perm) =
+            loaded_variable link.dest (file link) link.launch link.valid i
+              (omega only (high, inside)) in
+          let address : link.launch.slide + (file link).data_seg.vmaddr + i
+              ≡ base link + start_of sizes Data + i =
+            omega in
+          ((rw address at loaded)
+              ∙ same (start_of sizes Data + i) (omega only) (omega only (high, inside))
+              ∙ has.byte i inside,
+            rw address at perm)
+
+  abbrev pub start : ℕ
+  start = base link + start_of sizes Pointers
+
+  abbrev pub end : ℕ
+  end = start + sizes.pointers
+
+  abbrev definitions : List Definition
+  definitions =
+      map
+        (definition_for link.hints (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids (places link.hints)))
+        (entries_in link.hints Data)
+
+  abbrev pub entries : List Entry
+  entries = flat_map (entries_of (base link) (offset_of link.hints)) definitions
+
+  abbrev pub Table : Type 0
+  Table =
+      IsListed (λ a. (process.perms a).readable) (λ a. (process.perms a).writable) process.mem.ram
+        (base link) end entries start
+
+  pub table_loaded : LoadedData → Table
+  unfolding offset_of
+  table_loaded loaded =
+      let hints = link.hints in
+      let run = (checked link).variables.1 in
+      let pointers = (checked link).pointers.1 in
+      let made =
+        definition_for hints (runtime_or_nothing link.source link.ids hints)
+          (define link.source link.ids (places hints)) in
+      let same : flat_map (pointer_entries (offset_of hints)) definitions
+          ≡ relocations link.source link.ids hints link.dest =
+        flat_map-map (pointer_entries (offset_of hints)) made (entries_in hints Data) in
+      let low : base link + end_of_image sizes < 2 ^ 47 = grind_qf only link.valid in
+      let small : (symbol : Symbol) → base link + offset_of hints symbol < 2 ^ 47 =
+        λ _. omega only low in
+      let readable : AllPass (λ a. (process.perms a).readable) (range start (end - start)) =
+        record {
+          each = λ addr lo hi.
+              let i = addr - start in
+              let at : start + i ≡ addr = omega only lo in
+              rw (← at, (loaded.pointers i (omega only (lo, hi, pointers))).1);
+          is_low = omega only low;
+        } in
+      let allowed = λ (it : Definition).
+        MayBeFilled (base link) (offset_of hints) (λ a. (process.perms a).readable)
+          (λ a. (process.perms a).writable) process.mem.ram start end readable small
+          (start_of_item (offset_of hints) it) (size_of it.contents) (pointers_of it.contents) in
+      lists_items (base link) (offset_of hints) (λ a. (process.perms a).readable)
+        (λ a. (process.perms a).writable) process.mem.ram start end readable small definitions
+        (All-map allowed made (entries_in hints Data) λ k d inside.
+          let at = get_or (entries_in hints Data) k d in
+          let it = made at in
+          let valid = run.are_fine k d inside in
+          let fits = run.in_order.within k d inside in
+          let pointers_in =
+            All_of_all (is_pointer hints (size_of it.contents)) (pointers_of it.contents)
+              (grind_qf only valid.has_its_targets) in
+          (λ i p index. grind_qf only (pointers_in i p index), omega only (valid.starts, fits),
+            λ _. record {
+              each = λ addr lo hi.
+                  let i = addr - (base link + start_of sizes Data) in
+                  let here : base link + start_of sizes Data + i ≡ addr =
+                    omega only (valid.starts, fits, lo) in
+                  let part =
+                    loaded.variables i
+                      (omega only (valid.starts, fits, lo, hi, (run.in_file refl).0)) in
+                  rw (← here, part.1);
+              is_low = omega only (valid.starts, fits, low);
+            }))
+        start (omega only (pointers, ap length same))
+        λ i inside. (loaded.pointers i (rw (← same) inside)).0 ∙ ap (λ xs. get_or xs i 0) (sym same)

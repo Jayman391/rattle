@@ -14,7 +14,7 @@ A model of an arm64 Mach-O process on macOS, iOS and the iOS Simulator. The mode
 
 ## Stage 0
 
-For Rattle source, use [the Stage 0 driver](../../../../reference/stage0/README.md#apple-targets). It checks the target, the 2 GiB image bound, the unsigned and signed Mach-O layouts, and equality of the code section across signing. The [function proof](../../../../bootstrap/arm64/Compiled.antt) uses the checked code bytes, the generated MIR and the directory. AnTT checks that the unsigned file contains the supplied pieces in order. It still trusts the driver to supply the results of `antt nf` and the actual file bytes.
+For Rattle source, use [the Stage 0 driver](../../../../reference/stage0/README.md#apple-targets). It checks the target, the 2 GiB image bound and both Mach-O layouts. Signing may change the header page and `__LINKEDIT`. The driver compares every byte between them. The [build proof](../../../../bootstrap/arm64/Compiled.antt) uses those bytes, the generated MIR and the directory. AnTT checks that the unsigned file contains the supplied pieces in order. It still trusts the driver to supply the results of `antt nf` and the actual file bytes.
 
 The [smoke test](../../../../bootstrap/arm64/smoke.sh) builds a fixed MIR program with Rattle's arm64 linker. With AnTT and `build/mounts` ready, run these commands from `rattle/`.
 
@@ -30,9 +30,13 @@ The first command runs the program on macOS. It checks the exact output `ARM64_S
 
 For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. For every valid launch, the first three instructions save `argc`, `argv` and `envp` in X19–X21.
 
-The script gives AnTT the file words, layout and compiler output from `antt nf`. It compares the entire code section, including the runtime and padding inside it. [`loaded_functions`](../../../../bootstrap/arm64/proof/src/Placed.antt) also checks each function at its relocated address. This trusts the script to supply the intended program and the right file.
+The script gives AnTT the file words, layout and compiler output from `antt nf`. It checks the same byte range as the driver, including the runtime, import slots, relocation table, constants and initialized variables. [`loaded_functions`](../../../../bootstrap/arm64/proof/src/Placed.antt) also checks each function at its relocated address. This trusts the script to supply the intended program and the right file.
 
 The [linker proof](../../../../bootstrap/arm64/proof/src/Linker.antt) starts with a successful result for each piece. It recovers the sections, pointer list and code slots, including startup, the fixed runtime routines and the requested Darwin wrappers. The BSS and thread-local jobs check their entries even though they emit no bytes. For each linked thread-local variable, the proof checks the slot against the MIR layout and shows that its bytes start writable and zero-filled.
+
+The [loader proof](../../../../bootstrap/arm64/proof/src/Relocations.antt) shows that dyld binds imports inside the GOT page. The relocation table and constants retain their bytes and are read-only. Initialized variables start writable. Each 24-byte relocation record has two readable offsets and names a writable eight-byte destination above the table.
+
+Changing `A` to `@` in the smoke program’s string and re-signing it left the exit status at 42. The code check alone accepted it. The data check rejected it, along with edits to the relocation record and the variable it initializes.
 
 [MatchesMIR](../../../../bootstrap/arm64/backend/tests/src/Lib.antt) checks six complete runs of the same typed program. Each starts at a valid launch with a nonzero slide, checks the relocated pointer and stack bounds at `main`, and reaches an exit with the same status and full event trace as a possible MIR execution. This includes the bytes sent to `write` and the stack argument to `fcntl`. The four native cases above are joined by a short write and an interrupted `dup` in the model.
 

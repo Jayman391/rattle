@@ -10,10 +10,10 @@ from Rattle.base.specs.Item use item_id
 from Rattle.link.types use Data
 from RattleDarwin.Rows use DarwinRow, darwin_rows
 from RattleDarwinProcess.MachO use
-    Destination, GotSlot, MachOFile, cpu_subtype_arm64_all, cpu_type_arm64, darwin_page_size,
-    dyld_path, libsystem_ordinal, libsystem_path, mh_dyldlink, mh_execute, mh_magic_64, mh_noundefs,
-    mh_pie, mh_twolevel, platform_id, read_signature, runtime_min_os, vm_prot_exec, vm_prot_read,
-    vm_prot_write, with_code_signature
+    Destination, GotSlot, MachOFile, Segment64, cpu_subtype_arm64_all, cpu_type_arm64,
+    darwin_page_size, dyld_path, libsystem_ordinal, libsystem_path, mh_dyldlink, mh_execute,
+    mh_magic_64, mh_noundefs, mh_pie, mh_twolevel, platform_id, read_signature, runtime_min_os,
+    signed_linkedit, vm_prot_exec, vm_prot_read, vm_prot_write
 pub from RattleDarwinProcess.MachO use same_str
 from RattleLemmas.Digits use to_le_bytes
 from RattleLemmas.Lists use flat_map
@@ -21,7 +21,7 @@ from RattleLemmas.Text use codes
 from RattleLemmas.Widths use w16, w32, w64
 from RattleMiniArm64.Directory use Sizes, data_const_end, end_of_image, file_end, start_of, text_end
 from native.Bool use eqb, ltb
-from native.List use drop, length, replicate
+from native.List use drop, length, replicate, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -336,6 +336,10 @@ header_page dest sizes calls entryoff =
 
 -- ---- Refinement model view (`RattleDarwinProcess.MachO.MachOFile`)
 
+-- Signing can change load commands and __LINKEDIT. Everything between them is fixed.
+abbrev pub payload : (linkedit : ℕ) → List ℕ → List ℕ
+payload linkedit bytes = take (linkedit - darwin_page_size) (drop darwin_page_size bytes)
+
 abbrev pub got_slots_of : (addr idx : ℕ) → List Bool → List String → List GotSlot
 got_slots_of _ _ [] _ = []
 got_slots_of _ _ (_ ∷ _) [] = []
@@ -354,7 +358,18 @@ macho_file_from dest sizes calls entryoff bytes =
     let data_filesz = file_end sizes - data_off in
     let data_vmsz = end_of_image sizes - data_off in
     let le_off = file_end sizes in
-    let file : MachOFile = record {
+    let signature = read_signature bytes in
+    let metadata : Segment64 = record {
+      segname = "__LINKEDIT";
+      vmaddr = image_base_vmaddr + end_of_image sizes;
+      vmsize = darwin_page_size;
+      fileoff = le_off;
+      filesize = length (linkedit_layout sizes calls entryoff).bytes;
+      maxprot = vm_prot_read;
+      initprot = vm_prot_read;
+      sections = [];
+    } in
+    record {
       magic = mh_magic_64;
       cputype = cpu_type_arm64;
       cpusubtype = cpu_subtype_arm64_all;
@@ -413,16 +428,7 @@ macho_file_from dest sizes calls entryoff bytes =
         initprot = vm_prot_read + vm_prot_write;
         sections = [];
       };
-      linkedit = record {
-        segname = "__LINKEDIT";
-        vmaddr = image_base_vmaddr + end_of_image sizes;
-        vmsize = darwin_page_size;
-        fileoff = le_off;
-        filesize = length (linkedit_layout sizes calls entryoff).bytes;
-        maxprot = vm_prot_read;
-        initprot = vm_prot_read;
-        sections = [];
-      };
+      linkedit = signed_linkedit metadata signature;
       entryoff = entryoff;
       requested_stack = main_stack_size;
       got = got_slots_of (image_base_vmaddr + dc_off) 0 (bound_imports calls) import_names;
@@ -434,6 +440,5 @@ macho_file_from dest sizes calls entryoff bytes =
         record { name = header_symbol; vmaddr = image_base_vmaddr },
         record { name = main_symbol; vmaddr = image_base_vmaddr + entryoff },
       ];
-      code_signature = none;
-    } in
-    elim (read_signature bytes) [ none ↦ file | some sig ↦ with_code_signature file sig bytes ]
+      code_signature = signature;
+    }

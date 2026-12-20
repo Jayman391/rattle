@@ -7,6 +7,7 @@
     "Rattle.link": "../../../build/mounts/link",
     "Rattle.object": "../../../build/mounts/object",
     "Rattle.runtime": "../../../build/mounts/runtime",
+    "Rattle.runtime_theory": "../../../build/mounts/runtime_theory",
     "Rattle.x64_refinement": "../../../build/mounts/x64_refinement",
     "RattleArm64": "../../../compiler/backend/refinement/arm64",
     "RattleBehavior": "../../../compiler/backend/refinement/behavior",

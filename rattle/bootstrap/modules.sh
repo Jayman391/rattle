@@ -51,7 +51,11 @@ image_words() {
     echo "incomplete Mach-O word" >&2
     return 1
   fi
-  od -An -v -tu8 < "$1" | awk '
+  od -An -v -tu8 < "$1" | word_rows
+}
+
+word_rows() {
+  awk '
     { for (i = 1; i <= NF; i++) {
         if (n % 64 == 0) printf "  [ "
         printf "%s, ", $i

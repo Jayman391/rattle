@@ -518,16 +518,20 @@ is_valid_object f =
 
 -- ## `LC_CODE_SIGNATURE` preservation
 
+abbrev pub signed_linkedit : Segment64 → Option CodeSignature → Segment64
+signed_linkedit segment none = segment
+signed_linkedit segment (some sig) =
+    let size = sig.dataoff + sig.datasize - segment.fileoff in
+    record segment { filesize = size; vmsize = align_up_16k size }
+
 -- Replacing or attaching an `LC_CODE_SIGNATURE` inside `__LINKEDIT` preserves every code/data
 -- segment, GOT binding, TLV descriptor, entry point, and export symbol.
 abbrev pub with_code_signature : MachOFile → CodeSignature → List ℕ → MachOFile
-with_code_signature f sig new_bytes =
-    let size = sig.dataoff + sig.datasize - f.linkedit.fileoff in
-    record f {
-      bytes = new_bytes;
-      linkedit = record f.linkedit { filesize = size; vmsize = align_up_16k size };
-      code_signature = some sig;
-    }
+with_code_signature f sig new_bytes = record f {
+  bytes = new_bytes;
+  linkedit = signed_linkedit f.linkedit (some sig);
+  code_signature = some sig;
+}
 
 pub codesign_preserves_segments : (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
     → let signed = with_code_signature f sig new_bytes in

@@ -18,6 +18,7 @@ from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌∙◌, ◌≡◌
 
@@ -192,21 +193,32 @@ bind_got_slots table slide (slot ∷ rest) base =
     bind_got_slots table slide rest
       (write_le 8 (target_address table slot) (slide + slot.vmaddr) base)
 
--- A chained fixup can change only a word in __DATA_CONST.
+-- A fixup writes one word. Its bound may be a whole segment or just the GOT page.
+pub outside_bindings :
+    (table : TrampolineTable) (slide : ℕ) (test : GotSlot → Bool) (slots : List GotSlot)
+    (ram : ℕ → ℕ) (addr : ℕ)
+    → all test slots ≡ true
+    → ((slot : GotSlot)
+        → test slot ≡ true
+        → (addr < slide + slot.vmaddr) ⊎ (slide + slot.vmaddr + 8 ≤ addr))
+    → bind_got_slots table slide slots ram addr ≡ ram addr
+outside_bindings _ _ _ [] _ _ _ _ = refl
+outside_bindings table slide test (slot ∷ rest) ram addr bound outside =
+    let target = target_address table slot in
+    outside_bindings table slide test rest (write_le 8 target (slide + slot.vmaddr) ram) addr
+      (grind_qf only bound) outside
+    ∙ write_le_outside 8 target (slide + slot.vmaddr) addr ram (outside slot (grind_qf only bound))
+
 pub outside_got :
     (table : TrampolineTable) (slide : ℕ) (dc : Segment64) (slots : List GotSlot) (ram : ℕ → ℕ)
     (addr : ℕ)
     → all (is_non_interposed_got dc) slots ≡ true
     → in_range (slid_range slide dc) addr ≡ false
     → bind_got_slots table slide slots ram addr ≡ ram addr
-outside_got _ _ _ [] _ _ _ _ = refl
-outside_got table slide dc (slot ∷ rest) ram addr bound outside =
-    let target = target_address table slot in
-    outside_got table slide dc rest (write_le 8 target (slide + slot.vmaddr) ram) addr
-      (grind_qf only bound) outside
-    ∙ write_le_outside 8 target (slide + slot.vmaddr) addr ram (grind_qf only (bound, outside))
+outside_got table slide dc slots ram addr bound outside =
+    outside_bindings table slide (is_non_interposed_got dc) slots ram addr bound
+      λ _ fits. grind_qf only (fits, outside)
 
--- Initial loaded image state before `_main` executes: `__DATA_CONST` is already sealed `R--`!
 pub record LoadedMachO : Type 0 where
   pub file : MachOFile
   pub slide : ℕ

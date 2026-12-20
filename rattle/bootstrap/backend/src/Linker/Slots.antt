@@ -92,13 +92,14 @@ mod _ (hints : Hints) where
     bytes = file_bytes;
   }
 
+  abbrev pub is_pointer : (size : ℕ) → Pointer → Bool
+  is_pointer size own =
+      leb (own.offset + 8) size && (ltb own.addend (2 ^ 32) && is_defined hints own.target)
+
   abbrev pub has_targets : (size : ℕ) → Contents → Bool
   has_targets size contents =
       all (λ (it : Relocation Symbol). is_defined hints it.target) (relocations_of contents)
-      && all
-          (λ (it : Pointer).
-            leb (it.offset + 8) size && (ltb it.addend (2 ^ 32) && is_defined hints it.target))
-          (pointers_of contents)
+      && all (is_pointer size) (pointers_of contents)
 
   mod _ (runtime : Unit {0} → List Definition)
       (define : Item → (offset : ℕ) → Option Contents) where

@@ -152,7 +152,7 @@ check_apple() {
   codesign --verify --strict signed
   cat > src/Image.antt <<SOURCE
 from Prim.Native.Nat use ℕ, ◌^◌, ◌≤◌
-from Build.Compiled use Contract, functions, text
+from Build.Compiled use Contract, compiled, contents
 from Build.Layout use value as hints
 from Build.Statics use value as ids
 from Build.Whole use value as source
@@ -195,13 +195,13 @@ SOURCE
   cat >> src/Image.antt <<SOURCE
 pub exact : bytes_from_pieces pieces ≡ executable
 exact = refl
-pub preserved : text (bytes_from_pieces pieces) ≡ text signed
+pub preserved : contents (bytes_from_pieces pieces) ≡ contents signed
 preserved = refl
 
 pub checked : (launch : DarwinLaunch) (built : Built source ids hints $dest pieces)
     (valid : is_valid_launch $dest (macho hints $dest signed) launch ≡ true)
     → Contract $dest pieces signed launch built valid small preserved
-checked launch built valid = functions $dest pieces signed launch built valid small preserved
+checked launch built valid = compiled $dest pieces signed launch built valid small preserved
 SOURCE
   echo 'pub mod Image' >>src/Lib.antt
   "$ANTT" check --no-cache --step-limit 400000000000 --memory-limit 256GiB src/Image.antt >image.log 2>&1 ||

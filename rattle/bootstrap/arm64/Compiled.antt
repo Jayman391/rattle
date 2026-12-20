@@ -1,44 +1,35 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- The function theorem for the source and layout used by this build.
+-- The loader and function theorems for the source and layout used by this build.
 
 from Build.Layout use value as hints
 from Build.Statics use value as ids
 from Build.Whole use value as source
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌^◌, ◌≤◌
 from RattleArm64.Processor use arm64
-from RattleDarwinProcess.MachO use Destination, darwin_page_size
+from RattleDarwinProcess.MachO use Destination
 from RattleDarwinProcess.Process use DarwinLaunch, is_valid_launch
 from RattleFunction.Function use Implements
-from RattleMiniArm64.Directory use end_of_image, places
+from RattleMiniArm64.Directory use end_of_image, file_end, places
 from RattleMiniArm64.Linker use bytes_from_pieces
+from RattleMiniArm64.MachO use payload
 from RattleMiniArm64Proof.Entering use linked_implements, supported
 from RattleMiniArm64Proof.Host use mini_abi
 from RattleMiniArm64Proof.Linker use Built, Loaded, base, executable, host
-from native.List use drop, get_or, get_or-drop, get_or-take, take
+from RattleMiniArm64Proof.Relocations use LoadedData, Table, data_loaded, same_byte, table_loaded
 from std.Bool use true
 from std.List use List
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, ◌≡◌
 
-abbrev pub text : List ℕ → List ℕ
-text bytes = take hints.sizes.text (drop darwin_page_size bytes)
-
-abbrev at_offset : (file : List ℕ) (a : ℕ)
-    → darwin_page_size ≤ a
-    → a < darwin_page_size + hints.sizes.text
-    → get_or (text file) (a - darwin_page_size) 0 ≡ get_or file a 0
-at_offset file a lo hi =
-    let i = a - darwin_page_size in
-    get_or-take hints.sizes.text (drop darwin_page_size file) i 0 (omega only (lo, hi))
-    ∙ get_or-drop darwin_page_size file i 0
-    ∙ ap (λ n. get_or file n 0) (omega only lo)
+abbrev pub contents : List ℕ → List ℕ
+contents = payload (file_end hints.sizes)
 
 mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch : DarwinLaunch)
     (built : Built source ids hints dest pieces)
     (valid : is_valid_launch dest (executable hints dest bytes) launch ≡ true)
     (small : end_of_image hints.sizes ≤ 2 ^ 31)
-    (preserved : text (bytes_from_pieces pieces) ≡ text bytes) where
+    (preserved : contents (bytes_from_pieces pieces) ≡ contents bytes) where
   abbrev program : Loaded
   program = record {
     source = source;
@@ -53,9 +44,8 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
     arm = refl;
     small = small;
     text = λ a lo hi.
-        sym (at_offset bytes a lo hi)
-        ∙ ap (λ file. get_or file (a - darwin_page_size) 0) (sym preserved)
-        ∙ at_offset (bytes_from_pieces pieces) a lo hi;
+        same_byte (file_end hints.sizes) (bytes_from_pieces pieces) bytes preserved a lo
+          (omega only hi);
   }
 
   covers_bodies : supported program ≡ true
@@ -75,8 +65,12 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
 
   abbrev pub Contract : Type 1
   Contract =
-      (id : ℕ)
-      → Implements (arm64 (mini_abi (base program) (places hints))) (host program).setting id
+      LoadedData program
+      × Table program
+      × ((id : ℕ)
+          → Implements (arm64 (mini_abi (base program) (places hints))) (host program).setting id)
 
-  pub functions : Contract
-  functions = linked_implements program covers_bodies
+  pub compiled : Contract
+  compiled =
+      let loaded = data_loaded program preserved in
+      (loaded, table_loaded program loaded, linked_implements program covers_bodies)

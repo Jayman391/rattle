@@ -30,12 +30,12 @@ from RattleDarwinInputs.Inputs use Inputs, are_possible
 from RattleDarwinProcess.Behavior use darwin_bytes_for
 from RattleDarwinProcess.Dyld use
     LibSysSym, LoadedMachO, PageProt, TrampolineTable, dyld_load_preserves_wx, imports_resolve,
-    is_valid_slide, is_wx_prot, load_macho, load_segments, main_registers, outside_got, prot_none,
-    prot_rw, prot_rx, slid_range, sym_abort, sym_error, sym_exit, sym_main_return_exit, sym_mmap,
-    sym_mprotect, sym_munmap, sym_os_sync_wait, sym_os_sync_wait_deadline, sym_os_sync_wait_timeout,
-    sym_os_sync_wake_all, sym_os_sync_wake_any, sym_pthread_create, sym_pthread_detach,
-    sym_pthread_exit, sym_pthread_self, sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait,
-    sym_ulock_wait2, sym_ulock_wake
+    is_valid_slide, is_wx_prot, load_macho, load_segments, main_registers, outside_bindings,
+    outside_got, prot_none, prot_ro, prot_rw, prot_rx, slid_range, sym_abort, sym_error, sym_exit,
+    sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_os_sync_wait,
+    sym_os_sync_wait_deadline, sym_os_sync_wait_timeout, sym_os_sync_wake_all, sym_os_sync_wake_any,
+    sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_sched_yield,
+    sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake
 from RattleDarwinProcess.LibSystem use
     AbortCallEffect, ErrorCallEffect, ExitCallEffect, MmapOutcome, MprotectOutcome, MunmapEffect,
     PosixCallEffect, PthreadCreateOutcome, PthreadDetachEffect, PthreadExitEffect,
@@ -48,7 +48,7 @@ from RattleDenotation.Platform use
     Event, Exchange, OpenCall, calls_in, replied, requested, spawn_refused
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, updates
 from RattleLanguage.Bytes use Range, in_range, overlap, range
-from RattleLanguage.Options use is_some
+from RattleLanguage.Options use all, is_some
 from RattleMemory.Memory use ThreadId
 from native.Bool use all_below, eqb, leb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
@@ -258,6 +258,53 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
       (preserved ∙ mapped, grind_qf only (valid, inside), inside,
         byte_bound f (grind_qf only valid) off)
 
+  pub loaded_constant : (off : ℕ)
+      → off < f.data_const.filesize
+      → all (λ slot. leb (slot.vmaddr + 8) (f.data_const.vmaddr + off)) f.got ≡ true
+      → let addr = launch.slide + f.data_const.vmaddr + off in
+        let initial = init_process f launch in
+        (initial.mem.ram addr ≡ read_file_byte f.bytes (f.data_const.fileoff + off))
+        × (initial.perms addr ≡ prot_ro)
+  loaded_constant off fits after =
+      let addr = launch.slide + f.data_const.vmaddr + off in
+      let inside : in_range (slid_range launch.slide f.data_const) addr ≡ true =
+        grind_qf only (valid, fits) in
+      let above =
+        outside_bindings launch.table launch.slide
+          (λ slot. leb (slot.vmaddr + 8) (f.data_const.vmaddr + off)) f.got
+          (load_segments f launch.slide) addr after λ _ low. grind_qf only low in
+      let outside : in_range (slid_range launch.slide f.data_seg) addr ≡ false =
+        grind_qf only (valid, inside) in
+      (above ∙ (grind_qf only (inside, outside, fits)), grind_qf only (valid, inside))
+
+  data_byte : (addr : ℕ)
+      → in_range (slid_range launch.slide f.data_seg) addr ≡ true
+      → let off = addr - (launch.slide + f.data_seg.vmaddr) in
+        let initial = init_process f launch in
+        (initial.mem.ram addr
+          ≡ cond
+              (ltb off f.data_seg.filesize)
+              (read_file_byte f.bytes (f.data_seg.fileoff + off))
+              0)
+        × (initial.perms addr ≡ prot_rw)
+  data_byte addr inside =
+      let after_fixups =
+        outside_got launch.table launch.slide f.data_const f.got (load_segments f launch.slide) addr
+          (grind_qf only valid) (grind_qf only (valid, inside)) in
+      (after_fixups ∙ (rw inside), grind_qf only (valid, inside))
+
+  pub loaded_variable : (off : ℕ)
+      → off < f.data_seg.filesize
+      → let addr = launch.slide + f.data_seg.vmaddr + off in
+        let initial = init_process f launch in
+        (initial.mem.ram addr ≡ read_file_byte f.bytes (f.data_seg.fileoff + off))
+        × (initial.perms addr ≡ prot_rw)
+  loaded_variable off fits =
+      let addr = launch.slide + f.data_seg.vmaddr + off in
+      let inside : in_range (slid_range launch.slide f.data_seg) addr ≡ true =
+        grind_qf only (valid, fits) in
+      let (mapped, perms) = data_byte addr inside in (mapped ∙ (grind_qf only fits), perms)
+
   pub zero_filled : (addr : ℕ)
       → launch.slide + f.data_seg.vmaddr + f.data_seg.filesize ≤ addr
       → addr < launch.slide + f.data_seg.vmaddr + f.data_seg.vmsize
@@ -266,10 +313,7 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
   zero_filled addr low high =
       let inside : in_range (slid_range launch.slide f.data_seg) addr ≡ true =
         grind_qf only (low, high) in
-      let after_fixups =
-        outside_got launch.table launch.slide f.data_const f.got (load_segments f launch.slide) addr
-          (grind_qf only valid) (grind_qf only (valid, inside)) in
-      (after_fixups ∙ (grind_qf only (inside, low)), grind_qf only (valid, inside))
+      let (mapped, perms) = data_byte addr inside in (mapped ∙ (grind_qf only low), perms)
 
   pub fetch_text_word : (off : ℕ)
       → off % 4 ≡ 0

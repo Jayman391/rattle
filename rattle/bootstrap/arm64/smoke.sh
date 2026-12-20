@@ -70,8 +70,8 @@ from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Re
 from RattleDarwinProcessTests use Reached, run_calls, test_table
 from RattleLanguage.Proofs.Options use All
 from RattleMini.Code use Code, bytes_before, is_valid
-from RattleMiniArm64.Linker use bytes_from_words
-from RattleMiniArm64.MachO use linkedit_layout
+from RattleMiniArm64.Linker use bytes_from_pieces, bytes_from_words
+from RattleMiniArm64.MachO use linkedit_layout, payload
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_functions
 from RattleMiniArm64Tests use
     MatchesMIR, Overflowed, constrained_stack, run_guard, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
@@ -92,6 +92,11 @@ $rows
 
 pub same_text : take layout.0 (drop darwin_page_size file.bytes) ≡ bytes_from_words (get ($text_words) tt)
 same_text = refl
+
+pub same_payload : payload file.linkedit.fileoff file.bytes ≡ payload file.linkedit.fileoff (bytes_from_pieces [
+$expected
+])
+same_payload = refl
 
 abbrev functions : List (ℕ × Code)
 functions = get ($bodies) tt
@@ -152,11 +157,6 @@ bodies=$(smoke_value Bodies 'Option (List (ℕ × RattleMini.Code.Code))' smoke_
 # The smoke fixture has one text batch, immediately after the header.
 text_words=$(smoke_value TextWords 'Option (List ℕ)' "smoke_piece $dest 1")
 layout=$(smoke_value Layout 'Option (ℕ × ℕ × ℕ × ℕ)' smoke_layout)
-if "$check_only"; then
-  check_image Image "$2"
-  exit 0
-fi
-
 count=$(smoke_value Count 'ℕ' smoke_piece_count)
 : > "$work/words"
 for ((index = 0; index < count; index++)); do
@@ -172,6 +172,12 @@ for ((index = 0; index < count; index++)); do
   esac
   grep -oE '[0-9]+' <<< "${piece#std.Option.some}" >> "$work/words"
 done
+
+expected=$(word_rows < "$work/words")
+if "$check_only"; then
+  check_image Image "$2"
+  exit 0
+fi
 
 # Each word is 8 bytes, least significant first.
 { echo 'obase=16'; cat "$work/words"; } | bc \
