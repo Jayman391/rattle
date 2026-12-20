@@ -56,7 +56,7 @@ from std.Bool use cond, true
 from std.List use []
 from std.Logic use inl, inr
 from std.Option use Option, none, some, some-injective
-from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 mod _ {image_base : ℕ} (this : Activation image_base) where
   abbrev machine : RattleFunction.Processor.Processor
@@ -143,7 +143,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     caller p = or_fault (some (ptr p)) >>= λ v.
         finish_with this.prepared.context (local_types this.prepared.f) locals target v >>= rest
 
-    save_pointer : (h : Heap) (cpu : Cpu Registers) (p : Pointer) (word : Word)
+    pub save_pointer : (h : Heap) (cpu : Cpu Registers) (p : Pointer) (word : Word)
         → Ready this scope locals h.memory cpu
         → IsWellFormed this.host.setting h.memory cpu.bytes
         → IsPublic (Described this) h.memory p.provenance
@@ -152,7 +152,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             (the_frame this)
             (RattleMiniArm64Proof.Invariant.rights_in this h)
             cpu.bytes word
-        → value_of (the_frame this) cpu.bytes word ≡ p.address
+        → value_of (the_frame this) cpu.bytes word % 2 ^ 64 ≡ p.address % 2 ^ 64
         → At this goal scope.frames (caller p) h pc cpu
     save_pointer h cpu p word ready wf public compiled can same =
         rw
@@ -163,8 +163,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             (λ changed. next changed h cpu) (ptr p)
             (set_local this {h = h} ready wf target home listed command (ptr p) (of_word word)
               (pos p.address) compiled refl public
-              (gives_word (scene this {h = h} ready wf) 8 word p.address can
-                (ap (λ a. a % 256 ^ 8) same))))
+              (gives_word (scene this {h = h} ready wf) 8 word p.address can (omega only same))))
 
     statics : (id : StaticId) (offset : ℕ)
         → this.host.places (static_item id) ≡ some offset
@@ -182,7 +181,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               static_answer (Described this) id h.memory p later wf gives in
             rw same (
               save_pointer h cpu p (address_of (static_item id)) ready wf public compiled tt
-                (rw located (sym (address ∙ linked))))
+                (rw located (ap (λ a. a % 2 ^ 64) (sym (address ∙ linked)))))
 
     thread_address : (id : StaticId) (offset : ℕ) (layout : Layout)
         → this.host.places (local_item id) ≡ some offset
@@ -202,9 +201,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           let here : cur.thread ≡ at_builtin lookup caller this.site.callers =
             rw (root-node (op (inl lookup) caller)) at thread in
           let address = (this.host.setting.thread_pointer + (image_base + offset)) % 2 ^ 64 in
-          let current_frame =
-            subst⁻¹ (Ready this scope locals cur.memory) current
-              (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready) in
+          let current_frame : Ready this scope locals cur.memory cur.cpu =
+            rw (mem, current) ready in
           let found : Finds this.host.setting cur.thread address
               (λ p. resumed (caller p) this.site.callers) =
             rw here (finds_thread_local linked) in
@@ -279,10 +277,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               (static_item id))
             _ code in
         let (offset, located, same) = bind_found (this.host.places (static_item id)) _ where_at in
-        let wf =
-          subst (λ m. IsWellFormed this.host.setting m cpu.bytes) mem
-            (subst (λ (s : Cpu Registers). IsWellFormed this.host.setting cur.memory s.bytes)
-              current valid.0) in
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
         let cont = finish_with this.prepared.context (local_types this.prepared.f) locals target in
         let run =
           statics {scope = scope} {goal = goal} {locals = locals} {pc = pc} listed

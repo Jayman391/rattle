@@ -15,23 +15,28 @@ from RattleLanguage.Layout.Rules use Arrangement, Extent
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
-    Constant, Constants, Function, Generics, Impl, Operand, Rvalue, Static, StaticId, Term, Ty,
-    aggregate_constant, function_constant, int, next_constant, no_constants, repeat_constant,
-    scalar_constant, static_constant, table_constant, type_term
+    Constant, Constants, Function, Generics, Impl, Operand, Place, Rvalue, Static, StaticId, Term,
+    Ty, aggregate_constant, deref, element_of, field_of, function_constant, further, int,
+    next_constant, no_constants, repeat_constant, scalar_constant, static_constant, table_constant,
+    type_term, unaligned
 from RattleLanguage.Target use apple_arm64, x86_64
 from RattleLanguage.Types use
-    Concrete, Declarations, Environment, add_terms, concrete_term, environment_by, instantiate,
-    maybe_uninit_of, part_of, same_type, scalar, variants_of
+    Concrete, Declarations, Environment, add_terms, array_of, concrete_term, environment_by,
+    instantiate, maybe_uninit_of, part_of, same_type, scalar, simd_of, variants_of
 from RattleLanguage.Value use Value
 from RattleMini.Chunks use Chunk, lay, repeated, sorted, zeros
 from RattleMini.Data use
     all_closed, as_elements, by_semantics, chunks_of, closed, closed_context, elements_of,
     fields_of, is_restricted, local_contents, method_word, part_word, rows, scalar_chunks,
     static_datum, table_datum, tag_pieces, word
+from RattleMini.Frames use Plan
 from RattleMini.Item use Places
-from RattleMini.Layouts use arrange_by, arrangement, extent, extent_by, level, unless_known, usual
-from RattleMini.Objects use alignment, size
+from RattleMini.Layouts use
+    arrange_by, arrangement, extent, extent_by, find_field, level, unless_known, usual
+from RattleMini.Objects use Object, advance, alignment, element, field, object, size
+from RattleMini.Operands use local, place, read_word
 from RattleMini.Settled use settled
+from RattleMini.Words use Word
 from RattleMiniProof.Objects.Layouts use extent_agrees
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
@@ -299,6 +304,55 @@ pub read_as_x86 : (c : Context)
 read_as_x86 c is_arm64 locals op =
     subst (λ it. read (ctx_as_x86 c) locals op ≡ read it locals op) (ctx_as_arm64_eq c is_arm64)
       refl
+
+-- Place calculations use field offsets and element sizes, never the page size.
+mod _ (d : Declarations) (target : d.target ≡ apple_arm64) where
+  find_field_same : (ty : Concrete) (variant index : ℕ)
+      → find_field (as_x86 d) ty variant index ≡ find_field d ty variant index
+  unfolding find_field
+  find_field_same (array_of ty _) _ _ = rw (extent_as_x86 d target ty) refl
+  find_field_same (simd_of ty _) _ _ = rw (extent_as_x86 d target ty) refl
+  find_field_same ty _ _ =
+      rw (arrangement_as_x86 d target ty, fun_ext (variants_of_as_x86 d target)) refl
+
+  advance_same : (it : Object) (n : Word) → advance (as_x86 d) it n ≡ advance d it n
+  unfolding advance
+  advance_same it _ = rw (size_as_x86 d target it.type) refl
+
+  element_same : (it : Object) (n : Word) → element (as_x86 d) it n ≡ element d it n
+  unfolding element
+  element_same (record { address = a; type = array_of ty count }) n =
+      rw (size_as_x86 d target (array_of ty count), advance_same (object a ty) n) refl
+  element_same (record { address = a; type = simd_of ty count }) n =
+      rw (size_as_x86 d target (simd_of ty count), advance_same (object a ty) n) refl
+  element_same (record { address = _; type = ty }) _ = rw (size_as_x86 d target ty) refl
+
+mod _ (c : Context) (target : c.declarations.target ≡ apple_arm64) (plan : Plan)
+    (places : Places) where
+  word_same : (a : Operand) → read_word (ctx_as_x86 c) plan places a ≡ read_word c plan places a
+  unfolding read_word RattleMini.Operands.read local
+  word_same a =
+      subst (λ it. read_word (ctx_as_x86 c) plan places a ≡ read_word it plan places a)
+        (ctx_as_arm64_eq c target) refl
+
+  pub place_as_x86 :
+      (name : Place) → place (ctx_as_x86 c) plan places name ≡ place c plan places name
+  unfolding place field
+  place_as_x86 (deref a ty) = rw (word_same a, concrete_as_x86 c target ty) refl
+  place_as_x86 (field_of name variant index) = rw (place_as_x86 name) (
+      bind_congr (place c plan places name) _ _ λ it.
+        rw (size_as_x86 c.declarations target it.type,
+            find_field_same c.declarations target it.type variant index)
+          refl)
+  place_as_x86 (element_of name a) =
+      rw (place_as_x86 name, word_same a)
+        (bind_congr (place c plan places name) _ _
+          λ it. bind_congr (read_word c plan places a) _ _ (element_same c.declarations target it))
+  place_as_x86 (further name a) =
+      rw (place_as_x86 name, word_same a)
+        (bind_congr (place c plan places name) _ _
+          λ it. bind_congr (read_word c plan places a) _ _ (advance_same c.declarations target it))
+  place_as_x86 (unaligned name) = place_as_x86 name
 
 pub evaluate_as_x86 : (c : Context)
     → c.declarations.target ≡ apple_arm64

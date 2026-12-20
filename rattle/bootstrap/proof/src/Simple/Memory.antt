@@ -58,7 +58,8 @@ from RattleMiniProof.Objects.Addresses use points_of_is, sum_is
 from RattleMiniProof.Objects.Layouts use size_found
 from RattleMiniProof.Objects.Scalars use gives_of_denotes
 from RattleMiniProof.Objects.Variants use variant_has_layout, variant_of_tag
-from RattleMiniProof.Operands.Places use by_option, located, number_value, on_x86, still_points
+from RattleMiniProof.Operands.Places use
+    by_option, located, number_value, on_x86, places_in, still_points
 from RattleMiniProof.Operands.Reading use item_found, local_found, reads
 from RattleMiniProof.Simple.Claims use Evaluates, IsSimple
 from RattleMiniProof.Simple.Memory.Steps use
@@ -97,7 +98,7 @@ evaluates_load from target home command is_home found goal locals h pc s next no
         layout.decode in
     let action =
       λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer) in
-    elim (located (view_of now) from own is_place) [
+    elim (located (places_in (view_of now)) from own is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
@@ -106,7 +107,8 @@ evaluates_load from target home command is_home found goal locals h pc s next no
               (home_facts this target home is_home) (rw (some-injective own it same) moves)
               has_layout is_public
               (λ touched.
-                still_points (view_of (touching now touched)) from own pointer is_place finds)
+                still_points (places_in (view_of (touching now touched))) from own pointer is_place
+                  finds)
               rest)
     ]
 
@@ -116,7 +118,7 @@ evaluates_address_of name target home command is_home found goal locals h pc s n
     let (it, is_place, sets) =
       bind_found (place this.context this.plan this.host.places name) _ found in
     let action = λ (pointer : Pointer) (_ : Concrete). gives (ptr pointer) in
-    elim (located (view_of now) name it is_place) [
+    elim (located (places_in (view_of now)) name it is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, points, is_public) ↦ as_action now next (finds action) (
           giving next (ptr pointer) (
@@ -154,7 +156,7 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
       bind (shape_of this.context.declarations ty) (with_shape pointer) in
     let action =
       λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer ty) in
-    elim (located (view_of now) name it is_place) [
+    elim (located (places_in (view_of now)) name it is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
@@ -176,7 +178,7 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
                       variant_of_tag this.context.declarations (on_x86 this) described h.memory
                         (scene_at later) it word pointer.address variant shape loaded is_variant
                         has_shape reads_it
-                        (still_points (view_of later) name it pointer is_place finds)
+                        (still_points (places_in (view_of later)) name it pointer is_place finds)
                         (λ positive. omega only (has.is_low positive))
                         (λ a low high.
                           let is_low = has.is_low (omega only (low, high)) in

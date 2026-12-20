@@ -12,6 +12,7 @@ pub mod Host
 pub mod Invariant
 pub mod Simple
 pub mod Addressing
+pub mod Accesses
 pub mod Passing
 pub mod Calling
 pub mod Resuming

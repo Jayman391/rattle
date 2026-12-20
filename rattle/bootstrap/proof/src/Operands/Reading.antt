@@ -91,6 +91,23 @@ pub record Reads (context : Context) (locals : Locals) (Public : Provenance → 
       → number_of value ≡ some n
       → Denotes scene found n × IsUsable Public value
 
+pub word_from :
+    {context : Context} {plan : Plan} {locals : Locals} {scene : Scene}
+    {Public : Provenance → Type 0}
+    (reads : Reads context locals Public scene (reader context plan scene.frame.places))
+    (operand : Operand) (word : Word) (value : Value) (n : ℤ)
+    → read_word context plan scene.frame.places operand ≡ some word
+    → Mir.read context locals operand ≡ some value
+    → number_of value ≡ some n
+    → Is scene word (modulo n (2 ^ 64)) × IsUsable Public value
+unfolding read_word
+word_from {context} {plan} {scene} reads operand word value n found is_set is_number =
+    let (it, is_it, same) = bind_found (read context plan scene.frame.places operand) _ found in
+    let (denotes, usable) = reads.number operand it value n is_it is_set is_number in
+    (subst (λ w. Is scene w (modulo n (2 ^ 64))) (some-injective _ _ same)
+        (low_is scene it n denotes),
+      usable)
+
 -- Both backends use the same operand reader. Only the evidence about a local's storage
 -- depends on the machine frame.
 pub record LocalStorage (context : Context) (plan : Plan) (scene : Scene) (Stands : Encoding)
@@ -367,14 +384,7 @@ mod _ {linked : Linked} {this : Activation linked} where
         → Mir.read this.context view.locals operand ≡ some value
         → number_of value ≡ some n
         → Is (scene_in view) word (modulo n (2 ^ 64)) × IsUsable (PublicIn this view.h.memory) value
-    unfolding read_word
-    read_word_is operand word value n found is_set is_number =
-        let (it, is_it, same) =
-          bind_found (read this.context this.plan this.host.places operand) _ found in
-        let (denotes, usable) = reads.number operand it value n is_it is_set is_number in
-        (subst (λ w. Is (scene_in view) w (modulo n (2 ^ 64))) (some-injective _ _ same)
-            (low_is (scene_in view) it n denotes),
-          usable)
+    read_word_is = word_from {plan = this.plan} reads
 
     pub write_writes :
         (operand : Operand) (to : Object) (command : Command) (address room : ℕ) (value : Value)

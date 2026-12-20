@@ -15,7 +15,7 @@ from RattleDenotation.Denotation use
 use RattleDenotation.Expressions as Mir
 from RattleDenotation.Expressions use Locals, update
 from RattleDenotation.Tables use late_method
-from RattleFunction.Agreement use IsPublic, IsWellFormed
+from RattleFunction.Agreement use IsPublic, IsWellFormed, is_private
 from RattleFunction.Operations use HasFaulted
 from RattleFunction.Processor use Cpu
 from RattleFunction.Proofs.Blocks use by_equality, by_test
@@ -97,7 +97,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   on_arm64 =
       ap (λ (d : Declarations). d.target) this.prepared.same_declarations ∙ this.host.is_for_arm64
 
-  abbrev address : Home → ℕ
+  abbrev pub address : Home → ℕ
   address home = frame_pointer this - home.depth
 
   mod _ (index : Local) (home : Home) (found : this.prepared.plan.home index ≡ some home) where
@@ -291,20 +291,29 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       unfolding CanCompute word_value
       home_is = record { can_compute = omega only (bounds index home found); has_value = refl }
 
-      pub access :
-          AllIn scene.rights.may_read (address home) home.size
-          × AllIn scene.rights.may_write (address home) home.size
-      access =
+      pub access_in : (later : Heap)
+          → ((a : ℕ)
+              → is_private this.host.setting later.memory a
+                ≡ is_private this.host.setting h.memory a)
+          → AllIn (rights_in this later).may_read (address home) home.size
+            × AllIn (rights_in this later).may_write (address home) home.size
+      access_in later private =
           let position = bounds index home found in
           let hidden : (a : ℕ)
               → address home ≤ a
               → a < address home + home.size
-              → RattleFunction.Agreement.is_private this.host.setting h.memory a ≡ true =
+              → is_private this.host.setting later.memory a ≡ true =
             λ a lo hi.
-              is_unreachable this {scope = scope} ready.frame.is_laid_out.in_frame wf a
-                (inr (omega only (position, lo, hi))) in
+              private a
+              ∙ is_unreachable this {scope = scope} ready.frame.is_laid_out.in_frame wf a
+                  (inr (omega only (position, lo, hi))) in
           (λ a lo hi. grind_qf only (position, lo, hidden a lo hi),
             λ a lo hi. grind_qf only (position, lo, hi, hidden a lo hi))
+
+      abbrev pub access :
+          AllIn scene.rights.may_read (address home) home.size
+          × AllIn scene.rights.may_write (address home) home.size
+      access = access_in h λ _. refl
 
     pub storage : (index : Local) (value : Value)
         → locals index ≡ some value
@@ -634,14 +643,11 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → simple this.prepared.context this.prepared.plan this.host.places (assign target rv)
         ≡ some command
       → IsDoneBy this scope (assign target rv) command
-  unfolding simple local
   assignment_done scope target rv command direct compiled goal locals h pc cpu rest ready next cur
         thread memory frames touched current at_pc =
       assumes λ valid.
-        let wf =
-          subst (λ m. IsWellFormed this.host.setting m cpu.bytes) memory
-            (subst (λ (c : Cpu Registers). IsWellFormed this.host.setting cur.memory c.bytes)
-              current valid.0) in
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes =
+          rw (memory, current) at valid.0 in
         let (home, found, code) = selection target rv command compiled in
         let action = Mir.evaluate this.prepared.context locals rv in
         let run =

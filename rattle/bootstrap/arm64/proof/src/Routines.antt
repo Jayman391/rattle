@@ -63,7 +63,7 @@ from std.Bool use true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl
 from std.Option use Option, none, some, some-injective
-from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- Routines always use the word ABI. The value itself depends on the operation.
 signature_of_routine : {o : Builtin} {routine : Routine} {values : List Value} (setting : Setting)
@@ -198,13 +198,9 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             rw (node-bind (op (inl o) λ a. or_fault (result a)) caller,
                 root-node (op (inl o) children))
               at thread in
-          let assigned =
-            subst⁻¹ (Ready this scope locals cur.memory) current
-              (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready) in
-          let wf =
-            subst (λ m. IsWellFormed this.host.setting m cpu.bytes) mem
-              (subst (λ (s : Cpu Registers). IsWellFormed this.host.setting cur.memory s.bytes)
-                current valid.0) in
+          let assigned : Ready this scope locals cur.memory cur.cpu = rw (mem, current) ready in
+          let wf : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
           let arguments : Arguments this cur.memory cur.cpu.bytes values call.args =
             rw (mem, current) (call.arguments wf) in
           setup this target home (scalar Ty.unit) (routine_item symbol) offset call.args values pc

@@ -50,7 +50,7 @@ from RattleMiniProof.Machine.Meaning use
     AllIn, CanCompute, CanRun, after, compared, value as value_of, written
 from RattleMiniProof.Machine.Scene use CanRunIn, Is, Scene, after_in
 from RattleMiniProof.Objects.Claims use SameOutside
-from RattleMiniProof.Operands.Places use number_value, on_x86, pointer_is, usize_is
+from RattleMiniProof.Operands.Places use number_value, on_x86, places_in, pointer_is, usize_is
 from RattleMiniProof.Operands.Reading use local_found, read_word_is
 from RattleMiniProof.Simple.Bulk.Ordering use are_digits, gives_order
 from RattleMiniProof.Simple.Claims use IsSimple
@@ -244,7 +244,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
         → Meaning.read this.context locals operand ≡ some (ptr pointer)
         → PublicIn this h.memory pointer.provenance
     is_known operand word pointer is_word is_value =
-        (pointer_is (view_of now) operand word (ptr pointer) is_word is_value pointer refl).1
+        (pointer_is (places_in (view_of now)) operand word (ptr pointer) is_word is_value pointer
+          refl).1
 
     copies : (from : Pointer)
         → Meaning.read this.context locals b ≡ some (ptr from)
@@ -268,7 +269,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                 } in
                 moves (scene_in view) x y z _ _ count (points view a x first is_x is_first)
                   (points view b y from is_y is_from)
-                  (usize_is view c z size is_z is_size count is_count).0 stored.can_write
+                  (usize_is (places_in view) c z size is_z is_size count is_count).0
+                  stored.can_write
                   (touched_is_readable stored.hidden are_mirs touched
                     λ at low high. stored.keeps_touched at (has.are_touched at low high)))
               next)
@@ -300,7 +302,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                   stored.hidden in
               fills (scene_in view) x y z _ _ count (points view a x first is_x is_first)
                 (read_word_is view b y (int u8 (pos n)) _ is_y is_int refl).0
-                (usize_is view c z size is_z is_size count is_count).0 stored.can_write)
+                (usize_is (places_in view) c z size is_z is_size count is_count).0 stored.can_write)
             (subst⁻¹ Then (some-injective _ command code) next))
     does compare_bytes (ptr other) it command is_second is_it code next =
         let both = λ (left right : Bytes). finally (comparing count left right) in
@@ -324,7 +326,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                         compares (scene_at later) x y z _ _ count
                           (points view a x first is_x is_first)
                           (points view b y other is_y is_second)
-                          (usize_is view c z size is_z is_size count is_count).0
+                          (usize_is (places_in view) c z size is_z is_size count is_count).0
                           (touched_is_readable hidden has_left.are_mirs touched λ at low high.
                             has_right.keeps_touched at (has_left.are_touched at low high))
                           (touched_is_readable hidden has_right.are_mirs touched

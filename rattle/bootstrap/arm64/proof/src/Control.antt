@@ -27,9 +27,9 @@ from RattleInstances.Thread use ThreadStep, chooses
 from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
-    Arms, Body, Local, Operand, Rvalue, Statement, arm, assign, block, call, exit, function,
-    intrinsic, label, local_types, loop, otherwise, return, skip, static_pointer, switch,
-    thread_local_pointer, unreachable, ◌⨾◌
+    Arms, Body, Local, Operand, Rvalue, Statement, address_of, arm, assign, block, call, exit,
+    function, intrinsic, label, load, local_types, loop, otherwise, return, skip, static_pointer,
+    store, switch, thread_local_pointer, unreachable, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, given, invalid, nothing, size_of, ◌++◌
@@ -47,6 +47,7 @@ from RattleMiniArm64.Control use
     run_statement as compile_statement
 from RattleMiniArm64Proof.A64 use jump_if_zero_runs
 from RattleMiniArm64Proof.A64.State use Kept, working_is_kept
+from RattleMiniArm64Proof.Accesses use address_runs, load_runs, store_runs
 from RattleMiniArm64Proof.Addressing use static_runs, thread_local_runs
 from RattleMiniArm64Proof.Calling use Pending, direct_call, enters, site_of
 from RattleMiniArm64Proof.Commands use
@@ -87,6 +88,8 @@ from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
 
 mod _ {image_base : ℕ} {host : Host image_base} (links : Linkage host) where
   abbrev by_command : Rvalue → Bool
+  by_command (address_of _) = true
+  by_command (load _) = true
   by_command (static_pointer _) = is_some links.statics
   by_command (thread_local_pointer _) = is_some links.thread_locals
   by_command rv = from_operands rv
@@ -107,6 +110,8 @@ mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Pl
     supports_body (assign i rv ⨾ tail) =
         allowed_assignment links rv (simple context plan host.places (assign i rv))
         && supports_body tail
+    supports_body (store name a ⨾ tail) =
+        is_some (simple context plan host.places (store name a)) && supports_body tail
     supports_body (Statement.cond _ positive negative ⨾ tail) =
         supports_body positive && (supports_body negative && supports_body tail)
     supports_body (call _ (function _ _) _ ⨾ tail) = is_some links.functions && supports_body tail
@@ -667,12 +672,27 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs)
         ≡ some command
       → (late_method (assign i rhs) ≡ none) × IsDoneBy this scope (assign i rhs) command
+  by_simple i (address_of name) command _ compiled =
+      (refl, address_runs this scope i name command compiled)
+  by_simple i (load name) command _ compiled = (refl, load_runs this scope i name command compiled)
   by_simple i (static_pointer id) command ok compiled =
       (refl, static_runs this scope i id command ok compiled)
   by_simple i (thread_local_pointer id) command ok compiled =
       (refl, thread_local_runs this scope i id command ok compiled)
   by_simple i rhs command ok compiled =
       (no_late_method i rhs ok, assignment_done this scope i rhs command ok compiled)
+
+  simple_statement : (stmt : Statement) (command : Command)
+      → simple this.prepared.context this.prepared.plan this.host.places stmt ≡ some command
+      → IsDoneBy this scope stmt command
+      → CorrectStatement stmt
+  simple_statement stmt command compiled run exits position rest locals pc placed next h cpu ready =
+      let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
+        rw (simple_code this stmt command scope.top exits position compiled)
+          (size_of_command_code_mod4 this.host.places command) in
+      statement_runs this {scope = scope} {statement = stmt} {command = command} {Goal = Stop}
+        {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest compiled run placed
+        ready (next.falls (omega only (aligned, placed.aligned)))
 
   assignment : (i : Local) (rv : Rvalue)
       → allowed_assignment this.links rv
@@ -687,15 +707,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           → (late_method (assign i rhs) ≡ none) × CorrectStatement (assign i rhs)
       selected rhs (some command) compiled direct =
           let (early, run) = by_simple i rhs command direct compiled in
-          (early,
-            λ exits position rest locals pc placed next h cpu ready.
-              let stmt = assign i rhs in
-              let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
-                rw (simple_code this stmt command scope.top exits position compiled)
-                  (size_of_command_code_mod4 this.host.places command) in
-              statement_runs this {scope = scope} {statement = stmt} {command = command}
-                {Goal = Stop} {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest
-                compiled run placed ready (next.falls (omega only (aligned, placed.aligned))))
+          (early, simple_statement (assign i rhs) command compiled run)
       selected (intrinsic name operands) none missing allowed =
           let (links, _) = some_found this.links.routines (grind_qf only allowed) in
           (refl,
@@ -732,6 +744,14 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     body_correct (assign i rv ⨾ tail) ok =
         let (early, runs) = assignment i rv (grind_qf only ok) in
         sequence (assign i rv) tail early runs (grind_qf only ok) (body_correct tail)
+    body_correct (store name a ⨾ tail) ok =
+        let stmt = store name a in
+        let (command, compiled) =
+          some_found (simple this.prepared.context this.prepared.plan this.host.places stmt)
+            (grind_qf only ok) in
+        sequence stmt tail refl
+          (simple_statement stmt command compiled (store_runs this scope name a command compiled))
+          (grind_qf only ok) (body_correct tail)
     body_correct (Statement.cond a left right ⨾ tail) ok =
         sequence (Statement.cond a left right) tail refl
           (condition a left right (body_correct left (grind_qf only ok))

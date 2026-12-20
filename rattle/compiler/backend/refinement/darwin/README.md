@@ -34,7 +34,7 @@ These are individual executions. The [test driver](tests/src/Lib.antt) drains st
 
 The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers every stage-0 command, including overlapping moves. Given aligned code, a valid frame and the access rights in `CanRun`, the arm64 instructions produce the specified bytes outside temporary storage and preserve the saved registers.
 
-[`compiled_body`](../../../../bootstrap/arm64/proof/src/Invariant.antt) recovers the frame plan from a placed function. For assignments that `simple` lowers to a command, [`assignment_done`](../../../../bootstrap/arm64/proof/src/Simple.antt) proves the MIR effect for operand copies, unary and binary operations, casts, pointer arithmetic and funnel shifts.
+[`compiled_body`](../../../../bootstrap/arm64/proof/src/Invariant.antt) recovers the frame plan from a placed function. [`assignment_done`](../../../../bootstrap/arm64/proof/src/Simple.antt) covers copies, unary and binary operations, casts, pointer arithmetic and funnel shifts that lower to a single command.
 
 [`implements`](../../../../bootstrap/arm64/proof/src/Entering.antt) proves Rattle’s function contract for descriptor calls (way 1) with no specialized instances. The linker must place the generated code at each entry point and resolve the overflow routine. MIR checks the argument and result types. The first six arguments arrive in X0–X5 and the rest on the stack.
 
@@ -44,13 +44,15 @@ Two additional image checks start at `main` with deliberately constrained regist
 
 [`body_runs`](../../../../bootstrap/arm64/proof/src/Control.antt) covers supported assignments, labels, Boolean branches, integer switches, blocks, loops, exits and returns. A switch tests keys in order, including both words of a 128-bit key. Each loop back edge pairs one silent MIR step with an arm64 branch, so both sides make progress even in an empty loop. Reaching `unreachable` or falling off the end of a function faults in MIR.
 
+[Static and thread-local pointers](../../../../bootstrap/arm64/proof/src/Addressing.antt) require the linker to supply the correct offsets. The code adds X28 for thread-local storage. For [loads and stores](../../../../bootstrap/arm64/proof/src/Accesses.antt), MIR establishes which bytes the code may access. The proof checks the address and byte encoding, including unaligned accesses, zero-sized stores and the choice of NaN bits. It keeps the saved frame and unrelated locals intact.
+
 For [direct calls](../../../../bootstrap/arm64/proof/src/Calling.antt), the linker must also map each function item to the corresponding way 1 entry. The [argument proof](../../../../bootstrap/arm64/proof/src/Passing.antt) tracks the target in X9, the arguments, the result address in X8 and the return address in X30. The simulation pairs `BLR X9` with a MIR call. A matching callee exit lets the [caller resume](../../../../bootstrap/arm64/proof/src/Resuming.antt) with its other locals intact.
 
-The smoke program keeps an eight-argument sum live across a nested call. That call adds one to a 128-bit value, reusing the input slot for its result. The program checks the carry into the high word before returning the sum.
+All four smoke functions pass `supports_body` with the required [links](../../../../bootstrap/arm64/proof/src/Host.antt). The example keeps an eight-argument sum live across a nested call that reuses a 128-bit input slot for its result. `main` reads a relocated pointer, writes the sum plus six to thread-local storage and copies the low byte through a mapped page.
 
 [Runtime calls](../../../../bootstrap/arm64/proof/src/Routines.antt) cover page mapping, unmapping and remapping, thread creation, wait, wake and named system calls. Given the linked entries, the proof checks the arguments and pairs the native call with the MIR operation through `by_routine`. It resumes the caller for every answer allowed by that contract. Named calls pass up to six words. MIR keeps the complete operand list, including path lengths.
 
-The runtime’s machine code still has to satisfy that contract. In particular, the current runtime declines thread creation and returns a null pointer for remapping. The proof allows those failure outcomes.
+The proof assumes the runtime meets that contract. The current runtime declines thread creation and returns a null pointer for remapping. Both failures are allowed.
 
 On a defined return, [`return_runs`](../../../../bootstrap/arm64/proof/src/Returning.antt) puts the value in X0 or the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 

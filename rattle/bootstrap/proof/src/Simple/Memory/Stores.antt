@@ -9,7 +9,8 @@ from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
 from Rattle.x64_refinement.specs.Convention use type_of
 from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
-from RattleDenotation.Context use Action, concrete, has_type, performs, type_layout, with_layout
+from RattleDenotation.Context use
+    Action, Context, concrete, has_type, performs, type_layout, with_layout
 from RattleDenotation.Denotation use Flow, normally, or_fault, run_action
 use RattleDenotation.Expressions as Meaning
 from RattleDenotation.Expressions use Locals, holds_of, needed_align, store_action
@@ -32,6 +33,8 @@ from RattleLanguage.Value use Pointer, Value, any_bytes, has_nan, uninit, unit
 use RattleMachine.History
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Memory
+from RattleMini.Frames use Plan
+from RattleMini.Item use Places
 from RattleMini.Objects use Object, size
 from RattleMini.Operands use local, place, read, write
 from RattleMini.Simple use simple, sized_place
@@ -49,7 +52,7 @@ from RattleMiniProof.Objects.Building use copy_copies, move_found
 from RattleMiniProof.Objects.Claims use Changes, SameOutside
 from RattleMiniProof.Objects.Layouts use size_found
 from RattleMiniProof.Objects.Typing use is_of_encoded, size_of_value, stands_for
-from RattleMiniProof.Operands.Places use by_option, located, on_x86, still_points
+from RattleMiniProof.Operands.Places use by_option, located, on_x86, places_in, still_points
 from RattleMiniProof.Operands.Reading use local_found, write_writes
 from RattleMiniProof.Simple.Claims use IsSimple
 from RattleMiniProof.Simple.Memory.Steps use as_action, layout_found, view_later
@@ -124,29 +127,29 @@ scalar_has_bits (Ty.float _) _ _ found = inl (ap has_nan (sym (only_if_found _ _
 scalar_has_bits Ty.raw_pointer _ _ found = inl (ap has_nan (sym (some-injective _ _ found)))
 scalar_has_bits _ _ _ found = absurd (cc only found)
 
-mod _ {linked : Linked} (this : Activation linked) where
+mod _ (context : Context) (plan : Plan) (places : Places) where
   -- A constant that the code writes is no NaN without bits.
-  has_no_nan :
+  pub has_no_nan :
       (ty : Ty) (bits : ℕ) (to : Object) (command : Command) (value : Value) (locals : Locals)
-      → write this.context this.plan this.host.places (constant ty bits) to ≡ some command
-      → Meaning.read this.context locals (constant ty bits) ≡ some value
+      → write context plan places (constant ty bits) to ≡ some command
+      → Meaning.read context locals (constant ty bits) ≡ some value
       → (type_of value ≡ to.type)
         ⊎ ((type_of value ≡ scalar Ty.raw_pointer) × (to.type ≡ scalar Ty.non_null))
       → has_nan value ≡ false
   unfolding write read
   has_no_nan ty bits to command value _ writes found typed =
       let (first, is_first, kept) = bind_found _ _ found in
-      let same : first ≡ value = (only_if_found (has_type this.context first ty) first kept).1 in
-      let (own, is_own, made) = bind_found (concrete this.context ty) _ is_first in
+      let same : first ≡ value = (only_if_found (has_type context first ty) first kept).1 in
+      let (own, is_own, made) = bind_found (concrete context ty) _ is_first in
       subst (λ it. has_nan it ≡ false) same (by_type own first is_own made (rw same typed))
     where
       by_type : (own : Concrete) (first : Value)
-          → concrete this.context ty ≡ some own
+          → concrete context ty ≡ some own
           → (elim own as (λ _. Option Value) [
             | scalar known ↦ constant_value known bits
             | maybe_uninit_of inner ↦
                 bind
-                  (type_layout this.context ty)
+                  (type_layout context ty)
                   λ layout. only_if (eqb bits 0) (any_bytes inner (repeat layout.size uninit))
             | _ ↦ none
           ])
@@ -162,7 +165,7 @@ mod _ {linked : Linked} (this : Activation linked) where
         ]
       ]
       by_type (maybe_uninit_of _) _ _ made _ =
-          let (_, _, it) = bind_found (type_layout this.context ty) _ made in
+          let (_, _, it) = bind_found (type_layout context ty) _ made in
           ap has_nan (sym (only_if_found (eqb bits 0) _ it).1)
       by_type _ _ _ made _ = absurd (cc only made)
 
@@ -237,7 +240,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
                 (value_is_of this has) facts.has_size in
           let (changes, copies) =
             copy_copies (scene_in view) to.address from.address start (home_address this has.home)
-              layout.size (still_points view name to pointer is_place finds)
+              layout.size (still_points (places_in view) name to pointer is_place finds)
               (rw (is_object, same_home)
                 (home_is this later s.bytes now.well_formed.has_bytes has.home facts))
               stored.can_write (rw same_size (view.can_read has.home facts))
@@ -252,7 +255,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
         let later : Heap = record { memory = memory; touched = touched } in
         let view = view_later now later stored.grows.0 stored.hidden in
         let plain =
-          has_no_nan this ty bits to command value locals writes is_value
+          has_no_nan this.context this.plan this.host.places ty bits to command value locals writes
+            is_value
             (own_layout this.context.declarations to.type layout _ value encoded has_layout
               encodes).4 in
         let at_zero : layout.encode 0 value ≡ some encoded = rw plain at encodes in
@@ -260,7 +264,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
           write_writes view (constant ty bits) to command start layout.size value writes is_value
             (is_of_encoded this.context.declarations value to.type layout encoded has_layout
               at_zero)
-            has_size (still_points view name to pointer is_place finds) stored.can_write
+            has_size (still_points (places_in view) name to pointer is_place finds) stored.can_write
             λ _ _ never. absurd (cc only never) in
         let (_, stands) =
           stands_for this.context.declarations (on_x86 this) (Described this) memory to.type layout
@@ -294,7 +298,7 @@ stores this scope name a command found goal locals h pc s rest ready next =
     let action = λ (nans : ℕ) (pointer : Pointer) (ty : Concrete).
       with_layout this.context ty (encoding nans pointer) in
     poised ready.registers ready.frame λ now.
-      regrouped _ then rest (elim (located (view_of now) name to is_place) [
+      regrouped _ then rest (elim (located (places_in (view_of now)) name to is_place) [
         | inl faults ↦
             picks_nans now (holds_of source has_nan) 0 (λ nans. then nans >>= rest)
               (regrouped _ ending rest
