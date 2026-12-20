@@ -18,7 +18,7 @@ from RattleMemory.Memory use ThreadId, load_bytes
 from RattleMemory.Result use done
 from native.Bool use eqb
 from native.List use drop, get_elem?, take
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from std.Option use Option, none, some
@@ -125,17 +125,22 @@ flush_unordered mem tid idx =
           }))
     ]
 
--- Acquire load (`ldar*`): reads `ram` directly WITHOUT requiring disjoint `pending_stores tid`
--- to drain. Only requires no pending store by `tid` overlaps the target bytes.
+-- An atomic access cannot pass a pending store to the same bytes.
+-- A release must wait for all earlier stores, even to disjoint addresses.
+abbrev atomic_ready : Arm64Memory → ThreadId → Bool → (addr size : ℕ) → Bool
+atomic_ready mem tid release addr size =
+    eqb (addr % size) 0
+    && cond release (is_empty_pending (mem.pending_stores tid))
+        (not (overlaps_pending (range addr size) (mem.pending_stores tid)))
+
 abbrev pub acquire_load : Arm64Memory → ThreadId → (addr size : ℕ) → Option ℕ
 acquire_load mem tid addr size =
-    cond (eqb (addr % size) 0 && not (overlaps_pending (range addr size) (mem.pending_stores tid)))
-      (some (read_le size mem.ram addr)) none
+    cond (atomic_ready mem tid false addr size) (some (read_le size mem.ram addr)) none
 
 -- Release store (`stlr*`): requires all prior plain stores by `tid` to have flushed to `ram`.
 abbrev pub release_store : Arm64Memory → ThreadId → (addr size value : ℕ) → Option Arm64Memory
 release_store mem tid addr size value =
-    cond (eqb (addr % size) 0 && is_empty_pending (mem.pending_stores tid))
+    cond (atomic_ready mem tid true addr size)
       (some (record mem {
         ram = write_le size value addr mem.ram;
         monitors = clear_overlapping addr size mem.monitors;
@@ -145,12 +150,8 @@ release_store mem tid addr size value =
 -- Load-exclusive (`ldxr*` / `ldaxr*`): installs per-thread exclusive monitor.
 abbrev pub load_exclusive :
     Arm64Memory → ThreadId → (acquire : Bool) (addr size : ℕ) → Option (ℕ × Arm64Memory)
-load_exclusive mem tid acquire addr size =
-    let ok_buf = not acquire || not (overlaps_pending (range addr size) (mem.pending_stores tid)) in
-    cond
-      (eqb (addr % size) 0
-        && ok_buf
-        && not (overlaps_pending (range addr size) (mem.pending_stores tid)))
+load_exclusive mem tid _ addr size =
+    cond (atomic_ready mem tid false addr size)
       (some (read_le size mem.ram addr,
         record mem {
           monitors = set_monitor tid (some (record { address = addr; size = size })) mem.monitors;
@@ -161,8 +162,7 @@ load_exclusive mem tid acquire addr size =
 abbrev pub store_exclusive_ok :
     Arm64Memory → ThreadId → (release : Bool) (addr size value : ℕ) → Option Arm64Memory
 store_exclusive_ok mem tid release addr size value =
-    let ok_buf = not release || is_empty_pending (mem.pending_stores tid) in
-    cond (eqb (addr % size) 0 && ok_buf)
+    cond (atomic_ready mem tid release addr size)
       (elim (mem.monitors tid) [
         | none ↦ none
         | some m ↦
@@ -189,10 +189,7 @@ abbrev pub lse_cas :
     → ThreadId
     → (acquire release : Bool) (addr size expected desired : ℕ) → Option (ℕ × Arm64Memory)
 lse_cas mem tid _ release addr size expected desired =
-    let ok_buf =
-      cond release (is_empty_pending (mem.pending_stores tid))
-        (not (overlaps_pending (range addr size) (mem.pending_stores tid))) in
-    cond (eqb (addr % size) 0 && ok_buf)
+    cond (atomic_ready mem tid release addr size)
       (let old = read_le size mem.ram addr in
         let hit = eqb old (trunc (8 * size) expected) in
         let next_ram = cond hit (write_le size desired addr mem.ram) mem.ram in
@@ -207,10 +204,7 @@ abbrev pub lse_rmw :
     → AtomicRmwOp
     → (acquire release : Bool) (addr size value : ℕ) → Option (ℕ × Arm64Memory)
 lse_rmw mem tid op _ release addr size value =
-    let ok_buf =
-      cond release (is_empty_pending (mem.pending_stores tid))
-        (not (overlaps_pending (range addr size) (mem.pending_stores tid))) in
-    cond (eqb (addr % size) 0 && ok_buf)
+    cond (atomic_ready mem tid release addr size)
       (let old = read_le size mem.ram addr in
         let updated = rmw_apply (8 * size) op old value in
         some (old,
@@ -654,6 +648,10 @@ flush_unordered_preserves_coherent_view tids mem after tid idx s x found flushed
                 ∙ apply_pending_write_le_comm (mem.pending_stores t) s base y disj_s_t in
             overlay_ext rest after after _ _ (λ _ _. refl) comm_t x ∙ ih ne_t
 
+pending_empty : (ps : List PendingStore) → is_empty_pending ps ≡ true → ps ≡ []
+pending_empty [] _ = refl
+pending_empty (_ ∷ _) never = absurd (grind_qf only never)
+
 -- LSE `cas` postcondition: returns old `ram` word, writes `desired` iff equal, and clears overlapping monitors on hit.
 pub lse_cas_commits :
     (mem after : Arm64Memory) (tid : ThreadId) (acquire release : Bool)
@@ -667,12 +665,8 @@ pub lse_cas_commits :
             mem.ram)
 lse_cas_commits mem after tid _ release addr size expected desired old ok =
     let is_empty_if_rel : release ≡ true → mem.pending_stores tid ≡ [] =
-      λ rel. go_ps (mem.pending_stores tid) (grind_qf only (ok, rel)) in
+      λ rel. pending_empty (mem.pending_stores tid) (grind_qf only (ok, rel)) in
     (grind_qf only ok, is_empty_if_rel, grind_qf only ok)
-  where
-    go_ps : (ps : List PendingStore) → is_empty_pending ps ≡ true → ps ≡ []
-    go_ps [] _ = refl
-    go_ps (_ ∷ _) never = absurd (grind_qf only never)
 
 -- LSE `rmw` (`swp`, `ldadd`, etc.) postcondition: returns old word, writes `rmw_apply`, and clears overlapping monitors.
 pub lse_rmw_commits :
@@ -684,16 +678,12 @@ pub lse_rmw_commits :
       × (read_le size after.ram addr ≡ trunc (8 * size) (rmw_apply (8 * size) op old value))
 lse_rmw_commits mem after tid op _ release addr size value old ok =
     let is_empty_if_rel : release ≡ true → mem.pending_stores tid ≡ [] =
-      λ rel. go_ps (mem.pending_stores tid) (grind_qf only (ok, rel)) in
+      λ rel. pending_empty (mem.pending_stores tid) (grind_qf only (ok, rel)) in
     let ram_eq : after.ram ≡ write_le size (rmw_apply (8 * size) op old value) addr mem.ram =
       grind_qf only ok in
     (grind_qf only ok, is_empty_if_rel,
       ap (λ r. read_le size r addr) ram_eq
         ∙ read_write_le_same size (rmw_apply (8 * size) op old value) addr mem.ram)
-  where
-    go_ps : (ps : List PendingStore) → is_empty_pending ps ≡ true → ps ≡ []
-    go_ps [] _ = refl
-    go_ps (_ ∷ _) never = absurd (grind_qf only never)
 
 -- Sanity theorem: `apple_arm64` target performs `atomic acquire_release` and `atomic seq_cst`
 -- using `RattleMachine.World.perform apple_arm64` with 16 KiB page size.

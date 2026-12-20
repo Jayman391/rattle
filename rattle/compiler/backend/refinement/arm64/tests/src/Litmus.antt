@@ -135,6 +135,27 @@ pub llsc_spurious_fail_preserves_ram :
     ]
 llsc_spurious_fail_preserves_ram = (refl, refl)
 
+-- Otherwise the older store could flush after a successful STXR and
+-- overwrite its result. An overlap on even the last byte matters.
+pub llsc_buffer_order :
+    let m0 = empty_arm64_memory λ _. 0 in
+    elim (load_exclusive m0 0 false x_addr 4) [
+      | none ↦ ⊥
+      | some (_, held) ↦
+          let same = plain_store held 0 x_addr 4 11 in
+          let partial = plain_store held 0 (x_addr + 3) 1 11 in
+          let other = plain_store held 0 y_addr 4 11 in
+          (store_exclusive_ok same 0 false x_addr 4 22 ≡ none)
+          × (store_exclusive_ok partial 0 false x_addr 4 22 ≡ none)
+          × (store_exclusive_ok other 0 true x_addr 4 22 ≡ none)
+          × elim (store_exclusive_ok other 0 false x_addr 4 22) [
+            | none ↦ ⊥
+            | some committed ↦
+                (plain_load committed 1 x_addr 4 ≡ 22) × (plain_load committed 0 y_addr 4 ≡ 11)
+          ]
+    ]
+llsc_buffer_order = (refl, refl, refl, (refl, refl))
+
 -- ## 4. LSE atomics (`ldaddal` & `casal`) serialize cleanly
 
 pub lse_ldaddal_two_threads :
