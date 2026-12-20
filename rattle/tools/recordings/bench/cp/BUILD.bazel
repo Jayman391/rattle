@@ -1,0 +1,16 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//tests:defs.bzl", "program_test")
+
+# For planted/, which is this crate with one recorded run changed.
+exports_files(glob(["src/**", "specs/**", "proofs/**"]))
+
+# With no arguments it exits with 1 and makes no call. The interpreter has no files.
+program_test(
+    name = "cp",
+    interpret = False,
+    optimize_too = True,
+    status = 1,
+    deps = ["//library/std"],
+)

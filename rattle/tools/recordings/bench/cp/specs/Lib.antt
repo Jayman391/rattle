@@ -1,0 +1,166 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `cp A B` claims of its system calls: `openat`, `read`, `write` and `close`.
+--
+-- It opens A to read, makes B as a new file, and then only reads A's descriptor, writes B's and closes. Each
+-- write sends just the bytes that the last read gave and that no write has taken yet, and the next read
+-- comes only when none of them are left. So what B's descriptor has taken is always a start of what A's has
+-- given, and all of it once a read has given 0 bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+pub from Rattle.std.specs.System.Fs.Clauses use IsPath
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange
+pub from Rattle.std.specs.System.Linux use is_string
+from Rattle.std.specs.System.Linux use request
+from RattleDenotation.Platform use SystemRequest
+from RattleGenerated.Prelude use None, Option, Some
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- How far the copy has got. `from` and `to` are the descriptors that the two `openat` calls gave.
+pub data State : Type 0 where
+  -- No call yet.
+  start : State
+  -- A is open.
+  opened : (from : ℕ) → State
+  -- Both are open. `waiting` is what the last read gave and no write has taken.
+  copying : (from to : ℕ) (waiting : List ℕ) → State
+  -- No more is read or written. It is `complete` if a read gave 0 bytes when nothing was waiting,
+  -- and not if a read or a write failed.
+  done : (from to : ℕ) (complete : Bool) → State
+  -- B is closed, or was never opened.
+  closing : (from : ℕ) (complete : Bool) → State
+  -- Neither is open. It is `complete` only if no call has failed.
+  stopped : (complete : Bool) → State
+
+abbrev pub ok : ℤ → Bool
+ok (pos _) = true
+ok (negsuc _) = false
+
+abbrev pub source_gives : (answer : ℤ) → State
+source_gives (pos from) = opened from
+source_gives (negsuc _) = stopped false
+
+abbrev pub target_gives : (from : ℕ) (answer : ℤ) → State
+target_gives from (pos to) = copying from to []
+target_gives from (negsuc _) = closing from false
+
+-- A read of 0 bytes is the end of A.
+abbrev pub read_gives : (from to : ℕ) (received : List ℕ) (answer : ℤ) → State
+read_gives from to _ (pos zero) = done from to true
+read_gives from to received (pos (suc count)) = copying from to (take (suc count) received)
+read_gives from to _ (negsuc _) = done from to false
+
+-- A write may take only some of the bytes.
+abbrev pub write_gives : (from to : ℕ) (waiting : List ℕ) (answer : ℤ) → State
+write_gives from to waiting (pos count) = copying from to (drop count waiting)
+write_gives from to _ (negsuc _) = done from to false
+
+-- GNU cp opens A with no flag (O_RDONLY). `linux::openat` also needs O_NOCTTY (0x100), which changes
+-- nothing unless the path names a terminal.
+abbrev pub ReadsOnly : (flags : ℕ) → Type 0
+ReadsOnly flags = (flags ≡ 0) ⊎ (flags ≡ 0x100)
+
+-- O_WRONLY, O_CREAT and O_EXCL, so B is a new and empty file, or the call fails. Again with or without O_NOCTTY.
+abbrev pub CreatesNew : (flags : ℕ) → Type 0
+CreatesNew flags = (flags ≡ 0xc1) ⊎ (flags ≡ 0x1c1)
+
+-- The call after `before` asked for just this, and `after` is the calls with it.
+pub record Asks (asked : SystemRequest) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub asks : call.request ≡ asked
+
+-- An empty read would pass for the end of the file.
+pub record Reading (file size : ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "read"
+  pub arguments : call.request.arguments ≡ [ file, size ]
+  pub not_empty : 0 < size
+
+pub record Writing (file : ℕ) (bytes : List ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "write"
+  pub arguments : call.request.arguments ≡ [ file, length bytes ]
+  pub not_empty : 0 < length bytes
+  pub sent : call.request.sent ≡ [ bytes ]
+
+-- These calls, in this order, are all that the program has made, and they leave the copy in this state.
+-- `source` and `target` are the two paths, each with its zero byte.
+pub data Reaches (source target : List ℕ) : (calls : List Exchange) → State → Type 0 where
+  at_start : Reaches source target [] start
+  opened_source : (before after : List Exchange) (flags : ℕ)
+      → Reaches source target before start
+      → ReadsOnly flags
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 0 ] [ source ]) before after)
+      → Reaches source target after (source_gives it.call.result)
+  -- The mode is 0644.
+  opened_target : (before after : List Exchange) (from flags : ℕ)
+      → Reaches source target before (opened from)
+      → CreatesNew flags
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 0x1a4 ] [ target ]) before after)
+      → Reaches source target after (target_gives from it.call.result)
+  read : (before after : List Exchange) (from to size : ℕ)
+      → Reaches source target before (copying from to [])
+      → (it : Reading from size before after)
+      → Reaches source target after
+        (read_gives from to (get_or it.call.received 0 []) it.call.result)
+  wrote : (before after : List Exchange) (from to : ℕ) (waiting : List ℕ)
+      → Reaches source target before (copying from to waiting)
+      → (it : Writing to waiting before after)
+      → Reaches source target after (write_gives from to waiting it.call.result)
+  closed_target : (before after : List Exchange) (from to : ℕ) (complete : Bool)
+      → Reaches source target before (done from to complete)
+      → (it : Asks (request "close" [ to ] []) before after)
+      → Reaches source target after (closing from (complete && ok it.call.result))
+  closed_source : (before after : List Exchange) (from : ℕ) (complete : Bool)
+      → Reaches source target before (closing from complete)
+      → (it : Asks (request "close" [ from ] []) before after)
+      → Reaches source target after (stopped (complete && ok it.call.result))
+  -- GNU cp closes its standard streams before it exits. The Rattle program doesn't.
+  closed_standard : (before after : List Exchange) (stream : ℕ) (complete : Bool)
+      → Reaches source target before (stopped complete)
+      → stream < 3
+      → (it : Asks (request "close" [ stream ] []) before after)
+      → Reaches source target after (stopped (complete && ok it.call.result))
+
+-- What holds after each call.
+abbrev pub Copying : (source target : List ℕ) → List Exchange → Type 0
+Copying source target calls = (state : State) × Reaches source target calls state
+
+-- What holds at the end: both files are closed, and the status is 0 just when the copy is complete and no
+-- call has failed.
+abbrev pub Exits : (source target : List ℕ) (status : ℕ) → List Exchange → Type 0
+Exits source target status calls =
+    (complete : Bool) × Reaches source target calls (stopped complete) × (status ≡ cond complete 0 1)
+
+-- ---- The program's arguments
+
+abbrev pub Paths : Type 0
+Paths = List ℕ × List ℕ
+
+-- `cp A B` has the program's own name and then just the two paths. Linux takes each with a zero at its end.
+abbrev pub operands : (arguments : List (List ℕ)) → Option Paths
+operands (_ ∷ source ∷ target ∷ []) = Some (source ++ [ 0 ], target ++ [ 0 ])
+operands _ = None
+
+-- With any other arguments it makes no call.
+abbrev pub Copies : Option Paths → List Exchange → Type 0
+Copies (Some paths) calls = Copying paths.0 paths.1 calls
+Copies None calls = calls ≡ []
+
+abbrev pub Finishes : Option Paths → (status : ℕ) → List Exchange → Type 0
+Finishes (Some paths) status calls = Exits paths.0 paths.1 status calls
+Finishes None _ _ = ⊥
+
+-- It may refuse its arguments, with status 1 and no call. Otherwise it ends as `Exits` says.
+abbrev pub Ends : Option Paths → (status : ℕ) → List Exchange → Type 0
+Ends paths status calls = ((status ≡ 1) × (calls ≡ [])) ⊎ Finishes paths status calls

@@ -1,0 +1,112 @@
+-- Each recording in `Runs` meets the spec: after each of its calls the calls so far meet `Listing`,
+-- as `main`'s `always io` claims, and its status and calls meet `Exits`, as `main`'s `ensures io`
+-- claims. The recordings keep only `openat`, `close` and writes to standard output. They do not keep
+-- `getdents64`, so they show no step `listed`, and nothing here shows where the names came from.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+use Rattle.ls.crate.proofs.Runs as Runs
+use Rattle.ls.specs as specs
+from Rattle.ls.specs use
+    Steps, closed, closed_errors, closed_output, closing, finished, opened, printing, reading, wrote
+from Rattle.std.specs.System.Io use Exchange
+from RattleIntegers.Integer use pos
+from native.List use get_or, take
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- `Claim` holds of every prefix of `calls`, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall _ [] = Unit {0}
+AtEachCall Claim (call ∷ rest) = Claim [ call ] × AtEachCall (λ later. Claim (call ∷ later)) rest
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+-- ---- none: `ls in/none`, an empty directory. It opens, closes, and closes the two streams.
+
+-- "in/none"
+abbrev none-path : List ℕ
+none-path = [ 105, 110, 47, 110, 111, 110, 101 ]
+
+abbrev none-call : ℕ → Exchange
+none-call index = get_or Runs.none-calls index nothing
+
+none-1 : Steps none-path (take 1 Runs.none-calls) (reading 3)
+none-1 = opened [] (take 1 Runs.none-calls) (none-call 0) 3 refl refl (0x90800, inl refl, refl) refl
+
+none-2 : Steps none-path (take 2 Runs.none-calls) (printing [])
+none-2 =
+    closed (take 1 Runs.none-calls) (take 2 Runs.none-calls) (none-call 1) 3 [] none-1 refl refl refl
+
+none-3 : Steps none-path (take 3 Runs.none-calls) closing
+none-3 =
+    closed_output (take 2 Runs.none-calls) (take 3 Runs.none-calls) (none-call 2) none-2 refl refl
+
+none-4 : Steps none-path Runs.none-calls finished
+none-4 = closed_errors (take 3 Runs.none-calls) Runs.none-calls (none-call 3) none-3 refl refl
+
+pub none-ends : specs.Exits none-path Runs.none-status Runs.none-calls
+none-ends = inl (refl, none-4)
+
+pub none-always : AtEachCall (specs.Listing none-path) Runs.none-calls
+none-always =
+    ((reading 3, none-1), ((printing [], none-2), ((closing, none-3), ((finished, none-4), tt))))
+
+-- ---- three: `ls in/three`, which holds a, b and c. It writes "a\nb\nc\n" in one call.
+
+-- "in/three"
+abbrev three-path : List ℕ
+three-path = [ 105, 110, 47, 116, 104, 114, 101, 101 ]
+
+abbrev three-names : List (List ℕ)
+three-names = [ [ 97 ], [ 98 ], [ 99 ] ]
+
+abbrev three-text : List ℕ
+three-text = [ 97, 10, 98, 10, 99, 10 ]
+
+abbrev three-call : ℕ → Exchange
+three-call index = get_or Runs.three-calls index nothing
+
+three-1 : Steps three-path (take 1 Runs.three-calls) (reading 3)
+three-1 = opened [] (take 1 Runs.three-calls) (three-call 0) 3 refl refl (0x90800, inl refl, refl) refl
+
+three-2 : Steps three-path (take 2 Runs.three-calls) (printing three-text)
+three-2 =
+    closed (take 1 Runs.three-calls) (take 2 Runs.three-calls) (three-call 1) 3 three-names three-1
+      refl refl refl
+
+three-3 : Steps three-path (take 3 Runs.three-calls) (printing [])
+three-3 =
+    wrote (take 2 Runs.three-calls) (take 3 Runs.three-calls) three-text three-2 (record {
+      call = three-call 2;
+      is_next = refl;
+      name = refl;
+      arguments = refl;
+      not_empty = omega;
+      sent = refl;
+      at_most = omega;
+    })
+
+three-4 : Steps three-path (take 4 Runs.three-calls) closing
+three-4 =
+    closed_output (take 3 Runs.three-calls) (take 4 Runs.three-calls) (three-call 3) three-3 refl refl
+
+three-5 : Steps three-path Runs.three-calls finished
+three-5 = closed_errors (take 4 Runs.three-calls) Runs.three-calls (three-call 4) three-4 refl refl
+
+pub three-ends : specs.Exits three-path Runs.three-status Runs.three-calls
+three-ends = inl (refl, three-5)
+
+pub three-always : AtEachCall (specs.Listing three-path) Runs.three-calls
+three-always =
+    ((reading 3, three-1),
+      ((printing three-text, three-2),
+        ((printing [], three-3), ((closing, three-4), ((finished, three-5), tt)))))

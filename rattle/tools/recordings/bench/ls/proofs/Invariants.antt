@@ -1,0 +1,48 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.ls.crate.given use
+    check-given, less-given, lines-given, parse-given, print-given, read_all-given, terminated-given
+use Rattle.ls.specs as specs
+from native.List use drop, length
+from std.Bool use true
+from std.List use [], ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub terminated {𝓁} : terminated-given {𝓁, _}
+terminated = record {
+  loop-byte = λ now. specs.no_zero now.byte-iterator ≡ true → specs.no_zero now.path.now ≡ true;
+}
+
+abbrev pub less {𝓁} : less-given {𝓁, _}
+less = record {
+  loop-x = λ now. specs.less now.x-iterator (drop now.i now.b.now) ≡ specs.less now.a.now now.b.now;
+}
+
+abbrev pub check {𝓁} : check-given {𝓁, _}
+check = record {
+  loop-name = λ now.
+      specs.ascends now.previous.now now.name-iterator ≡ true → specs.ascends [] now.names.now ≡ true;
+}
+
+abbrev pub lines {𝓁} : lines-given {𝓁, _}
+lines = record {
+  loop-name = λ now. now.text ++ specs.lines now.name-iterator ≡ specs.lines now.names.now;
+}
+
+abbrev pub parse {𝓁} : parse-given {𝓁, _}
+parse = record {
+  loop-at = λ now. now.at ≤ length now.records.now;
+  loop-stop = λ now. (now.stop ≤ now.end) × (now.end ≤ length now.records.now);
+}
+
+abbrev pub read_all {𝓁} : read_all-given {𝓁, _}
+read_all = record {
+  loop-answer = λ now. specs.Steps now.path.now now.io.now (specs.reading now.file);
+}
+
+abbrev pub print {𝓁} : print-given {𝓁, _}
+print = record {
+  loop-bytes = λ now. specs.Steps now.path.now now.io.now (specs.printing now.bytes.now);
+}
