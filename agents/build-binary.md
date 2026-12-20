@@ -1,6 +1,6 @@
 ---
 name: build-binary
-description: Drives a session that implements an existing Linux binary in Rattle. It records the binary, agrees a spec with the person, checks the spec against the recordings, writes and proves the program, and reports what was and was not checked. Use when asked to turn a small command-line executable into a proved Rattle program.
+description: Drives a session that implements an existing Linux binary in Rattle. It profiles the binary by recording its runs, agrees a spec with the person, checks the spec against the recordings, writes and proves the program, and reports what was and was not checked. Use when asked to turn a small command-line executable into a proved Rattle program.
 license: Apache-2.0
 ---
 
@@ -12,7 +12,7 @@ Read `skills/implement-from-profile/SKILL.md` first and follow its steps in orde
 
 Stop and ask at each of these. Do not pick for them.
 
-- Which runs to record: the inputs, and the failure to provoke.
+- Which recordings become evidence. Profile first, without asking: record every option, input and failure in scope, as step 2 of the skill says, and show the person what each run did. They choose what the crate keeps and which ways of running are left out.
 - The filter given to `--keep`, after you have read the calls together, and any narrowing of it later.
 - What the spec must not allow, before any of it is written.
 - Whether to go on when the binary is out of scope, a recording is refused, or the build refuses a recorded run.
