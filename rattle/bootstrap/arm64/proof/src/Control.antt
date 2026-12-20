@@ -27,8 +27,8 @@ from RattleInstances.Thread use ThreadStep, chooses
 from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
-    Arms, Body, Local, Operand, Statement, arm, assign, block, call, exit, function, label,
-    local_types, loop, otherwise, return, skip, switch, unreachable, ◌⨾◌
+    Arms, Body, Local, Operand, Rvalue, Statement, arm, assign, block, call, exit, function,
+    intrinsic, label, local_types, loop, otherwise, return, skip, switch, unreachable, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, given, invalid, nothing, size_of, ◌++◌
@@ -38,7 +38,7 @@ from RattleMini.Item use Places
 from RattleMini.Numbers use Number
 use RattleMini.Operands
 from RattleMini.Simple use simple
-from RattleMini.Words use Word
+from RattleMini.Words use Command, Word
 from RattleMiniArm64.A64 use jump_if_zero
 from RattleMiniArm64.Code use jump, jump_back, jump_size
 from RattleMiniArm64.Commands use branch_code, jump_over
@@ -57,13 +57,15 @@ from RattleMiniArm64Proof.Invariant use
 from RattleMiniArm64Proof.Placed use
     AtArm64, first_arm64, given_arm64, jump_at, jump_back_at, loop_back, not_invalid_arm64,
     was_given_arm64
-from RattleMiniArm64Proof.Resuming use resume_call
+from RattleMiniArm64Proof.Resuming use Continuation, resume_call
 from RattleMiniArm64Proof.Returning use Exits, finish, return_runs
+from RattleMiniArm64Proof.Routines use routine_runs
 from RattleMiniArm64Proof.Simple use
     after_scratch, assignment_done, faulted, from_operands, no_late_method, on_arm64, reads, scene
 from RattleMiniArm64Proof.Step use jump_back_step, jump_runs
 from RattleMiniArm64Proof.TargetBridge use ctx_as_arm64_eq, ctx_as_x86, read_as_x86
 from RattleMiniProof.Control.Atomics.Spelling use some_found
+from RattleMiniProof.Control.Routines use is_runtime
 from RattleMiniProof.Control.Tests use bits_found, is_bool, tests_keys
 from RattleMiniProof.Invariant use Heap
 from RattleMiniProof.Machine.Placed use
@@ -82,7 +84,12 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
 
-mod _ (context : Context) (plan : Plan) (places : Places) (can_call : Bool) where
+abbrev allowed_assignment : Bool → Rvalue → Option Command → Bool
+allowed_assignment _ rv (some _) = from_operands rv
+allowed_assignment can_run (intrinsic name _) none = can_run && is_runtime name
+allowed_assignment _ _ none = false
+
+mod _ (context : Context) (plan : Plan) (places : Places) (can_call can_run : Bool) where
   abbrev mutual
     pub supports_body : Body → Bool
     supports_body skip = true
@@ -90,8 +97,8 @@ mod _ (context : Context) (plan : Plan) (places : Places) (can_call : Bool) wher
     supports_body (unreachable ⨾ _) = true
     supports_body (label _ ⨾ tail) = supports_body tail
     supports_body (assign i rv ⨾ tail) =
-        from_operands rv
-        && (is_some (simple context plan places (assign i rv)) && supports_body tail)
+        allowed_assignment can_run rv (simple context plan places (assign i rv))
+        && supports_body tail
     supports_body (Statement.cond _ positive negative ⨾ tail) =
         supports_body positive && (supports_body negative && supports_body tail)
     supports_body (call _ (function _ _) _ ⨾ tail) = can_call && supports_body tail
@@ -131,7 +138,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   abbrev Supported : Body → Type 0
   Supported body =
       supports_body this.prepared.context this.prepared.plan this.host.places
-        (is_some this.direct_calls) body
+        (is_some this.direct_calls) (is_some this.routines) body
       ≡ true
 
   abbrev turn : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
@@ -207,10 +214,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   Matches locals h cpu = Ready this scope locals h.memory cpu
 
   abbrev Falls : (Flow → Computation) → ℕ → Type 0
-  Falls rest pc =
-      pc % 4 ≡ 0
-      → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
-      → AtBody (rest (normally locals)) h pc cpu
+  Falls rest pc = Continuation this scope pc rest Stop
 
   -- Positions count back from the same end of the function. An exit skips
   -- the remaining statements and lands at its enclosing block or loop.
@@ -653,6 +657,37 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       rw (bind_assoc (body_tree body locals) (λ flow. pure (after_block flow)) rest)
         (correct (position ∷ exits) position _ locals pc placed (in_block next) h cpu ready)
 
+  assignment : (i : Local) (rv : Rvalue)
+      → allowed_assignment
+          (is_some this.routines)
+          rv
+          (simple this.prepared.context this.prepared.plan this.host.places (assign i rv))
+        ≡ true
+      → (late_method (assign i rv) ≡ none) × CorrectStatement (assign i rv)
+  assignment i rv = selected rv _ refl
+    where
+      selected : (rhs : Rvalue) (found : Option Command)
+          → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs) ≡ found
+          → allowed_assignment (is_some this.routines) rhs found ≡ true
+          → (late_method (assign i rhs) ≡ none) × CorrectStatement (assign i rhs)
+      selected rhs (some command) compiled direct = (no_late_method i rhs direct,
+          λ exits position rest locals pc placed next h cpu ready.
+            let stmt = assign i rhs in
+            let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
+              rw (simple_code this stmt command scope.top exits position compiled)
+                (size_of_command_code_mod4 this.host.places command) in
+            statement_runs this {scope = scope} {statement = stmt} {command = command} {Goal = Stop}
+              {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest compiled
+              (assignment_done this scope i rhs command direct compiled) placed ready
+              (next.falls (omega only (aligned, placed.aligned))))
+      selected (intrinsic name operands) none missing allowed =
+          let (links, _) = some_found this.routines (grind_qf only allowed) in
+          (refl,
+            λ exits position rest locals pc placed next h cpu ready.
+              routine_runs this scope i name operands exits position rest Stop locals pc h cpu links
+                (grind_qf only allowed) missing placed ready next.falls)
+      selected _ none _ never = absurd (cc only never)
+
   mutual
     unfolding compile_body compile_arms compile_statement
 
@@ -679,21 +714,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         sequence (loop body) tail refl (loop_runs body inner_ok (body_correct body inner_ok))
           (grind_qf only ok) (body_correct tail)
     body_correct (assign i rv ⨾ tail) ok =
-        let stmt = assign i rv in
-        let (command, compiled) =
-          some_found (simple this.prepared.context this.prepared.plan this.host.places stmt)
-            (grind_qf only ok) in
-        let direct = no_late_method i rv (grind_qf only ok) in
-        sequence stmt tail direct
-          (λ exits position rest locals pc placed next h cpu ready.
-            let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
-              rw (simple_code this stmt command scope.top exits position compiled)
-                (size_of_command_code_mod4 this.host.places command) in
-            statement_runs this {scope = scope} {statement = stmt} {command = command} {Goal = Stop}
-              {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest compiled
-              (assignment_done this scope i rv command (grind_qf only ok) compiled) placed ready
-              (next.falls (omega only (aligned, placed.aligned))))
-          (grind_qf only ok) (body_correct tail)
+        let (early, runs) = assignment i rv (grind_qf only ok) in
+        sequence (assign i rv) tail early runs (grind_qf only ok) (body_correct tail)
     body_correct (Statement.cond a left right ⨾ tail) ok =
         sequence (Statement.cond a left right) tail refl
           (condition a left right (body_correct left (grind_qf only ok))
@@ -728,6 +750,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     arms_correct : (arms : Arms)
         → supports_arms this.prepared.context this.prepared.plan this.host.places
             (is_some this.direct_calls)
+            (is_some this.routines)
             arms
           ≡ true
         → CorrectArms arms

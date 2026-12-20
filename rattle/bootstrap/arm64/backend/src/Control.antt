@@ -3,28 +3,29 @@
 
 -- AArch64 control flow uses the common frame layout and switch tests.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
 from Rattle.assembler.specs.Instructions use Bits64, LockedOp
 from Rattle.object.types use symbol-Runtime as Runtime
 from RattleDenotation.Context use Context, concrete
 from RattleDenotation.Denotation use context_of
 from RattleDenotation.Tables use late_method
-from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
+from RattleLanguage.Options use all, bind, is_some, only_if, ◌>>=◌
 from RattleLanguage.Syntax use
     Arms, Body, Function, FunctionId, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty, abort,
-    arm, assign, atomic_load, atomic_store, block, call, compare_exchange, constant, exit, fence,
-    fetch, intrinsic, label, loop, map_pages, otherwise, remap_pages, return, skip, spawn, swap,
-    switch, system_call, unmap_pages, unreachable, wait, wake, with_storage, with_witness, ◌⨾◌
+    arm, assign, atomic_load, atomic_store, block, call, compare_exchange, exit, fence, fetch,
+    intrinsic, label, loop, otherwise, return, skip, swap, switch, unreachable, with_storage,
+    with_witness, ◌⨾◌
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Callee
-from RattleMini.Control use bits_of, is_one_of, plan_for, routine_named, storage_at, trap_for
+from RattleMini.Control use
+    bits_of, in_words, is_one_of, plan_for, runtime_code, storage_at, trap_for
 from RattleMini.Frames use Home, Plan
 from RattleMini.Item use Places, routine_item
 from RattleMini.Numbers use Number
 from RattleMini.Objects use alignment, size
 use RattleMini.Operands
 use RattleMini.Simple
-from RattleMini.Statements.Calls use Passed, a_number, as_word, or_invalid
+from RattleMini.Statements.Calls use or_invalid
 from RattleMini.Words use below, store
 from RattleMiniArm64.Code use
     Code, given, invalid, is_valid, jump, jump_back, jump_size, nothing, size_of, ◌++◌
@@ -35,42 +36,28 @@ from RattleMiniArm64.Statements.Calls use
     function_call, go_to, keep_result, prologue, return_code, routine_call, stub
 from RattleMiniArm64.Statements.Floats use float_code
 from native.Bool use leb, ltb
-from native.List use get_elem?, length, take
+from native.List use get_elem?, length
 from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
 abbrev pub before : (second : Code) (position : ℕ) → ℕ
 before second position = position + size_of second + size_of (jump_over (size_of second))
 
 mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
-  unfoldable pub in_words : Runtime → List Operand → (more : List Passed) → Home → Option Code
-  in_words routine operands more home =
-      bind (traverse (as_word context plan) operands)
-        λ passed. some (routine_call context plan places routine (append passed more) home)
+  abbrev pub inline_code : Home → Intrinsic → List Operand → Option Code
+  inline_code home (atomic_load _ ty) [ a ] = load_code context plan ty home a
+  inline_code home (atomic_store _ ty) [ a, b ] = update_code context plan ty home LockedOp.Swap a b
+  inline_code home (swap _ ty) [ a, b ] = update_code context plan ty home LockedOp.Swap a b
+  inline_code home (compare_exchange _ ty) [ a, b, c ] = exchange_code context plan ty home a b c
+  inline_code home (fetch op _ ty) [ a, b ] = fetch_code context plan ty home op a b
+  inline_code home fence [] = some (fence_code ++ keep_result home)
+  inline_code _ _ _ = none
 
   abbrev pub intrinsic_code : Intrinsic → List Operand → Home → (top : ℕ) → Option Code
-  intrinsic_code map_pages [ a ] home _ = in_words Runtime.MapPages [ a ] [] home
-  intrinsic_code unmap_pages [ a, b ] home _ = in_words Runtime.UnmapPages [ a, b ] [] home
-  intrinsic_code remap_pages [ a, b, c ] home _ = in_words Runtime.RemapPages [ a, b, c ] [] home
-  intrinsic_code spawn [ a, b, c ] home _ = in_words Runtime.Spawn [ a, b, c ] [] home
-  intrinsic_code wait [ a, b ] home _ =
-      in_words Runtime.Wait [ a, b ] [ a_number 0, a_number 0 ] home
-  intrinsic_code wait [ a, b, c ] home _ =
-      in_words Runtime.Wait [ a, b, constant Ty.bool 1, c ] [] home
-  intrinsic_code wake [ a ] home _ = in_words Runtime.Wake [ a ] [ a_number (2 ^ 32 - 1) ] home
-  intrinsic_code wake [ a, b ] home _ = in_words Runtime.Wake [ a, b ] [] home
-  intrinsic_code (system_call name) operands home _ =
-      in_words (routine_named name) (take 6 operands) [] home
-  intrinsic_code (atomic_load _ ty) [ a ] home _ = load_code context plan ty home a
-  intrinsic_code (atomic_store _ ty) [ a, b ] home _ =
-      update_code context plan ty home LockedOp.Swap a b
-  intrinsic_code (swap _ ty) [ a, b ] home _ = update_code context plan ty home LockedOp.Swap a b
-  intrinsic_code (compare_exchange _ ty) [ a, b, c ] home _ =
-      exchange_code context plan ty home a b c
-  intrinsic_code (fetch op _ ty) [ a, b ] home _ = fetch_code context plan ty home op a b
-  intrinsic_code fence [] home _ = some (fence_code ++ keep_result home)
-  intrinsic_code _ _ _ _ = none
+  intrinsic_code name operands home _ =
+      runtime_code (in_words context plan (routine_call context plan places) home)
+        (inline_code home) name operands
 
   abbrev pub special : Rvalue → Home → (top : ℕ) → Option Code
   special (intrinsic name operands) home top = intrinsic_code name operands home top

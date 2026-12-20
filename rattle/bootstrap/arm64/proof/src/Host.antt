@@ -5,6 +5,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load
+from Rattle.object.types use symbol-Runtime as Runtime
 from Rattle.x64_refinement.specs.Convention use
     Holds, Passing, Signature, Slot, Taken, after_argument, after_arguments, by_address, bytes_from,
     float_slot, in_float, in_many_words, in_two_words, in_word, next_slot, next_word, none_taken,
@@ -12,17 +13,17 @@ from Rattle.x64_refinement.specs.Convention use
 from Rattle.x64_refinement.specs.Interface use result_of
 from RattleArm64.Processor use Abi
 from RattleArm64.Step use Registers
-from RattleFunction.Processor use Cpu, Encoding, Setting, function
+from RattleFunction.Processor use Cpu, Encoding, Routine, Setting, function
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee, Value
-from RattleMini.Item use Item, Places, function_item
+from RattleMini.Item use Item, Places, function_item, routine_item
 from RattleMiniArm64.A64 use r_limit, r_tp
 from RattleMiniArm64.Runtime use reserve
 from RattleMiniArm64.Statements.Calls use r_lr, r_xr
 from RattleMiniArm64Proof.A64.State use WordsWellFormed
-from RattleMiniProof.Host use no_cache, signature_for
+from RattleMiniProof.Host use item_for, no_cache, signature_for
 from std.Bool use Bool, true
 from std.List use List, [], ◌∷◌
 from std.Option use some
@@ -137,3 +138,10 @@ DirectCallsLinked {image_base} host =
     → host.places (function_item callee) ≡ some offset
     → (result : Concrete)
     → host.setting.image.entry (function callee result 1) ≡ some (image_base + offset)
+
+abbrev pub RuntimeLinked : {image_base : ℕ} → Host image_base → Type 0
+RuntimeLinked {image_base} host =
+    (routine : Routine) (symbol : Runtime) (offset : ℕ)
+    → item_for routine ≡ some (routine_item symbol)
+    → host.places (routine_item symbol) ≡ some offset
+    → host.setting.image.entry routine ≡ some (image_base + offset)

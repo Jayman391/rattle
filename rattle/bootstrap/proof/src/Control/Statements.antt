@@ -94,13 +94,13 @@ mod _ {linked : Linked} (this : Activation linked) where
           home top
         ≡ some code
       → IsRoutine name ⊎ IsAtomic name
-  which_intrinsic Intrinsic.map_pages _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.unmap_pages _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.remap_pages _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.spawn _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.wait _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.wake _ _ _ _ _ = inl tt
-  which_intrinsic (Intrinsic.system_call _) _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.map_pages _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.unmap_pages _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.remap_pages _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.spawn _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.wait _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.wake _ _ _ _ _ = inl refl
+  which_intrinsic (Intrinsic.system_call _) _ _ _ _ _ = inl refl
   which_intrinsic (Intrinsic.atomic_load _ _) _ _ _ _ _ = inr tt
   which_intrinsic (Intrinsic.atomic_store _ _) _ _ _ _ _ = inr tt
   which_intrinsic (Intrinsic.swap _ _) _ _ _ _ _ = inr tt

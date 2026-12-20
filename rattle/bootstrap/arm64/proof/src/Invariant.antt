@@ -42,7 +42,7 @@ from RattleMiniArm64.Runtime use reserve
 from RattleMiniArm64.Statements.Calls use prologue, r_lr, r_xr
 from RattleMiniArm64Proof.A64.State use BytesWellFormed, IsAside, Station, WordsWellFormed
 from RattleMiniArm64Proof.Commands use command_runs
-from RattleMiniArm64Proof.Host use DirectCallsLinked, Host, mini_abi
+from RattleMiniArm64Proof.Host use DirectCallsLinked, Host, RuntimeLinked, mini_abi
 from RattleMiniArm64Proof.Placed use AtArm64, valid_code
 from RattleMiniArm64Proof.Step use SameMeta, same_meta_refl
 from RattleMiniArm64Proof.Streams use KeptSaved
@@ -127,6 +127,7 @@ compiled_body {image_base} host callee offset placed =
 pub record Activation (image_base : ℕ) : Type 1 where
   pub host : Host image_base
   pub direct_calls : Option (DirectCallsLinked host)
+  pub routines : Option (RuntimeLinked host)
   pub site : CallSite
   pub prepared : PreparedFunction host site.callee
   pub start : State (arm64 (mini_abi image_base host.places))

@@ -159,8 +159,8 @@ prologue places plan parameters start =
     open_frame places plan parameters start
     ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
 
-abbrev pub after_return : Home → Code
-after_return result = elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ]
+abbrev pub after_return : Concrete → Home → Code
+after_return result home = elim (is_word result) [ true ↦ keep_result home | false ↦ nothing ]
 
 mod _ (context : Context) (plan : Plan) (places : Places) where
   unfoldable pub function_call :
@@ -169,7 +169,7 @@ mod _ (context : Context) (plan : Plan) (places : Places) where
       some (
         command_code places laid.command
         ++ call_code places plan target laid.passed result
-        ++ after_return result)
+        ++ after_return result.type result)
 
   unfoldable pub routine_call : Runtime → List Passed → (result : Home) → Code
   routine_call routine passed result =

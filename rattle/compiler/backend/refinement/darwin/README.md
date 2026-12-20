@@ -48,6 +48,10 @@ For [direct calls](../../../../bootstrap/arm64/proof/src/Calling.antt), the link
 
 The smoke program keeps an eight-argument sum live across a nested call. That call adds one to a 128-bit value, reusing the input slot for its result. The program checks the carry into the high word before returning the sum.
 
+[Runtime calls](../../../../bootstrap/arm64/proof/src/Routines.antt) cover page mapping, unmapping and remapping, thread creation, wait, wake and named system calls. Given the linked entries, the proof checks the arguments and pairs the native call with the MIR operation through `by_routine`. It resumes the caller for every answer allowed by that contract. Named calls pass up to six words. MIR keeps the complete operand list, including path lengths.
+
+The runtime’s machine code still has to satisfy that contract. In particular, the current runtime declines thread creation and returns a null pointer for remapping. The proof allows those failure outcomes.
+
 On a defined return, [`return_runs`](../../../../bootstrap/arm64/proof/src/Returning.antt) puts the value in X0 or the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
 `fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
@@ -60,6 +64,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for indirect calls, runtime calls, scoped storage and other statements outside `supports_body`. The linker and runtime must establish the function hypotheses and a fair simulation with progress at every related state.
+- Stage 0 still needs proofs for indirect calls, scoped storage and other statements outside `supports_body`. The linker and runtime must establish the function hypotheses and a fair simulation with progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

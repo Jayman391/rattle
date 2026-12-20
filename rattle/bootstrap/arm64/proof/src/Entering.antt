@@ -60,8 +60,8 @@ from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Control use RunsBody, Stop, body_runs, resume, supports_body
 from RattleMiniArm64Proof.Decode use rt_add_sub_imm
 from RattleMiniArm64Proof.Host use
-    DirectCallsLinked, HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, arguments_end_arm64,
-    mini_abi, slot_word_arm64
+    DirectCallsLinked, HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, RuntimeLinked,
+    arguments_end_arm64, mini_abi, slot_word_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasRegisters, HasValue, HoldsAt, IsFrame, IsLaidOut,
     PreparedFunction, Ready, command_finishes, compiled_body, encoding_in, entry_cpu, frame_pointer,
@@ -1126,14 +1126,15 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
       simulation done (λ _ arrived. inl arrived)
         (end_at_overflow entry linked offset start refl pc placed)
 
--- A function with no direct calls needs no evidence about other function entries.
+-- Only callers need evidence for the entries they use.
 abbrev pub SupportedFunction : {image_base : ℕ} {host : Host image_base} {callee : Callee}
     → PreparedFunction host callee
     → Type 0
 SupportedFunction {host} prepared =
-    (links : Option (DirectCallsLinked host)) × (supports_body prepared.context prepared.plan
-        host.places (is_some links) prepared.f.body
-      ≡ true)
+    (links : Option (DirectCallsLinked host)) × (routines : Option (RuntimeLinked host))
+    × (supports_body prepared.context prepared.plan host.places (is_some links) (is_some routines)
+          prepared.f.body
+        ≡ true)
 
 -- Recover the layout from the function at the entry address.
 pub compiled_simulates :
@@ -1156,7 +1157,7 @@ pub compiled_simulates :
           (IsExit (arm64 (mini_abi image_base host.places)) host.setting site start)
 unfolding prologue open_frame
 compiled_simulates {image_base} host site offset start placed entered pc way linked
-      (links, supported) =
+      (links, routines, supported) =
     let code = (compiled_body host site.callee offset placed).2 in
     let regs = start.cpu.registers in
     let limit = regs.x r_limit + 16 + prepared.plan.size + temporary_bytes in
@@ -1190,6 +1191,7 @@ compiled_simulates {image_base} host site offset start placed entered pc way lin
     active facts = record {
       host = host;
       direct_calls = links;
+      routines = routines;
       site = site;
       prepared = prepared;
       start = start;
