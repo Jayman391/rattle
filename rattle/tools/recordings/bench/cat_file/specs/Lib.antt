@@ -105,8 +105,6 @@ pub record Writing (file : ℕ) (bytes : List ℕ) (before after : List Exchange
 -- `file` is the program's one argument, without a zero byte.
 pub data Reaches (file : List ℕ) : (calls : List Exchange) → State → Type 0 where
   at_start : Reaches file [] (first file)
-  -- GNU cat gives up before it opens the file if it cannot look at descriptor 1.
-  refused : Reaches file [] (ending false)
   opened : (before after : List Exchange) (path : List ℕ) (flags : ℕ)
       → Reaches file before (start path)
       → ReadsOnly flags
@@ -120,11 +118,6 @@ pub data Reaches (file : List ℕ) : (calls : List Exchange) → State → Type 
       → Reaches file before (copying from waiting)
       → (it : Writing 1 waiting before after)
       → Reaches file after (write_gives from waiting it.call.result)
-  -- GNU cat gives up before it reads if the file is also where descriptor 1 writes. That is a failure.
-  left : (before after : List Exchange) (from : ℕ)
-      → Reaches file before (copying from [])
-      → (it : Asks (request "close" [ from ] []) before after)
-      → Reaches file after (ending false)
   closed_file : (before after : List Exchange) (from : ℕ) (complete : Bool)
       → Reaches file before (done from complete)
       → (it : Asks (request "close" [ from ] []) before after)

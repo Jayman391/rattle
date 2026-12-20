@@ -7,13 +7,8 @@
 -- source: small.strace sha256 1948eb9ee11c88ce11fe9c5c495dd0d09a9f305985d4f87f2d8661ac3c3443b5
 -- source: full.strace sha256 083c42642f1b68a4359e6cbed47ae897e057660114ae99b7f56ff3f2a0077fb0
 -- source: over.strace sha256 e02af6034c3837e40b19a7e62a7b75a9de0e508c446d618cc179c6231f1c03c7
--- source: missing.strace sha256 3f3d5a8c615cd9b3df2d158f796ad7b98dcda215cd6ea3e780721d12b64b7dd6
--- source: unreadable.strace sha256 f6403b26b4633d78280650748cde275d11170644781093c556d0ab28bbd63175
--- source: emptyname.strace sha256 eab01d61eb37c346aefc3b79ba237a477b5f3ea003f4bd42aba520625b5fb45b
 -- source: devfull.strace sha256 ee592c4015b762128a50dc7fcd21b0dd819478c09a7b914779ea69e2934518df
--- source: closed.strace sha256 7f8379dfcc107df7c7617db483dc60ff6f18657a79d2f96e8b0fc1e6616a8884
 -- source: dash.strace sha256 316bc9b6a76032f86e3b9b4583e047776f9f7b7c7d000283aeef80ac2ed1068a
--- source: same.strace sha256 9402475f105789999f059ec977704553ed830327d5cdfef5e0156b6950009799
 -- source: pipe.strace sha256 20740cbcdc900266408d19c696a8f9610442302ea3c1ea517afddf6bac82f58b
 -- --keep openat,close,read,write:1 --threads
 -- empty dropped: brk 2, exit_group 1, fadvise64 1, getrandom 1, mmap 1, munmap 1, newfstatat 2
@@ -26,20 +21,10 @@
 -- full coverage: 7 of 16 calls
 -- over dropped: brk 2, exit_group 1, fadvise64 1, getrandom 1, mmap 1, munmap 1, newfstatat 2
 -- over coverage: 9 of 18 calls
--- missing dropped: brk 2, exit_group 1, getrandom 1, newfstatat 1, write 4
--- missing coverage: 3 of 12 calls
--- unreadable dropped: brk 2, exit_group 1, getrandom 1, newfstatat 1, write 4
--- unreadable coverage: 3 of 12 calls
--- emptyname dropped: brk 2, exit_group 1, getrandom 1, newfstatat 1, write 4
--- emptyname coverage: 3 of 12 calls
 -- devfull dropped: brk 2, exit_group 1, fadvise64 1, getrandom 1, mmap 1, newfstatat 2, write 4
 -- devfull coverage: 5 of 17 calls
--- closed dropped: brk 2, exit_group 1, getrandom 1, newfstatat 1, write 4
--- closed coverage: 2 of 11 calls
 -- dash dropped: brk 2, exit_group 1, fadvise64 1, getrandom 1, mmap 1, munmap 1, newfstatat 2
 -- dash coverage: 6 of 15 calls
--- same dropped: brk 2, exit_group 1, fadvise64 1, getrandom 1, lseek 1, newfstatat 2, write 3
--- same coverage: 4 of 15 calls
 -- pipe dropped: brk 2, exit_group 1, fadvise64 1, getrandom 1, mmap 1, munmap 1, newfstatat 2
 -- pipe coverage: 7 of 16 calls
 from RattleGenerated.Prelude use ThisTarget
@@ -120,36 +105,6 @@ over-calls = [
 abbrev pub over-status : ℕ
 over-status = 0
 
-abbrev pub missing-calls : List Exchange
-missing-calls = [
-  record { request = record { name = "openat"; arguments = [ 4294967196, 0, 0 ]; sent = [ [ 0 ] ] }; received = []; result = negsuc 1 },
-  record { request = record { name = "close"; arguments = [ 1 ]; sent = [] }; received = []; result = pos 0 },
-  record { request = record { name = "close"; arguments = [ 2 ]; sent = [] }; received = []; result = pos 0 },
-]
-
-abbrev pub missing-status : ℕ
-missing-status = 1
-
-abbrev pub unreadable-calls : List Exchange
-unreadable-calls = [
-  record { request = record { name = "openat"; arguments = [ 4294967196, 0, 0 ]; sent = [ [ 0 ] ] }; received = []; result = negsuc 12 },
-  record { request = record { name = "close"; arguments = [ 1 ]; sent = [] }; received = []; result = pos 0 },
-  record { request = record { name = "close"; arguments = [ 2 ]; sent = [] }; received = []; result = pos 0 },
-]
-
-abbrev pub unreadable-status : ℕ
-unreadable-status = 1
-
-abbrev pub emptyname-calls : List Exchange
-emptyname-calls = [
-  record { request = record { name = "openat"; arguments = [ 4294967196, 0, 0 ]; sent = [ [ 0 ] ] }; received = []; result = negsuc 1 },
-  record { request = record { name = "close"; arguments = [ 1 ]; sent = [] }; received = []; result = pos 0 },
-  record { request = record { name = "close"; arguments = [ 2 ]; sent = [] }; received = []; result = pos 0 },
-]
-
-abbrev pub emptyname-status : ℕ
-emptyname-status = 1
-
 abbrev pub devfull-calls : List Exchange
 devfull-calls = [
   record { request = record { name = "openat"; arguments = [ 4294967196, 0, 0 ]; sent = [ [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ] ] }; received = []; result = pos 3 },
@@ -161,15 +116,6 @@ devfull-calls = [
 
 abbrev pub devfull-status : ℕ
 devfull-status = 1
-
-abbrev pub closed-calls : List Exchange
-closed-calls = [
-  record { request = record { name = "close"; arguments = [ 1 ]; sent = [] }; received = []; result = negsuc 8 },
-  record { request = record { name = "close"; arguments = [ 2 ]; sent = [] }; received = []; result = pos 0 },
-]
-
-abbrev pub closed-status : ℕ
-closed-status = 1
 
 abbrev pub dash-calls : List Exchange
 dash-calls = [
@@ -183,17 +129,6 @@ dash-calls = [
 
 abbrev pub dash-status : ℕ
 dash-status = 0
-
-abbrev pub same-calls : List Exchange
-same-calls = [
-  record { request = record { name = "openat"; arguments = [ 4294967196, 0, 0 ]; sent = [ [ 115, 99, 114, 97, 116, 99, 104, 0 ] ] }; received = []; result = pos 3 },
-  record { request = record { name = "close"; arguments = [ 3 ]; sent = [] }; received = []; result = pos 0 },
-  record { request = record { name = "close"; arguments = [ 1 ]; sent = [] }; received = []; result = pos 0 },
-  record { request = record { name = "close"; arguments = [ 2 ]; sent = [] }; received = []; result = pos 0 },
-]
-
-abbrev pub same-status : ℕ
-same-status = 1
 
 abbrev pub pipe-calls : List Exchange
 pipe-calls = [

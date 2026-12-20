@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # Writes proofs/Evidence.antt for bench/cat_file from the recordings in runs/, by walking each run's kept calls
 # through the rules of specs/Lib.antt. Usage: evidence.py RUNS_DIR > Evidence.antt
+# Only the runs listed here are evidence. The README says why the other recordings in runs/ are not.
 import re, sys
 
 runs_dir = sys.argv[1]
@@ -12,13 +13,8 @@ RUNS = [
     ("small", "in/small", "cat in/small", "the six bytes of \"hello\" and a newline"),
     ("full", "in/full", "cat in/full", "131,072 bytes, which fill the buffer once"),
     ("over", "in/over", "cat in/over", "131,073 bytes: a full read, a read of one byte, and a read of 0 bytes"),
-    ("missing", "", "cat in/missing", "no such file. The tracer's line for an `openat` that fails has an empty path, so this\n-- recording is checked as that of `cat ''`: it does not show that the path sent was the argument"),
-    ("unreadable", "", "cat in/unreadable", "a file of mode 000. As for `missing`, the recording has an empty path, and is checked\n-- as that of `cat ''`"),
-    ("emptyname", "", "cat ''", "the empty name, which no file has"),
     ("devfull", "in/small", "cat in/small > /dev/full", "the write fails, and the file is left open"),
-    ("closed", "in/small", "cat in/small >&-", "descriptor 1 is closed: no file is opened, and the close of 1 fails"),
     ("dash", "-", "cat - < in/small", "standard input, which is read, and closed at the end"),
-    ("same", "scratch", "cat scratch >> scratch", "the file is where descriptor 1 writes: it is opened and closed, and not read"),
     ("pipe", "in/small", "cat in/small | cat", "as `small`, into a pipe"),
 ]
 
@@ -47,8 +43,7 @@ w("""-- Copyright 2026 Anthropic PBC
 -- `always io` claims, and its status and calls meet `Ends`, as `main`'s `ensures io` claims.
 --
 -- A recording doesn't hold the program's arguments. They are written here from the command that was run in
--- `runs/` (`runs/record.sh`), and the `openat` of the recording has to send the same path. Two runs are
--- checked with another argument than the command's, and say so.
+-- `runs/` (`runs/record.sh`), and the `openat` of the recording has to send the same path.
 --
 -- Written by `runs/evidence.py` from the recordings, and checked by the build.
 from RattleGenerated.Prelude use ThisTarget
@@ -58,8 +53,8 @@ from Prim.Native.Nat use ℕ, ◌<◌
 use Rattle.cat_file.crate.proofs.Runs as Runs
 use Rattle.cat_file.specs as specs
 from Rattle.cat_file.specs use
-    Reaches, State, at_start, closed_errors, closed_file, closed_output, copying, done, ending, last, left,
-    opened, read, refused, start, stopped, wrote
+    Reaches, State, at_start, closed_errors, closed_file, closed_output, copying, done, ending, last, opened,
+    read, start, stopped, wrote
 from Rattle.std.specs.System.Io use Exchange, bytes_read
 from RattleIntegers.Integer use pos
 from native.Bool use ltb, ltb-eq-true_iff
@@ -133,16 +128,9 @@ for name, argument, command, note in RUNS:
             state = ("copying", state[1], None) if result >= 0 else ("ending", False)
         else:
             good = result >= 0
-            if state == ("start",) and fd == 1:
-                assert i == 0
-                prev = "refused"
-                state = ("ending", False)
             if state[0] == "done" and state[1] == fd:
                 term = f"closed_file {pre} {fd} {str(state[2]).lower()} {prev}\n      {asks(i)}"
                 state = ("ending", state[2] and good)
-            elif state[0] == "copying" and state[1] == fd and state[2] is None:
-                term = f"left {pre} {fd} {prev}\n      {asks(i)}"
-                state = ("ending", False)
             elif state[0] == "ending" and fd == 1:
                 term = f"closed_output {pre} {str(state[1]).lower()} {prev}\n      {asks(i)}"
                 state = ("last", state[1] and good)

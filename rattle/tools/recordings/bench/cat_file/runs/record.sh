@@ -5,7 +5,7 @@
 # Records /bin/cat with one operand, once per run, into NAME.strace in this folder, as ../../record.sh does
 # for rung 3: with "tracer record" and "tracer calls", under LC_ALL=C, in this folder and with relative names,
 # so that no recording holds a path of the machine. Makes the inputs in in/ again; they are seeded, so they
-# come out the same. Needs x86-64 Linux 5.11 or later, python3, and a user who is not root (for `unreadable`).
+# come out the same. Every run is recorded; README.md says which of them are evidence. Needs x86-64 Linux 5.11 or later, python3, and a user who is not root (for `unreadable`).
 set -euo pipefail
 T=$1
 out=$(cd "$(dirname "$0")" && pwd)
