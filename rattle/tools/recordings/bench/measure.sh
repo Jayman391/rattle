@@ -167,7 +167,7 @@ speed dev_speed "$dev"
 [ -z "$o3_ok" ] || speed o3_speed "$o3"
 
 # 7. Where the dev build's time goes: the tracer on a copy of it, run once on the large input.
-if { [ -x "$TRACER" ] || $BAZEL build //tools/tracer; } && "$TRACER" instrument "$dev" "$shm/traced" "$shm/trace" && chmod +x "$shm/traced" \
+if { [ -x "$TRACER" ] || $BAZEL build //tools/tracer; } && "$TRACER" instrument "$dev" "$shm/traced" "$shm/trace" && chmod +x "$shm/traced" && rm -f "$shm/copy" \
    && run "$(cmd "$(q "$shm/traced")" "$shm/large" "$shm/copy") > /dev/null" && "$TRACER" report "$shm/trace" > "$logdir/$rung.profile"; then
   kv profile "$rung.profile"
 else
