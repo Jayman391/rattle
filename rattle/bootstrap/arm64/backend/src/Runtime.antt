@@ -116,8 +116,8 @@ before_relocation sizes here_off =
 
 -- X20 and X21 point to adjacent null-terminated vectors. Keep the last
 -- string pointer in X25 so only that string needs a byte scan.
-abbrev input_bounds : (bounds_off : ℕ) → Code
-input_bounds bounds_off =
+abbrev pub input_bounds : Code
+input_bounds =
     let test = λ (reg : ℕ). emit (add_sub_imm 1 1 1 0 0 reg 31) in
     let repeat = λ (body : Code).
       body ++ jump_if eq jump_size ++ jump_back (size_of body + jump_if_size + jump_size) in
@@ -129,8 +129,7 @@ input_bounds bounds_off =
       ++ emit (cond_select true csel 25 ne scratch0 25)) in
     let scan_string =
       repeat (load_at Bits8 false 25 0 scratch0 ++ add_imm 25 25 1 scratch1 ++ test scratch0) in
-    mov64_fixed 23 bounds_off
-    ++ emit (add_sub_shift true false false lsl 22 0 23 23)
+    emit (add_sub_shift true false false lsl 22 0 23 23)
     ++ store_at Bits64 23 24 20
     ++ store_at Bits64 23 32 21
     ++ emit (mov_wide true movz 0 0 25)
@@ -155,8 +154,12 @@ input_bounds bounds_off =
     ++ emit (cond_select true csel scratch0 ne scratch1 scratch1)
     ++ store_at Bits64 23 0 scratch1
 
-abbrev pub after_relocation : Sizes → (main_off bounds_off stack_size : ℕ) → Code
-after_relocation sizes main_off bounds_off stack_size =
+abbrev pub return_from_main : Sizes → Code
+return_from_main sizes =
+    emit (bitfield true ubfm 0 7 0 0) ++ call_got_x22 sizes "__exit" ++ emit (trap udf 0)
+
+abbrev pub enter_main : Sizes → (main_off stack_size : ℕ) → Code
+enter_main sizes main_off stack_size =
     -- `address_of (local_item id)` already evaluates to `image_base + LocalsStart + rel_off`,
     -- so the main thread's TLS base offset in `x28` is 0.
     let setup_regs =
@@ -165,10 +168,12 @@ after_relocation sizes main_off bounds_off stack_size =
       mov64_fixed scratch0 main_off
       ++ emit (add_sub_shift true false false lsl 22 0 scratch0 scratch0)
       ++ emit (branch_reg blr scratch0)
-      ++ emit (bitfield true ubfm 0 7 0 0)
-      ++ call_got_x22 sizes "__exit"
-      ++ emit (trap udf 0) in
-    input_bounds bounds_off ++ setup_regs ++ call_main
+      ++ return_from_main sizes in
+    setup_regs ++ call_main
+
+abbrev pub after_relocation : Sizes → (main_off bounds_off stack_size : ℕ) → Code
+after_relocation sizes main_off bounds_off stack_size =
+    mov64_fixed 23 bounds_off ++ input_bounds ++ enter_main sizes main_off stack_size
 
 -- ---- Entry point (`_start`)
 -- Called by `dyld` with `x0=argc, x1=argv, x2=envp`, `sp` 16-byte aligned.

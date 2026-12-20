@@ -6,6 +6,8 @@ pub mod Placed
 pub mod Linker
 pub mod RelocationLoop
 pub mod Startup
+pub mod InputBounds
+pub mod InputLoop
 pub mod Relocations
 pub mod Decode
 pub mod Step

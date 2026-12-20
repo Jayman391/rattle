@@ -14,39 +14,50 @@ from Rattle.link.types use Data, Pointers, Rodata
 from Rattle.object.specs.Contents use pointers_of, size_of
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use symbol-Symbol as Symbol
-from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use MayBeFilled, entries_of, lists_items
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
+    MayBeFilled, Misses, PointerFits, all_miss, entries_of, lists_items, pointers_miss
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed, filled_in
-from RattleArm64.Step use Registers
-from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw
+from RattleArm64.Processor use code_bytes
+from RattleArm64.Step use Registers, write_xzr
+from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw, slid_range
 from RattleDarwinProcess.MachO use GotSlot, darwin_page_size, word
 from RattleDarwinProcess.Process use
     DarwinProcess, Reachable, fetch_text_word, image_of_process, init_process, loaded_byte,
-    loaded_constant, loaded_variable
-from RattleLanguage.Bytes use range
+    loaded_constant, loaded_variable, stays
+from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use all
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Proofs.Quantifiers use All-map, All_of_all
+from RattleLemmas.Quantifiers use All
 from RattleMini.Code use Code, bytes_of, size_of as code_size, ◌++◌
+from RattleMini.Item use function_item
 from RattleMini.Linker.Directory use Entry as Slot
 from RattleMini.Linker.Slots use is_pointer
-from RattleMiniArm64.Code use emit, jump, jump_back, jump_if, load_at, store_at
+from RattleMiniArm64.Code use
+    add_imm, emit, jump, jump_back, jump_if, load_at, mov64_fixed, store_at, sub_imm
 from RattleMiniArm64.Directory use
     Sizes, calls_made, end_of_image, file_end, offset_of, places, start_of, text_end
 from RattleMiniArm64.Linker use bytes_from_pieces
-from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names, payload
-from RattleMiniArm64.Program use define, runtime_or_nothing, usual_config
-from RattleMiniArm64.Runtime use after_relocation, before_relocation, relocation_loop, start_code
-from RattleMiniArm64Proof.Linker use Loaded, base, checked, core, file, relocations, start_placed
-from RattleMiniArm64Proof.Placed use AtArm64
+from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names, payload, stack_size
+from RattleMiniArm64.Program use define, main_callee, runtime_or_nothing, usual_config
+from RattleMiniArm64.Runtime use
+    after_relocation, before_relocation, enter_main, input_bounds, relocation_loop, start_code
+from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.InputBounds use loaded_inputs
+from RattleMiniArm64Proof.InputLoop use Intact, Slot as BoundsSlot, recorded, run as write_bounds
+from RattleMiniArm64Proof.Linker use
+    Loaded, base, checked, core, file, places_fit, relocations, start_placed, zero_byte
+from RattleMiniArm64Proof.Placed use AtArm64, moved_arm64, size_of_mov64_fixed, split_arm64
 from RattleMiniArm64Proof.RelocationLoop use Located, at_regs, opcode, run
-from RattleMiniArm64Proof.Startup use continue_from, setup
+from RattleMiniArm64Proof.Startup use constant, continue_from, invoke, setup
 from RattleMiniProof.Link.Claim use definition_for
 from RattleMiniProof.Link.Entries use entries_in
-from RattleMiniProof.Machine.Placed use first_of, has_size, rest_of
+from RattleMiniProof.Machine.Placed use At, first_of, has_size, rest_of
 from native.Bool use leb
 from native.List use drop, get_or, get_or-drop, get_or-take, length
 from std.Bool use Bool, false, true
 from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, ◌⊎◌
 from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -190,6 +201,18 @@ mod _ (link : Loaded) where
       IsListed (λ a. (process.perms a).readable) (λ a. (process.perms a).writable) process.mem.ram
         (base link) end entries start
 
+  pointers_fit : (k : ℕ) (d : Slot)
+      → k < length (entries_in link.hints Data)
+      → let it = made (get_or (entries_in link.hints Data) k d) in
+        All (PointerFits (size_of it.contents)) (pointers_of it.contents)
+  pointers_fit k d inside =
+      let it = made (get_or (entries_in link.hints Data) k d) in
+      let fine = (checked link).variables.1.are_fine k d inside in
+      let valid =
+        All_of_all (is_pointer link.hints (size_of it.contents)) (pointers_of it.contents)
+          (grind_qf only fine.has_its_targets) in
+      λ i p index. grind_qf only (valid i p index)
+
   pub table_loaded : LoadedData → Table
   unfolding offset_of
   table_loaded loaded =
@@ -217,14 +240,9 @@ mod _ (link : Loaded) where
       lists_items (base link) (offset_of hints) (λ a. (process.perms a).readable)
         (λ a. (process.perms a).writable) process.mem.ram start end readable small definitions
         (All-map allowed made (entries_in hints Data) λ k d inside.
-          let at = get_or (entries_in hints Data) k d in
-          let it = made at in
           let valid = run.are_fine k d inside in
           let fits = run.in_order.within k d inside in
-          let pointers_in =
-            All_of_all (is_pointer hints (size_of it.contents)) (pointers_of it.contents)
-              (grind_qf only valid.has_its_targets) in
-          (λ i p index. grind_qf only (pointers_in i p index), omega only (valid.starts, fits),
+          (pointers_fit k d inside, omega only (valid.starts, fits),
             λ _. record {
               each = λ addr lo hi.
                   let i = addr - (base link + start_of sizes Data) in
@@ -248,46 +266,103 @@ mod _ (link : Loaded) where
   abbrev pub loop_pc : ℕ
   loop_pc = base link + loop_offset
 
-  loop_bytes : (i : ℕ)
-      → i < 40
-      → (loop_offset + i < (file link).text.filesize)
-        × (get_or (file link).bytes (loop_offset + i) 0 ≡ get_or (bytes_of relocation_loop) i 0)
-  unfolding start_code emit jump jump_if jump_back load_at store_at RattleMini.Code.◌++◌
-      RattleMini.Code.parts_of RattleMini.Code.before RattleMini.Code.given
-  loop_bytes i inside =
-      let after =
-        after_relocation sizes (core link).main (core link).bounds usual_config.stack_size in
-      let code =
-        first_of {a = relocation_loop} {b = after}
-          (rest_of {a = prefix} (start_placed link).placed) in
-      let len : length (bytes_of relocation_loop) ≡ 40 = has_size relocation_loop code.is_valid in
-      let has = code.has_text.byte i (omega only (len, inside)) in
-      let fits : loop_offset + i < (file link).text.filesize = grind_qf only has in
-      let (read, perms, _, _) =
-        loaded_byte link.dest (file link) link.launch link.valid (loop_offset + i) fits in
-      (fits, grind_qf only (read, perms, has))
+  abbrev rest : Code
+  rest = after_relocation sizes (core link).main (core link).bounds usual_config.stack_size
 
-  loop_at : code_size prefix % 4 ≡ 0 → Located process loop_pc
-  loop_at aligned i offset inside =
-      let f = file link in
-      let last = (loop_bytes (i + 3) (omega only (inside, offset))).0 in
-      let bounds : (loop_offset + i) % 4 ≡ 0 = grind_qf only (link.valid, aligned, offset) in
-      let (outside, fetched) =
-        fetch_text_word link.dest f link.launch link.valid (loop_offset + i) bounds
-          (omega only last) in
-      let same : word f.bytes (loop_offset + i) ≡ opcode i = grind_qf only ((loop_bytes i inside).1,
-        (loop_bytes (i + 1) (omega only (inside, offset))).1,
-        (loop_bytes (i + 2) (omega only (inside, offset))).1,
-        (loop_bytes (i + 3) (omega only (inside, offset))).1) in
-      let address : loop_pc + i ≡ base link + (loop_offset + i) = omega only in
-      rw address (outside, fetched ∙ ap some same)
+  mod _ (body : Code) (off width : ℕ)
+      (code : At (code_bytes (image_of_process process)) body (base link + off))
+      (size : code_size body ≡ width) where
+    code_byte : (i : ℕ)
+        → i < width
+        → (off + i < (file link).text.filesize)
+          × (get_or (file link).bytes (off + i) 0 ≡ get_or (bytes_of body) i 0)
+    code_byte i inside =
+        let len = has_size body code.is_valid ∙ size in
+        let has = code.has_text.byte i (omega only (len, inside)) in
+        let fits : off + i < (file link).text.filesize = grind_qf only has in
+        let (read, perms, _, _) =
+          loaded_byte link.dest (file link) link.launch link.valid (off + i) fits in
+        (fits, grind_qf only (read, perms, has))
+
+    located : off % 4 ≡ 0 → width % 4 ≡ 0 → Located process (base link + off) body width
+    located aligned multiple = record {
+      live = refl;
+      low = omega only (code.has_text.in_user_space, has_size body code.is_valid, size);
+      fetch = λ i offset inside.
+          let f = file link in
+          let last = (code_byte (i + 3) (omega only (inside, offset, multiple))).0 in
+          let bounds : (off + i) % 4 ≡ 0 = omega only (aligned, offset) in
+          let (outside, fetched) =
+            fetch_text_word link.dest f link.launch link.valid (off + i) bounds (omega only last) in
+          let same : word f.bytes (off + i) ≡ opcode body i = grind_qf only ((code_byte i inside).1,
+            (code_byte (i + 1) (omega only (inside, offset, multiple))).1,
+            (code_byte (i + 2) (omega only (inside, offset, multiple))).1,
+            (code_byte (i + 3) (omega only (inside, offset, multiple))).1) in
+          let address : base link + off + i ≡ base link + (off + i) = omega only in
+          rw address (outside, fetched ∙ ap some same);
+    }
+
+  loop_code : At (code_bytes (image_of_process process)) relocation_loop loop_pc
+  unfolding start_code
+  loop_code =
+      let after = rest_of {a = prefix} {b = relocation_loop ++ rest} (start_placed link).placed in
+      let here : base link + (file link).entryoff + code_size prefix ≡ loop_pc = omega only in
+      rw here at (first_of {a = relocation_loop} {b = rest} after)
+
+  loop_size : code_size relocation_loop ≡ 40
+  unfolding emit jump jump_if jump_back load_at store_at RattleMini.Code.◌++◌
+      RattleMini.Code.parts_of RattleMini.Code.before RattleMini.Code.given
+  loop_size = refl
 
   abbrev pub initialized : ℕ → ℕ
   initialized = filled_in (base link) entries process.mem.ram
 
+  -- The loader may place the stack on either side of the image. Prove
+  -- preservation outside the initialized data segment in both directions.
+  unchanged : (a : ℕ)
+      → (a < base link + start_of sizes Data)
+        ⊎ (base link + start_of sizes Data + sizes.variables ≤ a)
+      → initialized a ≡ process.mem.ram a
+  unchanged a outside =
+      let offset = offset_of link.hints in
+      let section = (checked link).variables.1 in
+      all_miss (base link) offset a definitions
+        (All-map (Misses (base link) offset a) made (entries_in link.hints Data) λ k d inside.
+          let it = made (get_or (entries_in link.hints Data) k d) in
+          let fine = section.are_fine k d inside in
+          let range = section.in_order.within k d inside in
+          pointers_miss (base link) offset (start_of_item offset it) (size_of it.contents) a
+            (omega only (outside, fine.starts, range)) (pointers_of it.contents)
+            (pointers_fit k d inside))
+        process.mem.ram
+
+  intact : Intact link.launch process initialized
+  intact = (λ a low. unchanged a (inl (omega only low)),
+      λ a lo hi.
+        let outside : in_range (slid_range link.launch.slide (file link).data_seg) a ≡ false =
+          grind_qf only (lo, hi, link.valid) in
+        unchanged a (grind_qf only outside))
+
+  bounds_slot : BoundsSlot link.launch process (base link + (core link).bounds)
+  bounds_slot =
+      let range = (core link).input_slot in
+      let low : base link + end_of_image sizes < 2 ^ 47 = grind_qf only link.valid in
+      record {
+        low = omega only range;
+        high = omega only (range, low);
+        apart = grind_qf only (link.valid, range);
+        writable = λ a lo hi.
+            let offset = a - base link in
+            let at : base link + offset ≡ a = omega only lo in
+            let perm =
+              (zero_byte link offset (omega only (range, lo)) (omega only (range, hi, lo))).1 in
+            rw (← at, perm);
+      }
+
   abbrev pub Relocates : Type 0
   Relocates =
-      (s : Registers) × (s.pc ≡ loop_pc + 40)
+      (loop_offset % 4 ≡ 0)
+      × (s : Registers) × (s.pc ≡ loop_pc + 40)
       × (s.sp ≡ link.launch.sp_init)
       × (s.x 19 ≡ length link.launch.args % 2 ^ 64)
       × (s.x 20 ≡ link.launch.argv_addr % 2 ^ 64)
@@ -299,21 +374,112 @@ mod _ (link : Loaded) where
   unfolding start_code emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
   relocates listed =
       let low : base link + end_of_image sizes < 2 ^ 47 = grind_qf only link.valid in
-      let room = (loop_bytes 39 omega).0 in
+      let room = (code_byte relocation_loop loop_offset 40 loop_code loop_size 39 omega).0 in
       let entry = start_placed link in
-      let after =
-        after_relocation sizes (core link).main (core link).bounds usual_config.stack_size in
       let code : AtArm64 (image_of_process process) prefix (base link + (file link).entryoff) =
         record {
-          placed = first_of {a = prefix} {b = relocation_loop ++ after} entry.placed;
+          placed = first_of {a = prefix} {b = relocation_loop ++ rest} entry.placed;
           aligned = entry.aligned;
         } in
       let (size, r, here, has_base, cursor, limit, stack, argc, argv, envp, begins) =
         setup link.dest (file link) link.launch link.valid refl sizes code (omega only room)
           (omega only low) in
       let (s, done, kept, steps) =
-        run process loop_pc (base link) end refl (omega only) (loop_at (omega only size)) entries
-          start r process.mem.ram listed (λ _ _. refl) (omega only (low, room)) (omega only low)
-          (omega only here) has_base cursor (omega only limit) in
-      (s, done, kept.0 ∙ stack, kept.1 ∙ argc ∙ (omega only), kept.2 ∙ argv ∙ (omega only),
-        kept.3 ∙ envp ∙ (omega only), kept.4 ∙ has_base, continue_from begins steps)
+        run process loop_pc (base link) end (omega only)
+          (located relocation_loop loop_offset 40 loop_code loop_size
+            (grind_qf only (size, link.valid)) refl)
+          entries start r process.mem.ram listed (λ _ _. refl) (omega only low) (omega only here)
+          has_base cursor (omega only limit) in
+      (grind_qf only (size, link.valid), s, done, kept.0 ∙ stack, kept.1 ∙ argc ∙ (omega only),
+        kept.2 ∙ argv ∙ (omega only), kept.3 ∙ envp ∙ (omega only), kept.4 ∙ has_base,
+        continue_from begins steps)
+
+  abbrev input_offset : ℕ
+  input_offset = loop_offset + 40 + 16
+
+  abbrev pub input_address : ℕ
+  input_address = base link + (core link).bounds
+
+  abbrev pub at_main : ℕ → ℕ
+  at_main = recorded link.launch input_address initialized
+
+  -- There is a Darwin execution to the entry of the compiled MIR main.
+  pub record EntersMain : Type 0 where
+    pub registers : Registers
+    pub reached : Reachable process (at_regs process registers at_main)
+    pub pc : registers.pc ≡ base link + (core link).main
+    pub stack : registers.sp ≡ link.launch.sp_init
+    pub base_reg : registers.x 22 ≡ base link
+    pub limit : registers.x 27 ≡ link.launch.sp_init - stack_size
+    pub tls : registers.x 28 ≡ 0
+    pub link_register : registers.x 30 ≡ base link + input_offset + 148 + 36
+    pub preserved : Intact link.launch process at_main
+
+  -- The immediate before the input loop is the offset of the bounds slot.
+  abbrev main_code : Code
+  main_code = enter_main sizes (core link).main stack_size
+
+  abbrev get_slot : Code
+  get_slot = mov64_fixed 23 (core link).bounds
+
+  body_size : code_size input_bounds ≡ 148
+  unfolding emit load_at store_at add_imm sub_imm jump jump_if jump_back RattleMini.Code.◌++◌
+      RattleMini.Code.parts_of RattleMini.Code.before RattleMini.Code.given
+  body_size = refl
+
+  pub enters_main : Relocates → EntersMain
+  unfolding start_code
+  enters_main (aligned, r, here, sp, argc, argv, envp, image, begins) =
+      let launch = link.launch in
+      let f = file link in
+      let first = start_placed link in
+      let tail = rest_of {a = prefix} {b = relocation_loop ++ rest} first.placed in
+      let after = rest_of {a = relocation_loop} {b = rest} tail in
+      let addr = loop_pc + 40 in
+      let offset = (core link).bounds in
+      let position : base link + f.entryoff + code_size prefix + code_size relocation_loop ≡ addr =
+        omega only loop_size in
+      let location : AtArm64 (image_of_process process) rest addr = record {
+        placed = rw position at after;
+        aligned = grind_qf only (link.valid, aligned);
+      } in
+      let (load, more) =
+        split_arm64 get_slot (input_bounds ++ main_code) (size_of_mov64_fixed_mod4 23 offset)
+          location in
+      let width = size_of_mov64_fixed 23 offset load.placed.is_valid in
+      let (body, call) = split_arm64 input_bounds main_code (omega only body_size) more in
+      let goal_pc = base link + input_offset in
+      let fixed : AtArm64 (image_of_process process) input_bounds goal_pc =
+        moved_arm64 (omega only width) body in
+      let known =
+        located input_bounds input_offset 148 fixed.placed body_size (omega only aligned) refl in
+      let ready = record (write_xzr true 23 (offset % 2 ^ 64) r) { pc = addr + 16 } in
+      let prepared = at_regs process ready initialized in
+      let fetch : Reachable (at_regs process r initialized) prepared =
+        constant link.dest f launch link.valid refl initialized intact.0 prepared 23 offset addr r
+          omega load here stays in
+      let inputs = loaded_inputs link.dest f launch link.valid in
+      let (u, next, kept, stable, stores) =
+        write_bounds launch process goal_pc inputs known input_address bounds_slot ready initialized
+          intact (omega only) (grind_qf only (argc, inputs.high, inputs.pointers))
+          (grind_qf only (argv, inputs.high, inputs.pointers))
+          (grind_qf only (envp, inputs.high, inputs.pointers))
+          (grind_qf only (image, bounds_slot.high)) in
+      let (s, at, stack, has_base, limit, tls, lr, invoke_main) =
+        invoke link.dest f launch link.valid refl sizes (core link).main (goal_pc + 148) u at_main
+          stable.0 (moved_arm64 (omega only (width, body_size)) call) next (kept.0 ∙ sp)
+          (kept.4 ∙ image)
+          (omega only (
+            places_fit link (function_item (main_callee link.source)) (core link).main
+              (core link).has_main)) in
+      record {
+        registers = s;
+        reached = continue_from begins (continue_from fetch (continue_from stores invoke_main));
+        pc = at;
+        stack = stack;
+        base_reg = has_base;
+        limit = limit;
+        tls = tls;
+        link_register = lr;
+        preserved = stable;
+      }

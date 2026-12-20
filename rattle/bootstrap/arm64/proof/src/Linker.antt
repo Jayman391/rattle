@@ -451,12 +451,33 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
         let (address, present, proof) = routine_bytes name (code offset) it valid listed in
         (offset, found, rw (some-injective _ _ (sym present ∙ found)) at proof)
 
+    bounds_fit : (offset : ℕ)
+        → places hints (static_item 2001) ≡ some offset
+        → Contains (runtime tt) (named bounds_symbol (Kinds.Zeroed 48 8))
+        → (start_of hints.sizes Bss ≤ offset)
+          × (offset + 48 ≤ start_of hints.sizes Bss + hints.sizes.bss)
+    unfolding definition_at is_whole
+    bounds_fit offset found listed =
+        let at : Entry = record { item = static_item 2001; offset = offset } in
+        let laid = entry at.item offset found in
+        let def = named bounds_symbol (Kinds.Zeroed 48 8) in
+        let first = is_first (runtime tt) def (grind_qf only placed.whole) listed in
+        let kind : contents_at hints runtime (define source ids (places hints)) at
+            ≡ Kinds.Zeroed 48 8 =
+          ap (λ (d : Definition). d.contents)
+            (some-injective _ _ (sym laid.is_fine.is_defined ∙ first)) in
+        let section : laid.section ≡ Bss = laid.is_fine.in_section ∙ ap section_of kind in
+        let inside = rw (section, kind) at laid.is_within in omega only inside
+
     -- Each runtime routine has a matching code slot.
     pub record RuntimeText : Type 0 where
       pub main : ℕ
       pub has_main : places hints (function_item (Program.main_callee source)) ≡ some main
       pub bounds : ℕ
       pub has_bounds : places hints (static_item 2001) ≡ some bounds
+      pub input_slot :
+          (start_of hints.sizes Bss ≤ bounds)
+          × (bounds + 48 ≤ start_of hints.sizes Bss + hints.sizes.bss)
       pub start :
           Located Start λ pc. start_code hints.sizes pc main bounds Program.usual_config.stack_size
       pub panic : Located Runtime.Panic λ _. A64.emit (trap udf 0)
@@ -513,6 +534,9 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
           has_main = is_main;
           bounds = bounds;
           has_bounds = has_bounds;
+          input_slot = bounds_fit bounds has_bounds (
+              subst (λ defs. Contains defs (named bounds_symbol (Kinds.Zeroed 48 8))) listed
+                (0, omega only, refl));
           start =
               locate Start init s start has_s starts
                 (subst (λ defs. Contains defs start) listed (1, omega only, refl));

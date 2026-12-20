@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The two pointer vectors and the last C string read by the entry code.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Words use read_le
+from RattleDarwinInputs.Inputs use input_bytes, is_string, pointer_vector, terminated
+from RattleDarwinProcess.MachO use Destination, MachOFile
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, argv_word, envp_word, init_process, inputs_of_launch,
+    is_valid_launch, string_byte
+from RattleLemmas.Proofs.Quantifiers use All-tail, All_of_all, All_split
+from RattleLemmas.Quantifiers use All
+from native.Bool use ltb
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from native.Nat use add-zero
+from std.Bool use true, ◌&&◌
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub last_start : (start previous : ℕ) → List (List ℕ) → ℕ
+last_start _ previous [] = previous
+last_start start _ (s ∷ rest) = last_start (start + length s + 1) start rest
+
+abbrev pub Vector : (ram : ℕ → ℕ) (cursor start : ℕ) → List (List ℕ) → Type 0
+Vector ram cursor _ [] = read_le 8 ram cursor ≡ 0
+Vector ram cursor start (s ∷ rest) =
+    (read_le 8 ram cursor ≡ start) × Vector ram (cursor + 8) (start + length s + 1) rest
+
+mod _ (ram : ℕ → ℕ) where
+  vector : (base offset cursor : ℕ) (xs : List (List ℕ))
+      → base + offset + length (terminated xs) < 2 ^ 47
+      → ((i : ℕ)
+          → i ≤ length xs
+          → read_le 8 ram (cursor + i * 8)
+            ≡ get_or (pointer_vector (λ j. base + j) 0 offset xs) i 0 % 2 ^ 64)
+      → Vector ram cursor (base + offset) xs
+  vector _ _ cursor [] _ reads = ap (read_le 8 ram) (omega only) ∙ reads 0 (omega only)
+  vector base offset cursor (s ∷ rest) low reads =
+      let tail =
+        vector base (offset + length s + 1) (cursor + 8) rest
+          (omega only (low, length-append s (0 ∷ terminated rest)))
+          λ i inside. ap (read_le 8 ram) (omega only) ∙ reads (suc i) (omega only inside) in
+      let addr : base + (offset + length s + 1) ≡ base + offset + length s + 1 = omega only in
+      (ap (read_le 8 ram) (omega only) ∙ reads 0 (omega only) ∙ (omega only low), rw addr at tail)
+
+  pub last_argument : (cursor start : ℕ) (xs : List (List ℕ))
+      → Vector ram cursor start xs
+      → 0 < length xs
+      → read_le 8 ram (cursor + 8 * (length xs + 1) - 16) ≡ last_start start 0 xs
+  last_argument _ _ [] _ never = absurd (omega only never)
+  last_argument cursor _ [ _ ] first _ = ap (read_le 8 ram) (omega only) ∙ first.0
+  last_argument cursor start (s ∷ t ∷ rest) ptrs _ =
+      ap (read_le 8 ram) (omega only)
+      ∙ last_argument (cursor + 8) (start + length s + 1) (t ∷ rest) ptrs.1 (omega only)
+
+  abbrev pub FinalString : (first past : ℕ) → Type 0
+  FinalString first past =
+      (0 < first)
+      × (first < past)
+      × (ram (past - 1) ≡ 0)
+      × ((a : ℕ) → first ≤ a → a + 1 < past → (0 < ram a) × (ram a < 256))
+
+  final_string : (start previous : ℕ) (xs : List (List ℕ))
+      → 0 < start
+      → 0 < length xs
+      → All (λ s. is_string s ≡ true) xs
+      → ((i : ℕ) → i < length (terminated xs) → ram (start + i) ≡ get_or (terminated xs) i 0)
+      → FinalString (last_start start previous xs) (start + length (terminated xs))
+  final_string _ _ [] _ never _ _ = absurd (omega only never)
+  final_string start _ [ s ] pos _ valid bytes =
+      let len = length-append s [ 0 ] in
+      let ok = All_of_all (λ b. ltb 0 b && ltb b 256) s (valid 0 s (omega only)) in
+      let end : (start + length (terminated [ s ])) - 1 ≡ start + length s = omega only len in
+      let zero : length s - length s ≡ 0 = omega only in
+      let null = get_or-append_right s [ 0 ] 0 (length s) (omega only) in
+      (pos, omega only len,
+        ap ram end ∙ bytes (length s) (omega only len) ∙ null ∙ ap (λ i. get_or [ 0 ] i 0) zero,
+        λ a first last.
+          let i = a - start in
+          let inside : i < length s = omega only (first, last, len) in
+          let same = bytes i (omega only (inside, len)) ∙ get_or-append s [ 0 ] 0 i inside in
+          grind_qf only (first, same, ok i 0 inside))
+  final_string start _ (s ∷ t ∷ rest) pos _ valid bytes =
+      let tail = t ∷ rest in
+      let more = 0 ∷ terminated tail in
+      let total = length-append s more in
+      let end : start + length (terminated (s ∷ tail))
+          ≡ start + length s + 1 + length (terminated tail) =
+        omega only total in
+      rw end (
+        final_string (start + length s + 1) start (t ∷ rest) (omega only pos) (omega only)
+          (All-tail (λ x. is_string x ≡ true) s tail valid)
+          λ i inside.
+            let j = length s + (1 + i) in
+            let offset : j - length s ≡ suc i = omega only in
+            ap ram (omega only)
+            ∙ bytes j (omega only (total, inside))
+            ∙ get_or-append_right s more 0 j (omega only)
+            ∙ ap (λ k. get_or more k 0) offset)
+
+last_inside :
+    (start prev : ℕ) (xs : List (List ℕ)) → 0 < length xs → start ≤ last_start start prev xs
+last_inside _ _ [] never = absurd (omega only never)
+last_inside _ _ [ _ ] _ = omega only
+last_inside start _ (s ∷ x ∷ xs) _ =
+    omega only (last_inside (start + length s + 1) start (x ∷ xs) (omega only))
+
+last_below : (start prev top : ℕ) (xs : List (List ℕ))
+    → start + length (terminated xs) ≤ top
+    → prev < top
+    → last_start start prev xs < top
+last_below _ _ _ [] _ low = low
+last_below start prev top (s ∷ rest) room low =
+    let len = length-append s (0 ∷ terminated rest) in
+    last_below (start + length s + 1) start top rest (omega only (room, len))
+      (omega only (room, len))
+
+abbrev pub vectors_end : DarwinLaunch → ℕ
+vectors_end l = l.envp_addr + 8 * (length l.env + 1)
+
+-- When both vectors are empty, there is no first string pointer. Use the
+-- address just after the vectors for all three ends of the empty block.
+abbrev pub strings : DarwinLaunch → ℕ
+strings l = elim l.env [
+  | [] ↦ elim l.args [ [] ↦ vectors_end l | _ ↦ l.strings_addr ]
+  | _ ↦ l.strings_addr
+]
+
+abbrev pub middle : DarwinLaunch → ℕ
+middle l = strings l + length (terminated l.args)
+
+abbrev pub past : DarwinLaunch → ℕ
+past l = middle l + length (terminated l.env)
+
+abbrev pub arg_last : DarwinLaunch → ℕ
+arg_last l = last_start l.strings_addr 0 l.args
+
+abbrev pub env_start : DarwinLaunch → ℕ
+env_start l = l.strings_addr + length (terminated l.args)
+
+abbrev pub last : DarwinLaunch → ℕ
+last l = last_start (env_start l) (arg_last l) l.env
+
+abbrev Choice : (value fallback result : ℕ) → Type 0
+Choice value fallback result =
+    ((value ≡ 0) × (fallback ≡ result)) ⊎ ((0 < result) × (value ≡ result))
+
+pub record Inputs (l : DarwinLaunch) (p : DarwinProcess) : Type 0 where
+  pub low : (0 < l.sp_init) × (l.sp_init ≤ l.argv_addr)
+  pub pointers :
+      (l.argv_addr + 8 * (length l.args + 1) ≡ l.envp_addr) × (vectors_end l ≤ l.strings_addr)
+  pub high :
+      (env_start l + length (terminated l.env) ≤ l.stack_top)
+      × (past l ≤ l.stack_top)
+      × (l.stack_top < 2 ^ 47)
+  pub arg_fits : arg_last l < 2 ^ 47
+  pub readable : (a : ℕ) → l.sp_init ≤ a → a < l.stack_top → (p.perms a).readable ≡ true
+  pub args : Vector p.mem.ram l.argv_addr l.strings_addr l.args
+  pub env : Vector p.mem.ram l.envp_addr (env_start l) l.env
+  pub first_arg : Choice (read_le 8 p.mem.ram l.argv_addr) (middle l) (strings l)
+  pub first_env : Choice (read_le 8 p.mem.ram l.envp_addr) (past l) (middle l)
+  pub tail :
+      ((last l ≡ 0) × (vectors_end l ≡ past l))
+      ⊎ ((l.strings_addr ≤ last l) × FinalString p.mem.ram (last l) (past l))
+
+mod _ (l : DarwinLaunch) (p : DarwinProcess) where
+  inputs : (args env : List (List ℕ))
+      → l.args ≡ args
+      → l.env ≡ env
+      → 0 < l.strings_addr
+      → All (λ s. is_string s ≡ true) args
+      → All (λ s. is_string s ≡ true) env
+      → Vector p.mem.ram l.argv_addr l.strings_addr args
+      → Vector p.mem.ram l.envp_addr (env_start l) env
+      → ((i : ℕ)
+          → i < length (input_bytes (inputs_of_launch l))
+          → p.mem.ram (l.strings_addr + i) ≡ get_or (input_bytes (inputs_of_launch l)) i 0)
+      → (Choice (read_le 8 p.mem.ram l.argv_addr) (middle l) (strings l))
+        × (Choice (read_le 8 p.mem.ram l.envp_addr) (past l) (middle l))
+        × (((last l ≡ 0) × (vectors_end l ≡ past l))
+            ⊎ ((l.strings_addr ≤ last l) × FinalString p.mem.ram (last l) (past l)))
+  inputs [] [] a b _ _ _ av ev _ =
+      rw (a, b) (inl (av, omega only), inl (ev, omega only), inl (refl, omega only))
+  inputs (x ∷ xs) [] a b pos valid _ av ev read =
+      let okay = rw (a, b) at read in
+      let finish =
+        final_string p.mem.ram l.strings_addr 0 (x ∷ xs) pos (omega only) valid
+          (rw (← append-nil (terminated (x ∷ xs))) okay) in
+      rw (a, b) (inr (pos, av.0), inl (ev, omega only),
+          inr (last_inside l.strings_addr 0 (x ∷ xs) (omega only),
+            rw (add-zero (l.strings_addr + length (terminated (x ∷ xs)))) finish))
+  inputs args (x ∷ xs) a b pos _ valid av ev read =
+      let tail = terminated (x ∷ xs) in
+      let front = terminated l.args in
+      let n = length front in
+      let bytes = rw b at read in
+      let finish =
+        final_string p.mem.ram (env_start l) (arg_last l) (x ∷ xs) (omega only pos) (omega only)
+          valid
+          λ i inside.
+            let j = n + i in
+            let diff : j - n ≡ i = omega only in
+            ap p.mem.ram (omega only)
+            ∙ bytes j (omega only (inside, length-append front tail))
+            ∙ get_or-append_right front tail 0 j (omega only)
+            ∙ ap (λ k. get_or tail k 0) diff in
+      let first : Choice (read_le 8 p.mem.ram l.argv_addr) (env_start l) l.strings_addr =
+        choice args a av in
+      rw b (first, inr (omega only pos, ev.0),
+        inr (omega only (last_inside (env_start l) (arg_last l) (x ∷ xs) (omega only)), finish))
+    where
+      choice : (ss : List (List ℕ))
+          → l.args ≡ ss
+          → Vector p.mem.ram l.argv_addr l.strings_addr ss
+          → Choice (read_le 8 p.mem.ram l.argv_addr) (env_start l) l.strings_addr
+      choice [] empty ptr = inl (ptr, rw empty (omega only))
+      choice (_ ∷ _) _ ptr = inr (pos, ptr.0)
+
+pub loaded_inputs : (dest : Destination) (file : MachOFile) (l : DarwinLaunch)
+    → is_valid_launch dest file l ≡ true
+    → Inputs l (init_process file l)
+loaded_inputs dest file l valid =
+    let p = init_process file l in
+    let size = length-append (terminated l.args) (terminated l.env) in
+    let pos : 0 < l.strings_addr = grind_qf only valid in
+    let args =
+      vector p.mem.ram l.strings_addr 0 l.argv_addr l.args (grind_qf only (size, valid))
+        (argv_word dest file l valid) in
+    let av : Vector p.mem.ram l.argv_addr l.strings_addr l.args =
+      rw (add-zero l.strings_addr) at args in
+    let ev =
+      vector p.mem.ram l.strings_addr (length (terminated l.args)) l.envp_addr l.env
+        (grind_qf only (size, valid)) (envp_word dest file l valid) in
+    let (as_ok, es_ok) =
+      All_split (λ s. is_string s ≡ true) l.args l.env
+        (All_of_all is_string (l.args ++ l.env) (grind_qf only valid)) in
+    let (a, b, tail) =
+      inputs l p l.args l.env refl refl pos as_ok es_ok av ev (string_byte dest file l valid) in
+    record {
+      low = grind_qf only valid;
+      pointers = grind_qf only valid;
+      high = grind_qf only (valid, size, tail);
+      arg_fits = last_below l.strings_addr 0 (2 ^ 47) l.args (grind_qf only (valid, size)) omega;
+      readable = λ _ lo hi. grind_qf only (valid, lo, hi);
+      args = av;
+      env = ev;
+      first_arg = a;
+      first_env = b;
+      tail = tail;
+    }
