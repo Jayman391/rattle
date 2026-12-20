@@ -155,24 +155,24 @@ mod _ (context : Context) (plan : Plan) where
 
 mod _ (context : Context) (plan : Plan) (places : Places) where
   -- A constant that goes by address is written below `top`.
+  abbrev pub lay_one : Operand → (rest : ℕ → Option Laid) (top : ℕ) → Option Passed → Option Laid
+  lay_one _ rest top (some it) =
+      bind (rest top) λ later. some (record later { passed = it ∷ later.passed })
+  lay_one (copy local) rest top none = do
+    home ← plan.home local
+    later ← rest top
+    some (record later { passed = address_at home.depth ∷ later.passed })
+  lay_one (constant ty bits) rest top none = do
+    own ← concrete context ty
+    bytes ← size context.declarations own
+    depth ← only_if (leb (top + padded bytes) plan.limit) (top + padded bytes)
+    writes ← Operands.write context plan places (constant ty bits) (object (below depth) own)
+    later ← rest depth
+    some (record { command = writes ⨾ later.command; passed = address_at depth ∷ later.passed })
+
   unfoldable pub lay : List Operand → (top : ℕ) → Option Laid
   lay [] _ = some (record { command = skip; passed = [] })
-  lay (first ∷ rest) top = elim (as_word context plan first) [
-    | some it ↦ bind (lay rest top) λ later. some (record later { passed = it ∷ later.passed })
-    | none ↦ elim first [
-      | copy local ↦ do
-        home ← plan.home local
-        later ← lay rest top
-        some (record later { passed = address_at home.depth ∷ later.passed })
-      | constant ty bits ↦ do
-        own ← concrete context ty
-        bytes ← size context.declarations own
-        depth ← only_if (leb (top + padded bytes) plan.limit) (top + padded bytes)
-        writes ← Operands.write context plan places (constant ty bits) (object (below depth) own)
-        later ← lay rest depth
-        some (record { command = writes ⨾ later.command; passed = address_at depth ∷ later.passed })
-    ]
-  ]
+  lay (first ∷ rest) top = lay_one first (lay rest) top (as_word context plan first)
 
   unfoldable pub function_call :
       (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code

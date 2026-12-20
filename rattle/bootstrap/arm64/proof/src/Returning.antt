@@ -3,17 +3,16 @@
 
 -- Return from an arm64 function to its caller.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Bits64
 from Rattle.assembler.specs.Machine use load
 from Rattle.x64_refinement.specs.Convention use
     Holds, Signature, by_address, bytes_from, in_word, padded, type_size, word_bytes, word_passing
-from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, size_of_layout, word_bytes-load
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, size_of_layout
 from RattleArm64.Processor use arm64
-from RattleArm64.Step use Registers, exec_instr, read_sp, write_xzr
+from RattleArm64.Step use Registers, exec_instr, write_xzr
 from RattleArm64.Syntax use add_sub_imm, branch_reg, load_store_pair, pair_offset, ret as return_reg
-from RattleArm64.Words use trunc
-from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Context use has_type
 from RattleDenotation.Denotation use Flow, and_then, or_fault, returned_value, returning, run_body
 from RattleDenotation.Expressions use Locals, read
 from RattleDenotation.Operations use Call, Op
@@ -28,22 +27,22 @@ from RattleFunction.Simulation use
     IsValid, Reaches, State, after_instruction, arrives, assumes, plain_rights
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use bind
-from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use Body, Operand, constant, copy, local_types, return, ◌⨾◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Body, Operand, local_types, return, ◌⨾◌
 from RattleLanguage.Value use BlockId, Value
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, ◌++◌
-from RattleMini.Frames use first_home, result_depth
+from RattleMini.Frames use result_depth
 from RattleMini.Objects use object
 from RattleMini.Operands use write
-from RattleMini.Statements.Calls use Passed, a_number, as_word, is_word, word_at, word_in
+from RattleMini.Statements.Calls use Passed, as_word, is_word
 from RattleMini.Words use Command, below, load as read_word
 from RattleMiniArm64.A64 use r_acc, r_fp, r_sp
 from RattleMiniArm64.Code use emit
 from RattleMiniArm64.Commands use command_code
 from RattleMiniArm64.Control use run_body as compile_body, run_statement as compile_statement
 from RattleMiniArm64.Statements.Calls use leave, put, r_lr, r_xr, return_code
-from RattleMiniArm64Proof.A64.State use all_read_of_in, may_read_at, wf_after_set_gpr
+from RattleMiniArm64Proof.A64.State use all_read_of_in, may_read_at
 from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Decode use rt_add_sub_imm
 from RattleMiniArm64Proof.Host use
@@ -52,18 +51,16 @@ from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasRegisters, Ready, Scope, command_finishes, encoding_in,
     entry_cpu, frame_after_command, frame_pointer, has_registers_kept, is_ordered, is_unreachable,
     the_start
+from RattleMiniArm64Proof.Passing use put_aligned, put_runs, word_found
 from RattleMiniArm64Proof.Placed use
-    AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid,
-    size_of_load_below_mod4, size_of_mov64_mod4, split_arm64, valid_code
+    AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid, split_arm64,
+    valid_code
 from RattleMiniArm64Proof.Simple use bounds, faulted, on_arm64, scene, storage, write_agrees
-from RattleMiniArm64Proof.Step use
-    SameMeta, load_below_runs, load_lt_2_64, mov64_runs, read_le_eq_load, step_det
+from RattleMiniArm64Proof.Step use SameMeta, read_le_eq_load, step_det
 from RattleMiniArm64Proof.Streams use KeptSaved
 from RattleMiniArm64Proof.TargetBridge use
-    as_x86, concrete_as_x86, ctx_as_x86, holds_as_x86, layout_of_as_x86, read_as_x86,
-    scalar_value_as_x86, size_as_x86
+    as_x86, ctx_as_x86, holds_as_x86, layout_of_as_x86, read_as_x86, size_as_x86
 from RattleMiniProof.Activation.Changes use same_load
-from RattleMiniProof.Control.Passing use constant_holds, word_is_small
 from RattleMiniProof.Control.Returning use passes_address, passes_word
 from RattleMiniProof.Host use signature_for
 from RattleMiniProof.Invariant use Heap
@@ -71,7 +68,7 @@ from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
 from RattleMiniProof.Machine.Placed use past
 from RattleMiniProof.Machine.Scene use Is
 from RattleMiniProof.Objects.Layouts use has_size
-from RattleMiniProof.Objects.Typing use encoding_of, is_of_type, size_of_value
+from RattleMiniProof.Objects.Typing use encoding_of, is_of_type
 from RattleMiniProof.Operands.Reading use write_operand
 from RattleTrees.Node use ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
@@ -303,112 +300,19 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                 result (as_declared holds))
             later (meta.thread ∙ thread) meta.memory (meta.frames ∙ frames) meta.touched refl pc_l
 
-      literal : (bits : ℕ)
-          → InWord (bits % 2 ^ 64)
-          → AtArm64 this.host.setting.image (put r_acc (a_number bits) ++ leave) pc
-          → Done
-      unfolding put
-      literal bits holds code =
-          let (first, last) = split_arm64 _ _ (size_of_mov64_mod4 r_acc (bits % 2 ^ 64)) code in
-          mov64_runs r_acc (bits % 2 ^ 64) pc cur omega first at_pc λ later meta pc_l (bytes, regs).
-            with_word (bits % 2 ^ 64) later _ meta pc_l last bytes
-              (record {
-                words = (λ i lt. grind_qf only (regs, ready.registers.words.0 i lt),
-                    grind_qf only (regs, ready.registers.words.1));
-                cpu_bytes = subst⁻¹ (λ bs. (a : ℕ) → bs a < 256) bytes valid.0.has_bytes;
-                gpr = λ i saved. grind_qf only (regs, saved);
-                state = grind_qf only regs;
-              })
-              (grind_qf only regs) holds
-
-      -- A small nonempty local occupies a padded eight-byte slot.
-      from_slot : (depth : ℕ)
-          → first_home + 8 ≤ depth
-          → depth ≤ this.prepared.plan.homes_end
-          → InWord (load 8 (frame_pointer this - depth) cur.cpu.bytes)
-          → AtArm64 this.host.setting.image (put r_acc (word_at depth) ++ leave) pc
-          → Done
-      unfolding put
-      from_slot depth enough within holds code =
-          let order = is_ordered this in
-          let addr = frame_pointer this - depth in
-          let (first, last) =
-            split_arm64 _ _ (size_of_load_below_mod4 Bits64 r_fp depth r_acc) code in
-          let effective : trunc 64 (read_sp cur.cpu.registers r_fp + (2 ^ 64 - depth % 2 ^ 64))
-              ≡ addr =
-            omega only
-              (within, order.has_plan, order.has_frame, order.is_low, ready.registers.fp) in
-          let readable =
-            all_read_of_in {abi = mini_abi image_base this.host.places}
-              {setting = this.host.setting} {now = cur} addr 8
-              λ a lo hi. grind_qf only (
-                is_unreachable this {scope = scope} ready.frame.is_laid_out.in_frame valid.0 a
-                  (inr (omega only (lo, hi, within, enough, order.has_plan, order.has_frame)))) in
-          load_below_runs Bits64 r_fp depth r_acc pc cur omega omega omega (rw effective readable)
-            first at_pc
-            λ later meta pc_l (bytes, regs).
-              let word = load 8 addr cur.cpu.bytes in
-              let result : later.cpu.registers.x r_acc ≡ word =
-                regs.rd_val omega ∙ ap (λ a. load 8 a cur.cpu.bytes) effective in
-              with_word word later _ meta pc_l last bytes
-                (record {
-                  words =
-                      wf_after_set_gpr {r = r_acc} {val = word} {s = cur.cpu.registers}
-                        {t = later.cpu.registers} (load_lt_2_64 Bits64 addr cur.cpu.bytes)
-                        ready.registers.words result
-                        (λ i other free. regs.x i free ∙ grind_qf only other) regs.tmp_word regs.sp;
-                  cpu_bytes = subst⁻¹ (λ bs. (a : ℕ) → bs a < 256) bytes valid.0.has_bytes;
-                  gpr = λ i saved. regs.x i (grind_qf only saved) ∙ grind_qf only saved;
-                  state = (regs.sp, regs.base.v, regs.base.tpidrro, regs.base.fpcr, regs.base.fpsr);
-                })
-                result holds
-
       by_word : (a : Operand) (it : Passed)
           → read this.prepared.context locals a ≡ some value
           → as_word this.prepared.context this.prepared.plan a ≡ some it
           → AtArm64 this.host.setting.image (put r_acc it ++ leave) pc
           → Done
-      unfolding as_word word_in
-      by_word (constant ty bits) it reads passed code =
-          let (own, is_own, rest) = bind_found (concrete this.prepared.context ty) _ passed in
-          let (fits, same) = only_if_found (is_word own) (a_number bits) rest in
-          let (_, holds) =
-            constant_holds (ctx_as_x86 this.prepared.context) (Described this) cur.memory ty bits
-              own value refl (concrete_as_x86 this.prepared.context (on_arm64 this) ty ∙ is_own)
-              fits (scalar_value_as_x86 this.prepared.context (on_arm64 this) ty bits ∙ reads) in
-          literal bits holds (rw (← same) at code)
-      by_word (copy index) it reads passed code =
-          let has = storage this {h = heap} ready valid.0 index value reads in
-          let (fits, same) =
-            only_if_found (is_word has.home.type) (word_in has.home) (rw has.is_home at passed) in
-          let d = as_x86 this.prepared.context.declarations in
-          let sized = size_of_value d value has.home.type has.home.size has.is_of has.has_size in
-          let small = word_is_small d refl has.home.type has.home.size fits has.has_size in
-          let room = bounds this index has.home has.is_home in
-          let depth = has.home.depth in
-          let addr = frame_pointer this - depth in
-          let use_slot = λ (n : ℕ).
-            elim n
-              as (λ count.
-                has.home.size ≡ count
-                → AtArm64 this.host.setting.image
-                    (put r_acc
-                        (elim count as (λ _. Passed) [ zero ↦ a_number 0 | suc _ ↦ word_at depth ])
-                      ++ leave)
-                    pc
-                → Done) [
-                  | zero ↦ λ empty. literal 0 (
-                      holds_moves _ has.holds
-                        λ _ inside. absurd (omega only (sized, empty, inside)))
-                  | suc _ ↦ λ nonempty.
-                      from_slot depth (omega only (room, nonempty)) (omega only room) (
-                        holds_moves _ has.holds λ i inside.
-                          omega only
-                            (word_bytes-load 8 addr i cur.cpu.bytes
-                                (omega only (inside, sized, small)),
-                              valid.0.has_bytes (addr + i)))
-                ] in
-          use_slot has.home.size refl (rw (← same) at code)
+      by_word a it reads passed code =
+          let (inside, holds, _) =
+            word_found this {h = heap} a it value reads passed ready valid.0 in
+          let (first, last) = split_arm64 _ _ (put_aligned r_acc it) code in
+          put_runs this r_acc it pc cur omega inside ready.frame.is_laid_out ready.registers first
+            at_pc
+            λ later meta pc_l placed.
+              with_word _ later _ meta pc_l last placed.bytes placed.kept placed.has holds
 
     -- Large results are written through the pointer the prologue saved from X8.
     by_place : (a : Operand) (command : Command)
@@ -487,7 +391,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           split_arm64 _ _ (size_of_command_code_mod4 this.host.places command) code in
         command_finishes this {Goal = Exits} {scope = scope} {command = command} {h = heap} cur refl
           refl refl at_pc valid frame ready.registers frame.has_image done.changes.can_run first
-          λ later unchanged memory stack touched new_pc regs agree.
+          λ later meta new_pc regs agree.
             let updated =
               frame_after_command this {new = later.cpu.bytes} frame valid.0 target layout.size
                 (λ addr outside apart. agree addr outside ∙ done.changes.only addr apart)
@@ -517,7 +421,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                   (holds_moves _ (as_declared done.holds) λ i _.
                     agree (target + i)
                       (grind_qf only (above, order.has_return, order.has_frame, order.has_plan))))
-              later (unchanged ∙ thread) memory (stack ∙ frames) touched refl new_pc
+              later (meta.thread ∙ thread) meta.memory (meta.frames ∙ frames) meta.touched refl
+              new_pc
 
     returns : (a : Operand) (code : Code)
         → read this.prepared.context locals a ≡ some value

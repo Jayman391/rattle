@@ -51,14 +51,14 @@ from RattleMiniArm64Proof.Commands use
     kept_is_saved, passes, size_of_command_code_mod4, split_branch
 from RattleMiniArm64Proof.Host use mini_abi
 from RattleMiniArm64Proof.Invariant use
-    Activation, At, GoalArm64, IsFrame, Ready, Scope, has_registers_kept, initial_scope,
-    is_aside_of, is_at_of, simple_code, stack_pointer, statement_runs, station_of
+    Activation, At, GoalArm64, IsFrame, Ready, Scope, has_registers_kept, initial_scope, is_at_of,
+    is_ordered, simple_code, stack_pointer, statement_runs, station_of
 from RattleMiniArm64Proof.Placed use
     AtArm64, first_arm64, given_arm64, jump_at, jump_back_at, loop_back, not_invalid_arm64,
     was_given_arm64
 from RattleMiniArm64Proof.Returning use Exits, finish, return_runs
 from RattleMiniArm64Proof.Simple use
-    after_test, assignment_done, faulted, from_operands, no_late_method, on_arm64, reads, scene
+    after_scratch, assignment_done, faulted, from_operands, no_late_method, on_arm64, reads, scene
 from RattleMiniArm64Proof.Step use jump_back_step, jump_runs
 from RattleMiniArm64Proof.TargetBridge use ctx_as_arm64_eq, ctx_as_x86, read_as_x86
 from RattleMiniProof.Control.Atomics.Spelling use some_found
@@ -403,9 +403,9 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               → Matches locals heap s =
             λ s kept. record {
               registers = has_registers_kept this now.registers (kept_is_saved kept);
-              frame =
-                  after_test this {h = heap} now valid.0 s.bytes
-                    λ a outside. kept.bytes a (is_aside_of this a outside);
+              frame = after_scratch this {h = heap} now valid.0 s.bytes λ a outside.
+                  kept.bytes a
+                    (omega only (outside, (is_ordered this).has_plan, (is_ordered this).has_frame));
             } in
           jump_if_zero_runs station cur.cpu.bytes test 0 (size_of skips) pc word.can_compute p_test
             at (rw current at_pc)

@@ -11,6 +11,8 @@ pub mod Commands
 pub mod Host
 pub mod Invariant
 pub mod Simple
+pub mod Passing
+pub mod Calling
 pub mod Returning
 pub mod Control
 pub mod Stack

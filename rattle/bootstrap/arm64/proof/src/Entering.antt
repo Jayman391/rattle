@@ -772,7 +772,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             command_finishes this {Goal = goal} {command = copy} {h = heap} cur memory touched
               current at_pc valid frame received.ready.registers frame.has_image changes.can_run
               (rw eq at placed)
-              λ later stayed mem fs ts pc_l regs agree.
+              λ later meta pc_l regs agree.
                 let unchanged : (a : ℕ)
                     → is_temporary this a ≡ false
                     → (a < target) ⊎ (target + home.size ≤ a)
@@ -813,7 +813,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                       ∙ received.slot_has_word i ok;
                   above = λ a lo. above a (omega only (lo, order.has_return)) ∙ received.above a lo;
                 } in
-                next later.cpu now later (stayed ∙ thread) mem (fs ∙ frames) ts refl (rw eq pc_l)
+                next later.cpu now later (meta.thread ∙ thread) (meta.memory ∙ memory)
+                  (meta.frames ∙ frames) (meta.touched ∙ touched) refl (rw eq pc_l)
 
     mod _ (goal : GoalArm64 this) (tree : Computation) where
       abbrev From : ℕ → Cpu Registers → Type 0

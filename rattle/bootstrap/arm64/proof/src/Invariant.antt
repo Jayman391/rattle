@@ -44,6 +44,7 @@ from RattleMiniArm64Proof.A64.State use BytesWellFormed, IsAside, Station, Words
 from RattleMiniArm64Proof.Commands use command_runs
 from RattleMiniArm64Proof.Host use Host, mini_abi
 from RattleMiniArm64Proof.Placed use AtArm64, valid_code
+from RattleMiniArm64Proof.Step use SameMeta, same_meta_refl
 from RattleMiniArm64Proof.Streams use KeptSaved
 from RattleMiniProof.Control.Plans use plan_is_right, planned_can_start
 from RattleMiniProof.Host use Describes
@@ -409,7 +410,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → a < 2 ^ 47
   writable_low a wf ok = omega only (wf.is_mapped a (grind_qf only ok))
 
-  pub is_aside_of : (address : ℕ) → is_temporary address ≡ false → IsAside stack_pointer 0 address
+  is_aside_of : (address : ℕ) → is_temporary address ≡ false → IsAside stack_pointer 0 address
   is_aside_of _ is_not = grind_qf only (is_not, is_ordered.has_reserve)
 
   unfoldable pub station_of :
@@ -417,7 +418,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → IsLaidOut scope cur.memory bytes
       → IsValid (arm64 (mini_abi image_base this.host.places)) this.host.setting cur
       → Station this.host.setting cur
-  unfolding readable_low writable_low
+  unfolding readable_low writable_low is_aside_of
   station_of {scope} cur frame valid =
       let wf = valid.0 in
       let h : Heap = record { memory = cur.memory; touched = cur.touched } in
@@ -488,10 +489,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → CanRun the_frame (rights_in h) cpu.bytes command
       → AtArm64 this.host.setting.image (command_code this.host.places command) pc
       → ((later : State (arm64 (mini_abi image_base this.host.places)))
-          → later.thread ≡ cur.thread
-          → later.memory ≡ h.memory
-          → later.frames ≡ cur.frames
-          → later.touched ≡ h.touched
+          → SameMeta cur later
           → later.cpu.registers.pc ≡ past (command_code this.host.places command) pc
           → HasRegisters later.cpu
           → AgreeOutside later.cpu.bytes (after the_frame command cpu.bytes)
@@ -520,10 +518,10 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       let at_cur = is_at_of (subst HasRegisters (sym c_eq) registers) valid.0.has_bytes (
         subst (λ (c : Cpu Registers). load 8 (frame_pointer - image_depth) c.bytes ≡ image_base)
           (sym c_eq) image) in
-      command_runs stn command cur.cpu.bytes pc cur RattleMiniArm64Proof.Step.same_meta_refl can'
-        placed at_cur (subst (λ (c : Cpu Registers). c.registers.pc ≡ pc) (sym c_eq) pc_eq)
+      command_runs stn command cur.cpu.bytes pc cur same_meta_refl can' placed at_cur
+        (subst (λ (c : Cpu Registers). c.registers.pc ≡ pc) (sym c_eq) pc_eq)
         λ later meta pc_l (at_l, kept_l).
-          next later meta.thread (meta.memory ∙ m_eq) meta.frames (meta.touched ∙ t_eq) pc_l
+          next later meta pc_l
             (has_registers_kept registers (subst (λ c. KeptSaved c later.cpu) c_eq kept_l))
             λ addr is_not.
               at_l.has_bytes addr (is_aside_of addr is_not)
@@ -580,7 +578,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             command_finishes {command = command} {h = later} cur memory touched current at_pc valid
               (owed.gives _ λ _ _. refl).is_laid_out owed.registers owed.has_image owed.can_run
               placed'
-              λ last same_thread same_memory same_frames same_touched pc_l registers agree.
+              λ last meta pc_l registers agree.
                 next' changed later last.cpu
                   (record { registers = registers; frame = owed.gives last.cpu.bytes agree }) last
-                  (same_thread ∙ thread) same_memory (same_frames ∙ frames) same_touched refl pc_l
+                  (meta.thread ∙ thread) (meta.memory ∙ memory) (meta.frames ∙ frames)
+                  (meta.touched ∙ touched) refl pc_l

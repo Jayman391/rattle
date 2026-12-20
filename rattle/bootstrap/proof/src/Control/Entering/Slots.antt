@@ -43,7 +43,7 @@ takes_word index =
         let stack : index - 6 + 1 ≡ suc index - 6 = grind_qf only fails in
         rw fails λ i. with (words i) (stack i)
 
-takes_one : (ty : Concrete) (index : ℕ)
+pub takes_one : (ty : Concrete) (index : ℕ)
     → after_argument (word_passing ty) (taken_at index) ≡ taken_at (suc index)
 takes_one ty index =
     ap (λ it. after_argument it (taken_at index)) (passing_of ty) ∙ either (is_word ty)

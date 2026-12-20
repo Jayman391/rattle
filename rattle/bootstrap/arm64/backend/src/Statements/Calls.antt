@@ -29,15 +29,19 @@ from RattleMini.Statements.Calls use
 from RattleMini.Words use Word, address_of, below, load
 from RattleMiniArm64.A64 use r_acc, r_fp, r_limit, r_sp, word_code
 from RattleMiniArm64.Code use
-    Code, alloc_temporaries, emit, free_temporaries, given, lea_below, load_above, load_below,
-    mention, mov64, mov64_fixed, mov_reg, mov_to_sp, nothing, scratch0, scratch1, size_of,
-    store_above, store_below, sub_imm, ◌++◌
-from RattleMiniArm64.Commands use command_code
+    Code, alloc_temporaries, emit, free_temporaries, given, lea_below, load_below, mention, mov64,
+    mov64_fixed, mov_reg, mov_to_sp, nothing, scratch0, scratch1, size_of, store_above, store_below,
+    sub_imm, ◌++◌
+from RattleMiniArm64.Commands use command_code, in_registers
 from native.Bool use leb, ltb
 from native.List use length
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some
+
+-- X9 survives argument setup, including large offsets that need X16 or X17.
+abbrev pub r_target : ℕ
+r_target = 9
 
 abbrev pub r_xr : ℕ
 r_xr = 8
@@ -101,16 +105,14 @@ mod _ (places : Places) where
       ++ or_invalid (
           bind (places (routine_item Runtime.Overflow)) λ target. some (overflow_jump start target))
 
-  -- Preserve target in `[sp]` across `pass_all` (`lea_below` may clobber `x16`, so reload `x16` last).
   unfoldable pub call_code : Plan → (target : Word) → List Passed → (result : Home) → Code
   call_code plan target passed result =
-      given (leb (plan.limit + 8 * (length passed - 6)) plan.size) (word_code places target 0)
-      ++ store_above Bits64 r_sp 0 r_acc
+      given (leb (plan.limit + 8 * (length passed - 6)) plan.size)
+        (in_registers places [ (r_target, target) ] 0)
       ++ pass_all 0 passed
       ++ lea_below r_fp result.depth r_xr
-      ++ load_above Bits64 r_sp 0 scratch0
       ++ free_temporaries temporary_bytes
-      ++ emit (branch_reg blr scratch0)
+      ++ emit (branch_reg blr r_target)
       ++ alloc_temporaries temporary_bytes
 
 -- ---- Entering
@@ -157,6 +159,9 @@ prologue places plan parameters start =
     open_frame places plan parameters start
     ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
 
+abbrev pub after_return : Home → Code
+after_return result = elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ]
+
 mod _ (context : Context) (plan : Plan) (places : Places) where
   unfoldable pub function_call :
       (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code
@@ -164,7 +169,7 @@ mod _ (context : Context) (plan : Plan) (places : Places) where
       some (
         command_code places laid.command
         ++ call_code places plan target laid.passed result
-        ++ elim (is_word result.type) [ true ↦ keep_result result | false ↦ nothing ])
+        ++ after_return result)
 
   unfoldable pub routine_call : Runtime → List Passed → (result : Home) → Code
   routine_call routine passed result =

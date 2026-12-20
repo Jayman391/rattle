@@ -77,6 +77,13 @@ same_known context locals (known index ∷ rest) =
       (same_known context locals rest)
 same_known _ _ (_ ∷ _) = refl
 
+pub same_function : (context : Context) (locals : Locals) (id : ℕ) (arguments : List GenericArg)
+    → read_callee context locals (Syntax.function id arguments)
+      ≡ read_callee context (λ _. none) (Syntax.function id arguments)
+same_function context locals id arguments =
+    ap (λ found. bind found λ it. some (record { id = id; generic_args = it }))
+      (same_known context locals arguments)
+
 -- A method is there whatever arguments follow.
 has_method :
     (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
@@ -261,13 +268,6 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
             (omega only (is_at.2, this.host.places_fit _ is_at.0 is_at.1))
             (is_word (scene_at now) refl)))
 
-  same_function : (id : ℕ) (arguments : List GenericArg)
-      → read_callee this.context locals (Syntax.function id arguments)
-        ≡ read_callee this.context (λ _. none) (Syntax.function id arguments)
-  same_function id arguments =
-      ap (λ found. bind found λ it. some (record { id = id; generic_args = it }))
-        (same_known this.context locals arguments)
-
   same_method : (witness trait index : ℕ) (more : List GenericArg)
       → read_callee this.context locals (method (known witness) trait index more)
         ≡ read_callee this.context (λ _. none) (method (known witness) trait index more)
@@ -355,7 +355,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
   unfolding callee_pointer
   pointer_found (Syntax.function id arguments) word found = (refl,
       λ callee is_read.
-        known_pointer callee word (rw (sym (same_function id arguments) ∙ is_read) at found))
+        known_pointer callee word
+          (rw (sym (same_function this.context locals id arguments) ∙ is_read) at found))
   pointer_found (method (known witness) trait index more) word found =
       let (own, is_known, last) = bind_found _ _ found in
       (known_is_shallow witness trait index more own is_known,
@@ -429,7 +430,8 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
   unfolding callee_code callee_pointer
   code_found (Syntax.function id arguments) word found = (refl, refl,
       λ callee is_read.
-        known_code callee word (rw (sym (same_function id arguments) ∙ is_read) at found))
+        known_code callee word
+          (rw (sym (same_function this.context locals id arguments) ∙ is_read) at found))
   code_found (method (known witness) trait index more) word found =
       let (own, is_known, last) = bind_found _ _ found in
       (refl, known_is_shallow witness trait index more own is_known,

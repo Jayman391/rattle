@@ -36,9 +36,9 @@ from RattleMini.Simple use evaluate, run_intrinsic, simple
 from RattleMini.Statements.Scalars use computed
 from RattleMini.Words use Command
 from RattleMiniArm64Proof.Invariant use
-    Activation, AgreeOutside, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsLaidOut,
-    IsOwed, Ready, Scope, encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered,
-    is_temporary, is_unreachable, rights_in, stack_pointer, the_frame
+    Activation, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsLaidOut, IsOwed, Ready,
+    Scope, encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered, is_temporary,
+    is_unreachable, rights_in, stack_pointer, the_frame
 from RattleMiniArm64Proof.TargetBridge use
     as_x86, concrete_as_x86, ctx_as_arm64_eq, ctx_as_x86, evaluate_as_x86, has_type_as_x86,
     holds_as_x86, holds_to_x86, layout_of_as_x86, read_as_x86, size_as_x86
@@ -230,15 +230,17 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         read_operands (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
           h.memory locals scene refl storage
 
-    -- Between statements a test can use scratch space. An assignment may also
-    -- overwrite one local. Both preserve the saved registers and all other locals.
+    -- In addition to temporaries, an assignment writes one local and a call
+    -- writes below the current scope. Both preserve the rest of the frame.
     mod _ (bytes : ℕ → ℕ) (start count : ℕ)
         (same : (a : ℕ)
           → is_temporary this a ≡ false
           → (a < start) ⊎ (start + count ≤ a)
           → bytes a ≡ cpu.bytes a) where
       layout_after :
-          frame_pointer this ≤ start + this.prepared.plan.homes_end
+          ((frame_pointer this ≤ start + this.prepared.plan.homes_end)
+            ⊎ ((this.host.setting.stack.start ≤ start)
+                × (start + count + scope.top ≤ frame_pointer this)))
           → start + count + first_home ≤ frame_pointer this
           → IsLaidOut this scope h.memory bytes
       layout_after lo hi =
@@ -253,7 +255,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           record {
             in_frame = frame_after_command this {new = bytes} old wf start count same λ a begin end.
                 (is_unreachable this {scope = scope} old.in_frame wf a
-                    (inr (omega only (lo, hi, begin, end))),
+                    (omega only (lo, hi, begin, end)),
                   inl (omega only (hi, order.has_return, end)));
             saves_fp = saved _ (omega only) ∙ old.saves_fp;
             saves_lr = saved _ (omega only) ∙ old.saves_lr;
@@ -287,20 +289,32 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                   λ i inside. same _ (grind_qf only place) (omega only (separate, inside, sized)));
           }
 
-    pub after_test : (bytes : ℕ → ℕ)
-        → AgreeOutside this bytes cpu.bytes
+    pub after_scratch : (bytes : ℕ → ℕ)
+        → ((a : ℕ)
+            → (a < stack_pointer this) ⊎ (frame_pointer this ≤ a + scope.top)
+            → bytes a ≡ cpu.bytes a)
         → IsFrame this scope locals h.memory bytes
-    after_test bytes same =
+    after_scratch bytes same =
         let order = is_ordered this in
-        let start = frame_pointer this - first_home in
+        let start = stack_pointer this + temporary_bytes in
+        let count = this.prepared.plan.size - scope.top in
+        let unchanged : (a : ℕ)
+            → is_temporary this a ≡ false
+            → (a < start) ⊎ (start + count ≤ a)
+            → bytes a ≡ cpu.bytes a =
+          λ a outside apart.
+            same a
+              (grind_qf only (outside, apart, order.has_frame, scope.has_top, order.has_plan)) in
         record {
           is_laid_out =
-              layout_after bytes start 0 (λ a outside _. same a outside)
-                (omega only (order.has_plan, order.has_frame))
-                (omega only (order.has_plan, order.has_frame));
+              layout_after bytes start count unchanged
+                (inr
+                  (omega only (order.has_reserve, order.has_frame, scope.has_top, order.has_plan)))
+                (omega only (order.has_plan, order.has_frame, scope.has_top));
           has_values = λ index v found.
-              value_after bytes start 0 (λ a outside _. same a outside) index v found
-                λ home listed. inl (omega only (bounds index home listed));
+              value_after bytes start count unchanged index v found λ home listed. inr (
+                omega only
+                  (bounds index home listed, scope.has_top, order.has_frame, order.has_plan));
         }
 
     mod _ (target : Local) (home : Home) (is_home : this.prepared.plan.home target ≡ some home)
@@ -322,7 +336,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           let position = bounds target home is_home in
           record {
             is_laid_out =
-                layout_after bytes (address home) home.size same position.3 (omega only position);
+                layout_after bytes (address home) home.size same (inl position.3)
+                  (omega only position);
             has_values = λ index v set.
                 by_equality index target
                   (λ eq.

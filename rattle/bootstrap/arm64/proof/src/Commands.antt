@@ -160,7 +160,7 @@ size_of_in_order_mod4 places false r word (some rest) depth hr =
       size_of_join_mod4 _ _ (size_of_spill_mod4 depth)
         (size_of_join_mod4 _ _ (hr (depth + 1)) (size_of_reload_mod4 r depth)))
 
-size_of_in_registers_mod4 : (places : Places) (wanted : Wanted) (depth : ℕ)
+pub size_of_in_registers_mod4 : (places : Places) (wanted : Wanted) (depth : ℕ)
     → size_of (in_registers places wanted depth) % 4 ≡ 0
 unfolding in_registers RattleMini.Code.nothing
 size_of_in_registers_mod4 _ [] _ = refl
