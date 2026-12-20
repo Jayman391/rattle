@@ -27,9 +27,10 @@ write_all = record {
         (copying now.args.from now.args.to now.bytes.now);
 }
 
+-- All that was read has been written, and the buffer keeps its size.
 abbrev pub transfer {𝓁} : transfer-given {𝓁, _}
 transfer = record {
-  loop-count = λ now.
+  loop-from = λ now.
       Reaches now.args.source.now now.args.target.now now.io.now (copying now.args.from now.args.to [])
       × (length now.buffer ≡ 131072);
 }

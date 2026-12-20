@@ -1,0 +1,15 @@
+757 geteuid(0xfc96491744e463fa, 0x7f405541bf00, 0x7f40555f72c8, 0x7f405560b908, 0x7f405541bf30, 0x0) = 1000
+757 newfstatat(0xffffff9c, 0x7ffc1af7281d, 0x7ffc1af70640, 0x0, 0x7ffc1af70740, 0x5d7ea680faf0) = 0
+757 newfstatat(0xffffff9c, 0x7ffc1af72814, 0x7ffc1af70330, 0x0, 0x0, 0x7ffc1af70740) = 0
+757 newfstatat(0xffffff9c, 0x7ffc1af7281d, 0x7ffc1af703c0, 0x0, 0x0, 0x7ffc1af70740) = 0
+757 newfstatat(0xffffff9c, 0x7ffc1af7281d, 0x7ffc1af70450, 0x100, 0x0, 0x7ffc1af70740) = 0
+757 newfstatat(0xffffff9c, 0x7ffc1af72814, 0x7ffc1af704e0, 0x100, 0x7ffc1af704e0, 0x7ffc1af70740) = 0
+757 write(2, "\x2e\x2f\x72\x65\x63\x6f\x72\x64\x65\x64\x3a\x20", 12) = 12
+757 write(2, "\x27\x69\x6e\x2f\x73\x6d\x61\x6c\x6c\x27\x20\x61\x6e\x64\x20\x27\x63\x6f\x70\x79\x27\x20\x61\x72\x65\x20\x74\x68\x65\x20\x73\x61\x6d\x65\x20\x66\x69\x6c\x65", 39) = 39
+757 write(2, "\x0a", 1) = 1
+757 lseek(0x0, 0x0, 0x1, 0x0, 0x1, 0x7fffffff) = -29
+757 close(0) = 0
+757 close(1) = 0
+757 close(2) = 0
+757 exit_group(1) = ?
+757 +++ exited with 1 +++

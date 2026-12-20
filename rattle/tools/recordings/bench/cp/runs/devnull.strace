@@ -1,0 +1,22 @@
+747 geteuid(0x1a21b3e1cfa8fe9d, 0x7f53c5c1bf00, 0x7f53c5d672c8, 0x7f53c5d7b908, 0x7f53c5c1bf30, 0x0) = 1000
+747 newfstatat(0xffffff9c, 0x7fff98ef8818, 0x7fff98ef7210, 0x0, 0x7fff98ef7310, 0x57d255057af0) = 0
+747 newfstatat(0xffffff9c, 0x7fff98ef880f, 0x7fff98ef6f00, 0x0, 0x0, 0x7fff98ef7310) = 0
+747 newfstatat(0xffffff9c, 0x7fff98ef8818, 0x7fff98ef6f90, 0x0, 0x0, 0x7fff98ef7310) = 0
+747 openat(AT_FDCWD, "\x69\x6e\x2f\x73\x6d\x61\x6c\x6c", 0x0, 0) = 3
+747 newfstatat(0x3, 0x7f53c5bd844f, 0x7fff98ef5c30, 0x1000, 0x0, 0x7fff98ef6e5c) = 0
+747 openat(AT_FDCWD, "\x2f\x64\x65\x76\x2f\x6e\x75\x6c\x6c", 0x201, 0) = 4
+747 newfstatat(0x4, 0x7f53c5bd844f, 0x7fff98ef5cc0, 0x1000, 0x4, 0x7fff98ef6e5c) = 0
+747 fadvise64(0x3, 0x0, 0x0, 0x2, 0x4, 0x1000) = 0
+747 mmap(0x0, 0x22000, 0x3, 0x22, 0xffffffff, 0x0) = 139997777162240
+747 read(3, "\x68\x65\x6c\x6c\x6f\x0a", 131072) = 6
+747 write(4, "\x68\x65\x6c\x6c\x6f\x0a", 6) = 6
+747 read(3, "", 131072) = 0
+747 close(4) = 0
+747 close(3) = 0
+747 munmap(0x7f53c5c6f000, 0x22000, 0x0, 0x22, 0x7f53c5c6f000, 0x0) = 0
+747 lseek(0x0, 0x0, 0x1, 0x57d246a44669, 0x1, 0x1) = -29
+747 close(0) = 0
+747 close(1) = 0
+747 close(2) = 0
+747 exit_group(0) = ?
+747 +++ exited with 0 +++

@@ -1,0 +1,16 @@
+547 getrandom(0x7d23598214d8, 0x8, 0x1, 0x7d23598f7908, 0x0, 0x0) = 8
+547 brk(0x0, 0x7d235981ac80, 0x0, 0x7d235981ace0, 0x2, 0x0) = 101134933516288
+547 brk(0x5bfb4fcb7000, 0x7d235981ac80, 0x7d2359822218, 0x7d235981ace0, 0x2, 0x0) = 101134933651456
+547 newfstatat(0x1, 0x7d23597d844f, 0x7ffd042b8f70, 0x1000, 0x1, 0x0) = 0
+547 openat(AT_FDCWD, "\x73\x63\x72\x61\x74\x63\x68", 0x0, 0) = 3
+547 newfstatat(0x3, 0x7d23597d844f, 0x7ffd042b8f70, 0x1000, 0x1, 0x0) = 0
+547 fadvise64(0x3, 0x0, 0x0, 0x2, 0x1, 0x0) = 0
+547 lseek(0x3, 0x0, 0x1, 0x2, 0x1, 0x0) = 0
+547 write(2, "\x2e\x2f\x72\x65\x63\x6f\x72\x64\x65\x64\x3a\x20", 12) = 12
+547 write(2, "\x73\x63\x72\x61\x74\x63\x68\x3a\x20\x69\x6e\x70\x75\x74\x20\x66\x69\x6c\x65\x20\x69\x73\x20\x6f\x75\x74\x70\x75\x74\x20\x66\x69\x6c\x65", 34) = 34
+547 write(2, "\x0a", 1) = 1
+547 close(3) = 0
+547 close(1) = 0
+547 close(2) = 0
+547 exit_group(1) = ?
+547 +++ exited with 1 +++
