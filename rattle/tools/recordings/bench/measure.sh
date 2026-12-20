@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Usage: measure.sh RUNG CRATE_DIR TARGET LOGDIR
 # Measures rung RUNG of ladder.tsv, whose crate is in CRATE_DIR and is built by Bazel as TARGET (for example
-# //tools/recordings/example/cat:cat), and writes "key<TAB>value" lines to LOGDIR/RUNG.measure.
+# //tools/recordings/bench/cat:cat), and writes "key<TAB>value" lines to LOGDIR/RUNG.measure.
 # Needs x86-64 Linux with GNU tools, taskset, python3, gcc (rung 1) and the Rattle compiler.
 # The crate's BUILD file declares the dev build as TARGET and the O3 whole-program build as TARGET.o3
 # (program_test with optimize_too = True makes both; see tests/defs.bzl and rules.bzl's `o3` and `whole_program`).
