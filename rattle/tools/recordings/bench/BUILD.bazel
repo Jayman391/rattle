@@ -1,0 +1,18 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "bench_test",
+    size = "small",
+    srcs = ["bench_test.sh"],
+    data = [
+        "build.sh",
+        "common.sh",
+        "ladder.tsv",
+        "measure.sh",
+        "record.sh",
+        "table.sh",
+    ],
+)

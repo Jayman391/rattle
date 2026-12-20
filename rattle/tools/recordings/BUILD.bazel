@@ -1,0 +1,12 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "recordings_test",
+    size = "small",
+    # No rules_python here: the test file is its own executable.
+    srcs = ["test_recordings.py"],
+    data = ["recordings.py"],
+)
