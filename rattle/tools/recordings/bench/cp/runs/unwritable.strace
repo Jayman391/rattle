@@ -1,0 +1,18 @@
+716 geteuid(0xd6904da3a801e108, 0x791a9281bf00, 0x791a928922c8, 0x791a928a6908, 0x791a9281bf30, 0x0) = 1000
+716 newfstatat(0xffffff9c, 0x7fff53d2381d, 0x7fff53d21610, 0x0, 0x7fff53d21710, 0x63e8ee978af0) = 0
+716 newfstatat(0xffffff9c, 0x7fff53d23814, 0x7fff53d21300, 0x0, 0x0, 0x7fff53d21710) = 0
+716 newfstatat(0xffffff9c, 0x7fff53d2381d, 0x7fff53d21390, 0x0, 0x0, 0x7fff53d21710) = 0
+716 openat(AT_FDCWD, "\x69\x6e\x2f\x73\x6d\x61\x6c\x6c", 0x0, 0) = 3
+716 newfstatat(0x3, 0x791a927d844f, 0x7fff53d20030, 0x1000, 0x0, 0x7fff53d2125c) = 0
+716 openat(AT_FDCWD, "", 0x201, 0) = -13
+716 write(2, "\x2e\x2f\x72\x65\x63\x6f\x72\x64\x65\x64\x3a\x20", 12) = 12
+716 write(2, "\x63\x61\x6e\x6e\x6f\x74\x20\x63\x72\x65\x61\x74\x65\x20\x72\x65\x67\x75\x6c\x61\x72\x20\x66\x69\x6c\x65\x20\x27\x63\x6f\x70\x79\x27", 33) = 33
+716 write(2, "\x3a\x20\x50\x65\x72\x6d\x69\x73\x73\x69\x6f\x6e\x20\x64\x65\x6e\x69\x65\x64", 19) = 19
+716 write(2, "\x0a", 1) = 1
+716 close(3) = 0
+716 lseek(0x0, 0x0, 0x1, 0x63e8e0968669, 0x1, 0x0) = -29
+716 close(0) = 0
+716 close(1) = 0
+716 close(2) = 0
+716 exit_group(1) = ?
+716 +++ exited with 1 +++

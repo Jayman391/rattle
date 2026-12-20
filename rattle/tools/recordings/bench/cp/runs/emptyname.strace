@@ -1,0 +1,13 @@
+696 geteuid(0x50939ce149249608, 0x7d8e4041bf00, 0x7d8e4058b2c8, 0x7d8e4059f908, 0x7d8e4041bf30, 0x0) = 1000
+696 newfstatat(0xffffff9c, 0x7ffc0605681d, 0x7ffc060547a0, 0x0, 0x7ffc060548a0, 0x647f9e7c7af0) = -2
+696 newfstatat(0xffffff9c, 0x7ffc0605681c, 0x7ffc06054490, 0x0, 0x0, 0x7ffc060548a0) = -2
+696 write(2, "\x2e\x2f\x72\x65\x63\x6f\x72\x64\x65\x64\x3a\x20", 12) = 12
+696 write(2, "\x63\x61\x6e\x6e\x6f\x74\x20\x73\x74\x61\x74\x20\x27\x27", 14) = 14
+696 write(2, "\x3a\x20\x4e\x6f\x20\x73\x75\x63\x68\x20\x66\x69\x6c\x65\x20\x6f\x72\x20\x64\x69\x72\x65\x63\x74\x6f\x72\x79", 27) = 27
+696 write(2, "\x0a", 1) = 1
+696 lseek(0x0, 0x0, 0x1, 0x0, 0x1, 0x7fffffff) = -29
+696 close(0) = 0
+696 close(1) = 0
+696 close(2) = 0
+696 exit_group(1) = ?
+696 +++ exited with 1 +++
