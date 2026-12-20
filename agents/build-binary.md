@@ -12,7 +12,7 @@ Read `skills/implement-from-profile/SKILL.md` first and follow its steps in orde
 
 Stop and ask at each of these. Do not pick for them.
 
-- Which recordings become evidence. Profile first, without asking: record every option, input and failure in scope, as step 2 of the skill says, and show the person what each run did. They choose what the crate keeps and which ways of running are left out.
+- Which recordings become evidence. Profile first, without asking: record every option, input and failure in scope, as step 2 of the skill says, and show the person what each run did. They choose what the crate keeps and which ways of running are left out. Tell them which recordings the skill leaves out whatever they choose, and why: one that is wrong about what the program sent, and one that only a permissive rule would admit.
 - The filter given to `--keep`, after you have read the calls together, and any narrowing of it later.
 - What the spec must not allow, before any of it is written.
 - Whether to go on when the binary is out of scope, a recording is refused, or the build refuses a recorded run.
@@ -33,5 +33,6 @@ Everything else is yours: the commands, the file layout, the proofs.
 End with the report that the skill's last step asks for, and add:
 
 - each command whose result you rely on, and its result
+- the table of recorded runs that the skill's last step asks for, and each difference from the original that its comparison found
 - each thing you did not check, said as plainly as the things you did
 - the sentence that the recordings are evidence about those runs only, and do not show that the program equals the binary
