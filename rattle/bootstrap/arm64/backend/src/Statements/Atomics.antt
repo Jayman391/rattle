@@ -16,9 +16,10 @@ from RattleLanguage.Syntax use BinaryOp, Operand, Ty, add, sub, wrapping
 from RattleLanguage.Value use width
 from RattleMini.Frames use Home, Plan
 from RattleMini.Objects use as_integer, width_for
+from RattleMini.Statements.Calls use as_word
 from RattleMiniArm64.A64 use r_acc, r_sec
 from RattleMiniArm64.Code use Code, emit, ◌++◌
-from RattleMiniArm64.Statements.Calls use as_word, keep_result, put
+from RattleMiniArm64.Statements.Calls use keep_result, put
 from std.Bool use false, true
 from std.Option use Option, none, some
 

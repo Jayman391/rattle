@@ -19,6 +19,7 @@ from RattleLanguage.Bytes use in_range
 from RattleMini.Code use
     Code, bytes_before, given, invalid, is_valid, mention, nothing, parts_of, piece, size_of, ◌++◌
 from RattleMini.Item use Item
+from RattleMini.Statements.Calls use or_invalid
 from RattleMiniArm64.Code use
     add_imm, assemble, emit, invert_cond, jump, jump_back, jump_if, jump_if_size, jump_size,
     load_at, load_below, mov64, mov64_fixed, scratch0, store_at, store_below, sub_imm, width_size
@@ -277,6 +278,12 @@ mod _ {image : Image} {from : ℕ} where
 
   pub not_invalid_arm64 : ¬ AtArm64 image invalid from
   not_invalid_arm64 at = not_invalid at.placed
+
+  pub valid_code : (found : Option Code)
+      → AtArm64 image (or_invalid found) from
+      → (code : Code) × (found ≡ some code) × AtArm64 image code from
+  valid_code none never = absurd (not_invalid_arm64 never)
+  valid_code (some code) at = (code, refl, at)
 
   pub was_given_arm64 : (test : Bool) (code : Code)
       → AtArm64 image (given test code) from

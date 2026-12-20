@@ -17,7 +17,7 @@ from RattleFunction.Function use CallSite, IsOwnEntry, routine_of
 from RattleFunction.Operations use is_readable, is_writable, resumed
 from RattleFunction.Processor use Cpu, Encoding
 from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
-from RattleFunction.Proofs.Frame use InFrame, Slots, Start, is_spill
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start, frame_after_writes, is_spill, no_slots
 from RattleFunction.Simulation use IsValid, Reaches, State, assumes
 from RattleLanguage.Bytes use end_of, in_range, range
 from RattleLanguage.Options use all, any, is_some
@@ -28,7 +28,7 @@ from RattleLanguage.Value use BlockId, Callee, Provenance, Value
 use RattleMachine.History
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Block, Memory
-from RattleMini.Code use Code, ◌++◌
+from RattleMini.Code use ◌++◌
 from RattleMini.Control use plan_for
 from RattleMini.Frames use Plan, first_home, image_depth, result_depth, temporary_bytes
 from RattleMini.Objects use size
@@ -39,11 +39,11 @@ from RattleMiniArm64.Commands use command_code
 from RattleMiniArm64.Control use
     compiled, compiled_in, run_body as compile_body, run_statement as compile_statement, simply
 from RattleMiniArm64.Runtime use reserve
-from RattleMiniArm64.Statements.Calls use or_invalid, prologue, r_lr, r_xr
+from RattleMiniArm64.Statements.Calls use prologue, r_lr, r_xr
 from RattleMiniArm64Proof.A64.State use BytesWellFormed, IsAside, Station, WordsWellFormed
 from RattleMiniArm64Proof.Commands use command_runs
 from RattleMiniArm64Proof.Host use Host, mini_abi
-from RattleMiniArm64Proof.Placed use AtArm64, not_invalid_arm64
+from RattleMiniArm64Proof.Placed use AtArm64, valid_code
 from RattleMiniArm64Proof.Streams use KeptSaved
 from RattleMiniProof.Control.Plans use plan_is_right, planned_can_start
 from RattleMiniProof.Host use Describes
@@ -56,7 +56,7 @@ from native.List use get_elem?, length
 from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, []
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 pub record PreparedFunction {image_base : ℕ} (host : Host image_base) (callee : Callee)
@@ -122,13 +122,6 @@ compiled_body {image_base} host callee offset placed =
       has_plan,
       subst⁻¹ (λ it. AtArm64 host.setting.image it (image_base + offset))
         (some-injective _ code emitted) at)
-  where
-    valid_code : (found : Option Code)
-        → AtArm64 host.setting.image (or_invalid found) (image_base + offset)
-        → (code : Code) × (found ≡ some code)
-          × AtArm64 host.setting.image code (image_base + offset)
-    valid_code none never = absurd (not_invalid_arm64 never)
-    valid_code (some code) at = (code, refl, at)
 
 pub record Activation (image_base : ℕ) : Type 1 where
   pub host : Host image_base
@@ -223,6 +216,15 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         → blocks id ≡ some part
         → (frame_pointer ≤ part.addresses.start + top)
           × (end_of part.addresses + this.prepared.plan.homes_end ≤ frame_pointer)
+
+  abbrev pub initial_scope : Scope
+  initial_scope = record {
+    top = this.prepared.plan.homes_end;
+    blocks = no_slots;
+    frames = this.start.frames;
+    has_top = (omega only, this.prepared.is_planned.is_ordered.1);
+    has_blocks = λ _ part never. absurd (none-ne-some part never);
+  }
 
   pub record IsLaidOut (scope : Scope) (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where
     pub in_frame : InFrame the_start Described scope.blocks memory bytes
@@ -332,20 +334,50 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   }
 
   pub is_unreachable : {scope : Scope} {memory : Memory} {bytes other : ℕ → ℕ}
-      → IsLaidOut scope memory bytes
+      → InFrame the_start Described scope.blocks memory bytes
       → IsWellFormed this.host.setting memory other
       → (address : ℕ)
       → (((this.host.setting.stack.start ≤ address) × (address + scope.top < frame_pointer))
-          ⊎ ((frame_pointer ≤ address + this.prepared.plan.homes_end) × (address < frame_pointer)))
+          ⊎ ((frame_pointer ≤ address + this.prepared.plan.homes_end)
+              × (address < frame_pointer + 16)))
       → is_private this.host.setting memory address ≡ true
   is_unreachable {scope} {memory} frame wf address inside =
       let on_stack : in_range this.host.setting.stack address ≡ true = grind_qf only (inside,
         is_ordered.has_reserve, is_ordered.has_frame, is_ordered.has_return, is_ordered.is_inside,
         is_ordered.has_plan, scope.has_top) in
-      is_spill frame.in_frame wf address (omega only (inside, is_ordered.has_return)) on_stack
+      is_spill frame wf address (omega only (inside, is_ordered.has_return)) on_stack
         λ id part slot has.
           grind_qf only
             (has, scope.has_blocks id part slot, inside, is_ordered.has_plan, scope.has_top)
+
+  -- A command may also write its own expression temporaries below the frame.
+  pub frame_after_command :
+      {scope : Scope} {memory : Memory} {old new : ℕ → ℕ} (frame : IsLaidOut scope memory old)
+      → IsWellFormed this.host.setting memory old
+      → (start size : ℕ)
+      → ((a : ℕ) → is_temporary a ≡ false → (a < start) ⊎ (start + size ≤ a) → new a ≡ old a)
+      → ((a : ℕ)
+          → start ≤ a
+          → a < start + size
+          → (is_private this.host.setting memory a ≡ true)
+            × ((a < the_start.top) ⊎ (the_start.is_lent a ≡ true)))
+      → InFrame the_start Described scope.blocks memory new
+  frame_after_command {scope} {new} frame wf start size same allowed =
+      frame_after_writes frame.in_frame new λ a.
+        by_test (is_temporary a)
+          (λ temp.
+            let low : (this.host.setting.stack.start ≤ a) × (a + scope.top < frame_pointer) =
+              grind_qf only (temp, is_ordered.has_reserve, is_ordered.has_frame,
+                is_ordered.has_plan, scope.has_top) in
+            inr (is_unreachable {scope = scope} frame.in_frame wf a (inl low),
+              inl (omega only (low, is_ordered.has_return))))
+          λ outside.
+            let cases : ((a < start) ⊎ (start + size ≤ a)) ⊎ ((start ≤ a) × (a < start + size)) =
+              omega in
+            elim cases [
+              | inl apart ↦ inl (same a outside apart)
+              | inr within ↦ inr (allowed a within.0 within.1)
+            ]
 
   readable_low : {memory : Memory} {touched : List History.Access} {other : ℕ → ℕ} (a : ℕ)
       → IsWellFormed this.host.setting memory other
@@ -396,13 +428,13 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         stack_aligned = is_ordered.stack_aligned;
         has_room = omega only (is_ordered.has_frame, is_ordered.has_plan);
         has_temporaries = λ address lo hi.
-            let is_priv = is_unreachable frame wf address (
+            let is_priv = is_unreachable {scope = scope} frame.in_frame wf address (
               inl (
                 omega only (lo, hi, is_ordered.has_reserve, is_ordered.has_frame,
                   is_ordered.has_plan, scope.has_top))) in
             grind_qf only is_priv;
         reads_image = λ address lo hi.
-            let is_priv = is_unreachable frame wf address (
+            let is_priv = is_unreachable {scope = scope} frame.in_frame wf address (
               inr (
                 omega only
                   (lo, hi, is_ordered.has_return, is_ordered.has_frame, is_ordered.has_plan))) in
@@ -431,7 +463,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     has_bytes = λ _ _. refl;
   }
 
-  has_registers_kept : {s t : Cpu Registers} → HasRegisters s → KeptSaved s t → HasRegisters t
+  pub has_registers_kept : {s t : Cpu Registers} → HasRegisters s → KeptSaved s t → HasRegisters t
   has_registers_kept has kept = record {
     words = kept.words;
     sp = kept.state.0 ∙ has.sp;
@@ -442,14 +474,17 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   }
 
   pub command_finishes :
-      {Goal : GoalArm64} {scope : Scope} {command : Command} {changed : Locals} {h : Heap} {pc : ℕ}
+      {Goal : GoalArm64} {scope : Scope} {command : Command} {bytes : ℕ → ℕ} {h : Heap} {pc : ℕ}
       {cpu : Cpu Registers} (cur : State (arm64 (mini_abi image_base this.host.places)))
       → cur.memory ≡ h.memory
       → cur.touched ≡ h.touched
       → cur.cpu ≡ cpu
       → cpu.registers.pc ≡ pc
       → IsValid (arm64 (mini_abi image_base this.host.places)) this.host.setting cur
-      → IsOwed scope command changed h cpu
+      → IsLaidOut scope h.memory bytes
+      → HasRegisters cpu
+      → load 8 (frame_pointer - image_depth) cpu.bytes ≡ image_base
+      → CanRun the_frame (rights_in h) cpu.bytes command
       → AtArm64 this.host.setting.image (command_code this.host.places command) pc
       → ((later : State (arm64 (mini_abi image_base this.host.places)))
           → later.thread ≡ cur.thread
@@ -457,15 +492,14 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           → later.frames ≡ cur.frames
           → later.touched ≡ h.touched
           → later.cpu.registers.pc ≡ past (command_code this.host.places command) pc
-          → Ready scope changed h.memory later.cpu
+          → HasRegisters later.cpu
+          → AgreeOutside later.cpu.bytes (after the_frame command cpu.bytes)
           → Reaches (arm64 (mini_abi image_base this.host.places)) this.host.setting Goal later)
       → Reaches (arm64 (mini_abi image_base this.host.places)) this.host.setting Goal cur
   unfolding station_of
-  command_finishes {scope} {command} {h} {pc} {cpu} cur m_eq t_eq c_eq pc_eq valid owed placed
-        next =
-      let frame = (owed.gives (after the_frame command cpu.bytes) λ _ _. refl).is_laid_out in
-      let frame' =
-        subst (λ m. IsLaidOut scope m (after the_frame command cpu.bytes)) (sym m_eq) frame in
+  command_finishes {scope} {command} {bytes} {h} {pc} {cpu} cur m_eq t_eq c_eq pc_eq valid frame
+        registers image can placed next =
+      let frame' = subst (λ m. IsLaidOut scope m bytes) (sym m_eq) frame in
       let stn = station_of cur frame' valid in
       let can' : CanRun the_frame
           (rights_in (record { memory = cur.memory; touched = cur.touched })) cur.cpu.bytes
@@ -481,22 +515,18 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                 command)
             (sym t_eq)
             (subst (λ (c : Cpu Registers). CanRun the_frame (rights_in h) c.bytes command)
-              (sym c_eq) owed.can_run)) in
-      let at_cur = is_at_of (subst HasRegisters (sym c_eq) owed.registers) valid.0.has_bytes (
+              (sym c_eq) can)) in
+      let at_cur = is_at_of (subst HasRegisters (sym c_eq) registers) valid.0.has_bytes (
         subst (λ (c : Cpu Registers). load 8 (frame_pointer - image_depth) c.bytes ≡ image_base)
-          (sym c_eq) owed.has_image) in
+          (sym c_eq) image) in
       command_runs stn command cur.cpu.bytes pc cur RattleMiniArm64Proof.Step.same_meta_refl can'
         placed at_cur (subst (λ (c : Cpu Registers). c.registers.pc ≡ pc) (sym c_eq) pc_eq)
         λ later meta pc_l (at_l, kept_l).
           next later meta.thread (meta.memory ∙ m_eq) meta.frames (meta.touched ∙ t_eq) pc_l
-            (record {
-              registers =
-                  has_registers_kept owed.registers
-                    (subst (λ c. KeptSaved c later.cpu) c_eq kept_l);
-              frame = owed.gives later.cpu.bytes λ addr is_not.
-                  at_l.has_bytes addr (is_aside_of addr is_not)
-                  ∙ ap (λ (c : Cpu Registers). after the_frame command c.bytes addr) c_eq;
-            })
+            (has_registers_kept registers (subst (λ c. KeptSaved c later.cpu) c_eq kept_l))
+            λ addr is_not.
+              at_l.has_bytes addr (is_aside_of addr is_not)
+              ∙ ap (λ (c : Cpu Registers). after the_frame command c.bytes addr) c_eq
 
   -- Connect the command proof to the code selected by the statement compiler.
   pub simple_code :
@@ -546,7 +576,10 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       implements Goal locals h pc cpu rest ready
         λ changed later after_cpu owed cur thread memory frames touched current at_pc.
           assumes λ valid.
-            command_finishes cur memory touched current at_pc valid owed placed'
-              λ last same_thread same_memory same_frames same_touched pc_l ready_l.
-                next' changed later last.cpu ready_l last (same_thread ∙ thread) same_memory
-                  (same_frames ∙ frames) same_touched refl pc_l
+            command_finishes {command = command} {h = later} cur memory touched current at_pc valid
+              (owed.gives _ λ _ _. refl).is_laid_out owed.registers owed.has_image owed.can_run
+              placed'
+              λ last same_thread same_memory same_frames same_touched pc_l registers agree.
+                next' changed later last.cpu
+                  (record { registers = registers; frame = owed.gives last.cpu.bytes agree }) last
+                  (same_thread ∙ thread) same_memory (same_frames ∙ frames) same_touched refl pc_l

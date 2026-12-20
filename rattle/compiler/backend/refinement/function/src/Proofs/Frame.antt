@@ -22,7 +22,7 @@ from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
-from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
 -- ## Blocks stay where they are
 
@@ -250,6 +250,34 @@ pub record InFrame {setting : Setting} (start : Start setting) (Describes : Prov
       → is_callers start address ≡ true
       → bytes address ≡ start.bytes address
 
+-- A function can use its own private bytes and the caller's result buffer.
+pub frame_after_writes :
+    {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
+    {memory : Memory} {bytes : ℕ → ℕ}
+    → InFrame start Describes slots memory bytes
+    → (new : ℕ → ℕ)
+    → ((a : ℕ)
+        → (new a ≡ bytes a)
+          ⊎ ((is_private setting memory a ≡ true) × ((a < start.top) ⊎ (start.is_lent a ≡ true))))
+    → InFrame start Describes slots memory new
+frame_after_writes {Describes} {memory} frame new changes = record {
+  agree = λ id found address is_found has.
+      subst⁻¹ (Encodes Describes memory (found.contents address))
+        (elim (changes address) [
+          | inl same ↦ same
+          | inr written ↦
+              absurd
+                (grind_qf only (written.0, any_at (has_byte address) memory id found is_found has))
+        ])
+        (frame.agree id found address is_found has);
+  grows = frame.grows;
+  blocks = frame.blocks;
+  are_new = frame.are_new;
+  keeps_callers = λ address is_above is_theirs.
+      grind_qf only
+        (changes address, is_above, is_theirs, frame.keeps_callers address is_above is_theirs);
+}
+
 pub with_slot_here :
     (slots : Slots) (id : BlockId) (slot : Option Block) → with_slot slots id slot id ≡ slot
 with_slot_here slots id slot =
@@ -308,11 +336,12 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
         frame.blocks id ∙ ap (λ it. or_else it (own_part setting start.memory id)) is_slot
 
     mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed setting memory some_bytes) where
-      pub callers_stay_private : (address : ℕ)
+      -- Lending the result buffer permits writes but does not create a MIR block there.
+      pub private_above_frame : (address : ℕ)
           → start.top ≤ address
-          → is_callers start address ≡ true
+          → is_private setting start.memory address ≡ true
           → is_private setting memory address ≡ true
-      callers_stay_private address above was_private =
+      private_above_frame address above was_private =
           let on_stack : in_range setting.stack address ≡ true = grind_qf only was_private in
           let low = stack_is_low setting memory some_bytes address well_formed on_stack in
           private_unless_owned setting memory some_bytes address well_formed on_stack
@@ -325,6 +354,13 @@ mod _ {setting : Setting} {start : Start setting} {Describes : Provenance → Ty
                   grind_qf only (any_at (has_byte address) start.memory id old.0 old.1 (same ∙ has),
                     was_private)
             ]
+
+      pub callers_stay_private : (address : ℕ)
+          → start.top ≤ address
+          → is_callers start address ≡ true
+          → is_private setting memory address ≡ true
+      callers_stay_private address above caller =
+          private_above_frame address above (grind_qf only caller)
 
       -- The frame's bytes that none of its slots has.
       pub is_spill : (address : ℕ)

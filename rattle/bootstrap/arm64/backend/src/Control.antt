@@ -24,6 +24,7 @@ from RattleMini.Numbers use Number
 from RattleMini.Objects use alignment, size
 use RattleMini.Operands
 use RattleMini.Simple
+from RattleMini.Statements.Calls use Passed, a_number, as_word, or_invalid
 from RattleMini.Words use Word, below, store
 from RattleMiniArm64.A64 use jump_if_zero
 from RattleMiniArm64.Code use
@@ -32,8 +33,7 @@ from RattleMiniArm64.Commands use command_code, jump_over
 from RattleMiniArm64.Statements.Atomics use
     exchange_code, fence_code, fetch_code, load_code, update_code
 from RattleMiniArm64.Statements.Calls use
-    Passed, a_number, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
-    routine_call, stub
+    function_call, go_to, keep_result, prologue, return_code, routine_call, stub
 from RattleMiniArm64.Statements.Floats use float_code
 from native.Bool use leb, ltb
 from native.List use get_elem?, length, take

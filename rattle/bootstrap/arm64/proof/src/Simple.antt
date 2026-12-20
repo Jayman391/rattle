@@ -16,10 +16,10 @@ from RattleDenotation.Denotation use
 use RattleDenotation.Expressions as Mir
 from RattleDenotation.Expressions use Locals, update
 from RattleDenotation.Tables use late_method
-from RattleFunction.Agreement use IsPublic, IsWellFormed, has_byte
+from RattleFunction.Agreement use IsPublic, IsWellFormed
 from RattleFunction.Operations use HasFaulted
 from RattleFunction.Processor use Cpu
-from RattleFunction.Proofs.Blocks use any_at, by_equality, by_test
+from RattleFunction.Proofs.Blocks use by_equality
 from RattleFunction.Simulation use assumes, faults
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
@@ -31,7 +31,7 @@ from RattleLanguage.Value use Value
 from RattleMachine.Thread use Computation
 from RattleMini.Code use Code, size_of
 from RattleMini.Frames use Home, first_home, result_depth, temporary_bytes
-from RattleMini.Objects use move, set, size
+from RattleMini.Objects use Object, move, set, size
 use RattleMini.Operands
 from RattleMini.Operands use local, reader
 from RattleMini.Simple use evaluate, run_intrinsic, simple
@@ -41,8 +41,8 @@ from RattleMiniArm64.Control use run_body as compile_body, run_statement as comp
 from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsOwed, Ready, Scope,
-    encoding_in, frame_fits, frame_pointer, is_ordered, is_temporary, is_unreachable, rights_in,
-    simple_code, stack_pointer, statement_runs, the_frame
+    encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered, is_temporary,
+    is_unreachable, rights_in, simple_code, stack_pointer, statement_runs, the_frame
 from RattleMiniArm64Proof.Placed use AtArm64, split_arm64
 from RattleMiniArm64Proof.TargetBridge use
     as_x86, concrete_as_x86, ctx_as_arm64_eq, ctx_as_x86, evaluate_as_x86, has_type_as_x86,
@@ -93,7 +93,7 @@ no_late_method _ (Rvalue.function_pointer _) never = absurd (cc only never)
 no_late_method _ _ _ = refl
 
 mod _ {image_base : ℕ} (this : Activation image_base) where
-  on_arm64 : this.prepared.context.declarations.target ≡ apple_arm64
+  pub on_arm64 : this.prepared.context.declarations.target ≡ apple_arm64
   on_arm64 =
       ap (λ (d : Declarations). d.target) this.prepared.same_declarations ∙ this.host.is_for_arm64
 
@@ -107,7 +107,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           this.prepared.is_planned.is_home index home found in
         has_size this.prepared.context.declarations home.type layout has ∙ ap some same
 
-    bounds :
+    pub bounds :
         (stack_pointer this + temporary_bytes ≤ address home)
         × (address home + padded home.size + first_home ≤ frame_pointer this)
         × (address home + home.depth ≡ frame_pointer this)
@@ -137,20 +137,17 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
 
   -- Neither code path consults the system page size. Copying an operand does depend
   -- on the size of the destination type, so use the layout proof for that case.
-  write_agrees : (a : Operand) (home : Home)
-      → Operands.write
-          (ctx_as_x86 this.prepared.context)
-          this.prepared.plan this.host.places a
-          (object_of home)
-        ≡ Operands.write this.prepared.context this.prepared.plan this.host.places a
-            (object_of home)
+  pub write_agrees : (a : Operand) (to : Object)
+      → Operands.write (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a to
+        ≡ Operands.write this.prepared.context this.prepared.plan this.host.places a to
   unfolding Operands.write Operands.read local move
-  write_agrees (constant ty bits) home = rw (concrete_as_x86 this.prepared.context on_arm64 ty) refl
-  write_agrees (copy index) home =
+  write_agrees (constant ty bits) to = rw (concrete_as_x86 this.prepared.context on_arm64 ty) refl
+  write_agrees (copy index) to =
       ap
-        (λ n. bind (local this.prepared.context this.prepared.plan this.host.places index) λ from.
-          bind n λ bytes. some (RattleMini.Words.copy bytes (object_of home).address from.address))
-        (size_as_x86 this.prepared.context.declarations on_arm64 home.type)
+        (λ n.
+          bind (local this.prepared.context this.prepared.plan this.host.places index)
+            λ from. bind n λ bytes. some (RattleMini.Words.copy bytes to.address from.address))
+        (size_as_x86 this.prepared.context.declarations on_arm64 to.type)
 
   computed_agrees : (rv : Rvalue)
       → computed
@@ -172,7 +169,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   mod _ {scope : Scope this} {locals : Locals} {h : Heap} {cpu : Cpu Registers}
       (ready : Ready this scope locals h.memory cpu)
       (wf : IsWellFormed this.host.setting h.memory cpu.bytes) where
-    abbrev scene : Scene
+    abbrev pub scene : Scene
     scene = record {
       frame = the_frame this;
       fits = frame_fits this;
@@ -196,12 +193,12 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               → a < address home + home.size
               → RattleFunction.Agreement.is_private this.host.setting h.memory a ≡ true =
             λ a lo hi.
-              is_unreachable this ready.frame.is_laid_out wf a
+              is_unreachable this {scope = scope} ready.frame.is_laid_out.in_frame wf a
                 (inr (omega only (position, lo, hi))) in
           (λ a lo hi. grind_qf only (position, lo, hidden a lo hi),
             λ a lo hi. grind_qf only (position, lo, hi, hidden a lo hi))
 
-    abbrev storage : (index : Local) (value : Value)
+    pub storage : (index : Local) (value : Value)
         → locals index ≡ some value
         → LocalStorage
             (ctx_as_x86 this.prepared.context)
@@ -244,6 +241,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               → (a < address home) ⊎ (address home + home.size ≤ a)
               → bytes a ≡ cpu.bytes a)
           → IsFrame this scope (update locals target value) h.memory bytes
+      unfolding storage
       after_assignment bytes current same =
           let position = bounds target home is_home in
           let order = is_ordered this in
@@ -257,35 +255,12 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               same_load 8 start bytes cpu.bytes λ a lo _. same_above a (omega only (lo, above)) in
           record {
             is_laid_out = record {
-              in_frame = record {
-                agree = λ id block a listed has.
-                    let used = any_at (has_byte a) h.memory id block listed has in
-                    let outside : is_temporary this a ≡ false =
-                      by_test (is_temporary this a)
-                        (λ inside. absurd (
-                          grind_qf only (used,
-                            is_unreachable this old wf a (
-                              inl (
-                                grind_qf only (inside, order.has_reserve, order.has_frame,
-                                  order.has_plan, scope.has_top))))))
-                        λ e. e in
-                    let cases : ((a < address home) ⊎ (address home + home.size ≤ a))
-                        ⊎ ((address home ≤ a) × (a < address home + home.size)) =
-                      omega in
-                    let apart : (a < address home) ⊎ (address home + home.size ≤ a) = elim cases [
-                      | inl separated ↦ separated
-                      | inr inside ↦ absurd (
-                          grind_qf only (used,
-                            is_unreachable this old wf a (inr (omega only (inside, position)))))
-                    ] in
-                    rw (same a outside apart) (old.in_frame.agree id block a listed has);
-                grows = old.in_frame.grows;
-                blocks = old.in_frame.blocks;
-                are_new = old.in_frame.are_new;
-                keeps_callers = λ a above caller.
-                    same_above a (omega only (above, order.has_return))
-                    ∙ old.in_frame.keeps_callers a above caller;
-              };
+              in_frame =
+                  frame_after_command this {new = bytes} old wf (address home) home.size same
+                    λ a lo hi.
+                      (is_unreachable this {scope = scope} old.in_frame wf a
+                          (inr (omega only (position, lo, hi))),
+                        inl (omega only (position, order.has_return, hi)));
               saves_fp = saved _ (omega only) ∙ old.saves_fp;
               saves_lr = saved _ (omega only) ∙ old.saves_lr;
               has_image = saved _ (omega only position) ∙ old.has_image;
@@ -385,7 +360,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             λ is_of.
               write_operand (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
                 h.memory locals scene refl storage a (object_of home) command (address home)
-                home.size v (write_agrees a home ∙ code)
+                home.size v (write_agrees a (object_of home) ∙ code)
                 (read_as_x86 this.prepared.context on_arm64 locals a ∙ is_read) is_of
                 (size_as_x86 this.prepared.context.declarations on_arm64 home.type
                   ∙ home_size target home is_home)
@@ -476,7 +451,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   single_action _ _ _ = refl
 
   mod _ (scope : Scope this) (goal : GoalArm64 this) (h : Heap) (pc : ℕ) (cpu : Cpu Registers) where
-    faulted : At this goal scope.frames (node fault) h pc cpu
+    pub faulted : At this goal scope.frames (node fault) h pc cpu
     faulted cur thread _ _ _ _ _ = faults (subst⁻¹ HasFaulted thread (rw (root-node fault) tt))
 
     mod _ (locals : Locals) (target : Local) (home : Home)

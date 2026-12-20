@@ -14,9 +14,10 @@ from RattleLanguage.Syntax use
     BinaryOp, Operand, Rvalue, Ty, add, binary, div, eq, ge, gt, le, lt, mul, ne, rounding_cast, sub
 from RattleLanguage.Types use Concrete, scalar
 from RattleMini.Frames use Home, Plan
+from RattleMini.Statements.Calls use as_word
 from RattleMiniArm64.A64 use cset, r_acc
 from RattleMiniArm64.Code use Code, assemble, emit, ◌++◌
-from RattleMiniArm64.Statements.Calls use as_word, keep_result, put
+from RattleMiniArm64.Statements.Calls use keep_result, put
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some

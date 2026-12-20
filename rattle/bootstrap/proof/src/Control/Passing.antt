@@ -146,7 +146,7 @@ mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64
             (omega only, omega only small, tt))
     holds_constant _ _ _ _ found _ = absurd (cc only found)
 
-constant_holds :
+pub constant_holds :
     (context : Context) (Describes : Provenance → Type 0) (memory : Memory) (ty : Ty) (bits : ℕ)
     (own : Concrete) (value : Value)
     → context.declarations.target ≡ x86_64
