@@ -1,0 +1,14 @@
+19979 ioctl(0x1, 0x5401, 0x7fffb32befd0, 0x75e4d0ea3908, 0x7fffb32bf010, 0x0) = -25
+19979 ioctl(0x1, 0x5413, 0x7fffb32bf0c0, 0x75e4d0ea3908, 0x7fffb32bf010, 0xffffffff) = -25
+19979 statx(0xffffff9c, 0x7fffb32c08b3, 0x0, 0x2, 0x7fffb32bec30, 0x61f0a2b3fba0) = 0
+19979 openat(AT_FDCWD, "\x69\x6e\x2f\x74\x68\x72\x65\x65", 0x90800, 0) = 3
+19979 newfstatat(0x3, 0x75e4d0dd844f, 0x7fffb32bec60, 0x1000, 0x90800, 0x61f0a2b44a40) = 0
+19979 getdents64(0x3, 0x61f0a2b44a90, 0x8000, 0x78, 0x90800, 0x61f0a2b44a60) = 120
+19979 getdents64(0x3, 0x61f0a2b44a90, 0x8000, 0x78, 0x90800, 0x61f0a2b4cac0) = 0
+19979 close(3) = 0
+19979 newfstatat(0x1, 0x75e4d0dd844f, 0x7fffb32bcad0, 0x1000, 0xa2b44900, 0x0) = 0
+19979 write(1, "\x61\x0a\x62\x0a\x63\x0a", 6) = 6
+19979 close(1) = 0
+19979 close(2) = 0
+19979 exit_group(0) = ?
+19979 +++ exited with 0 +++

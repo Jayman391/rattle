@@ -1,0 +1,17 @@
+load("//tests:defs.bzl", "program_test")
+
+# For planted/, which is this crate with one recorded run changed.
+exports_files(glob([
+    "src/**",
+    "specs/**",
+    "proofs/**",
+]))
+
+# With no argument it exits with 2. The interpreter has no files.
+program_test(
+    name = "ls",
+    interpret = False,
+    optimize_too = True,
+    status = 2,
+    deps = ["//library/std"],
+)

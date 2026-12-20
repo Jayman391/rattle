@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Steps
+mod Runs
+mod Evidence
+mod Guarantee
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+use Rattle.cp.crate.needs as needs
+from Rattle.cp.crate.proofs.Steps use
+    after_read, after_write, as_asking, as_reading, as_writing, at_end, at_first, empty_if_no_length,
+    exits_with, goes_on, is_a_string, is_ok, not_ok, source_failed, source_opened, target_failed,
+    target_made, with_bytes
+from Rattle.cp.specs use
+    Ends, Paths, Reaches, closed_source, closed_target, copying, ok, opened_source, opened_target,
+    operands, read, wrote
+from Rattle.std.specs.Lemmas.Claims use only_own
+from Rattle.std.specs.System.Linux use is_string
+from RattleGenerated.Prelude use Option, Some
+from RattleLanguage.Options use all
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use drop, length, length-replicate, take
+from std.Bool use false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub is_path {𝓁} : needs.is_path-needs {𝓁}
+is_path = record {
+  loop-rest-init = λ _ holds. holds;
+  returns-then-first-eq0 = λ _ no. cc only no;
+  loop-rest-preserved = λ known others.
+      let first = known.element-rest in
+      let split = first.starts ∙ ap (λ rest. first.value ∷ rest) known.middle-others.ensures.rest in
+      let is_positive = (ltb-eq-true_iff 0 first.value).1 (omega only known.if-first-eq0.is) in
+      known.loop-rest.invariant (ap (all (ltb 0)) split ∙ λ i. is_positive i && others i);
+  returns = λ known is_short. grind;
+}
+
+pub write_all {𝓁} : needs.write_all-needs {𝓁}
+write_all = record {
+  loop-bytes-init = λ known. known.requires.io;
+  write-written-requires = λ known. record { plain = tt; io = omega };
+  write-written-always = λ known.
+      own_steps λ _ it. (_, wrote _ _ _ _ _ known.loop-bytes.invariant (as_writing it));
+  returns-in_err-written = λ known. record {
+    plain = tt;
+    io =
+        rw known.in_err-written.is at (
+          after_write known.loop-bytes.bytes.now known.write-written.result known.loop-bytes.invariant
+            known.write-written.ensures.io);
+  };
+  split_at-bytes-requires = λ known. grind;
+  loop-bytes-preserved = λ known.
+      let count = known.in_ok-written.field-0 in
+      let step =
+        rw known.in_ok-written.is at (
+          after_write known.loop-bytes.bytes.now known.write-written.result known.loop-bytes.invariant
+            known.write-written.ensures.io) in
+      let same : drop count known.loop-bytes.bytes.now ≡ known.split_at-bytes.result.1.now = cc in
+      with_bytes same step;
+  returns = λ known. record {
+    plain = tt;
+    io = with_bytes (empty_if_no_length known.loop-bytes.bytes.now omega) known.loop-bytes.invariant;
+  };
+}
+
+pub transfer {𝓁} : needs.transfer-needs {𝓁}
+transfer = record {
+  loop-count-init = λ known. (known.requires.io, length-replicate 131072 0);
+  read-count-requires = λ known. record { plain = tt; io = omega known.loop-count.invariant.1 };
+  read-count-always = λ known.
+      own_steps λ _ it. (_, read _ _ _ _ _ known.loop-count.invariant.0 (as_reading it));
+  returns-in_err-count = λ known. record {
+    plain = tt;
+    io =
+        rw known.in_err-count.is at (
+          after_read known.borrow-read.new known.read-count.result known.loop-count.invariant.0
+            known.read-count.ensures.io);
+  };
+  returns-then-count-eq0 = λ known.
+      let count = known.in_ok-count.field-0 in
+      let step =
+        rw known.in_ok-count.is at (
+          after_read known.borrow-read.new known.read-count.result known.loop-count.invariant.0
+            known.read-count.ensures.io) in
+      let none : count ≡ 0 = cc in
+      record { plain = tt; io = at_end count known.borrow-read.new none step };
+  split_at-requires = λ known. grind;
+  write_all-requires = λ known.
+      let count = known.in_ok-count.field-0 in
+      let step =
+        rw known.in_ok-count.is at (
+          after_read known.borrow-read.new known.read-count.result known.loop-count.invariant.0
+            known.read-count.ensures.io) in
+      let some : 0 < count = grind in
+      let same : take count known.borrow-read.new ≡ known.split_at.result.0.now = cc in
+      record { plain = tt; io = with_bytes same (goes_on count known.borrow-read.new some step) };
+  write_all-always = λ _ _ kept. kept;
+  returns-in_err-write_all = λ known. record {
+    plain = tt;
+    io = rw known.in_err-write_all.is at known.write_all.ensures.io;
+  };
+  loop-count-preserved = λ known. (rw known.in_ok-write_all.is at known.write_all.ensures.io,
+      known.read-count.ensures.plain.same_length ∙ known.loop-count.invariant.1);
+}
+
+-- ---- Closing
+
+pub give_up-close-always {𝓁} : needs.give_up-close-always-goal {𝓁}
+give_up-close-always known =
+    own_steps λ _ it. (_, closed_source _ _ _ _ known.requires.io (as_asking it))
+
+pub give_up-returns {𝓁} : needs.give_up-returns-goal {𝓁}
+give_up-returns known =
+    let (it, _) = known.close.ensures.io in
+    record {
+      plain = tt;
+      io = exits_with false 1 (closed_source _ _ _ _ known.requires.io (as_asking it)) refl refl;
+    }
+
+pub finish-close-first-always {𝓁} : needs.finish-close-first-always-goal {𝓁}
+finish-close-first-always known =
+    own_steps λ _ it. (_, closed_target _ _ _ _ _ known.requires.io (as_asking it))
+
+pub finish-close-second-always {𝓁} : needs.finish-close-second-always-goal {𝓁}
+finish-close-second-always known =
+    let (first, _) = known.close-first.ensures.io in
+    own_steps λ _ it. (_,
+      closed_source _ _ _ _ (closed_target _ _ _ _ _ known.requires.io (as_asking first))
+        (as_asking it))
+
+pub finish-returns-then-not-complete {𝓁} : needs.finish-returns-then-not-complete-goal {𝓁}
+finish-returns-then-not-complete known =
+    let (first, _) = known.close-first.ensures.io in
+    let (second, _) = known.close-second.ensures.io in
+    record {
+      plain = tt;
+      io =
+          exits_with false 1
+            (closed_source _ _ _ _ (closed_target _ _ _ _ _ known.requires.io (as_asking first))
+              (as_asking second))
+            (λ i. (known.if-not-complete.is i && ok first.call.result) && ok second.call.result)
+            refl;
+    }
+
+pub finish-returns-then-first-lt0 {𝓁} : needs.finish-returns-then-first-lt0-goal {𝓁}
+finish-returns-then-first-lt0 known =
+    let (first, (is_first, _)) = known.close-first.ensures.io in
+    let (second, _) = known.close-second.ensures.io in
+    let failed = not_ok known.close-first.result first.call.result is_first known.if-first-lt0.is in
+    record {
+      plain = tt;
+      io =
+          exits_with false 1
+            (closed_source _ _ _ _ (closed_target _ _ _ _ _ known.requires.io (as_asking first))
+              (as_asking second))
+            (λ i. (known.if-not-complete.is i && failed i) && ok second.call.result)
+            refl;
+    }
+
+pub finish-returns-then-second-lt0 {𝓁} : needs.finish-returns-then-second-lt0-goal {𝓁}
+finish-returns-then-second-lt0 known =
+    let (first, (is_first, _)) = known.close-first.ensures.io in
+    let (second, (is_second, _)) = known.close-second.ensures.io in
+    let closed = is_ok known.close-first.result first.call.result is_first known.if-first-lt0.is in
+    let failed = not_ok known.close-second.result second.call.result is_second known.if-second-lt0.is in
+    record {
+      plain = tt;
+      io =
+          exits_with false 1
+            (closed_source _ _ _ _ (closed_target _ _ _ _ _ known.requires.io (as_asking first))
+              (as_asking second))
+            (λ i. (known.if-not-complete.is i && closed i) && failed i)
+            refl;
+    }
+
+pub finish-returns {𝓁} : needs.finish-returns-goal {𝓁}
+finish-returns known =
+    let (first, (is_first, _)) = known.close-first.ensures.io in
+    let (second, (is_second, _)) = known.close-second.ensures.io in
+    let closed = is_ok known.close-first.result first.call.result is_first known.if-first-lt0.is in
+    let ended = is_ok known.close-second.result second.call.result is_second known.if-second-lt0.is in
+    record {
+      plain = tt;
+      io =
+          exits_with true 0
+            (closed_source _ _ _ _ (closed_target _ _ _ _ _ known.requires.io (as_asking first))
+              (as_asking second))
+            (λ i. (known.if-not-complete.is i && closed i) && ended i)
+            refl;
+    }
+
+-- ---- Opening
+
+pub copy-openat-first-always {𝓁} : needs.copy-openat-first-always-goal {𝓁}
+copy-openat-first-always known =
+    own_steps λ _ it. (_,
+      opened_source _ _ 256 (at_first known.requires.io) (inr refl) (as_asking it))
+
+pub copy-returns-then-first-lt0 {𝓁} : needs.copy-returns-then-first-lt0-goal {𝓁}
+copy-returns-then-first-lt0 known =
+    let (first, (is_first, _)) = known.openat-first.ensures.io in
+    record {
+      plain = tt;
+      io =
+          exits_with false 1
+            (source_failed known.openat-first.result first.call.result is_first known.if-first-lt0.is
+              (opened_source _ _ 256 (at_first known.requires.io) (inr refl) (as_asking first)))
+            refl refl;
+    }
+
+pub copy-openat-second-always {𝓁} : needs.copy-openat-second-always-goal {𝓁}
+copy-openat-second-always known =
+    let (first, (is_first, _)) = known.openat-first.ensures.io in
+    own_steps λ _ it. (_,
+      opened_target _ _ _ 449
+        (source_opened known.openat-first.result first.call.result known.from.result is_first
+          known.if-first-lt0.is known.from.is
+          (opened_source _ _ 256 (at_first known.requires.io) (inr refl) (as_asking first)))
+        (inr refl) (as_asking it))
+
+pub copy-give_up-requires {𝓁} : needs.copy-give_up-requires-goal {𝓁}
+copy-give_up-requires known =
+    let (first, (is_first, _)) = known.openat-first.ensures.io in
+    let (second, (is_second, _)) = known.openat-second.ensures.io in
+    record {
+      plain = tt;
+      io =
+          target_failed known.openat-second.result second.call.result known.from.result is_second
+            known.if-second-lt0.is
+            (opened_target _ _ _ 449
+              (source_opened known.openat-first.result first.call.result known.from.result is_first
+                known.if-first-lt0.is known.from.is
+                (opened_source _ _ 256 (at_first known.requires.io) (inr refl) (as_asking first)))
+              (inr refl) (as_asking second));
+    }
+
+pub copy-transferred-complete-requires {𝓁} : needs.copy-transferred-complete-requires-goal {𝓁}
+copy-transferred-complete-requires known =
+    let (first, (is_first, _)) = known.openat-first.ensures.io in
+    let (second, (is_second, _)) = known.openat-second.ensures.io in
+    record {
+      plain = tt;
+      io =
+          target_made known.openat-second.result second.call.result known.from.result known.to.result
+            is_second known.if-second-lt0.is known.to.is
+            (opened_target _ _ _ 449
+              (source_opened known.openat-first.result first.call.result known.from.result is_first
+                known.if-first-lt0.is known.from.is
+                (opened_source _ _ 256 (at_first known.requires.io) (inr refl) (as_asking first)))
+              (inr refl) (as_asking second));
+    }
+
+-- ---- The arguments
+
+pub main-copy-requires {𝓁} : needs.main-copy-requires-goal {𝓁}
+main-copy-requires known =
+    let source = known.in-Some-next_bytes.field-0.now in
+    let target = known.in-Some-next_bytes-2.field-0.now in
+    let source_is = known.as_slice.ensures.value ∙ known.terminated-source_path.ensures.value in
+    let target_is = known.as_slice-2.ensures.value ∙ known.terminated-target_path.ensures.value in
+    record {
+      plain = (
+        ap is_string source_is
+          ∙ is_a_string source (known.is_path.ensures.value known.if-not-is_path.is),
+        ap is_string target_is
+          ∙ is_a_string target (known.is_path-2.ensures.value known.if-not-is_path-2.is));
+      io = refl;
+    }
+
+pub main-returns {𝓁} : needs.main-returns-goal {𝓁}
+main-returns known _ ends =
+    let program = known.in-Some.field-0.now in
+    let source = known.in-Some-next_bytes.field-0.now in
+    let target = known.in-Some-next_bytes-2.field-0.now in
+    let first : known.args-arguments.result ≡ program ∷ known.borrow-next_bytes.new =
+      rw known.in-Some.is at known.next_bytes-_program.ensures.value in
+    let second : known.borrow-next_bytes.new ≡ source ∷ known.borrow-next_bytes-2.new =
+      rw known.in-Some-next_bytes.is at known.next_bytes-source.ensures.value in
+    let third : known.borrow-next_bytes-2.new ≡ target ∷ known.borrow-next_bytes-3.new =
+      rw known.in-Some-next_bytes-2.is at known.next_bytes-target.ensures.value in
+    let fourth : (known.borrow-next_bytes-3.new ≡ []) × (known.borrow-next_bytes-4.new ≡ []) =
+      rw known.in-None-next_bytes-3.is at known.next_bytes.ensures.value in
+    let are =
+      sym known.args-arguments.ensures.value
+      ∙ first
+      ∙ (λ i. program ∷ second i)
+      ∙ (λ i. program ∷ source ∷ third i)
+      ∙ (λ i. program ∷ source ∷ target ∷ fourth.0 i) in
+    let source_is = known.as_slice.ensures.value ∙ known.terminated-source_path.ensures.value in
+    let target_is = known.as_slice-2.ensures.value ∙ known.terminated-target_path.ensures.value in
+    let paths : operands (program ∷ source ∷ target ∷ [])
+        ≡ Some (known.as_slice.result.now, known.as_slice-2.result.now) =
+      λ i. Some (sym source_is i, sym target_is i) in
+    rw (only_own ends) (record {
+      plain = tt;
+      io =
+          subst (λ (it : Option Paths). Ends it known.copy.result known.copy.io)
+            (sym (ap operands are ∙ paths)) (inr known.copy.ensures.io);
+    })

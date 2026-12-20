@@ -1,0 +1,126 @@
+-- What `ls DIR` claims of its system calls.
+--
+-- It opens the directory that its first argument names, reads it with `getdents64`, closes it, writes
+-- a listing to standard output, and closes standard output and standard error. A listing is names
+-- in ascending byte order, each with a newline after it, and none of them is `.` or `..`.
+--
+-- Nothing here says that the names are those that `getdents64` gave. The recordings that this is
+-- checked against do not keep that call, so they could not show it.
+
+from Prim.Native.Nat use suc, zero, ℕ
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange, Writes, count_of
+from Rattle.std.specs.System.Linux use request
+from RattleIntegers.Integer use negsuc, pos
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- Byte order: the first byte that differs decides, and a proper prefix comes first.
+abbrev pub less : List ℕ → List ℕ → Bool
+less [] [] = false
+less [] (_ ∷ _) = true
+less (_ ∷ _) [] = false
+less (x ∷ a) (y ∷ b) = cond (eqb x y) (less a b) (ltb x y)
+
+-- The names `.` and `..`. A dot is byte 46.
+abbrev pub is_dot : List ℕ → Bool
+is_dot name =
+    cond (eqb (length name) 1) (eqb (get_or name 0 0) 46)
+      (cond (eqb (length name) 2) (eqb (get_or name 0 0) 46 && eqb (get_or name 1 0) 46) false)
+
+-- Each name comes after the one before it, and the first after `previous`. None is `.` or `..`.
+-- The empty name comes after nothing, so no name is empty.
+abbrev pub ascends : (previous : List ℕ) → List (List ℕ) → Bool
+ascends _ [] = true
+ascends previous (name ∷ rest) = (not (is_dot name) && less previous name) && ascends name rest
+
+-- Each name and a newline, which is byte 10.
+abbrev pub lines : List (List ℕ) → List ℕ
+lines [] = []
+lines (first ∷ rest) = first ++ (10 ∷ lines rest)
+
+abbrev pub no_zero : List ℕ → Bool
+no_zero [] = true
+no_zero (zero ∷ _) = false
+no_zero (suc _ ∷ rest) = no_zero rest
+
+abbrev pub first_or_none : List (List ℕ) → List ℕ
+first_or_none [] = []
+first_or_none (first ∷ _) = first
+
+-- The directory is the argument after the program's own path.
+abbrev pub path_of : (arguments : List (List ℕ)) → List ℕ
+path_of arguments = first_or_none (drop 1 arguments)
+
+pub data Phase : Type 0 where
+  -- The directory could not be opened.
+  failed : Phase
+  -- The directory is open as this descriptor.
+  reading : (file : ℕ) → Phase
+  -- The directory is closed, and these bytes of the listing are not written yet.
+  printing : (waiting : List ℕ) → Phase
+  -- Standard output is closed.
+  closing : Phase
+  -- Standard error is closed too.
+  finished : Phase
+
+-- It opens the path in the working directory (0xffffff9c is AT_FDCWD), to read, as a directory.
+-- The flags are O_RDONLY, O_NONBLOCK, O_DIRECTORY and O_CLOEXEC, as GNU ls gives them, with or
+-- without O_NOCTTY (0x100): Rattle's library refuses an open without it.
+abbrev pub IsOpen : (path : List ℕ) → Exchange → Type 0
+IsOpen path call =
+    (flags : ℕ) × ((flags ≡ 0x90800) ⊎ (flags ≡ 0x90900))
+    × (call.request ≡ request "openat" [ 0xffffff9c, flags, 0 ] [ path ++ [ 0 ] ])
+
+-- The calls so far, in order, and how far they have come. There are no other calls.
+pub data Steps (path : List ℕ) : (calls : List Exchange) → Phase → Type 0 where
+  refused : (before after : List Exchange) (call : Exchange) (error : ℕ)
+      → [] ≡ before
+      → before ++ [ call ] ≡ after
+      → IsOpen path call
+      → call.result ≡ negsuc error
+      → Steps path after failed
+  opened : (before after : List Exchange) (call : Exchange) (file : ℕ)
+      → [] ≡ before
+      → before ++ [ call ] ≡ after
+      → IsOpen path call
+      → call.result ≡ pos file
+      → Steps path after (reading file)
+  listed : (before after : List Exchange) (call : Exchange) (file size : ℕ)
+      → Steps path before (reading file)
+      → before ++ [ call ] ≡ after
+      → call.request ≡ request "getdents64" [ file, size ] []
+      → Steps path after (reading file)
+  closed : (before after : List Exchange) (call : Exchange) (file : ℕ) (names : List (List ℕ))
+      → Steps path before (reading file)
+      → before ++ [ call ] ≡ after
+      → call.request ≡ request "close" [ file ] []
+      → ascends [] names ≡ true
+      → Steps path after (printing (lines names))
+  wrote : (before after : List Exchange) (waiting : List ℕ)
+      → Steps path before (printing waiting)
+      → (it : Writes 1 waiting before after)
+      → Steps path after (printing (drop (count_of it.call) waiting))
+  closed_output : (before after : List Exchange) (call : Exchange)
+      → Steps path before (printing [])
+      → before ++ [ call ] ≡ after
+      → call.request ≡ request "close" [ 1 ] []
+      → Steps path after closing
+  closed_errors : (before after : List Exchange) (call : Exchange)
+      → Steps path before closing
+      → before ++ [ call ] ≡ after
+      → call.request ≡ request "close" [ 2 ] []
+      → Steps path after finished
+
+-- What holds after each call.
+abbrev pub Listing : (path : List ℕ) → List Exchange → Type 0
+Listing path calls = (phase : Phase) × Steps path calls phase
+
+-- With status 0 it has done all of it. Status 2 is for any failure, and claims nothing more than
+-- `Listing` does: no recording shows a failure.
+abbrev pub Exits : (path : List ℕ) (status : ℕ) → List Exchange → Type 0
+Exits path status calls = ((status ≡ 0) × Steps path calls finished) ⊎ (status ≡ 2)
