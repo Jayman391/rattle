@@ -30,6 +30,13 @@ write_model() {
   done < compiler/backend/refinement/model/source/model.lock | sha256sum --check --strict --quiet
 }
 
+# Concurrent Stage 0 builds share the .new directories. Hold the lock on
+# the module list because the generated directories get replaced.
+if [[ $OSTYPE == darwin* ]]; then
+  exec {mounts_fd}<"$here/modules"
+  /usr/bin/lockf "$mounts_fd"
+fi
+
 mkdir -p build
 rm -rf build/{x86-model,call-table,mounts}.new
 write_model build/x86-model.new
