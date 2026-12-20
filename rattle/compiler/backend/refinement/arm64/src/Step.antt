@@ -33,6 +33,7 @@ from RattleLanguage.Bytes use in_range
 from RattleLanguage.Options use is_some
 from native.Bool use all_below, eqb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -715,3 +716,14 @@ pub data Step (image : Image) (rights : Rights) (before after : Cpu Registers) :
       → is_some (exec_instr rights instr before) ≡ true
       → is_stxr_fail instr before after
       → Step image rights before after
+
+pub step_outcome :
+    {image : Image} {rights : Rights} {before after : Cpu Registers} {word : ℕ} {i : Instr}
+    → fetch_word image before.registers.pc ≡ some word
+    → decode word ≡ some i
+    → Step image rights before after
+    → (exec_instr rights i before ≡ some after) ⊎ is_stxr_fail i before after
+step_outcome {i} fetched decoded (retires _ it other checked result) =
+    let same : it ≡ i = cc only (other, fetched, checked, decoded) in inl (rw same at result)
+step_outcome {i} fetched decoded (stxr_fails _ it other checked _ failure) =
+    let same : it ≡ i = cc only (other, fetched, checked, decoded) in inr (rw same at failure)

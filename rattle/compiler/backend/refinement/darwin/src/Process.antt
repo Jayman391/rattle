@@ -9,9 +9,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Prim.Native.String use String
 from RattleArm64.Decode use decode
 from RattleArm64.Memory use
-    Arm64Memory, acquire_load, clrex_mem, dmb_ish, empty_arm64_memory, flush_unordered,
-    is_empty_pending, load_exclusive, lse_cas, lse_rmw, plain_store, release_store, seen_by,
-    store_exclusive_fail, store_exclusive_ok
+    Arm64Memory, PendingStore, acquire_load, clrex_mem, dmb_ish, empty_arm64_memory,
+    flush_unordered, is_empty_pending, load_exclusive, lse_cas, lse_rmw, plain_store, release_store,
+    seen_by, store_exclusive_fail, store_exclusive_ok
 from RattleArm64.Step use
     Registers, Step, addr_of_mode, all_read, all_write, exclusive_result, fetch_word, pair_addr,
     read_sp, read_xzr, store_value
@@ -885,6 +885,18 @@ DefinedAt p =
 abbrev pub Defined : DarwinProcess → Type 0
 Defined start = (now : DarwinProcess) → Reachable start now → DefinedAt now
 
+-- The oldest store can propagate even when later stores overlap it.
+pub flush_first :
+    (p : DarwinProcess) (tid : ThreadId) (first : PendingStore) (rest : List PendingStore)
+    → p.ended ≡ none
+    → p.mem.pending_stores tid ≡ first ∷ rest
+    → (next : DarwinProcess) × DarwinStep p (flushing tid) next
+      × (next.mem.pending_stores tid ≡ rest)
+flush_first p tid first rest live pending =
+    let found : std.Option.IsSome (flush_unordered p.mem tid 0) = rw pending tt in
+    let moved = sym (std.Option.some-get {o = flush_unordered p.mem tid 0} found) in
+    (_, flush_store tid 0 _ live moved, grind_qf only (pending, moved))
+
 -- Barriers and release stores can wait for earlier stores. When the buffer
 -- isn't empty its oldest store can always propagate, regardless of overlap.
 pub progress : {p : DarwinProcess}
@@ -894,15 +906,13 @@ pub progress : {p : DarwinProcess}
     → CanAdvance p tid ⊎ ((next : DarwinProcess) × DarwinStep p (flushing tid) next)
 progress {p} defined live tid active = go (p.mem.pending_stores tid) refl
   where
-    go : (stores : List RattleArm64.Memory.PendingStore)
+    go : (stores : List PendingStore)
         → p.mem.pending_stores tid ≡ stores
         → CanAdvance p tid ⊎ ((next : DarwinProcess) × DarwinStep p (flushing tid) next)
     go [] empty = std.Logic.inl (defined live tid active (rw empty))
-    go (_ ∷ _) pending =
-        let found : std.Option.IsSome (flush_unordered p.mem tid 0) = rw pending tt in
-        std.Logic.inr (_,
-          flush_store tid 0 _ live
-            (sym (std.Option.some-get {o = flush_unordered p.mem tid 0} found)))
+    go (first ∷ rest) pending =
+        let (next, flush, _) = flush_first p tid first rest live pending in
+        std.Logic.inr (next, flush)
 
 pub record DarwinFairRun (may_hang : HangingCalls) {start : DarwinProcess} (run : DarwinRun start)
     : Type 0 where

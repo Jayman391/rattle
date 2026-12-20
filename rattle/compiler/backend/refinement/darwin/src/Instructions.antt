@@ -1,0 +1,503 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Relate a function's A64 instruction to Darwin's permission checks
+-- and to the issuing thread's view of buffered memory.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌
+from RattleArm64.Decode use decode
+from RattleArm64.Memory use
+    Arm64Memory, OutsideWrite, Preserves, clear_overlapping, clrex_mem, committed, flush_unordered,
+    is_empty_pending, lse_cas, lse_rmw, pending_empty, plain_store, plain_store_outside,
+    release_store_commits, seen_by, seen_by_cas, seen_by_exclusive_store, seen_by_plain_store,
+    seen_by_rmw, set_monitor, store_exclusive_fail
+from RattleArm64.Step use
+    MayRun, Registers, Step, addr_of_mode, all_read, all_update, all_write, bits_of,
+    exclusive_result, exec_instr, fetch_word, is_stxr_fail, pair_addr, read_sp, read_xzr,
+    sp_aligned, step_outcome, store_value
+use RattleArm64.Syntax as A64
+from RattleArm64.Syntax use Instr, atomic_size_bytes
+from RattleArm64.Words use decode_bit_masks, trunc, write_le
+from RattleBehavior.Behavior use exited
+from RattleDarwinProcess.Dyld use LibSysSym, PageProt
+from RattleDarwinProcess.Process use
+    CanAdvance, DarwinLabel, DarwinProcess, DarwinStep, MemStep, absent, advancing, external_step,
+    fetch_exec_word, flushing, halted_step, image_of_process, instruction_rights, ready,
+    rights_of_perms, set_task
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, reads, writes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use is_some
+from RattleMachine.Proofs.Progress use by_option
+from RattleMemory.Memory use ThreadId
+from native.Bool use eqb, of_all_below
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- A store-exclusive instruction may fail even when its local monitor matches.
+abbrev Outcome : (Cpu Registers → Type 0) → Option (Cpu Registers) → Cpu Registers → Type 0
+Outcome failure result cpu = (result ≡ some cpu) ⊎ failure cpu
+
+abbrev pub cpu_at : Arm64Memory → ThreadId → Registers → Cpu Registers
+cpu_at mem tid r = record { registers = r; bytes = seen_by mem tid }
+
+abbrev pub Covers : (ℕ → PageProt) → Rights → Type 0
+Covers perms rights =
+    (a n : ℕ)
+    → (all_read rights a n ≡ true → all_read (rights_of_perms perms) a n ≡ true)
+      × (all_write rights a n ≡ true → all_write (rights_of_perms perms) a n ≡ true)
+      × (all_update rights a n ≡ true
+          → all_read (rights_of_perms perms) a n && all_write (rights_of_perms perms) a n ≡ true)
+
+-- A step may neither change a read-only byte nor enqueue a write to it.
+abbrev pub Protected : (ℕ → PageProt) → Arm64Memory → Arm64Memory → Type 0
+Protected perms mem next = (x : ℕ) → (perms x).writable ≡ false → Preserves mem next x
+
+writes_only : (perms : ℕ → PageProt) (mem next : Arm64Memory) {a n : ℕ}
+    → all_write (rights_of_perms perms) a n ≡ true
+    → OutsideWrite mem next a n
+    → Protected perms mem next
+writes_only perms _ _ {a} {n} granted effect x fixed =
+    by_test (in_range (range a n) x)
+      (λ inside.
+        let allowed =
+          of_all_below n (λ i. (perms (a + i)).writable) granted (x - a) (grind_qf only inside) in
+        let same : a + (x - a) ≡ x = grind_qf only inside in
+        absurd (cc only (same, allowed, fixed)))
+      λ apart. effect x (grind_qf only apart)
+
+buffered : (perms : ℕ → PageProt) (mem : Arm64Memory) (tid : ThreadId) (a n value : ℕ)
+    → all_write (rights_of_perms perms) a n ≡ true
+    → Protected perms mem (plain_store mem tid a n value)
+buffered perms mem tid a n value allowed =
+    writes_only perms mem (plain_store mem tid a n value) allowed
+      λ x. plain_store_outside x mem tid a n value
+
+mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
+  -- A drained buffer suffices for progress. For the converse take any
+  -- permitted memory step, including steps with earlier stores pending.
+  abbrev Consistent :
+      (Registers → Arm64Memory → Type 0)
+      → (Cpu Registers → Type 0)
+      → Option (Cpu Registers)
+      → Option (Cpu Registers)
+      → Type 0
+  Consistent effect failure result actual =
+      is_some result ≡ true
+      → (actual ≡ result)
+        × (is_empty_pending (mem.pending_stores tid) ≡ true
+            → (out : Cpu Registers) × (next : Arm64Memory) × Outcome failure result out
+              × effect out.registers next)
+        × ((out : Cpu Registers) (next : Arm64Memory)
+            → Outcome failure result out
+            → effect out.registers next
+            → Outcome failure result (record out { bytes = seen_by next tid })
+              × Protected perms mem next)
+
+  ordinary : (effect : Arm64Memory → Type 0) (out : Cpu Registers)
+      → (mem.pending_stores tid ≡ [] → (next : Arm64Memory) × effect next)
+      → ((next : Arm64Memory)
+          → effect next
+          → (seen_by next tid ≡ out.bytes) × Protected perms mem next)
+      → Consistent (λ _. effect) (λ _. ⊥) (some out) (some out)
+  ordinary effect out advance view _ = (refl,
+      λ drained.
+        let (next, step) = advance (pending_empty (mem.pending_stores tid) drained) in
+        (out, next, inl refl, step),
+      λ cpu next chosen step. elim chosen [
+        | inl equal ↦
+            let same = some-injective out cpu equal in
+            let (seen, kept) = view next step in (inl (rw (← same, seen)), kept)
+        | inr never ↦ absurd never
+      ])
+
+  direct : (next : Arm64Memory) {out : Cpu Registers}
+      → seen_by next tid ≡ out.bytes
+      → Protected perms mem next
+      → Consistent (λ _ n. n ≡ next) (λ _. ⊥) (some out) (some out)
+  direct next {out} view kept =
+      ordinary (λ n. n ≡ next) out (λ _. (next, refl)) λ _ same. rw same (view, kept)
+
+  registers_only : {s : Registers}
+      → let out : Cpu Registers = record { registers = s; bytes = seen_by mem tid } in
+        Consistent (λ _ n. n ≡ mem) (λ _. ⊥) (some out) (some out)
+  registers_only = direct mem refl λ _ _ clean. (refl, clean)
+
+  guarded :
+      {first second : Bool} {effect : Registers → Arm64Memory → Type 0}
+      {failure : Cpu Registers → Type 0} {x y : Option (Cpu Registers)}
+      → (first ≡ true → second ≡ true)
+      → (first ≡ true → Consistent effect failure x y)
+      → Consistent effect failure (cond (not first) none x) (cond (not second) none y)
+  guarded {first = false} _ _ = λ never. absurd (grind_qf only never)
+  guarded {first = true} valid step = rw (valid refl) (step refl)
+
+  -- Plain transfers check SP alignment before checking their byte ranges.
+  transfer :
+      {aligned first second : Bool} {effect : Registers → Arm64Memory → Type 0}
+      {out : Option (Cpu Registers)}
+      → (first ≡ true → second ≡ true)
+      → (second ≡ true → Consistent effect (λ _. ⊥) out out)
+      → Consistent effect
+          (λ _. ⊥)
+          (cond (not aligned) none (cond (not first) none out))
+          (cond (not aligned) none (cond (not second) none out))
+  transfer allowed step = guarded (λ h. h) λ _. guarded allowed λ ok. step (allowed ok)
+
+  mod _ (r : Registers) (rights : Rights) where
+    abbrev before : Cpu Registers
+    before = cpu_at mem tid r
+
+    abbrev Accepts : Instr → Type 0
+    Accepts i =
+        Consistent (MemStep mem tid i r) (is_stxr_fail i before) (exec_instr rights i before)
+          (exec_instr (instruction_rights perms r i) i before)
+
+    mod _ (covers : Covers perms rights) where
+      scalar : (sz : A64.AtomicSize) (kind : A64.MemKind) (mode : A64.AddrMode) (rn rt : ℕ)
+          → Accepts (A64.load_store sz kind mode rn rt)
+      scalar sz kind mode rn rt =
+          let n = atomic_size_bytes sz in
+          let a = (addr_of_mode n mode r rn).0 in
+          let access = covers a n in
+          elim kind as (λ k. Accepts (A64.load_store sz k mode rn rt)) [
+            | A64.load_u ↦ transfer access.0 λ _. registers_only
+            | A64.load_s64 ↦ transfer access.0 λ _. registers_only
+            | A64.load_s32 ↦ transfer access.0 λ _. registers_only
+            | A64.store_m ↦
+                let value = store_value false n r rt in
+                transfer access.1 λ ok.
+                  direct (plain_store mem tid a n value) (seen_by_plain_store mem tid a n value)
+                    (buffered perms mem tid a n value ok)
+          ]
+
+      simd : (n : ℕ) (load : Bool) (mode : A64.AddrMode) (rn rt : ℕ)
+          → Accepts (A64.load_store_simd n load mode rn rt)
+      simd n true mode rn _ = transfer (covers (addr_of_mode n mode r rn).0 n).0 λ _. registers_only
+      simd n false mode rn rt =
+          let a = (addr_of_mode n mode r rn).0 in
+          let value = store_value true n r rt in
+          transfer (covers a n).1 λ ok.
+            direct (plain_store mem tid a n value) (seen_by_plain_store mem tid a n value)
+              (buffered perms mem tid a n value ok)
+
+      pair : (simd load signed : Bool) (n : ℕ) (mode : A64.PairMode) (off rn rt rt2 : ℕ)
+          → Accepts (A64.load_store_pair simd load signed n mode off rn rt rt2)
+      pair _ true _ n mode off rn _ _ =
+          let a = (pair_addr n mode off r rn).0 in
+          let b = trunc 64 (a + n) in
+          transfer (λ allowed. grind_qf only (allowed, (covers a n).0, (covers b n).0))
+            λ _. registers_only
+      pair simd false _ n mode off rn rt rt2 =
+          let a = (pair_addr n mode off r rn).0 in
+          let b = trunc 64 (a + n) in
+          let one = store_value simd n r rt in
+          let two = store_value simd n r rt2 in
+          let first = plain_store mem tid a n one in
+          let second = plain_store first tid b n two in
+          transfer (λ allowed. grind_qf only (allowed, (covers a n).1, (covers b n).1))
+            λ ok.
+              direct second
+                (seen_by_plain_store first tid b n two
+                  ∙ ap (write_le n two b) (seen_by_plain_store mem tid a n one))
+                λ x fixed old.
+                  let (same, clean) =
+                    buffered perms mem tid a n one (grind_qf only ok) x fixed old in
+                  let (also, rest) =
+                    buffered perms first tid b n two (grind_qf only ok) x fixed clean in
+                  (also ∙ same, rest)
+
+      acquire : (sz : A64.AtomicSize) (rn rt : ℕ) → Accepts (A64.load_acquire sz rn rt)
+      acquire sz rn rt =
+          let n = atomic_size_bytes sz in
+          let a = read_sp r rn in
+          guarded (λ allowed. grind_qf only (allowed, (covers a n).0))
+            λ allowed.
+              ordinary _ _ (λ drained. (mem, (grind_qf only (allowed, drained), refl)))
+                λ _ step. rw step.1 (refl, λ _ _ clean. (refl, clean))
+
+      release : (sz : A64.AtomicSize) (rn rt : ℕ) → Accepts (A64.store_release sz rn rt)
+      release sz rn rt =
+          let n = atomic_size_bytes sz in
+          let a = read_sp r rn in
+          let value = store_value false n r rt in
+          guarded (λ allowed. grind_qf only (allowed, (covers a n).1))
+            λ allowed.
+              ordinary _ _
+                (λ drained.
+                  let next = record mem {
+                    ram = write_le n value a mem.ram;
+                    monitors = clear_overlapping a n mem.monitors;
+                  } in
+                  (next, grind_qf only (allowed, drained)))
+                λ next step.
+                  let empty = (release_store_commits mem next tid a n value step).0 in
+                  (grind_qf only (step, empty),
+                    writes_only perms mem next (grind_qf only (allowed, (covers a n).1))
+                      (committed mem next a n value (grind_qf only step) (grind_qf only step)))
+
+      reserve :
+          (sz : A64.AtomicSize) (acq : Bool) (rn rt : ℕ) → Accepts (A64.load_exclusive sz acq rn rt)
+      reserve sz acq rn rt =
+          let n = atomic_size_bytes sz in
+          let a = read_sp r rn in
+          guarded (λ allowed. grind_qf only (allowed, (covers a n).0))
+            λ allowed.
+              ordinary _ _
+                (λ drained.
+                  let next = record mem {
+                    monitors =
+                        set_monitor tid (some (record { address = a; size = n })) mem.monitors;
+                  } in
+                  (next, grind_qf only (allowed, drained)))
+                λ next step.
+                  let pending : next.pending_stores ≡ mem.pending_stores = grind_qf only step in
+                  (grind_qf only step, λ _ _ clean. (grind_qf only step, λ t. rw pending (clean t)))
+
+      -- Ws can be WZR, so the registers alone need not tell us whether
+      -- the store committed. The memory step distinguishes both outcomes.
+      exclusive : (sz : A64.AtomicSize) (rel : Bool) (rs rn rt : ℕ)
+          → Accepts (A64.store_exclusive sz rel rs rn rt)
+      exclusive sz rel rs rn rt =
+          let n = atomic_size_bytes sz in
+          let a = read_sp r rn in
+          let value = store_value false n r rt in
+          let aligned = sp_aligned r rn && eqb (a % n) 0 in
+          guarded {first = aligned && all_write rights a n}
+            {second = aligned && all_write (rights_of_perms perms) a n}
+            (λ allowed. grind_qf only (allowed, (covers a n).1))
+            λ allowed _. (refl,
+              λ _. (record before { registers = exclusive_result r rs 1 },
+                store_exclusive_fail mem tid, inr refl, inr (refl, refl)),
+              λ out next _ step. elim step [
+                | inl (success, monitor, changed) ↦
+                    let (seen, kept) = seen_by_exclusive_store mem next tid rel a n value changed in
+                    (inl (rw (monitor, success, seen) (grind_qf only)),
+                      writes_only perms mem next (grind_qf only (allowed, (covers a n).1)) kept)
+                | inr (failure, same) ↦
+                    (inr (rw (failure, same)), rw same λ _ _ clean. (refl, clean))
+              ])
+
+      cas : (sz : A64.AtomicSize) (acq rel : Bool) (rs rn rt : ℕ)
+          → Accepts (A64.atomic_cas sz acq rel rs rn rt)
+      cas sz acq rel rs rn rt =
+          let a = read_sp r rn in
+          let n = atomic_size_bytes sz in
+          let expected = read_xzr r rs in
+          let desired = read_xzr r rt in
+          let result = lse_cas mem tid acq rel a n expected desired in
+          guarded (λ allowed. grind_qf only (allowed, (covers a n).2))
+            λ allowed.
+              ordinary _ _
+                (λ empty.
+                  by_option result (λ failed. absurd (grind_qf only (empty, allowed, failed)))
+                    λ pair found. (pair.1, grind_qf only (empty, allowed, found)))
+                λ next step.
+                  let (seen, kept) =
+                    seen_by_cas mem next tid acq rel a sz expected desired _ step in
+                  (seen, writes_only perms mem next (grind_qf only (allowed, (covers a n).2)) kept)
+
+      rmw : (sz : A64.AtomicSize) (op : A64.AtomicRmwOp) (acq rel : Bool) (rs rn rt : ℕ)
+          → Accepts (A64.atomic_rmw sz op acq rel rs rn rt)
+      rmw sz op acq rel rs rn rt =
+          let a = read_sp r rn in
+          let n = atomic_size_bytes sz in
+          let value = read_xzr r rs in
+          let result = lse_rmw mem tid op acq rel a n value in
+          guarded (λ allowed. grind_qf only (allowed, (covers a n).2))
+            λ allowed.
+              ordinary _ _
+                (λ empty.
+                  by_option result (λ failed. absurd (grind_qf only (empty, allowed, failed)))
+                    λ pair found. (pair.1, grind_qf only (empty, allowed, found)))
+                λ next step.
+                  let (seen, kept) = seen_by_rmw mem next tid op acq rel a n value _ step in
+                  (seen, writes_only perms mem next (grind_qf only (allowed, (covers a n).2)) kept)
+
+      fence : (kind : A64.BarrierKind) → Accepts (A64.dmb kind)
+      fence kind = go rights
+        where
+          go : (allowed : Rights)
+              → Consistent
+                  (MemStep mem tid (A64.dmb kind) r)
+                  (λ _. ⊥)
+                  (exec_instr allowed (A64.dmb kind) before)
+                  (exec_instr (rights_of_perms perms) (A64.dmb kind) before)
+          go (atomic (reads _)) = λ impossible. absurd (grind_qf only impossible)
+          go (atomic (writes _)) = λ impossible. absurd (grind_qf only impossible)
+          go _ =
+              ordinary _ _ (λ empty. (mem, grind_qf only empty))
+                λ next step.
+                  let same : next ≡ mem = grind_qf only step in
+                  rw same (refl, λ _ _ clean. (refl, clean))
+
+      consistent : (i : Instr) → Accepts i
+      consistent (A64.load_store size kind mode rn rt) = scalar size kind mode rn rt
+      consistent (A64.load_store_simd n load mode rn rt) = simd n load mode rn rt
+      consistent (A64.load_store_pair vec load signed n mode off rn rt rt2) =
+          pair vec load signed n mode off rn rt rt2
+      consistent (A64.load_acquire size rn rt) = acquire size rn rt
+      consistent (A64.store_release size rn rt) = release size rn rt
+      consistent (A64.load_exclusive size acq rn rt) = reserve size acq rn rt
+      consistent (A64.store_exclusive size rel rs rn rt) = exclusive size rel rs rn rt
+      consistent (A64.clrex _) = direct (clrex_mem mem tid) refl λ _ _ clean. (refl, clean)
+      consistent (A64.dmb kind) = fence kind
+      consistent (A64.atomic_cas sz acq rel rs rn rt) = cas sz acq rel rs rn rt
+      consistent (A64.atomic_rmw sz op acq rel rs rn rt) = rmw sz op acq rel rs rn rt
+      consistent (A64.trap _ _) = λ never. absurd (grind_qf only never)
+      consistent (A64.logical_imm sf _ n immr imms _ _) =
+          by_option (decode_bit_masks (bits_of sf) n immr imms)
+            (λ missing. rw missing λ never. absurd (grind_qf only never))
+            λ _ found. rw found registers_only
+      consistent (A64.fp_mov_gpr _ false _ _) = registers_only
+      consistent (A64.fp_mov_gpr _ true _ _) = registers_only
+      consistent (A64.mov_wide _ A64.movk _ _ _) = registers_only
+      consistent (A64.mov_wide _ A64.movn _ _ _) = registers_only
+      consistent (A64.mov_wide _ A64.movz _ _ _) = registers_only
+      consistent _ = registers_only
+
+mod _ (p : DarwinProcess) where
+  -- Invert an advancing step at a known instruction. In particular, a
+  -- transition through a libSystem binding cannot retire a user instruction.
+  abbrev Issued : ThreadId → DarwinProcess → Type 0
+  Issued tid q =
+      (p.tasks tid ≡ absent → ⊥)
+      × ((r : Registers) (word : ℕ) (i : Instr)
+          → p.tasks tid ≡ ready r
+          → p.loaded.table.resolve r.pc ≡ none
+          → fetch_exec_word p r.pc ≡ some word
+          → decode word ≡ some i
+          → ((kind : A64.TrapKind) (imm : ℕ) → A64.trap kind imm ≡ i → ⊥)
+          → let before = cpu_at p.mem tid r in
+            (out : Cpu Registers) × (next : Arm64Memory) × Outcome (is_stxr_fail i before)
+              (exec_instr (instruction_rights p.perms r i) i before) out
+            × MemStep p.mem tid i r out.registers next
+            × (q ≡ record p { tasks = set_task tid (ready out.registers) p.tasks; mem = next }))
+
+  at_binding : {tid : ThreadId} {r : Registers} {s : LibSysSym} {q : DarwinProcess}
+      → p.tasks tid ≡ ready r
+      → p.loaded.table.resolve r.pc ≡ some s
+      → Issued tid q
+  at_binding task binding = (λ no. cc only (task, no),
+      λ _ _ _ at outside _ _ _. absurd (cc only (task, at, binding, outside)))
+
+  abbrev pub Action : DarwinLabel → DarwinProcess → Type 0
+  Action (advancing tid) q = (p.ended ≡ none) × Issued tid q
+  Action (flushing tid) q =
+      (p.ended ≡ none)
+      × (index : ℕ) × (next : Arm64Memory) × (flush_unordered p.mem tid index ≡ some next)
+      × (q ≡ record p { mem = next })
+  Action external_step q =
+      (p.ended ≡ none) × (q ≡ record p { ended = some (exited 137); was_killed = true })
+  Action halted_step q = (p.ended ≡ none → ⊥) × (q ≡ p)
+
+  pub action : {label : DarwinLabel} {q : DarwinProcess} → DarwinStep p label q → Action label q
+  action (DarwinStep.exec_user tid regs w it out mem live task _ fetch decoded step effect) = (live,
+      (λ no. cc only (task, no),
+      λ r word i at _ read code _.
+        let same : regs ≡ r = cc only (task, at) in
+        let eq_word : w ≡ word = cc only (fetch, same, read) in
+        let eq_i : it ≡ i = cc only (eq_word, decoded, code) in
+        let selected = step_outcome {word = w} (grind_qf only fetch) decoded step in
+        (out, mem, rw (same, eq_i) at selected, rw (same, eq_i) at effect, refl)))
+  action (DarwinStep.flush_store _ idx mem live flush) = (live, idx, mem, flush, refl)
+  action (DarwinStep.trap_panic _ _ _ imm live task _ fetch decoded) = (live,
+      (λ no. cc only (task, no),
+      λ _ _ _ at _ read code safe.
+        absurd (safe A64.udf imm (cc only (task, at, fetch, read, decoded, code)))))
+  action (DarwinStep.trap_overflow _ _ _ imm live task _ fetch decoded) = (live,
+      (λ no. cc only (task, no),
+      λ _ _ _ at _ read code safe.
+        absurd (safe A64.brk imm (cc only (task, at, fetch, read, decoded, code)))))
+  action (DarwinStep.trap_fault _ _ live task reason) = (live, (λ no. cc only (task, no),
+      λ _ _ _ at outside read code _. absurd (elim reason [
+        | inl (_, missing) ↦ cc only (task, at, read, missing)
+        | inr (inl (_, _, fetch, bad)) ↦ cc only (task, at, read, fetch, code, bad)
+        | inr (inr (_, resolved, _)) ↦ cc only (task, at, outside, resolved)
+      ])))
+  action (DarwinStep.call_error _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_tlv _ _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_mmap _ _ _ _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_munmap _ _ _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_mprotect _ _ _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ live task bound _ _ _ _ _) =
+      (live, at_binding task bound)
+  action (DarwinStep.call_pthread_create_refused _ _ _ _ live task bound _ _) =
+      (live, at_binding task bound)
+  action (DarwinStep.call_pthread_detach _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_pthread_query _ _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_pthread_exit _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_sched_yield _ _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ live task bound _ _ _) =
+      (live, at_binding task bound)
+  action (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ live task bound _ _ _ _) =
+      (live, at_binding task bound)
+  action (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ live task _) =
+      (live, (λ no. cc only (task, no), λ _ _ _ at _ _ _ _. absurd (cc only (at, task))))
+  action (DarwinStep.call_ulock_wake _ _ _ _ _ live task bound _ _ _) =
+      (live, at_binding task bound)
+  action (DarwinStep.call_posix_request _ _ _ _ _ _ live task bound _ _ _ _) =
+      (live, at_binding task bound)
+  action (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ live task _ _ _) =
+      (live, (λ no. cc only (task, no), λ _ _ _ at _ _ _ _. absurd (cc only (at, task))))
+  action (DarwinStep.call_exit _ _ _ _ live task bound _ _ _) = (live, at_binding task bound)
+  action (DarwinStep.call_abort _ _ live task bound _ _) = (live, at_binding task bound)
+  action (DarwinStep.external_kill live) = (live, refl)
+  action (DarwinStep.ended_stays _ ended) = (λ live. cc only (live, ended), refl)
+
+-- The processor consumes the issuing thread's view, which can include
+-- stores that no other thread has seen yet.
+pub record RunsInstruction (p : DarwinProcess) (tid : ThreadId) (image : Image) (rights : Rights)
+    (before : Cpu Registers) : Type 0 where
+  pub advances : is_empty_pending (p.mem.pending_stores tid) ≡ true → CanAdvance p tid
+  pub matches : {q : DarwinProcess}
+      → DarwinStep p (advancing tid) q
+      → (s : Registers) × (mem : Arm64Memory) × Step image rights before (cpu_at mem tid s)
+        × Protected p.perms p.mem mem
+        × (q ≡ record p { tasks = set_task tid (ready s) p.tasks; mem = mem })
+
+retire : {image : Image} {rights : Rights} {before out : Cpu Registers} {word : ℕ} {i : Instr}
+    → fetch_word image before.registers.pc ≡ some word
+    → decode word ≡ some i
+    → is_some (exec_instr rights i before) ≡ true
+    → Outcome (is_stxr_fail i before) (exec_instr rights i before) out
+    → Step image rights before out
+retire fetched decoded _ (inl ok) = Step.retires _ _ fetched decoded ok
+retire fetched decoded runs (inr fail) = Step.stxr_fails _ _ fetched decoded runs fail
+
+pub instruction_step :
+    (p : DarwinProcess) (tid : ThreadId) (image : Image) (r : Registers) (rights : Rights)
+    → p.ended ≡ none
+    → p.tasks tid ≡ ready r
+    → p.loaded.table.resolve r.pc ≡ none
+    → Covers p.perms rights
+    → (may : MayRun image rights (cpu_at p.mem tid r)) → fetch_exec_word p r.pc ≡ some may.word
+    → RunsInstruction p tid image rights (cpu_at p.mem tid r)
+instruction_step p tid image r rights live task user access may fetched =
+    let i = may.instr in
+    let before = cpu_at p.mem tid r in
+    let machine = instruction_rights p.perms r i in
+    let (same, advance, recover) = consistent p.mem tid p.perms r rights access i may.runs in
+    let regular : (k : A64.TrapKind) (imm : ℕ) → A64.trap k imm ≡ i → ⊥ =
+      λ _ _ trap. grind_qf only (rw (← trap) at may.runs) in
+    record {
+      advances = λ drained.
+          let (out, mem, selected, update) = advance drained in
+          let went : Step (image_of_process p) machine before out =
+            retire {word = may.word} (grind_qf only fetched) may.decoded (rw same may.runs)
+              (rw same selected) in
+          let next = record p { tasks = set_task tid (ready out.registers) p.tasks; mem = mem } in
+          (next,
+            DarwinStep.exec_user tid r may.word i out mem live task user fetched may.decoded went
+              update,
+            λ crash. cc only (live, crash));
+      matches = λ step.
+          let (_, (_, issued)) = action p step in
+          let (out, mem, selected, update, next) =
+            issued r may.word i task user fetched may.decoded regular in
+          let (viewed, kept) = recover out mem (rw same at selected) update in
+          (out.registers, mem, retire may.fetched may.decoded may.runs viewed, kept, next);
+    }

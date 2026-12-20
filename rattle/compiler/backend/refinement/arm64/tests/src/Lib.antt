@@ -8,7 +8,8 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from RattleArm64.Decode use decode, encode, svc_not_decoded
 from RattleArm64.Processor use Abi, arm64
 use RattleArm64.Simd as Sm
-from RattleArm64.Step use MayRun, Registers, Step, exec_instr, fetch_word, is_stxr_fail
+from RattleArm64.Step use
+    MayRun, Registers, Step, exec_instr, fetch_word, is_stxr_fail, step_outcome
 from RattleArm64.Syntax use
     Instr, a1, a2, a4, a8, add_sub_ext, add_sub_imm, add_sub_shift, adr, atomic_cas, atomic_rmw,
     bfm, bit_op1, bitfield, blr, br, branch_cond, branch_imm, branch_reg, clrex, clz,
@@ -62,7 +63,7 @@ from native.Bool use eqb, leb
 from native.List use get_elem?, get_or
 from std.Bool use cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
-from std.Logic use inl, ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 
@@ -502,22 +503,6 @@ decode_1 = refl
 decode_2 : decode 0xd65f03c0 ≡ some (branch_reg ret 30)
 decode_2 = refl
 
-pub exec_of_non_stxr :
-    (image : Image) (rights : Rights) (before after : Cpu Registers) (w : ℕ) (it : Instr)
-    → fetch_word image before.registers.pc ≡ some w
-    → decode w ≡ some it
-    → (is_stxr_fail it before after → ⊥)
-    → Step image rights before after
-    → exec_instr rights it before ≡ some after
-exec_of_non_stxr _ _ _ _ _ _ fetched decoded _ (Step.retires _ _ fetched' decoded' runs') =
-    let eq_w = some-injective _ _ (sym fetched' ∙ fetched) in
-    let eq_it = some-injective _ _ (sym decoded' ∙ ap decode eq_w ∙ decoded) in rw eq_it at runs'
-exec_of_non_stxr _ _ _ _ _ _ fetched decoded not_stxr
-      (Step.stxr_fails _ _ fetched' decoded' _ fail) =
-    let eq_w = some-injective _ _ (sym fetched' ∙ fetched) in
-    let eq_it = some-injective _ _ (sym decoded' ∙ ap decode eq_w ∙ decoded) in
-    absurd (not_stxr (subst (λ i. is_stxr_fail i _ _) eq_it fail))
-
 step_non_stxr :
     (image : Image) (rights : Rights) (before after expected : Cpu Registers) (w : ℕ) (it : Instr)
     → fetch_word image before.registers.pc ≡ some w
@@ -526,9 +511,11 @@ step_non_stxr :
     → exec_instr rights it before ≡ some expected
     → Step image rights before after
     → after ≡ expected
-step_non_stxr image rights before after _ w it fetched decoded not_stxr runs step =
-    let executed = exec_of_non_stxr image rights before after w it fetched decoded not_stxr step in
-    some-injective _ _ (sym executed ∙ runs)
+step_non_stxr _ _ _ _ _ _ _ fetched decoded not_stxr runs step =
+    elim (step_outcome fetched decoded step) [
+      | inl executed ↦ some-injective _ _ (sym executed ∙ runs)
+      | inr failure ↦ absurd (not_stxr failure)
+    ]
 
 read_digits_one_is_byte :
     (bytes : Bytes) (b : ℕ) → read_digits 1 bytes ≡ some b → (p : Provenance) × (bytes 0 ≡ byte b p)

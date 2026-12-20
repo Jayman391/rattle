@@ -1,6 +1,6 @@
 # User-space AArch64 model
 
-A model of user-space ARMv8-A (A64) for `apple_arm64`. Nothing here is tested against hardware yet, so it is part of the trusted base and may be wrong.
+A model of user-space ARMv8-A (A64) for `apple_arm64`. The model is part of the trusted base. Hardware comparisons cover a small subset of the instruction set.
 
 | Module | Contents |
 |---|---|
@@ -12,7 +12,11 @@ A model of user-space ARMv8-A (A64) for `apple_arm64`. Nothing here is tested ag
 
 ## What is proved
 
-That `decode` inverts `encode` on the instructions that `encode` produces. The tests also check 46 encodings against the words that clang assembles, and a few bitfield results measured on an M-series CPU. Other encodings are not checked against hardware. `Memory` defines `Coupled`, a relation to MIR's `RattleMachine.World`, but no transition is proved to keep it. The model isn't yet shown to allow every behavior that ARMv8 allows: loads are never reordered, for example.
+`decode` inverts `encode` on the instructions that `encode` produces. The tests also check 46 encodings against the words that clang assembles, and a few bitfield results measured on an M-series CPU.
+
+A thread [sees its own stores](src/Memory.antt) in order, including partial overlaps. Flushing any permitted store preserves that thread’s view. An atomic update can pass buffered writes only if they are disjoint and the update does not require release ordering. The [Darwin instruction proof](../darwin/src/Instructions.antt) connects these rules to the processor step.
+
+`Coupled` relates the memory model to `RattleMachine.World`. Spurious exclusive-store failure preserves it. The proof does not yet cover all transitions or all hardware behaviors. For example, the model never reorders loads.
 
 ## What is assumed
 
