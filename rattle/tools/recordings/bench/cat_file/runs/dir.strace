@@ -1,0 +1,19 @@
+529 getrandom(0x7de7bbc214d8, 0x8, 0x1, 0x7de7bbe29908, 0x0, 0x0) = 8
+529 brk(0x0, 0x7de7bbc1ac80, 0x0, 0x7de7bbc1ace0, 0x2, 0x0) = 94269447065600
+529 brk(0x55bcd0e9e000, 0x7de7bbc1ac80, 0x7de7bbc22218, 0x7de7bbc1ace0, 0x2, 0x0) = 94269447200768
+529 newfstatat(0x1, 0x7de7bbbd844f, 0x7ffcb1f73ac0, 0x1000, 0x1, 0x0) = 0
+529 openat(AT_FDCWD, "\x69\x6e\x2f\x64\x69\x72", 0x0, 0) = 3
+529 newfstatat(0x3, 0x7de7bbbd844f, 0x7ffcb1f73ac0, 0x1000, 0x1, 0x0) = 0
+529 fadvise64(0x3, 0x0, 0x0, 0x2, 0x1, 0x0) = 0
+529 mmap(0x0, 0x22000, 0x3, 0x22, 0xffffffff, 0x0) = 138434242883584
+529 read(3, "", 131072) = -21
+529 write(2, "\x2e\x2f\x72\x65\x63\x6f\x72\x64\x65\x64\x3a\x20", 12) = 12
+529 write(2, "\x69\x6e\x2f\x64\x69\x72", 6) = 6
+529 write(2, "\x3a\x20\x49\x73\x20\x61\x20\x64\x69\x72\x65\x63\x74\x6f\x72\x79", 16) = 16
+529 write(2, "\x0a", 1) = 1
+529 munmap(0x7de7bbdf3000, 0x22000, 0x0, 0x0, 0x7de7bbdf3000, 0x7fffffff) = 0
+529 close(3) = 0
+529 close(1) = 0
+529 close(2) = 0
+529 exit_group(1) = ?
+529 +++ exited with 1 +++

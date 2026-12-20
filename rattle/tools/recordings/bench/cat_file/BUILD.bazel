@@ -3,15 +3,17 @@
 
 load("//tests:defs.bzl", "program_test")
 
-# With two arguments it exits with 2 and makes no call. The interpreter has no files.
+# For planted/, which is this crate with one recorded run changed.
+exports_files(glob(["src/**", "specs/**", "proofs/**"]))
+
+# With the argument `-` it copies standard input, which the test gives it, and exits with 0. The interpreter
+# has no files.
 program_test(
     name = "cat_file",
-    arguments = [
-        "a",
-        "b",
-    ],
+    arguments = ["-"],
+    input = "src/main.rt",
     interpret = False,
     optimize_too = True,
-    status = 2,
+    output = "src/main.rt",
     deps = ["//library/std"],
 )
