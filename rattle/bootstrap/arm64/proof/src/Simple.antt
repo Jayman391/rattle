@@ -101,7 +101,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   address home = frame_pointer this - home.depth
 
   mod _ (index : Local) (home : Home) (found : this.prepared.plan.home index ≡ some home) where
-    home_size : size this.prepared.context.declarations home.type ≡ some home.size
+    pub home_size : size this.prepared.context.declarations home.type ≡ some home.size
     home_size =
         let (_, layout, _, _, has, same, _, _) =
           this.prepared.is_planned.is_home index home found in
@@ -179,11 +179,11 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     }
 
     mod _ (index : Local) (home : Home) (found : this.prepared.plan.home index ≡ some home) where
-      home_is : Is scene (object_of home).address (address home)
+      pub home_is : Is scene (object_of home).address (address home)
       unfolding CanCompute word_value
       home_is = record { can_compute = omega only (bounds index home found); has_value = refl }
 
-      access :
+      pub access :
           AllIn scene.rights.may_read (address home) home.size
           × AllIn scene.rights.may_write (address home) home.size
       access =
@@ -234,7 +234,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           → Writes (as_x86 this.prepared.context.declarations) (encoding_in this h.memory) scene
               command (address home) home.size value
 
-      after_assignment : (bytes : ℕ → ℕ)
+      pub after_assignment : (bytes : ℕ → ℕ)
           → HasValue this h.memory bytes target value
           → ((a : ℕ)
               → is_temporary this a ≡ false

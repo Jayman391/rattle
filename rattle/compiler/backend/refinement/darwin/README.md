@@ -36,7 +36,9 @@ The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers 
 
 [`compiled_body`](../../../../bootstrap/arm64/proof/src/Invariant.antt) recovers the frame plan from a placed function. For assignments that `simple` lowers to a command, [`assignment_done`](../../../../bootstrap/arm64/proof/src/Simple.antt) proves the MIR effect for operand copies, unary and binary operations, casts, pointer arithmetic and funnel shifts.
 
-[`body_exits`](../../../../bootstrap/arm64/proof/src/Returning.antt) covers a sequence of those assignments followed by a return. It assumes the body is placed and the frame is ready after the prologue. For a defined MIR execution, the instructions return the value in X0 or through the caller’s buffer, restore the saved registers and stack pointer, and resume at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
+[`compiled_simulates`](../../../../bootstrap/arm64/proof/src/Entering.antt) proves a function simulation for a sequence of those assignments followed by a return. It requires a valid descriptor call (way 1), the compiled instructions at the entry address, the expected result type and enough stack space above X27. It checks both stack comparisons, saves X29 and X30, recovers the image base and copies the arguments to their local slots. The first six arguments arrive in X0–X5 and the rest on the stack.
+
+For a defined MIR execution, [`body_exits`](../../../../bootstrap/arm64/proof/src/Returning.antt) returns the value in X0 or through the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
 `fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
 
@@ -48,6 +50,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for function entry, calls, control flow and other statements, and a fair simulation with progress at every related state.
+- Stage 0 still needs proofs for stack overflow, calls, control flow and other statements, and a fair simulation with progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

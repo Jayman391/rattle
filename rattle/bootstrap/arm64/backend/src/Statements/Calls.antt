@@ -111,30 +111,37 @@ spill_registers (suc index) = spill_registers index ++ elim (ltb index 6) [
   | false ↦ nothing
 ]
 
--- Stack overflow check: `entry_sp - (16 + plan.size + temporary_bytes) >= x27` (else `brk #1`).
--- Saves `(x29, x30)` at `[entry_sp - 16]`, sets `x29 = entry_sp - 16`, `sp = x29 - plan.size - 256`.
-unfoldable pub prologue : Places → Plan → (parameters start : ℕ) → Code
-prologue places plan parameters start =
-    let frame_need = 16 + plan.size + temporary_bytes in
-    let guard =
-      sub_imm scratch0 r_sp frame_need scratch1
-      ++ emit (add_sub_ext true true true scratch0 uxtx 0 r_sp 31)
-      ++ emit (branch_cond 3 Condition.cc)
-      ++ emit (add_sub_shift true true true lsl r_limit 0 scratch0 31)
-      ++ emit (branch_cond 2 Condition.cs)
-      ++ emit (trap brk 1) in
-    let link =
-      emit (add_sub_imm 1 1 0 0 16 r_sp scratch1)
-      ++ mov_to_sp scratch0
-      ++ emit (load_store_pair false false false 8 pair_offset 0 scratch1 r_fp r_lr)
-      ++ mov_reg r_fp scratch1 in
-    let adr_off = start + size_of guard + size_of link in
-    guard
-    ++ link
+-- Before touching memory, reject unsigned wraparound and a stack below X27.
+unfoldable pub stack_guard : Plan → Code
+stack_guard plan =
+    sub_imm scratch0 r_sp (16 + plan.size + temporary_bytes) scratch1
+    ++ emit (add_sub_ext true true true scratch0 uxtx 0 r_sp 31)
+    ++ emit (branch_cond 3 Condition.cc)
+    ++ emit (add_sub_shift true true true lsl r_limit 0 scratch0 31)
+    ++ emit (branch_cond 2 Condition.cs)
+    ++ emit (trap brk 1)
+
+-- X16 holds the new stack pointer. The frame record goes just below the old one.
+unfoldable pub link_frame : Code
+link_frame =
+    emit (add_sub_imm 1 1 0 0 16 r_sp scratch1)
+    ++ mov_to_sp scratch0
+    ++ emit (load_store_pair false false false 8 pair_offset 0 scratch1 r_fp r_lr)
+    ++ mov_reg r_fp scratch1
+
+unfoldable pub open_frame : Plan → (parameters start : ℕ) → Code
+open_frame plan parameters start =
+    let adr_off = start + size_of (stack_guard plan) + size_of link_frame in
+    stack_guard plan
+    ++ link_frame
     ++ image_base_at scratch1 scratch0 adr_off
     ++ store_below Bits64 r_fp image_depth scratch1
     ++ store_below Bits64 r_fp result_depth r_xr
     ++ spill_registers parameters
+
+unfoldable pub prologue : Places → Plan → (parameters start : ℕ) → Code
+prologue places plan parameters start =
+    open_frame plan parameters start
     ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
 
 mod _ (context : Context) (plan : Plan) (places : Places) where
