@@ -54,10 +54,15 @@ read_only_array id element constants =
     let initial = aggregate_constant type 0 (constants_of constants) in
     record { id = id; terms = []; type = type; initial = initial; writable = false }
 
+-- argv and envp have a null entry even when empty.
+abbrev pub pointer_vector :
+    {A : Type 0} (at : ℕ → A) (null : A) (offset : ℕ) → List (List ℕ) → List A
+pointer_vector _ null _ [] = [ null ]
+pointer_vector at null offset (string ∷ rest) =
+    at offset ∷ pointer_vector at null (offset + length string + 1) rest
+
 abbrev pub pointers_to : (offset : ℕ) → List (List ℕ) → List Constant
-pointers_to _ [] = [ scalar_constant Ty.raw_pointer 0 ]
-pointers_to offset (string ∷ rest) =
-    static_constant input_bytes_id offset ∷ pointers_to (offset + length string + 1) rest
+pointers_to = pointer_vector (static_constant input_bytes_id) (scalar_constant Ty.raw_pointer 0)
 
 abbrev pub input_statics : Inputs → List Static
 input_statics inputs =

@@ -38,6 +38,8 @@ The [loader proof](../../../../bootstrap/arm64/proof/src/Relocations.antt) shows
 
 For every valid launch that meets the build conditions, AnTT proves that [startup](../../../../bootstrap/arm64/proof/src/Startup.antt) can run from the entry point through [pointer relocation](../../../../bootstrap/arm64/proof/src/RelocationLoop.antt). The code saves `argc`, `argv` and `envp` in X19–X21, computes the image base and fills in the pointers. At the end, the stack pointer is unchanged and memory agrees with `filled_in` for the entire relocation list. This execution flushes each store immediately. The proof stops before the runtime records the input bounds and calls `main`.
 
+The [launch model](src/Process.antt) follows [XNU’s stack layout](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exec.c#L5484-L5604). It assumes adjacent null-terminated `argv` and `envp` vectors above SP, followed by a possibly separate block of consecutive argument and environment strings. `argv_word`, `envp_word` and `string_byte` prove what the process reads there. The smoke tests inspect all six bounds at `main` with both lists empty, either list empty, and both populated.
+
 Changing `A` to `@` in the smoke program’s string and re-signing it left the exit status at 42. The code check alone accepted it. The data check rejected it, along with edits to the relocation record and the variable it initializes.
 
 [MatchesMIR](../../../../bootstrap/arm64/backend/tests/src/Lib.antt) checks six complete runs of the same typed program. Each starts at a valid launch with a nonzero slide, checks the relocated pointer and stack bounds at `main`, and reaches an exit with the same status and full event trace as a possible MIR execution. This includes the bytes sent to `write` and the stack argument to `fcntl`. The four native cases above are joined by a short write and an interrupted `dup` in the model.
@@ -74,7 +76,7 @@ At the linked panic and overflow handlers, a live thread takes the corresponding
 
 On a defined return, [`return_runs`](../../../../bootstrap/arm64/proof/src/Returning.antt) puts the value in X0 or the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
-`fetch_text_word` proves that file-backed instructions in `__TEXT` survive loading and GOT fixups. Signature preservation requires a fresh layout check and identical bytes before `__LINKEDIT`. The smoke test checks each signed image separately because signing can change the mapped header.
+`fetch_text_word` proves that file-backed instructions in `__TEXT` survive loading and GOT fixups. The separate [`LoadedSlicesPreserved`](src/Executable.antt) theorem requires identical bytes before `__LINKEDIT`, including the header. When signing changes that header, the driver checks each file separately.
 
 `IsCompiledFrom` requires a defined `main` and a valid launch. On every permitted launch of a safe source, `RunsAs` requires each runnable thread to have a non-crashing step once its stores drain. A pending buffer can flush its oldest store. The [tests](tests/src/Lib.antt) prove the exit-zero example and rule out replacing its first instruction with a store to an unmapped page.
 

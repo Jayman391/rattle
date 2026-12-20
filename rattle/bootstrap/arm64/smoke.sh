@@ -66,7 +66,7 @@ check_image() {
   cat > "$work/src/$module.antt" <<SOURCE
 from Prim.Native.Nat use ℕ, ◌+◌
 from RattleDarwinProcess.MachO use $dest, MachOFile, darwin_page_size, matches_executable_bytes
-from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Reachable, image_of_process, init_process, is_valid_launch
+from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Reachable, image_of_process, init_process, is_valid_launch, with_inputs
 from RattleDarwinProcessTests use Reached, run_calls, test_table
 from RattleLanguage.Proofs.Options use All
 from RattleMini.Code use Code, bytes_before, is_valid
@@ -120,15 +120,15 @@ unfolding test_table matches_executable_bytes linkedit_layout replicate Rattle.b
 launch_$scenario = refl
 
 abbrev entry_$scenario : Reached (init_process file (smoke_launch $scenario))
-unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
 entry_$scenario = get (startup file layout.2 $scenario) tt
 
 abbrev path_$scenario : Reached entry_$scenario.0
-unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
 path_$scenario = get (run_calls (actions $scenario) entry_$scenario.0) tt
 
 pub run_$scenario : MatchesMIR file layout.2 $scenario
-unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
 run_$scenario = match_run file layout.2 $scenario entry_$scenario path_$scenario refl refl refl refl
 SOURCE
   done
@@ -139,11 +139,11 @@ abbrev stack_$wrap : DarwinProcess
 stack_$wrap = constrained_stack $wrap entry_success.0
 
 abbrev guard_$wrap : Reached stack_$wrap
-unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
 guard_$wrap = get (run_guard layout.3 stack_$wrap) tt
 
 overflow_$wrap : Overflowed stack_$wrap guard_$wrap
-unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
 overflow_$wrap = record {
   no_writes = refl;
   no_calls = refl;

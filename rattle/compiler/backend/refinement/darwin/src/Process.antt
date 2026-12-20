@@ -5,7 +5,7 @@
 -- non-interposed `/usr/lib/libSystem.B.dylib` trampolines, and `darwin_calls`, with proved
 -- W^X preservation across all reachable states.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from RattleArm64.Decode use decode
 from RattleArm64.Memory use
@@ -19,14 +19,14 @@ use RattleArm64.Syntax as A64
 from RattleArm64.Syntax use
     Instr, atomic_cas, atomic_rmw, atomic_size_bytes, brk, clrex, dmb, load_acquire, load_store,
     load_store_pair, load_store_simd, store_exclusive, store_m, store_release, trap, udf
-from RattleArm64.Words use read_le, trunc
+from RattleArm64.Words use read_le, trunc, unpack_le
 from RattleBehavior.Behavior use
     HangingCalls, Ledger, Snapshot, Status, crashed, deadlocked, exited, overflowed, panicked,
     running
 from RattleBehavior.Budget use Resource, mapped_bytes, new_threads, unmappings
 from RattleDarwin.Rows use DarwinRow
 from RattleDarwin.SystemCalls use darwin_row
-from RattleDarwinInputs.Inputs use Inputs, are_possible
+from RattleDarwinInputs.Inputs use Inputs, are_possible, input_bytes, pointer_vector, terminated
 from RattleDarwinProcess.Behavior use darwin_bytes_for
 from RattleDarwinProcess.Dyld use
     LibSysSym, LoadedMachO, PageProt, TrampolineTable, dyld_load_preserves_wx, imports_resolve,
@@ -51,6 +51,7 @@ from RattleLanguage.Bytes use Range, in_range, overlap, range
 from RattleLanguage.Options use all, is_some
 from RattleMemory.Memory use ThreadId
 from native.Bool use all_below, eqb, leb, ltb
+from native.List use get_or, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
@@ -76,12 +77,45 @@ pub record DarwinLaunch : Type 0 where
   pub errno_addr : ℕ
   pub argv_addr : ℕ
   pub envp_addr : ℕ
+  pub strings_addr : ℕ
   pub sp_init : ℕ
   pub table : TrampolineTable
   pub open_fds : ℕ → Bool
 
 abbrev pub inputs_of_launch : DarwinLaunch → Inputs
 inputs_of_launch launch = record { arguments = launch.args; environment = launch.env }
+
+abbrev vector_size : List (List ℕ) → ℕ
+vector_size strings = 8 * (length strings + 1)
+
+-- Both pointer vectors end in a null word. Apple-specific pointers and the
+-- executable path can occupy the gap before the first argument string.
+abbrev input_layout : DarwinLaunch → Bool
+input_layout launch =
+    leb launch.sp_init launch.argv_addr
+    && eqb (launch.argv_addr % 8) 0
+    && eqb (launch.argv_addr + vector_size launch.args) launch.envp_addr
+    && leb (launch.envp_addr + vector_size launch.env) launch.strings_addr
+    && leb (launch.strings_addr + length (input_bytes (inputs_of_launch launch))) launch.stack_top
+
+abbrev argv : DarwinLaunch → List ℕ
+argv l = pointer_vector (λ a. l.strings_addr + a) 0 0 l.args
+
+abbrev envp : DarwinLaunch → List ℕ
+envp l = pointer_vector (λ a. l.strings_addr + a) 0 (length (terminated l.args)) l.env
+
+abbrev vector_byte : List ℕ → ℕ → ℕ
+vector_byte pointers off = get_or (unpack_le 8 (get_or pointers (off / 8) 0)) (off % 8) 0
+
+unfoldable pub with_inputs : DarwinLaunch → (ℕ → ℕ) → ℕ → ℕ
+with_inputs launch image addr =
+    let strings = input_bytes (inputs_of_launch launch) in
+    cond (in_range (range launch.argv_addr (vector_size launch.args)) addr)
+      (vector_byte (argv launch) (addr - launch.argv_addr))
+      (cond (in_range (range launch.envp_addr (vector_size launch.env)) addr)
+        (vector_byte (envp launch) (addr - launch.envp_addr))
+        (cond (in_range (range launch.strings_addr (length strings)) addr)
+          (get_or strings (addr - launch.strings_addr) 0) (image addr)))
 
 abbrev pub is_valid_launch : Destination → MachOFile → DarwinLaunch → Bool
 is_valid_launch dest f launch =
@@ -99,6 +133,7 @@ is_valid_launch dest f launch =
     && imports_resolve f.got
     && is_valid_slide f launch.table launch.slide
     && are_possible (inputs_of_launch launch)
+    && input_layout launch
     && ltb 0 launch.stack_size
     && leb f.requested_stack stack_sz
     && leb (2 ^ 32 + darwin_page_size + stack_sz) launch.stack_top
@@ -181,14 +216,13 @@ init_process f launch =
       handle = 1;
     } in
     let main_regs =
-      main_registers loaded (native.List.length launch.args) launch.argv_addr launch.envp_addr
-        launch.sp_init in
+      main_registers loaded (length launch.args) launch.argv_addr launch.envp_addr launch.sp_init in
     record {
       loaded = loaded;
       tasks = set_task 0 (ready main_regs) λ _. absent;
       envs = λ _. main_env;
       task_count = 1;
-      mem = empty_arm64_memory loaded.ram;
+      mem = empty_arm64_memory (with_inputs launch loaded.ram);
       perms = loaded.perms;
       trace = [];
       ledger = empty_ledger;
@@ -200,6 +234,51 @@ init_process f launch =
 abbrev pub IsDarwinStart : Destination → MachOFile → DarwinLaunch → DarwinProcess → Type 0
 IsDarwinStart dest f launch start =
     (is_valid_launch dest f launch ≡ true) × (start ≡ init_process f launch)
+
+-- Recover one pointer from the eight bytes that a vector contributed.
+vector_word : (ptrs : List ℕ) (index address : ℕ) (ram : ℕ → ℕ)
+    → ((i : ℕ) → i < 8 → ram (address + i) ≡ vector_byte ptrs (index * 8 + i))
+    → read_le 8 ram address ≡ get_or ptrs index 0 % 2 ^ 64
+vector_word ptrs index address ram bytes =
+    let word = get_or ptrs index 0 in
+    let at : (i : ℕ) → i < 8 → ram (address + i) ≡ get_or (unpack_le 8 word) i 0 = λ i low.
+      let q : (index * 8 + i) / 8 ≡ index = omega only low in
+      let r : (index * 8 + i) % 8 ≡ i = omega only low in bytes i low ∙ (rw (q, r)) in
+    grind_qf only (at 0 omega, at 1 omega, at 2 omega, at 3 omega, at 4 omega, at 5 omega,
+      at 6 omega, at 7 omega)
+
+mod _ (dest : Destination) (f : MachOFile) (l : DarwinLaunch)
+    (ok : is_valid_launch dest f l ≡ true) where
+  pub argv_word : (i : ℕ)
+      → i ≤ length l.args
+      → read_le 8 (init_process f l).mem.ram (l.argv_addr + i * 8) ≡ get_or (argv l) i 0 % 2 ^ 64
+  unfolding with_inputs
+  argv_word i inside =
+      vector_word (argv l) i (l.argv_addr + i * 8) (init_process f l).mem.ram λ j low.
+        let at = l.argv_addr + i * 8 + j in
+        let within : in_range (range l.argv_addr (vector_size l.args)) at ≡ true =
+          grind_qf only (inside, low) in
+        let offset : at - l.argv_addr ≡ i * 8 + j = omega only in rw (within, offset)
+
+  pub envp_word : (i : ℕ)
+      → i ≤ length l.env
+      → read_le 8 (init_process f l).mem.ram (l.envp_addr + i * 8) ≡ get_or (envp l) i 0 % 2 ^ 64
+  unfolding with_inputs
+  envp_word i inside =
+      vector_word (envp l) i (l.envp_addr + i * 8) (init_process f l).mem.ram λ j low.
+        let at = l.envp_addr + i * 8 + j in
+        let prev : in_range (range l.argv_addr (vector_size l.args)) at ≡ false =
+          grind_qf only ok in
+        let within : in_range (range l.envp_addr (vector_size l.env)) at ≡ true =
+          grind_qf only (inside, low) in
+        let offset : at - l.envp_addr ≡ i * 8 + j = omega only in rw (prev, within, offset)
+
+  pub string_byte : (i : ℕ)
+      → i < length (input_bytes (inputs_of_launch l))
+      → (init_process f l).mem.ram (l.strings_addr + i)
+        ≡ get_or (input_bytes (inputs_of_launch l)) i 0
+  unfolding with_inputs
+  string_byte i inside = grind_qf only (ok, inside)
 
 -- ## Labels, memory permissions, and instruction fetch
 
@@ -242,6 +321,7 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
         × (initial.perms addr ≡ prot_rx)
         × (in_range (slid_range launch.slide f.text) addr ≡ true)
         × (read_file_byte f.bytes off < 256)
+  unfolding with_inputs
   loaded_byte off fits =
       let addr = launch.slide + f.text.vmaddr + off in
       let inside : in_range (slid_range launch.slide f.text) addr ≡ true =
@@ -255,7 +335,7 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
         grind_qf only (valid, inside) in
       let mapped : load_segments f launch.slide addr ≡ read_file_byte f.bytes off =
         grind_qf only (valid, fits, inside, outside_dc, outside_ds) in
-      (preserved ∙ mapped, grind_qf only (valid, inside), inside,
+      ((grind_qf only (valid, inside)) ∙ preserved ∙ mapped, grind_qf only (valid, inside), inside,
         byte_bound f (grind_qf only valid) off)
 
   pub loaded_constant : (off : ℕ)
@@ -265,6 +345,7 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
         let initial = init_process f launch in
         (initial.mem.ram addr ≡ read_file_byte f.bytes (f.data_const.fileoff + off))
         × (initial.perms addr ≡ prot_ro)
+  unfolding with_inputs
   loaded_constant off fits after =
       let addr = launch.slide + f.data_const.vmaddr + off in
       let inside : in_range (slid_range launch.slide f.data_const) addr ≡ true =
@@ -275,7 +356,8 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
           (load_segments f launch.slide) addr after λ _ low. grind_qf only low in
       let outside : in_range (slid_range launch.slide f.data_seg) addr ≡ false =
         grind_qf only (valid, inside) in
-      (above ∙ (grind_qf only (inside, outside, fits)), grind_qf only (valid, inside))
+      ((grind_qf only (valid, inside)) ∙ above ∙ (grind_qf only (inside, outside, fits)),
+        grind_qf only (valid, inside))
 
   data_byte : (addr : ℕ)
       → in_range (slid_range launch.slide f.data_seg) addr ≡ true
@@ -287,11 +369,12 @@ mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
               (read_file_byte f.bytes (f.data_seg.fileoff + off))
               0)
         × (initial.perms addr ≡ prot_rw)
+  unfolding with_inputs
   data_byte addr inside =
       let after_fixups =
         outside_got launch.table launch.slide f.data_const f.got (load_segments f launch.slide) addr
           (grind_qf only valid) (grind_qf only (valid, inside)) in
-      (after_fixups ∙ (rw inside), grind_qf only (valid, inside))
+      ((grind_qf only (valid, inside)) ∙ after_fixups ∙ (rw inside), grind_qf only (valid, inside))
 
   pub loaded_variable : (off : ℕ)
       → off < f.data_seg.filesize

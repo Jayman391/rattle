@@ -18,7 +18,8 @@ from RattleDarwinProcess.MachO use
 from RattleDarwinProcess.Process use
     DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, Defined,
     HasWxFreePerms, IsDarwinStart, IsNeverKilled, Reachable, fetch_exec_word, image_of_process,
-    init_process, inputs_of_launch, is_exec_pc, is_valid_launch, snapshot, stays, step_then
+    init_process, inputs_of_launch, is_exec_pc, is_valid_launch, snapshot, stays, step_then,
+    with_inputs
 from RattleDenotation.Operations use call
 from RattleDenotation.Program use Program
 from RattleGuarantees.Guarantee use main_call
@@ -413,7 +414,9 @@ codesign_preserves_executable {source} {dest} {f} sig new_bytes kept exec = reco
       let start_eq : with_loaded ld_sign orig_start ≡ start =
         subst (λ p. with_loaded ld_sign orig_start ≡ p) (sym is_start.1)
           λ i. record (init_process signed launch) {
-            mem = record (init_process signed launch).mem { ram = sym eqs.2 i };
+            mem = record (init_process signed launch).mem {
+              ram = with_inputs launch (sym eqs.2 i);
+            };
           } in
       let lift_runs : RunsAs (darwin_launched launch exec.locals_size source) may_hang
           (with_loaded ld_sign orig_start) =

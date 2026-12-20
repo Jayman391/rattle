@@ -48,7 +48,7 @@ from RattleDarwinProcess.Process use
     DefinedAt, IsDarwinStart, MemStep, Reachable, absent, advancing, awaiting_posix, fetch_entry,
     fetch_exec_word, fetch_text_word, halted_step, init_process, inputs_of_launch,
     instruction_rights, is_valid_launch, ready, rights_of_perms, set_task, snapshot, stays,
-    step_then
+    step_then, with_inputs
 from RattleDarwinProcess.Threads use HasFairSimulation, darwin_simulation_runs_as
 from RattleDarwinProcessTests.Starting use
     IsFresh, darwin_apart, darwin_as_usual, darwin_inputs_start, darwin_starts_fresh, world_from
@@ -612,9 +612,10 @@ test_launch = record {
   stack_size = darwin_page_size;
   tls_base = 0x170010000;
   errno_addr = 0x170014000;
-  argv_addr = 0;
-  envp_addr = 0;
-  sp_init = 0x170008000;
+  argv_addr = 0x170007ff0;
+  envp_addr = 0x170007ff8;
+  strings_addr = 0x170008000;
+  sp_init = 0x170007ff0;
   table = test_table;
   open_fds = λ _. false;
 }
@@ -622,6 +623,42 @@ test_launch = record {
 pub test_launch_is_valid : is_valid_launch Destination.device test_exec_macho test_launch ≡ true
 unfolding test_table flat_map matches_executable_bytes
 test_launch_is_valid = refl
+
+-- The two vectors are consecutive. The strings need not follow them immediately.
+abbrev with_args : DarwinLaunch
+with_args = record test_launch {
+  args = [ [ 65 ], [] ];
+  env = [ [ 75, 61, 66 ] ];
+  sp_init = 0x170007000;
+  argv_addr = 0x170007f00;
+  envp_addr = 0x170007f18;
+  strings_addr = 0x170007fe0;
+}
+
+pub input_arrays :
+    let ram = (init_process test_exec_macho with_args).mem.ram in
+    let argv = with_args.argv_addr in
+    let envp = with_args.envp_addr in
+    let start = with_args.strings_addr in
+    (is_valid_launch Destination.device test_exec_macho with_args ≡ true)
+    × (read_le 8 ram argv ≡ start)
+    × (read_le 8 ram (argv + 8) ≡ start + 2)
+    × (read_le 8 ram (argv + 16) ≡ 0)
+    × (read_le 8 ram envp ≡ start + 3)
+    × (read_le 8 ram (envp + 8) ≡ 0)
+    × (read_le 3 ram start ≡ 65)
+    × (read_le 4 ram (start + 3) ≡ 0x00423d4b)
+unfolding test_table flat_map matches_executable_bytes with_inputs
+input_arrays = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub rejects_invalid_inputs :
+    let valid = is_valid_launch Destination.device test_exec_macho in
+    (valid (record with_args { envp_addr = 1 }) ≡ false)
+    × (valid (record with_args { sp_init = with_args.argv_addr + 16 }) ≡ false)
+    × (valid (record with_args { strings_addr = with_args.envp_addr + 8 }) ≡ false)
+    × (valid (record with_args { strings_addr = with_args.stack_top - 6 }) ≡ false)
+unfolding test_table flat_map matches_executable_bytes
+rejects_invalid_inputs = (refl, refl, refl, refl)
 
 -- A valid LC_MAIN asking for two pages cannot launch on the one-page stack.
 pub rejects_small_stack :
@@ -1641,14 +1678,16 @@ abbrev bad_start : DarwinProcess
 bad_start = init_process bad_file test_launch
 
 abbrev bad_regs : Registers
-bad_regs = main_registers bad_start.loaded 0 0 0 test_launch.sp_init
+bad_regs =
+    main_registers bad_start.loaded 0 test_launch.argv_addr test_launch.envp_addr
+      test_launch.sp_init
 
 abbrev str_x1 : RattleArm64.Syntax.Instr
 str_x1 = load_store a8 store_m (unsigned_off 1) 0 1
 
 pub cannot_compile_stuck_store :
     IsCompiledFrom zero_defaults zero_program 0 Destination.device bad_file → ⊥
-unfolding test_table flat_map matches_executable_bytes
+unfolding test_table flat_map matches_executable_bytes with_inputs
 cannot_compile_stuck_store compiled =
     let meets = executable_meets_claim zero_is_verified bad_file compiled in
     let run = meets.runs test_launch (λ _ _. false) bad_start (refl, refl) in
@@ -1739,7 +1778,7 @@ pub atomic_add_steps :
       tasks = set_task 0 (ready after) add_program.tasks;
       mem = record add_program.mem { ram = write_le 8 7 data_base add_program.mem.ram };
     })
-unfolding test_table flat_map
+unfolding test_table flat_map with_inputs
 atomic_add_steps =
     DarwinStep.exec_user 0 operands 0xf8e10002 add_op
       (record {

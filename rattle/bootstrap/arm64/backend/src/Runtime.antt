@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from Prim.Native.String use String, ◌++◌ as str_append
-from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
 from Rattle.base.specs.Item use item_id
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use
@@ -14,8 +14,9 @@ from Rattle.object.types use
     Wait, Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime.specs.Inputs use bounds_symbol
 from RattleArm64.Syntax use
-    add_sub_imm, add_sub_shift, bitfield, blr, br, branch_cond, branch_reg, brk, load_store,
-    load_store_pair, load_u, mov_wide, movz, pair_offset, ret, sbfm, trap, ubfm, udf, unsigned_off
+    add_sub_imm, add_sub_shift, bitfield, blr, br, branch_cond, branch_reg, brk, cond_select, csel,
+    load_store, load_store_pair, load_u, mov_wide, movz, pair_offset, ret, sbfm, trap, ubfm, udf,
+    unsigned_off
 from RattleArm64.Words use Condition, eq, lsl, ne
 from RattleDarwin.Rows use DarwinRow, ResultKind, darwin_rows, pointer_r, wide_r
 from RattleLanguage.Options use bind, only_if, ◌>>=◌
@@ -113,30 +114,49 @@ before_relocation sizes here_off =
     ++ mov64_fixed 24 ptr_end
     ++ emit (add_sub_shift true false false lsl 22 0 24 24)
 
+-- X20 and X21 point to adjacent null-terminated vectors. Keep the last
+-- string pointer in X25 so only that string needs a byte scan.
+abbrev input_bounds : (bounds_off : ℕ) → Code
+input_bounds bounds_off =
+    let test = λ (reg : ℕ). emit (add_sub_imm 1 1 1 0 0 reg 31) in
+    let repeat = λ (body : Code).
+      body ++ jump_if eq jump_size ++ jump_back (size_of body + jump_if_size + jump_size) in
+    let last_arg = sub_imm 25 21 16 scratch0 ++ load_at Bits64 false 25 0 25 in
+    let scan_env = repeat (
+      load_at Bits64 false 24 0 scratch0
+      ++ add_imm 24 24 8 scratch1
+      ++ test scratch0
+      ++ emit (cond_select true csel 25 ne scratch0 25)) in
+    let scan_string =
+      repeat (load_at Bits8 false 25 0 scratch0 ++ add_imm 25 25 1 scratch1 ++ test scratch0) in
+    mov64_fixed 23 bounds_off
+    ++ emit (add_sub_shift true false false lsl 22 0 23 23)
+    ++ store_at Bits64 23 24 20
+    ++ store_at Bits64 23 32 21
+    ++ emit (mov_wide true movz 0 0 25)
+    ++ test 19
+    ++ jump_if eq (size_of last_arg)
+    ++ last_arg
+    ++ mov_reg 24 21
+    ++ scan_env
+    ++ store_at Bits64 23 40 24
+    -- Without strings, all three string bounds point just past the two vectors.
+    ++ test 25
+    ++ emit (cond_select true csel 24 ne 25 25)
+    ++ jump_if eq (size_of scan_string)
+    ++ scan_string
+    ++ store_at Bits64 23 16 25
+    ++ load_at Bits64 false 21 0 scratch0
+    ++ test scratch0
+    ++ emit (cond_select true csel 25 ne scratch0 scratch0)
+    ++ store_at Bits64 23 8 scratch0
+    ++ load_at Bits64 false 20 0 scratch1
+    ++ test scratch1
+    ++ emit (cond_select true csel scratch0 ne scratch1 scratch1)
+    ++ store_at Bits64 23 0 scratch1
+
 abbrev pub after_relocation : Sizes → (main_off bounds_off stack_size : ℕ) → Code
 after_relocation sizes main_off bounds_off stack_size =
-    let init_bounds : Code =
-      let scan_body = emit (add_sub_imm 1 0 0 0 8 24 24) in
-      let scan_test =
-        load_at Bits64 false 24 0 scratch0 ++ emit (add_sub_imm 1 1 1 0 0 scratch0 31) in
-      let scan_loop =
-        scan_test
-        ++ jump_if eq (size_of scan_body + jump_size)
-        ++ scan_body
-        ++ jump_back (size_of scan_test + jump_if_size + size_of scan_body + jump_size) in
-      mov64_fixed 23 bounds_off
-      ++ emit (add_sub_shift true false false lsl 22 0 23 23)
-      ++ emit (mov_wide true movz 0 0 scratch0)
-      ++ store_at Bits64 23 0 scratch0
-      ++ store_at Bits64 23 8 scratch0
-      ++ store_at Bits64 23 16 scratch0
-      ++ store_at Bits64 23 24 20
-      ++ store_at Bits64 23 32 21
-      ++ mov_reg 24 21
-      ++ emit (add_sub_imm 1 1 1 0 0 24 31)
-      ++ jump_if eq (size_of scan_loop)
-      ++ scan_loop
-      ++ store_at Bits64 23 40 24 in
     -- `address_of (local_item id)` already evaluates to `image_base + LocalsStart + rel_off`,
     -- so the main thread's TLS base offset in `x28` is 0.
     let setup_regs =
@@ -148,7 +168,7 @@ after_relocation sizes main_off bounds_off stack_size =
       ++ emit (bitfield true ubfm 0 7 0 0)
       ++ call_got_x22 sizes "__exit"
       ++ emit (trap udf 0) in
-    init_bounds ++ setup_regs ++ call_main
+    input_bounds bounds_off ++ setup_regs ++ call_main
 
 -- ---- Entry point (`_start`)
 -- Called by `dyld` with `x0=argc, x1=argv, x2=envp`, `sp` 16-byte aligned.

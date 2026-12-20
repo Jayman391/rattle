@@ -550,14 +550,7 @@ smoke_image dest layout chunks =
 -- Compare runs at the same relocated addresses, including the pointer
 -- passed to write. MIR chooses its own internal heap and TLS addresses.
 abbrev base_launch : DarwinLaunch
-base_launch = record test_launch {
-  stack_size = main_stack_size;
-  slide = 0x40000;
-  -- The zero-filled stack holds two empty, null-terminated arrays.
-  argv_addr = test_launch.stack_top - 16;
-  envp_addr = test_launch.stack_top - 8;
-  sp_init = test_launch.stack_top - 16;
-}
+base_launch = record test_launch { stack_size = main_stack_size; slide = 0x40000 }
 
 abbrev smoke_places : MachOFile → Placement apple_arm64
 smoke_places file =
@@ -593,33 +586,64 @@ pub record Overflowed (start : DarwinProcess) (path : Reached start) : Type 0 wh
   pub no_calls : path.0.trace ≡ start.trace
   pub trapped : DarwinStep path.0 (advancing 0) (record path.0 { ended = some overflowed })
 
-abbrev prepared : (file : MachOFile) (address : ℕ) → DarwinProcess → Bool
-prepared file address p =
+pub data Scenario : Type 0 where
+  success short_write closed_stdout other_fd interrupted_dup valid_dup : Scenario
+
+-- Include an empty argument and multiple environment strings so neither
+-- the first nor the last nonzero pointer alone determines every bound.
+abbrev pub smoke_launch : Scenario → DarwinLaunch
+smoke_launch scenario =
+    let (has_args, has_env) = elim scenario as (λ _. Bool × Bool) [
+      | success ↦ (true, true)
+      | short_write ↦ (true, false)
+      | closed_stdout ↦ (false, true)
+      | _ ↦ (false, false)
+    ] in
+    let args : List (List ℕ) = cond has_args [ [ 65 ], [] ] [] in
+    let env : List (List ℕ) = cond has_env [ [ 75, 61, 66 ], [ 88, 61 ] ] [] in
+    let strings = base_launch.stack_top - 64 in
+    let past = base_launch.stack_top - 80 in
+    let envp = past - 8 * (length env + 1) in
+    record base_launch {
+      args = args;
+      env = env;
+      strings_addr = strings;
+      envp_addr = envp;
+      argv_addr = envp - 8 * (length args + 1);
+      sp_init = base_launch.stack_top - 128;
+      open_fds = λ fd. elim scenario [
+        | closed_stdout ↦ eqb fd 0 || eqb fd 2
+        | other_fd ↦ ltb fd 3 || eqb fd 100
+        | valid_dup ↦ ltb fd 3 || eqb fd 9999
+        | _ ↦ ltb fd 3
+      ];
+    }
+
+abbrev prepared : (scenario : Scenario) (file : MachOFile) (address : ℕ) → DarwinProcess → Bool
+prepared scenario file address p =
+    let launch = smoke_launch scenario in
+    let past = launch.envp_addr + 8 * (length launch.env + 1) in
+    let first : ℕ = elim launch.args [
+      | [] ↦ elim launch.env [ [] ↦ past | _ ↦ launch.strings_addr ]
+      | _ ↦ launch.strings_addr
+    ] in
+    let middle = first + elim launch.args [ [] ↦ 0 | _ ↦ 3 ] in
+    let end = middle + elim launch.env [ [] ↦ 0 | _ ↦ 7 ] in
     let base = base_launch.slide + file.text.vmaddr in
     let bounds = base_launch.slide + file.data_seg.vmaddr + file.data_seg.filesize in
     let static = (smoke_places file).of_static in
     at_main address p
     && eqb (read_le 8 p.mem.ram (static msg_ptr_static.id)) (static msg_static.id)
-    && eqb (read_le 8 p.mem.ram (bounds + 24)) base_launch.argv_addr
-    && eqb (read_le 8 p.mem.ram (bounds + 32)) base_launch.envp_addr
-    && eqb (read_le 8 p.mem.ram (bounds + 40)) base_launch.envp_addr
+    && eqb (read_le 8 p.mem.ram bounds) first
+    && eqb (read_le 8 p.mem.ram (bounds + 8)) middle
+    && eqb (read_le 8 p.mem.ram (bounds + 16)) end
+    && eqb (read_le 8 p.mem.ram (bounds + 24)) launch.argv_addr
+    && eqb (read_le 8 p.mem.ram (bounds + 32)) launch.envp_addr
+    && eqb (read_le 8 p.mem.ram (bounds + 40)) past
     && elim (p.tasks 0) [
       | ready r ↦ eqb (r.x 22) base && eqb (r.x 27) (r.sp - stack_size) && eqb (r.x 28) 0
       | _ ↦ false
     ]
-
-pub data Scenario : Type 0 where
-  success short_write closed_stdout other_fd interrupted_dup valid_dup : Scenario
-
-abbrev pub smoke_launch : Scenario → DarwinLaunch
-smoke_launch scenario = record base_launch {
-  open_fds = λ fd. elim scenario [
-    | closed_stdout ↦ eqb fd 0 || eqb fd 2
-    | other_fd ↦ ltb fd 3 || eqb fd 100
-    | valid_dup ↦ ltb fd 3 || eqb fd 9999
-    | _ ↦ ltb fd 3
-  ];
-}
 
 abbrev status : Scenario → ℕ
 status success = 42
@@ -691,7 +715,7 @@ mod _ (file : MachOFile) (main_offset : ℕ) where
     pub record MatchesMIR : Type 0 where
       pub entered : DarwinProcess
       pub initialized : Reachable (init_process file (smoke_launch scenario)) entered
-      pub relocated : prepared file address entered ≡ true
+      pub relocated : prepared scenario file address entered ≡ true
       pub last : DarwinProcess
       pub execution : Reachable entered last
       pub exit_status : last.ended ≡ some (exited (status scenario))
@@ -700,7 +724,7 @@ mod _ (file : MachOFile) (main_offset : ℕ) where
 
     pub match_run :
         (entry : Reached (init_process file (smoke_launch scenario))) (path : Reached entry.0)
-        → prepared file address entry.0 ≡ true
+        → prepared scenario file address entry.0 ≡ true
         → path.0.ended ≡ some (exited (status scenario))
         → observed scenario path.0 ≡ true
         → ending_with smoke_program
