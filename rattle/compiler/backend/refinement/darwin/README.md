@@ -42,13 +42,17 @@ The [stack check](../../../../bootstrap/arm64/proof/src/StackProbe.antt) subtrac
 
 The model assumes the three pthread calls succeed on entry and report the mapped stack bounds. It leaves libSystem’s own stack use unspecified.
 
-For each safe MIR program, [`initial`](../../../../bootstrap/arm64/proof/src/InitialMemory.antt) constructs the initial memory. It places the program’s static variables at their linked addresses and uses the launch addresses for the strings, vectors and bounds. All these blocks lie outside the space available to call frames.
+For a safe MIR program, [`initial`](../../../../bootstrap/arm64/proof/src/InitialMemory.antt) places the static variables at their linked addresses and the input arrays at their launch addresses. [`main_memory`](../../../../bootstrap/arm64/proof/src/StaticBytes.antt) proves that the blocks are disjoint, lie outside the call stack and have the permissions MIR needs. Every initialized byte agrees with RAM, including zero-filled storage and relocated pointers. Uninitialized bytes may have any value.
 
-[`main_memory`](../../../../bootstrap/arm64/proof/src/StaticBytes.antt) checks every program-defined static against RAM after relocation and input setup. It covers zero-filled storage, references to other blocks and the read and write permissions MIR needs. As in MIR, uninitialized bytes can have any value.
+The [input proof](../../../../bootstrap/arm64/proof/src/InputBytes.antt) checks the strings, both null-terminated pointer vectors and the six bounds. It also checks which MIR block each pointer refers to. If both vectors are empty, the empty string block starts just after `envp`.
 
 [`observe`](../../../../bootstrap/arm64/proof/src/Relocations.antt) matches either startup outcome to MIR. At `main`, MIR is about to [reserve the first frame](../../../../bootstrap/arm64/proof/src/Entering.antt). For the trap, MIR declines that reservation. Both paths have an empty trace and satisfy the resource bounds.
 
+With enough stack space, [`runs_main`](../../../../bootstrap/arm64/proof/src/Main.antt) starts the function simulation with the registers and memory reached by startup. The first MIR step enters `main` with a caller waiting for its return value.
+
 The [launch model](src/Process.antt) follows [XNU’s stack layout](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exec.c#L5484-L5604). It assumes adjacent null-terminated `argv` and `envp` vectors above SP, followed by a possibly separate block of consecutive argument and environment strings. `argv_word`, `envp_word` and `string_byte` prove what the process reads there. The smoke tests inspect all six bounds at `main` with both lists empty, either list empty, and both populated.
+
+On macOS, the iOS Simulator and an iPhone XS Max, the [argument example](../../../../reference/stage0/README.md#apple-targets) printed `Z` and exited 90 for `Z`, then printed `A` and exited 65 for `Alpha`. AnTT checked the developer-signed iPhone executable.
 
 A test program followed two links in a cycle and added the values it found (25 and 17). Redirecting the first link to itself and re-signing the file changed the exit code from 42 to 34. The program printed the same text. The layout check passed and the payload check rejected the changed file.
 
@@ -56,7 +60,7 @@ A test program followed two links in a cycle and added the values it found (25 a
 
 In the [source example](../../../../reference/stage0/README.md#apple-targets), changing `ADD` to `SUB` in a copy of `plus` and signing it again changed the exit status from 37 to 31. The Mach-O layout checks passed. AnTT rejected the code comparison and could no longer derive the function contract for that file.
 
-On return, [`on_return`](../../../../bootstrap/arm64/proof/src/Exit.antt) uses the function’s `IsExit` contract to recover the return address, SP, X22 and the low byte of X0. The [binding proof](../../../../bootstrap/arm64/proof/src/Bindings.antt) derives the address of `_exit` from the loaded import table. If the main task is ready, its stores have drained, and the code, trampoline table, stack range and exit slot are intact, the process can exit with the MIR result. These final steps preserve memory, the event trace and the resource ledger.
+[`matches_return`](../../../../bootstrap/arm64/proof/src/Main.antt) assumes matching executions through the body of `main`, including the visible calls. It takes the last two MIR steps and uses source safety to show the result is a byte. The [exit proof](../../../../bootstrap/arm64/proof/src/Exit.antt) reaches [`_exit`](../../../../bootstrap/arm64/proof/src/Bindings.antt) with that byte if the main thread is ready, stores have drained and the code, stack range, trampoline table and exit binding are intact. The final status and visible calls match MIR.
 
 The [test driver](tests/src/Lib.antt) drains stores in order, supplies specific library replies and checks each step against `DarwinStep`. Changing the return value on the unused `math_test` branch from 99 to 98 in a copy of the executable left all six traces unchanged. The placement check rejected the modified file. Other schedules, replies and programs still require a compiler proof.
 
@@ -98,6 +102,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for indirect calls and other statements outside `supports_body`. The entry and return proofs leave a gap across the execution of `main`. A full process proof must connect the function simulation to Darwin steps, prove byte agreement for the three input arrays, preserve the return conditions, and cover other store schedules, runtime calls and fair progress.
+- A full process proof must turn the function simulation into matching MIR and Darwin executions through `main`, preserve the return conditions, and cover runtime calls, all store schedules and fair progress. Stage 0 also needs proofs for indirect calls and other statements outside `supports_body`.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

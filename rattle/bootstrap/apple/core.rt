@@ -40,7 +40,31 @@ pub mod hint {
     pub fn select_unpredictable<T>(condition: bool, true_val: T, false_val: T) -> T;
 }
 
+pub mod ptr {
+    #[lang = "non_null"]
+    pub struct NonNull<T>;
+
+    impl<T> crate::Copy for NonNull<T> {}
+}
+
+pub mod operations {
+    use crate::ptr::NonNull;
+
+    /// The argument start, environment start and end, first for the strings
+    /// and then for the pointer vectors. All three arrays are read-only.
+    #[intrinsic = "inputs"]
+    pub unsafe fn inputs() -> NonNull<[NonNull<u8>; 6]>;
+}
+
 pub mod intrinsics {
+    /// The two types must represent the same MIR value. Converting to
+    /// NonNull also requires a non-null pointer.
+    #[intrinsic = "retype"]
+    pub unsafe fn retype<From, To>(value: From) -> To;
+
+    #[intrinsic = "addr"]
+    pub fn addr<T>(pointer: *const T) -> usize;
+
     #[intrinsic = "wrapping_add"]
     pub const fn wrapping_add<T>(a: T, b: T) -> T;
 

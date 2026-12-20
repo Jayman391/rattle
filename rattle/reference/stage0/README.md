@@ -46,6 +46,28 @@ echo "$?"  # 37
 
 The example uses [Apple core](../../bootstrap/apple/core.rt). The full standard library still targets Linux. If a crate declares `#![targets(...)]`, use `"aarch64-macos"` for macOS and `"aarch64-ios"` for both iOS destinations. Each Apple target uses its own folder under `WORK`.
 
+To try the argument example, replace `build/example/main.rt` and rebuild with a fresh `WORK` directory. Since `envp` follows `argv`, the code checks for 24 bytes before reading `argv[1]`. That leaves room for two pointers and the null terminator on arm64.
+
+```rust
+#![targets("aarch64-macos", "aarch64-ios")]
+use core::intrinsics::{addr, retype};
+use core::ptr::NonNull;
+
+fn main() -> u8 {
+    unsafe {
+        let bounds: *const [NonNull<u8>; 6] = retype(core::operations::inputs());
+        let argv: *const [*const u8; 2] = retype((*bounds)[3]);
+        let envp: *const u8 = retype((*bounds)[4]);
+        if addr(envp) < addr(argv) + 24 { return 7; }
+        let arg = (*argv)[1];
+        let byte = *arg;
+        if byte == 0 { 8 } else if core::darwin::write(1, arg, 1) == 1 { byte } else { 9 }
+    }
+}
+```
+
+With `Z` as the first argument, the program prints `Z` and exits with status 90. A missing argument returns 7, an empty one returns 8, and a failed write returns 9.
+
 `write` and `close` return `-errno` on failure. Test for a negative result so the same code also handles the `-1` returned by `bootstrap/apple/build.sh`.
 
 Rattle links the Mach-O file and `codesign` signs it ad hoc. Running on an iPhone requires a provisioned app and a developer signature. AnTT checks the function proof and the file layout before and after signing. The [proof scope](../../compiler/backend/refinement/darwin/README.md#what-is-proved) explains the assumptions. The front end still requires `--unproved`.
