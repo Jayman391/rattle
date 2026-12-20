@@ -190,8 +190,8 @@ mod _ (link : Loaded) where
   pub in_image : (id offset : ℕ)
       → known (static_item id) ≡ some offset
       → let payload = contents id offset in
-        (0 < base link + offset)
-        × (base link + offset + size_of payload < 2 ^ 47)
+        (darwin_page_size ≤ base link + offset)
+        × (base link + offset + size_of payload + darwin_page_size ≤ 2 ^ 47)
         × ((base link + offset) % align_of payload ≡ 0)
         × ((base link + offset + size_of payload ≤ (host link).setting.stack.start)
             ⊎ (link.launch.stack_top ≤ base link + offset))
@@ -201,8 +201,8 @@ mod _ (link : Loaded) where
       let (positive, divides, small, aligned, _) = laid.is_fine.is_aligned in
       let align = align_of (contents id offset) in
       let limit = end_of_image hints.sizes in
-      let bounds : (0 < base link)
-          × (base link + limit < 2 ^ 47)
+      let bounds : (darwin_page_size ≤ base link)
+          × (base link + limit + darwin_page_size ≤ 2 ^ 47)
           × ((base link + limit ≤ (host link).setting.stack.start)
               ⊎ (link.launch.stack_top ≤ base link))
           × (base link % darwin_page_size ≡ 0) =

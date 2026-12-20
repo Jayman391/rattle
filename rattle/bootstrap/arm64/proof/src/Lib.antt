@@ -14,7 +14,10 @@ pub mod InputLoop
 pub mod Statics
 pub mod InitialMemory
 pub mod Relocations
+pub mod LaunchBytes
+pub mod InputBytes
 pub mod StaticBytes
+pub mod Main
 pub mod Decode
 pub mod Step
 pub mod A64

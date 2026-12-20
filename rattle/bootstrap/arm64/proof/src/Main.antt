@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Start the function proof with the registers actually reached by Darwin
+-- and the memory of the thread that has just entered main in MIR.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleArm64.Step use Registers
+from RattleBehavior.Behavior use Shows, exited, has_returned
+from RattleBehavior.Proofs.Behavior use last_step
+from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, IsSafe, StartsIn
+from RattleDarwinProcess.Process use
+    DarwinProcess, Reachable, init_process, reachable_unkilled_when_alive, snapshot
+from RattleDenotation.Platform use calls_in
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use Implements, IsEntry, IsExit, Simulation
+from RattleFunction.Simulation use IsValid, State
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    Step, Steps, first_step, halted, halts, is_asleep, moves, returned, running, schedules
+from RattleMachine.Thread use Thread, ThreadStep, at_node, new_thread, returns
+from RattleMachine.World use World
+from RattleMiniArm64Proof.Exit use Returned
+from RattleMiniArm64Proof.InitialMemory use Blocks, encode, launched, program
+from RattleMiniArm64Proof.Linker use Loaded, cpu, file, host, main_site
+from RattleMiniArm64Proof.RelocationLoop use at_regs, resume
+from RattleMiniArm64Proof.Relocations use
+    EntersMain, Starts, at_main, call_main, first_world, main_thread
+from RattleMiniArm64Proof.Startup use StackRoom, continue_from
+from RattleMiniArm64Proof.StaticBytes use Agreement, MainMemory
+from RattleMiniArm64Proof.Statics use place
+from RattleThreads.Proofs.Sharing.Start use initially_unowned
+from RattleThreads.Proofs.Steps.Mir use shows_exit_code
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use none-ne-some, some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (link : Loaded) where
+  -- Instruction counts in the function simulation are relative to entry.
+  abbrev pub entry_state : EntersMain link → Blocks link (encode link) → State (cpu link)
+  entry_state entry blocks = record {
+    thread = main_thread link;
+    memory = blocks.globals ++ blocks.arrays;
+    frames = [ call_frame ];
+    touched = [];
+    steps = 1;
+    cpu = record { registers = entry.registers; bytes = at_main link };
+    tables = tt;
+    instructions = 0;
+  }
+
+  mod _ (config : DarwinRuntimeConfig) where
+    abbrev source : DarwinSource
+    source = launched link config
+
+    pub record Invocation : Type 1 where
+      pub entry : EntersMain link
+      pub blocks : Blocks link (encode link)
+      pub memory : Agreement link blocks
+      pub initial :
+          StartsIn source
+            (running [ new_thread source.main ] (first_world (entry_state entry blocks).memory))
+      pub called :
+          let now = entry_state entry blocks in
+          let world = first_world now.memory in
+          Step source.program
+            (running [ new_thread source.main ] world)
+            (running [ now.thread ] world)
+      pub valid : IsValid (cpu link) (host link).setting (entry_state entry blocks)
+      pub entered :
+          IsEntry (cpu link) (host link).setting (main_site link) (entry_state entry blocks)
+      pub runs :
+          let now = entry_state entry blocks in
+          Simulation
+            (cpu link)
+            (host link).setting
+            now
+            (IsExit (cpu link) (host link).setting (main_site link) now)
+
+    -- Given matching executions up to the return, safety forces a u8
+    -- result. The remaining MIR and Darwin steps preserve the trace.
+    mod _ (run : Invocation) where
+      abbrev start : State (cpu link)
+      start = entry_state run.entry run.blocks
+
+      abbrev first : RattleMachine.Machine.State
+      first = running [ new_thread source.main ] (first_world start.memory)
+
+      abbrev process : DarwinProcess
+      process = init_process (file link) link.launch
+
+      pub matches_return :
+          IsSafe source
+          → (after : State (cpu link))
+            (out : IsExit (cpu link) (host link).setting (main_site link) start after) (w : World)
+            (others : List Thread)
+          → is_asleep w 0 ≡ false
+          → Steps source.program
+              (running [ start.thread ] (first_world start.memory))
+              (running (after.thread ∷ others) w)
+          → (p : DarwinProcess) → Reachable (at_regs process run.entry.registers (at_main link)) p
+          → Returned (file link) link.launch p after.cpu.registers
+          → calls_in p.trace ≡ calls_in w.trace
+          → let last = halted (returned out.result) w.trace in
+            Steps source.program first last
+            × ∥ (
+                (code : ℕ) × (code < 256)
+                × (out.result ≡ Value.int u8 (pos code))
+                × (s : Registers) × let final = record (resume p s) {
+                  ended = some (exited code);
+                } in
+                    Reachable process final
+                    × Shows last (snapshot final).status (snapshot final).trace) ∥₁
+      matches_return safe after out w others awake mir p body context trace =
+          let result = out.result in
+          let returning = at_node (ret result) [ pure ] in
+          let done = at_node (ret result) [] in
+          let pop : Step source.program (running (returning ∷ others) w)
+              (running (done ∷ others) w) =
+            schedules (returning ∷ others) w 0 returning refl awake (
+              moves (
+                subst (λ node. ThreadStep source.program returning (at_node node [])) (root-node _)
+                  (returns result pure []))) in
+          let stop : Step source.program (running (done ∷ others) w)
+              (halted (returned result) w.trace) =
+            schedules (done ∷ others) w 0 done refl awake (halts done (returned result) refl) in
+          let to_return = rw out.is_returning at mir in
+          let steps = first_step run.called (last_step (last_step to_return pop) stop) in
+          let reached = continue_from run.entry.reached body in
+          let alive = reachable_unkilled_when_alive reached (λ _. refl) context.active.alive in
+          (steps,
+            ∥∥₁_map (safe (returned result) w.trace (first, run.initial, steps)) λ (_, _, shown).
+              let (code, same) = shows_exit_code shown in
+              let (s, low, exit) = run.entry.on_return start after refl out code same p context in
+              let shows =
+                subst (λ v. Shows (halted (returned v) w.trace) (exited code) (calls_in p.trace))
+                  (sym same)
+                  (subst (Shows (halted (returned (Value.int u8 (pos code))) w.trace) (exited code))
+                    (sym trace) has_returned) in
+              (code, low, same, s, (continue_from reached exit, rw alive shows)))
+
+  abbrev pub RunsMain : Type 1
+  RunsMain =
+      (config : DarwinRuntimeConfig)
+      → IsSafe (launched link config)
+      → StackRoom (file link) link.launch
+      → Invocation config
+
+  pub runs_main :
+      Starts link
+      → MainMemory link
+      → ((id : ℕ) → Implements (cpu link) (host link).setting id)
+      → RunsMain
+  runs_main (inr (short, _, _)) _ _ _ _ room = absurd (short room)
+  runs_main (inl (_, entry)) init implements config safe _ =
+      let (blocks, loaded, agreement) = init config safe in
+      let target = cpu link in
+      let setting = (host link).setting in
+      let now = entry_state entry blocks in
+      let site = main_site link in
+      let (address, passes) = entry.convention now refl in
+      let unowned = initially_unowned (program link) (place link) setting now.memory loaded in
+      let at_entry : IsEntry target setting site now = record {
+        has_entered = refl;
+        has_frame = refl;
+        is_call = record {
+          is_at = address;
+          in_sync = agreement.bytes;
+          passes = passes;
+          stack_is_free = λ id block owned. absurd (none-ne-some block (sym (unowned id) ∙ owned));
+        };
+      } in
+      record {
+        entry = entry;
+        blocks = blocks;
+        memory = agreement;
+        initial = (place link, rw loaded);
+        called = call_main link now.memory;
+        valid = (agreement.well_formed, no_updates, λ _ never. absurd (grind_qf only never));
+        entered = at_entry;
+        runs = implements link.source.main site now refl at_entry;
+      }

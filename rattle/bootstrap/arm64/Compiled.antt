@@ -15,6 +15,7 @@ from RattleMiniArm64.Linker use bytes_from_pieces
 from RattleMiniArm64.MachO use payload
 from RattleMiniArm64Proof.Entering use linked_implements, supported
 from RattleMiniArm64Proof.Linker use Built, Loaded, cpu, executable, host
+from RattleMiniArm64Proof.Main use RunsMain, runs_main
 from RattleMiniArm64Proof.Relocations use
     LoadedData, Relocates, Starts, Table, data_loaded, relocates, same_byte, startup, table_loaded
 from RattleMiniArm64Proof.StaticBytes use MainMemory, main_memory
@@ -72,11 +73,15 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       × Starts program
       × MainMemory program
       × ((id : ℕ) → Implements (cpu program) (host program).setting id)
+      × RunsMain program
 
   pub compiled : Contract
   compiled =
       let loaded = data_loaded program preserved in
       let listed = table_loaded program loaded in
       let moved = relocates program listed in
-      (loaded, listed, moved, startup program moved, main_memory program loaded,
-        linked_implements program covers_bodies)
+      let started = startup program moved in
+      let memory = main_memory program loaded in
+      let implements = linked_implements program covers_bodies in
+      (loaded, listed, moved, started, memory, implements,
+        runs_main program started memory implements)

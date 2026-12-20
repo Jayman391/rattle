@@ -82,6 +82,7 @@ from RattleMiniProof.Link.Pieces use
 from RattleMiniProof.Link.Sections use padded
 from RattleMiniProof.Link.Slots use IsRun, contents_at
 from RattleMiniProof.Machine.Placed use has_size
+from RattleTrees.Tree use pure
 from native.Bool use eqb
 from native.List use get_elem?, get_or, length, length-append, length-replicate, replicate
 from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
@@ -715,7 +716,7 @@ mod _ (link : Loaded) where
     result_type = scalar (int u8);
     way = 1;
     arguments = [];
-    callers = [];
+    callers = [ pure ];
   }
 
   pub runtime_linked : RuntimeLinked host

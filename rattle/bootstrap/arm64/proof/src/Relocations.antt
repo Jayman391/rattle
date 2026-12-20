@@ -32,6 +32,7 @@ from RattleFunction.Agreement use is_private
 from RattleFunction.Function use routine_of
 from RattleFunction.Operations use resumed
 from RattleFunction.Simulation use IsAt, State, encoding
+from RattleGuarantees.Guarantee use main_call
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use stack_overflow
@@ -43,7 +44,7 @@ from RattleMachine.History use empty_history
 use RattleMachine.Machine as Mir
 from RattleMachine.Machine use aborted, exhausts, halted, moves, pauses, running, schedules
 from RattleMachine.Statics use Placement, initial_memory
-from RattleMachine.Thread use calls as enter_call, new_thread
+from RattleMachine.Thread use Thread, calls as enter_call, new_thread
 from RattleMachine.World use World
 from RattleMemory.Memory use Memory
 from RattleMemory.Result use done as initialized_memory
@@ -119,6 +120,9 @@ slots_before start limit index (false ∷ rest) (_ ∷ names) fits =
 slots_before start limit index (true ∷ rest) (_ ∷ names) fits =
     let tail = slots_before start limit (suc index) rest names (omega only fits) in
     rw tail (grind_qf only fits)
+
+abbrev pub first_world : Memory → World
+first_world mem = record { memory = mem; history = empty_history; sleepers = []; trace = [] }
 
 mod _ (link : Loaded) where
   abbrev sizes : Sizes
@@ -402,14 +406,24 @@ mod _ (link : Loaded) where
           misses a k d inside (omega only (outside, section.in_order.within k d inside)))
         process.mem.ram
 
-  intact : Intact link.launch process initialized
+  pub intact : Intact link.launch process initialized
   intact = (λ a low. unchanged a (inl (omega only low)),
       λ a lo hi.
         let outside : in_range (slid_range link.launch.slide (file link).data_seg) a ≡ false =
           grind_qf only (lo, hi, link.valid) in
         unchanged a (grind_qf only outside))
 
-  bounds_slot : BoundsSlot link.launch process (base link + (core link).bounds)
+  pub bounds_permission : (a : ℕ)
+      → base link + (core link).bounds ≤ a
+      → a < base link + (core link).bounds + 48
+      → process.perms a ≡ prot_rw
+  bounds_permission a lo hi =
+      let range = (core link).input_slot in
+      let offset = a - base link in
+      let at : base link + offset ≡ a = omega only lo in
+      rw (← at) (zero_byte link offset (omega only (range, lo)) (omega only (range, hi, lo))).1
+
+  pub bounds_slot : BoundsSlot link.launch process (base link + (core link).bounds)
   bounds_slot =
       let range = (core link).input_slot in
       let low : base link + end_of_image sizes < 2 ^ 47 = grind_qf only link.valid in
@@ -417,12 +431,7 @@ mod _ (link : Loaded) where
         low = omega only range;
         high = omega only (range, low);
         apart = grind_qf only (link.valid, range);
-        writable = λ a lo hi.
-            let offset = a - base link in
-            let at : base link + offset ≡ a = omega only lo in
-            let perm =
-              (zero_byte link offset (omega only (range, lo)) (omega only (range, hi, lo))).1 in
-            rw (← at, perm);
+        writable = λ a lo hi. rw (bounds_permission a lo hi);
       }
 
   abbrev pub Relocates : Type 0
@@ -476,6 +485,22 @@ mod _ (link : Loaded) where
       → IsSafe (launched link config)
       → MayShow (launched link config) (snapshot now)
 
+  abbrev pub main_thread : Thread
+  main_thread =
+      resumed (enter (host link).setting.program (main_call link.source.main))
+        (main_site link).callers
+
+  pub call_main : (mem : Memory)
+      → Mir.Step
+          (host link).setting.program
+          (running [ new_thread (main_call link.source.main) ] (first_world mem))
+          (running [ main_thread ] (first_world mem))
+  call_main mem =
+      let invocation = main_call link.source.main in
+      let first = new_thread invocation in
+      schedules [ first ] (first_world mem) 0 first refl refl
+        (moves (enter_call invocation pure []))
+
   pub observe :
       (r : Registers) (short : Bool) (config : DarwinRuntimeConfig)
       (place : Placement link.source.declarations.target) (mem : Memory)
@@ -488,22 +513,21 @@ mod _ (link : Loaded) where
       let now = at_regs process r at_main in
       let source = launched link config in
       let main = source.main in
-      let w : World = record { memory = mem; history = empty_history; sleepers = []; trace = [] } in
+      let w = first_world mem in
       let first = new_thread main in
-      let waiting = resumed (enter source.program main) [ pure ] in
       let last = halted (aborted stack_overflow) [] in
       let states : ℕ → Mir.State = elim [
         | zero ↦ running [ first ] w
-        | suc zero ↦ running [ waiting ] w
+        | suc zero ↦ running [ main_thread ] w
         | suc (suc _) ↦ last
       ] in
       let execution : Run source.program = record {
         state = states;
         step = elim [
-          | zero ↦ schedules [ first ] w 0 first refl refl (moves (enter_call main pure []))
+          | zero ↦ call_main mem
           | suc zero ↦
-              schedules [ waiting ] w 0 waiting refl refl
-                (exhausts waiting (frame_offered source.program main [ pure ]))
+              schedules [ main_thread ] w 0 main_thread refl refl
+                (exhausts main_thread (frame_offered source.program main (main_site link).callers))
           | suc (suc _) ↦ pauses last
         ];
       } in

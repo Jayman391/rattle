@@ -6,26 +6,30 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use bound_constants
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Arrays use
+    Array, range_of, static_of, whole_layout
 from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, each_weaken, each_with_last
 from RattleBehavior.Behavior use Shows, Status, is_deadlocked
-from RattleBehavior.Proofs.Arrays use array_layout, has_array_layout, own_come_first, pointer_count
+from RattleBehavior.Proofs.Arrays use has_array_layout, own_come_first, pointer_count
 from RattleDarwinInputs.Inputs use
     input_bounds_id, input_bytes, input_bytes_id, input_pointers_id, input_statics, pointers_to,
-    read_only_array, terminated
+    terminated
 from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, IsSafe, darwin_as_loaded
 from RattleDarwinProcess.Executable use darwin_launched, darwin_source_of
-from RattleDarwinProcess.Process use DarwinLaunch, inputs_of_launch
-from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleDarwinProcess.Process use DarwinLaunch, init_process, inputs_of_launch
+from RattleDenotation.Context use Context, type_layout
 from RattleDenotation.Platform use Event
 from RattleDenotation.Program use Program
 from RattleFunction.Agreement use block_is, is_real, shadow
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, overlap, overwrite, range
 from RattleLanguage.Layout use Layout, layout_of
-from RattleLanguage.Layout.Scalars use int_layout, pointer_layout, scalar_layout
+from RattleLanguage.Layout.Scalars use int_layout, pointer_layout
 from RattleLanguage.Options use all, bind, is_some
 from RattleLanguage.Proofs.Options use only_if_found
-from RattleLanguage.Syntax use Constant, Static, StaticId, Ty, scalar_constant, static_constant, u8
+from RattleLanguage.Syntax use Constant, Static, StaticId, Ty, scalar_constant, u8
 from RattleLanguage.Target use address_space, apple_arm64
 from RattleLanguage.Types use Environment, array_of, instantiate, scalar
 from RattleLanguage.Value use uninit
@@ -37,16 +41,17 @@ from RattleMachine.Statics use
     add_static, add_statics, initial_memory, position_of, value_of_constant
 from RattleMemory.Memory use
     Block, Memory, allocate, has_address, holds_static, is_clear_of, new_block, static
-from RattleMemory.Result use Result, done, required, undefined, ◌>>=◌
+from RattleMemory.Result use Result, done, require, required, undefined, ◌>>=◌, ◌>>◌
 from RattleMini.Item use static_item
 from RattleMiniArm64.Directory use places
-from RattleMiniArm64Proof.InputBounds use loaded_inputs, strings, vectors_end
+from RattleMiniArm64Proof.InputBounds use Inputs, loaded_inputs, strings, vectors_end
 from RattleMiniArm64Proof.Linker use Loaded, base, core, file, host, of_static, static_location
 from RattleMiniArm64Proof.Statics use
     Emitted, contents, disjoint, in_image, in_program, own, place, statics
+from RattleMiniArm64Proof.TargetBridge use as_x86, layout_of_as_x86
 from native.Bool use eqb, ltb
 from native.List use length, length-append, length-map
-from std.Bool use false, not, true, ◌||◌
+from std.Bool use Bool, false, not, true, ◌||◌
 from std.HLevel use ⊥_prop
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
@@ -62,6 +67,13 @@ fresh_before : (id : StaticId) (memory : Memory) (block : Block)
 fresh_before id [] block clear = (refl, grind_qf only clear)
 fresh_before id (old ∷ rest) block clear =
     grind_qf only (clear, fresh_before id rest block (grind_qf only clear))
+
+when_free : {P : Result Memory → Type 0} (test : Bool) (next : Result Memory)
+    → P undefined
+    → (test ≡ true → P next)
+    → P (require test >> next)
+when_free false _ duplicate _ = duplicate
+when_free true _ _ add = add refl
 
 needed : {A : Type 0} {P : Result Memory → Type 0} (o : Option A) (k : A → Result Memory)
     → P undefined
@@ -79,7 +91,7 @@ mod _ (link : Loaded) where
       darwin_launched l link.hints.sizes.locals
         (darwin_source_of defaults (host link).setting.program link.source.main)
 
-  abbrev program : Program
+  abbrev pub program : Program
   program = record (host link).setting.program {
     statics = (host link).setting.program.statics ++ input_statics (inputs_of_launch l);
   }
@@ -107,6 +119,14 @@ mod _ (link : Loaded) where
       (id : StaticId) × (block.kind ≡ static id)
       × (block.addresses.start ≡ of_static link id)
       × Located id block.addresses
+
+  pub address_range : (block : Block)
+      → Resident block
+      → (a : ℕ) → has_address block a ≡ true
+      → (darwin_page_size ≤ a) × (a + darwin_page_size < 2 ^ 47)
+  address_range _ (id, _, _, inl (offset, found, at, size)) _ here =
+      grind_qf only (at, size, in_image link id offset found, here)
+  address_range _ (_, _, _, inr here) _ inside = grind_qf only (here, inside, link.valid)
 
   resident_is_real : (block : Block) → Resident block → is_real block ≡ true
   resident_is_real _ (id, _, _, inl (offset, found, at, _)) =
@@ -140,7 +160,7 @@ mod _ (link : Loaded) where
       grind_qf only (at, size, in_image link id offset found, inside, stack_range)
   off_stack _ (_, _, _, inr on_stack) _ inside = grind_qf only (on_stack, inside, stack_range)
 
-  all_real : (memory : Memory)
+  pub all_real : (memory : Memory)
       → Each Resident memory
       → (id : ℕ) → id < length memory
       → block_is is_real memory id ≡ true
@@ -185,7 +205,7 @@ mod _ (link : Loaded) where
       → let item = contents link id offset in Fits id (size_of item) (align_of item)
   linked id offset found here =
       let bounds = in_image link id offset found in
-      rw here (bounds.0, bounds.1, bounds.2, inl (offset, found, refl, refl))
+      rw here (omega only bounds.0, omega only bounds.1, bounds.2, inl (offset, found, refl, refl))
 
   abbrev context : Environment → Context
   context env = record { declarations = program.declarations; environment = env }
@@ -206,76 +226,115 @@ mod _ (link : Loaded) where
       rw (same, ← value.has_shape.0, ← value.has_shape.1)
         (linked item.id it.offset it.found it.address)
 
-  array_ready : (id : StaticId) (element : Ty) (one : Layout) (values : List Constant)
-      → concrete (context []) element ≡ some (scalar element)
-      → scalar_layout program.declarations.target element ≡ some one
-      → Fits id (length values * one.size) one.align
-      → Ready (read_only_array id element values)
-  array_ready id element one values is_scalar size fits env layout known has =
-      let array = read_only_array id element values in
-      let count = length values in
-      let whole = array_layout program.declarations.target element one count in
-      let shape = has_array_layout program.declarations element one count size in
-      let empty : [] ≡ env = some-injective _ _ known in
-      let placed : type_layout (context []) array.type ≡ some layout = rw (← empty) at has in
-      let defined : layout_of program.declarations (array_of (scalar element) count) ≡ some layout =
+  -- Both 64-bit targets use the same scalar array layout. Use the layout
+  -- checked by MIR, including the program's actual type-depth limit.
+  pub array_layout_of : (it : Array) (layout : Layout)
+      → type_layout (context []) (static_of it).type ≡ some layout
+      → whole_layout it ≡ layout
+  array_layout_of it layout placed =
+      let count = length it.constants in
+      let ty = array_of (scalar it.element) count in
+      let decls = program.declarations in
+      let known : layout_of decls ty ≡ some layout =
         sym (λ i.
-          bind (bind (is_scalar i) λ own. some (array_of own count))
-            (layout_of program.declarations))
+          bind (bind (it.is_scalar decls.target i) λ own. some (array_of own count))
+            (layout_of decls))
         ∙ placed in
-      let same = (only_if_found _ whole (sym shape ∙ defined)).1 in rw (← same) fits
+      let shape = has_array_layout (as_x86 decls) it.element it.one count it.has_layout in
+      (only_if_found _ (whole_layout it) (sym shape ∙ layout_of_as_x86 decls link.arm ty ∙ known)).1
 
-  abbrev inputs : List Static
+  array_ready : (it : Array)
+      → of_static link it.id ≡ it.start
+      → Located it.id (range_of it)
+      → Ready (static_of it)
+  array_ready it at here env layout known has =
+      let empty : [] ≡ env = some-injective _ _ known in
+      let same = array_layout_of it layout (rw (← empty) at has) in
+      rw (← same, at) (it.is_low.0, it.is_low.1, it.is_aligned, here)
+
+  abbrev pub inputs : List Static
   inputs = input_statics (inputs_of_launch l)
 
-  -- A name collision with the input arrays is a MIR fault. Only choose the
-  -- stack addresses once the preceding blocks have passed the freshness test.
-  input_ready : (memory : Memory)
-      → ((id : StaticId)
-          → Fresh id memory
-          → is_some (position_of id (host link).setting.program.statics) ≡ false)
-      → Each (λ (item : Static). Fresh item.id memory → Ready item) inputs
-  input_ready memory absent =
-      let unused = λ (id : StaticId) (fresh : Fresh id memory).
-        by_test (own link id)
-          (λ present. absurd (cc only (absent id fresh, in_program link id present))) λ no. no in
-      let bytes = input_bytes (inputs_of_launch l) in
-      let text = map (scalar_constant (Ty.int u8)) bytes in
-      let mid = length (terminated l.args) in
-      let argv = pointers_to 0 l.args in
-      let envp = pointers_to mid l.env in
-      let pointers = argv ++ envp in
-      let bounds =
-        map (static_constant input_bytes_id) [ 0, mid, length bytes ]
-        ++ map (static_constant input_pointers_id) [ 0, 8 * length argv, 8 * length pointers ] in
-      let info = loaded_inputs link.dest (file link) l link.valid in
-      let after : vectors_end l ≤ strings l = grind_qf only info.pointers in
-      let aligned : l.argv_addr % 8 ≡ 0 = grind_qf only link.valid in
-      let end : strings l + length text ≤ l.stack_top = omega only (info.high,
-        length-map bytes (scalar_constant (Ty.int u8)),
-        length-append (terminated l.args) (terminated l.env)) in
-      let last : l.argv_addr + length pointers * 8 ≡ vectors_end l =
-        omega only (info.pointers, length-append argv envp, pointer_count 0 l.args,
-          pointer_count mid l.env) in
+  abbrev pub text : List ℕ
+  text = input_bytes (inputs_of_launch l)
+
+  abbrev argv : List Constant
+  argv = pointers_to 0 l.args
+
+  abbrev envp : List Constant
+  envp = pointers_to (length (terminated l.args)) l.env
+
+  abbrev info : Inputs l (init_process (file link) l)
+  info = loaded_inputs link.dest (file link) l link.valid
+
+  pub after_vectors : vectors_end l ≤ strings l
+  after_vectors = grind_qf only info.pointers
+
+  pub end_of_text : strings l + length (map (scalar_constant (Ty.int u8)) text) ≤ l.stack_top
+  end_of_text = omega only (info.high, length-map text (scalar_constant (Ty.int u8)),
+      length-append (terminated l.args) (terminated l.env))
+
+  pub end_of_vectors : l.argv_addr + length (argv ++ envp) * 8 ≡ vectors_end l
+  end_of_vectors = omega only (info.pointers, length-append argv envp, pointer_count 0 l.args,
+      pointer_count (length (terminated l.args)) l.env)
+
+  abbrev pub characters : Array
+  characters = record {
+    id = input_bytes_id;
+    start = strings l;
+    element = Ty.int u8;
+    one = int_layout apple_arm64 u8;
+    constants = map (scalar_constant (Ty.int u8)) text;
+    is_scalar = λ _. refl;
+    has_layout = refl;
+    is_low = omega only (after_vectors, info.low, info.pointers, end_of_text, info.high);
+    is_aligned = omega only;
+  }
+
+  abbrev pub vectors : Array
+  vectors = record {
+    id = input_pointers_id;
+    start = l.argv_addr;
+    element = Ty.raw_pointer;
+    one = pointer_layout apple_arm64 0;
+    constants = argv ++ envp;
+    is_scalar = λ _. refl;
+    has_layout = refl;
+    is_low = omega only (info.low, info.high, end_of_vectors, after_vectors, end_of_text);
+    is_aligned = grind_qf only link.valid;
+  }
+
+  abbrev pub limits : Array
+  limits =
       let slot = core link in
-      let address : of_static link input_bounds_id ≡ base link + slot.bounds =
-        static_location link input_bounds_id slot.bounds slot.has_bounds in
-      let table : Fits input_bounds_id 48 8 =
-        rw slot.input_slot.2 at (linked input_bounds_id slot.bounds slot.has_bounds address) in
-      (λ fresh.
-          array_ready input_bytes_id (Ty.int u8) (int_layout apple_arm64 u8) text refl (rw link.arm)
-            (rw (unused input_bytes_id fresh) (omega only (after, info.low, info.pointers, last),
-              omega only (info.high, end), omega,
-              inr (omega only (after, info.low, last), omega only end, inr (refl, after)))),
-        (λ fresh.
-          array_ready input_pointers_id Ty.raw_pointer (pointer_layout apple_arm64 0) pointers refl
-            (rw link.arm)
-            (rw (unused input_pointers_id fresh) (omega only info.low,
-              omega only (info.high, last, after, end), aligned,
-              inr (info.low.1, omega only (last, after, end), inl (refl, omega only last)))),
+      let shape =
+        rw slot.input_slot.2 at (in_image link input_bounds_id slot.bounds slot.has_bounds) in
+      record {
+        id = input_bounds_id;
+        start = base link + slot.bounds;
+        element = Ty.non_null;
+        one = pointer_layout apple_arm64 1;
+        constants = bound_constants (length (terminated l.args)) (length text) argv envp;
+        is_scalar = λ _. refl;
+        has_layout = refl;
+        is_low = omega only (shape.0, shape.1);
+        is_aligned = shape.2;
+      }
+
+  input_ready : (memory : Memory)
+      → ((id : StaticId) → Fresh id memory → own link id ≡ false)
+      → Each (λ (item : Static). Fresh item.id memory → Ready item) inputs
+  input_ready memory unused =
+      let slot = core link in
+      (λ fresh. array_ready characters (rw (unused input_bytes_id fresh)) (
+          inr (omega only (after_vectors, info.low, info.pointers), omega only end_of_text,
+            inr (refl, after_vectors))),
+        (λ fresh. array_ready vectors (rw (unused input_pointers_id fresh)) (
+          inr (info.low.1, omega only (end_of_vectors, after_vectors, end_of_text),
+            inl (refl, omega only end_of_vectors))),
         (λ _.
-          array_ready input_bounds_id Ty.non_null (pointer_layout apple_arm64 1) bounds refl
-            (rw link.arm) table,
+          array_ready limits (static_location link input_bounds_id slot.bounds slot.has_bounds)
+            (inl (slot.bounds, slot.has_bounds, refl, rw slot.input_slot.2)),
         tt)))
 
   abbrev pub block_for : Static → Layout → Bytes → Block
@@ -305,12 +364,14 @@ mod _ (link : Loaded) where
       pub locations : Each Resident (globals ++ arrays)
       pub values : AllZip Stored (host link).setting.program.statics globals
       pub arguments : AllZip Stored inputs arrays
+      pub free_names : (own link input_bytes_id ≡ false) × (own link input_pointers_id ≡ false)
 
     abbrev Added : Static → Memory → Result Memory → Type 0
     Added item memory result =
         (result ≡ undefined)
         ⊎ ((block : Block) × (result ≡ done (memory ++ [ block ]))
             × Stored item block
+            × Fresh item.id memory
             × Resident block)
 
     add_one : (item : Static) (memory : Memory)
@@ -327,33 +388,31 @@ mod _ (link : Loaded) where
         let instance =
           instantiate program.declarations (record { parameter_count = 0; terms = item.terms })
             [] in
-        by_test (all (λ b. not (holds_static id b)) memory)
-          (λ fresh. rw fresh (
-            needed {P = Added item memory} instance _ (inl refl) λ env known.
-              needed {P = Added item memory} (type_layout (context env) item.type) _ (inl refl)
-                λ layout has.
-                  needed {P = Added item memory} (fill item (context env) layout) (write layout)
-                    (inl refl)
-                    λ bytes filled.
-                      let (above, low, aligned, location) = fits fresh env layout known has in
-                      let addresses = range address layout.size in
-                      let starts : ltb 0 address ≡ true = grind_qf only above in
-                      let ends : ltb (end_of addresses) (address_space program.declarations.target)
-                          ≡ true =
-                        rw link.arm (grind_qf only low) in
-                      let apart = clear id addresses memory old fresh location in
-                      inr (block layout bytes, rw (starts, aligned, ends, apart),
-                        record {
-                          environment = env;
-                          layout = layout;
-                          bytes = bytes;
-                          instance = known;
-                          typed = has;
-                          filled = filled;
-                          written = refl;
-                        },
-                        (id, refl, refl, location))))
-          λ duplicate. inl (rw duplicate)
+        when_free {P = Added item memory} (all (λ b. not (holds_static id b)) memory) _ (inl refl)
+          λ fresh. needed {P = Added item memory} instance _ (inl refl) λ env known.
+            needed {P = Added item memory} (type_layout (context env) item.type) _ (inl refl)
+              λ layout has.
+                needed {P = Added item memory} (fill item (context env) layout) (write layout)
+                  (inl refl)
+                  λ bytes filled.
+                    let (above, low, aligned, location) = fits fresh env layout known has in
+                    let addresses = range address layout.size in
+                    let starts : ltb 0 address ≡ true = grind_qf only above in
+                    let ends : ltb (end_of addresses) (address_space program.declarations.target)
+                        ≡ true =
+                      rw link.arm (grind_qf only low) in
+                    let apart = clear id addresses memory old fresh location in
+                    inr (block layout bytes, rw (starts, aligned, ends, apart),
+                      record {
+                        environment = env;
+                        layout = layout;
+                        bytes = bytes;
+                        instance = known;
+                        typed = has;
+                        filled = filled;
+                        written = refl;
+                      },
+                      fresh, (id, refl, refl, location))
 
     add_list : (items : List Static) (memory : Memory)
         → Each Resident memory
@@ -363,14 +422,15 @@ mod _ (link : Loaded) where
           ⊎ ((later : Memory) × (result ≡ done (memory ++ later))
               × Each Resident (memory ++ later)
               × AllZip Stored items later
+              × Each (λ (it : Static). Fresh it.id memory) items
               × ((id : StaticId)
                   → Fresh id (memory ++ later)
                   → Fresh id memory × (is_some (position_of id items) ≡ false)))
-    add_list [] memory old _ = inr ([], rw (append-nil memory), rw (append-nil memory) old, tt,
+    add_list [] memory old _ = inr ([], rw (append-nil memory), rw (append-nil memory) old, tt, tt,
         λ _ fresh. (rw (append-nil memory) at fresh, refl))
     add_list (item ∷ rest) memory old fits = elim (add_one item memory old fits.0) [
       | inl failed ↦ inl (rw failed)
-      | inr (block, added, stored, present) ↦
+      | inr (block, added, stored, fresh, present) ↦
           let larger = memory ++ [ block ] in
           let known = each_with_last Resident memory block old present in
           let earlier = λ (id : StaticId). fresh_before id memory block in
@@ -380,10 +440,13 @@ mod _ (link : Loaded) where
               (λ it yes fresh. yes (earlier it.id fresh).0) rest fits.1 in
           elim (add_list rest larger known ready_after) [
             | inl failed ↦ inl (rw added failed)
-            | inr (later, result, holds, values, absent) ↦
+            | inr (later, result, holds, values, free, absent) ↦
                 let joined = append_assoc memory [ block ] later in
                 inr (block ∷ later, rw added (result ∙ ap done joined), rw joined at holds,
-                  (stored, values),
+                  (stored, values), (fresh,
+                    each_weaken (λ (it : Static). Fresh it.id larger)
+                      (λ (it : Static). Fresh it.id memory) (λ it yes. (earlier it.id yes).0) rest
+                      free),
                   λ id fresh.
                     let (clear, missing) = absent id (rw joined fresh) in
                     let (before, unused) = earlier id clear in
@@ -408,11 +471,15 @@ mod _ (link : Loaded) where
         let both = own_come_first target (place link) inputs fill user [] in
         elim (add_list user [] tt own_ready) [
           | inl bad ↦ inl (both ∙ rw bad)
-          | inr (memory, built, valid, own_values, fresh) ↦
-              let more = input_ready memory λ id unused. (fresh id unused).1 in
+          | inr (memory, built, valid, own_values, _, fresh) ↦
+              let unused : (id : StaticId) → Fresh id memory → own link id ≡ false = λ id new.
+                by_test (own link id)
+                  (λ present. absurd (cc only ((fresh id new).1, in_program link id present)))
+                  λ no. no in
+              let more = input_ready memory unused in
               elim (add_list inputs memory valid more) [
                 | inl bad ↦ inl (both ∙ rw built bad)
-                | inr (last, result, after, values, _) ↦
+                | inr (last, result, after, values, free, _) ↦
                     inr
                       (record {
                         globals = memory;
@@ -420,6 +487,8 @@ mod _ (link : Loaded) where
                         locations = after;
                         values = own_values;
                         arguments = values;
+                        free_names =
+                            (unused input_bytes_id free.0, unused input_pointers_id free.1.0);
                       },
                         both ∙ rw built result)
               ]
@@ -430,13 +499,19 @@ mod _ (link : Loaded) where
       bind (value_of_constant program (place link) item.id ctx item.initial)
         (layout.encode ((place link).of_nans item.id))
 
+  pub loaded_count : (blocks : Blocks encode)
+      → length (blocks.globals ++ blocks.arrays) ≡ length (host link).setting.program.statics + 3
+  loaded_count blocks = omega only (length-append blocks.globals blocks.arrays,
+      AllZip-length (Stored encode) (host link).setting.program.statics blocks.globals
+        blocks.values,
+      AllZip-length (Stored encode) inputs blocks.arrays blocks.arguments)
+
   pub actual_blocks : (blocks : Blocks encode) (id : ℕ)
       → id < length (host link).setting.program.statics
       → block_is is_real (blocks.globals ++ blocks.arrays) id ≡ true
-  actual_blocks blocks id below = all_real (blocks.globals ++ blocks.arrays) blocks.locations id (
-      omega only (below, length-append blocks.globals blocks.arrays,
-        AllZip-length (Stored encode) (host link).setting.program.statics blocks.globals
-          blocks.values))
+  actual_blocks blocks id below =
+      all_real (blocks.globals ++ blocks.arrays) blocks.locations id
+        (omega only (below, loaded_count blocks))
 
   -- Allocation cannot be impossible. A failure of required metadata or
   -- contents would give a faulting start, which safety rules out.

@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The MIR initializer and Darwin agree on the strings, the two pointer
+-- vectors and the six input bounds. The pointers refer to real MIR blocks.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.runtime_theory.specs.Lemmas.Bounds use HoldsEach, bound_words
+from Rattle.runtime_theory.specs.Lemmas.Environment use bounds_from
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use
+    IsAt, bounds_stand, bytes_stand, has_position, vector_words, vectors_stand
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Arrays use
+    Array, EachStands, array_agrees, block_with, context_of, range_of, static_of, whole_layout
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each
+from RattleDarwinInputs.Inputs use input_bounds_id, input_bytes_id, input_pointers_id
+from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, init_process
+from RattleFunction.Agreement use Encodes, has_byte
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use bind
+from RattleLemmas.Quantifiers use AllZip
+from RattleMachine.Statics use position_of, value_of_constant
+from RattleMemory.Memory use Block, Memory, has_address
+from RattleMiniArm64.Directory use places
+from RattleMiniArm64Proof.InitialMemory use
+    Blocks, Stored, after_vectors, all_real, array_layout_of, characters, encode, end_of_text,
+    end_of_vectors, inputs, limits, loaded_count, program, text, vectors
+from RattleMiniArm64Proof.InputBounds use loaded_inputs, strings
+from RattleMiniArm64Proof.LaunchBytes use bound_bytes, text_bytes, vector_bytes
+from RattleMiniArm64Proof.Linker use Loaded, base, core, file, host, of_static, static_location
+from RattleMiniArm64Proof.Relocations use at_main, bounds_permission, input_address
+from RattleMiniArm64Proof.Statics use place
+from RattleMiniProof.Host use Describes
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+mod _ (link : Loaded) where
+  abbrev l : DarwinLaunch
+  l = link.launch
+
+  abbrev p : DarwinProcess
+  p = init_process (file link) l
+
+  mod _ (blocks : Blocks link (encode link)) where
+    abbrev memory : Memory
+    memory = blocks.globals ++ blocks.arrays
+
+    abbrev pub Matches : Block → Type 0
+    Matches b =
+        (a : ℕ)
+        → has_address b a ≡ true
+        → Encodes (Describes (base link) (places link.hints)) memory (b.contents a) (at_main link a)
+          × ((p.perms a).readable ≡ true)
+          × (b.writable ≡ true → (p.perms a).writable ≡ true)
+
+    input_at : (id index start : ℕ)
+        → position_of id (inputs link) ≡ some index
+        → index < 3
+        → of_static link id ≡ start
+        → IsAt memory (program link) (place link) id start
+    input_at id index start listed early address =
+        let (n, found, bound) =
+          has_position id (inputs link) (host link).setting.program.statics index listed in
+        (n, found, address,
+          all_real link memory blocks.locations n
+            (omega only (early, bound, loaded_count link blocks)))
+
+    array_matches : (it : Array) (words : List ℕ)
+        → of_static link it.id ≡ it.start
+        → EachStands
+            (Describes (base link) (places link.hints))
+            memory
+            (program link)
+            (place link)
+            it.id it.one it.constants words
+        → HoldsEach it.one.size (at_main link) words it.start
+        → ((a : ℕ) → in_range (range_of it) a ≡ true → (p.perms a).readable ≡ true)
+        → (b : Block) → Stored link (encode link) (static_of it) b
+        → Matches b
+    array_matches it words at stands held readable b stored =
+        let env : [] ≡ stored.environment = some-injective _ _ stored.instance in
+        let layout = array_layout_of link it stored.layout (rw (← env) at stored.typed) in
+        let bytes : bind
+              (value_of_constant (program link) (place link) it.id (context_of (program link))
+                (static_of it).initial)
+              ((whole_layout it).encode 0)
+            ≡ some stored.bytes =
+          rw (← env, ← layout) at stored.filled in
+        let written : b ≡ block_with it stored.bytes = stored.written ∙ (rw (← layout, at)) in
+        let matches =
+          array_agrees it (Describes (base link) (places link.hints)) memory (at_main link)
+            (program link) (place link) words 0 stored.bytes bytes stands held in
+        rw written λ a inside.
+          let access : has_byte a (block_with it stored.bytes) ≡ true =
+            grind_qf only (inside, it.is_low) in
+          (matches a access, readable a (grind_qf only inside), λ never. absurd (cc only never))
+
+    strings_at : IsAt memory (program link) (place link) input_bytes_id (strings l)
+    strings_at = input_at input_bytes_id 0 (strings l) refl omega (rw blocks.free_names.0)
+
+    vectors_at : IsAt memory (program link) (place link) input_pointers_id l.argv_addr
+    vectors_at = input_at input_pointers_id 1 l.argv_addr refl omega (rw blocks.free_names.1)
+
+    pub inputs_match : Each Matches blocks.arrays
+    inputs_match = check blocks.arrays blocks.arguments
+      where
+        check : (arrays : Memory)
+            → AllZip (Stored link (encode link)) (inputs link) arrays
+            → Each Matches arrays
+        check [] never = absurd never
+        check [ _ ] (_, never) = absurd never
+        check [ _, _ ] (_, (_, never)) = absurd never
+        check (a ∷ b ∷ c ∷ _ ∷ _) (_, (_, (_, never))) = absurd never
+        check [ a, b, c ] (first, (second, (third, _))) =
+            let info = loaded_inputs link.dest (file link) l link.valid in
+            let desc = Describes (base link) (places link.hints) in
+            let slot = core link in
+            let address : of_static link input_bounds_id ≡ input_address link =
+              static_location link input_bounds_id slot.bounds slot.has_bounds in
+            (array_matches (characters link) (text link) strings_at.2
+                (bytes_stand desc memory (program link) (place link) (text link)) (text_bytes link)
+                (λ a inside.
+                  info.readable a
+                    (grind_qf only (inside, info.low, info.pointers, after_vectors link))
+                    (grind_qf only (inside, end_of_text link)))
+                a first,
+              (array_matches (vectors link) (vector_words (strings l) l.args l.env) vectors_at.2
+                (vectors_stand desc memory (program link) (place link) strings_at l.args l.env)
+                (vector_bytes link)
+                (λ a inside. info.readable a (grind_qf only (inside, info.low)) (
+                  grind_qf only
+                    (inside, end_of_vectors link, after_vectors link, end_of_text link)))
+                b second,
+              (array_matches (limits link)
+                (bound_words (bounds_from (strings l) l.argv_addr l.args l.env)) address
+                (bounds_stand desc memory (program link) (place link) strings_at vectors_at l.args
+                  l.env)
+                (bound_bytes link)
+                (λ a inside.
+                  rw (bounds_permission link a (grind_qf only inside) (grind_qf only inside)))
+                c third,
+              tt)))

@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Bytes of the three launch arrays at the call to main.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Machine use stored
+from Rattle.runtime_theory.specs.Lemmas.Bounds use
+    Bounds, HoldsEach, bound_words, bounds_keep_bytes, holds_bounds, with_bounds
+from Rattle.runtime_theory.specs.Lemmas.Bridge use AreBytes
+from Rattle.runtime_theory.specs.Lemmas.Environment use addresses_from, bounds_from
+from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory use vector_words
+from Rattle.runtime_theory.specs.Lemmas.Memory.Space use filling_keeps_bytes
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleArm64.Words use read_le
+from RattleBehavior.Proofs.Arrays use pointer_count
+from RattleDarwinInputs.Inputs use input_bytes, terminated
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, init_process, initial_byte, inputs_of_launch, string_byte
+from RattleMiniArm64Proof.InitialMemory use end_of_vectors
+from RattleMiniArm64Proof.InputBounds use
+    Inputs, Vector, loaded_inputs, middle, past, strings, vectors_end
+from RattleMiniArm64Proof.InputLoop use outside_bounds, recorded
+from RattleMiniArm64Proof.Linker use Loaded, base, file
+from RattleMiniArm64Proof.Relocations use
+    at_main, bounds_slot, entries, initialized, input_address, intact
+from RattleMiniArm64Proof.Step use read_le_eq_load
+from native.List use get_or, length, length-append
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev bounds : DarwinLaunch → Bounds
+bounds l = record {
+  start = strings l;
+  middle = middle l;
+  end = past l;
+  argv = l.argv_addr;
+  envp = l.envp_addr;
+  after_envp = vectors_end l;
+}
+
+-- The scan writes vector bounds first and string bounds last. The final
+-- order in memory is the one used by the runtime's input layout.
+same_bounds : (l : DarwinLaunch) (base : ℕ) (ram : ℕ → ℕ) (a : ℕ)
+    → recorded l base ram a ≡ with_bounds base (bounds l) ram a
+unfolding stored
+same_bounds l base ram a = grind_qf only
+
+mod _ (ram : ℕ → ℕ) (bounded : AreBytes ram) where
+  holds_string : (start : ℕ) (text : List ℕ)
+      → ((i : ℕ) → i < length text → ram (start + i) ≡ get_or text i 0)
+      → HoldsEach 1 ram text start
+  holds_string _ [] _ = tt
+  holds_string start (n ∷ rest) bytes =
+      (λ i below.
+          let zero_index : i ≡ 0 = omega only below in
+          rw zero_index (omega only (bytes 0 (omega only), bounded (start + 0))),
+        holds_string (start + 1) rest
+          λ i inside. ap ram (omega only) ∙ bytes (suc i) (omega only inside))
+
+  from_word :
+      (a value : ℕ) → read_le 8 ram a ≡ value → (i : ℕ) → i < 8 → ram (a + i) ≡ word_bytes value i
+  from_word a value read i inside =
+      let same = sym read ∙ read_le_eq_load 8 a ram in
+      rw same (omega only (word_bytes-load 8 a i ram inside, bounded (a + i)))
+
+  vector : (later : ℕ → ℕ) (at start : ℕ) (text : List (List ℕ)) (tail : List ℕ)
+      → Vector ram at start text
+      → ((a : ℕ) → at ≤ a → a < at + 8 * (length text + 1) → later a ≡ ram a)
+      → HoldsEach 8 later tail (at + 8 * (length text + 1))
+      → HoldsEach 8 later (addresses_from start text ++ tail) at
+  vector _ at _ [] _ words kept rest =
+      (λ i low. kept _ (omega only) (omega only low) ∙ from_word at 0 words i low, rest)
+  vector later at start (s ∷ ss) tail words kept rest =
+      (λ i low. kept _ (omega only) (omega only low) ∙ from_word at start words.0 i low,
+        vector later (at + 8) (start + length s + 1) ss tail words.1
+          (λ a lo hi. kept a (omega only lo) (omega only hi))
+          (subst (HoldsEach 8 later tail) (omega only) rest))
+
+mod _ (link : Loaded) where
+  abbrev l : DarwinLaunch
+  l = link.launch
+
+  abbrev p : DarwinProcess
+  p = init_process (file link) l
+
+  abbrev ram : ℕ → ℕ
+  ram = at_main link
+
+  pub has_bytes : AreBytes ram
+  has_bytes a =
+      let before =
+        filling_keeps_bytes (base link) (entries link) p.mem.ram
+          (initial_byte link.dest (file link) l link.valid) in
+      rw (same_bounds l (input_address link) (initialized link) a)
+        (bounds_keep_bytes (input_address link) (bounds l) (initialized link) before a)
+
+  kept : (a : ℕ) → l.sp_init ≤ a → a < l.stack_top → ram a ≡ p.mem.ram a
+  kept a low high =
+      outside_bounds l (input_address link) (initialized link) a
+        (omega only (low, high, (bounds_slot link).apart))
+      ∙ (intact link).1 a low high
+
+  info : Inputs l p
+  info = loaded_inputs link.dest (file link) l link.valid
+
+  -- An empty input block can use the address after envp. Neither vector
+  -- contains a string pointer in this case.
+  start_or_empty : (strings l ≡ l.strings_addr) ⊎ (l.args ≡ [] × l.env ≡ [])
+  start_or_empty = grind_qf only
+
+  pub text_bytes : HoldsEach 1 ram (input_bytes (inputs_of_launch l)) (strings l)
+  text_bytes =
+      let text = input_bytes (inputs_of_launch l) in
+      holds_string ram has_bytes (strings l) text λ i inside. elim start_or_empty [
+        | inl same ↦
+            let size = length-append (terminated l.args) (terminated l.env) in
+            let at = l.strings_addr + i in
+            ap (λ a. ram (a + i)) same
+            ∙ kept at (omega only (info.low, info.pointers)) (omega only (size, inside, info.high))
+            ∙ string_byte link.dest (file link) l link.valid i inside
+        | inr (args, env) ↦
+            let empty : text ≡ [] = λ j. terminated (args j) ++ terminated (env j) in
+            absurd (omega only (inside, ap length empty))
+      ]
+
+  pub vector_bytes : HoldsEach 8 ram (vector_words (strings l) l.args l.env) l.argv_addr
+  vector_bytes =
+      let rest = addresses_from (middle l) l.env ++ [] in
+      let first : Vector p.mem.ram l.argv_addr (strings l) l.args = elim start_or_empty [
+        | inl same ↦ rw same info.args
+        | inr (args, _) ↦ rw args (rw args at info.args)
+      ] in
+      let second : Vector p.mem.ram l.envp_addr (middle l) l.env = elim start_or_empty [
+        | inl same ↦ rw same info.env
+        | inr (_, env) ↦ rw env (rw env at info.env)
+      ] in
+      let read = vector p.mem.ram (initial_byte link.dest (file link) l link.valid) ram in
+      let next =
+        read l.envp_addr (middle l) l.env [] second
+          (λ a lo hi.
+            kept a (omega only (lo, info.low, info.pointers))
+              (omega only (hi, info.high, info.pointers)))
+          tt in
+      read l.argv_addr (strings l) l.args rest first
+        (λ a lo hi. kept a (omega only (lo, info.low)) (omega only (hi, info.pointers, info.high)))
+        (rw info.pointers.0 next)
+
+  pub bound_bytes :
+      HoldsEach 8 ram
+        (bound_words (bounds_from (strings l) l.argv_addr l.args l.env))
+        (input_address link)
+  bound_bytes =
+      let layout : bounds_from (strings l) l.argv_addr l.args l.env ≡ bounds l =
+        grind_qf only (info.pointers, end_of_vectors link, pointer_count 0 l.args,
+          length-append (terminated l.args) (terminated l.env)) in
+      subst (λ b. HoldsEach 8 ram (bound_words b) (input_address link)) (sym layout)
+        (holds_bounds (input_address link) (bounds l) (initialized link) ram
+          λ a _. same_bounds l (input_address link) (initialized link) a)
