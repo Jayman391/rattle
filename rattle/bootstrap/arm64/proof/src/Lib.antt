@@ -5,7 +5,9 @@ pub mod TargetBridge
 pub mod Placed
 pub mod Linker
 pub mod RelocationLoop
+pub mod Bindings
 pub mod Startup
+pub mod Exit
 pub mod InputBounds
 pub mod InputLoop
 pub mod Relocations

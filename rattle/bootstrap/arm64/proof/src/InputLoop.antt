@@ -5,7 +5,6 @@
 -- vector, then only the last string in the argument and environment block.
 
 from Prim.Native.Nat use bit_or-bitwise, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.assembler.specs.Lemmas.Bytes use load_cong
 from Rattle.object.specs.Code use little_endian
 from RattleArm64.Decode use decode
 from RattleArm64.Memory use empty_arm64_memory, plain_store
@@ -13,7 +12,7 @@ from RattleArm64.Step use Registers, advance, read_xzr, write_xzr
 from RattleArm64.Syntax use
     a1, a8, add_sub_imm, add_sub_shift, branch_cond, branch_imm, cond_select, csel, load_store,
     load_u, logical_shift, mov_wide, movz, op_orr, store_m, unsigned_off
-from RattleArm64.Words use lsl, ne, read_le, sub_with_borrow, write_le, write_le_outside
+from RattleArm64.Words use lsl, ne, read_congr, read_le, sub_with_borrow, write_le, write_le_outside
 from RattleDarwinInputs.Inputs use terminated
 from RattleDarwinProcess.Process use
     DarwinLaunch, DarwinProcess, Reachable, image_of_process, stays, step_then
@@ -28,14 +27,13 @@ from RattleMiniArm64Proof.InputBounds use
 from RattleMiniArm64Proof.RelocationLoop use
     Kept, Located, Same, at_regs, execute, flush, next, opcode
 from RattleMiniArm64Proof.Startup use continue_from
-from RattleMiniArm64Proof.Step use read_le_eq_load
 from native.Bool use all_below, all_below_of_forall, eqb, ltb
 from native.List use length, length-append, length-eq-zero_iff
 from std.Bool use cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 abbrev pub Intact : DarwinLaunch → DarwinProcess → (ℕ → ℕ) → Type 0
 Intact l p bytes =
@@ -68,10 +66,8 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
         → (read_le 8 bytes a ≡ read_le 8 p.mem.ram a)
           × (all_below 8 (λ i. (p.perms (a + i)).readable) ≡ true)
     read_word a lo hi =
-        (read_le_eq_load 8 a bytes
-            ∙ load_cong 8 a a p.mem.ram bytes
-                (λ i inside. ap (λ n. n % 256) (kept.1 _ (omega only lo) (omega only (inside, hi))))
-            ∙ sym (read_le_eq_load 8 a p.mem.ram),
+        (read_congr 8 a bytes p.mem.ram
+            λ i inside. kept.1 _ (omega only lo) (omega only (inside, hi)),
           all_below_of_forall 8 (λ i. (p.perms (a + i)).readable)
             λ i inside. inputs.readable _ (omega only lo) (omega only (inside, hi)))
 

@@ -117,6 +117,15 @@ unpack_pack_le (b ∷ rest) bounded =
     let mod_eq : (b + 256 * pack_le rest) % 256 ≡ b = omega only b_lt in
     rw (b_mod, mod_eq, div_eq, ih) refl
 
+pub read_congr : (n a : ℕ) (f g : ℕ → ℕ)
+    → ((i : ℕ) → i < n → f (a + i) ≡ g (a + i))
+    → read_le n f a ≡ read_le n g a
+read_congr zero _ _ _ _ = refl
+read_congr (suc n) a f g eq =
+    let h0 : f a ≡ g a = subst (λ x. f x ≡ g x) omega (eq 0 omega) in
+    let ht = read_congr n (suc a) f g λ i lt. subst (λ x. f x ≡ g x) omega (eq (suc i) omega) in
+    rw (h0, ht) refl
+
 pub read_write_le_same : (size value address : ℕ) (bytes : ℕ → ℕ)
     → read_le size (write_le size value address bytes) address ≡ trunc (8 * size) value
 read_write_le_same zero value _ _ = let z : value % 1 ≡ 0 = omega in sym z
@@ -129,23 +138,13 @@ read_write_le_same (suc size) value address bytes =
       λ a ge. grind_qf only ge in
     let read_tail : read_le size (write_le (suc size) value address bytes) (suc address)
         ≡ read_le size (write_le size (value / 256) (suc address) bytes) (suc address) =
-      read_congr size (suc address) _ _ λ i. tail_eq (suc address + i) omega in
+      read_congr size (suc address) _ _ λ i _. tail_eq (suc address + i) omega in
     let ih = read_write_le_same size (value / 256) (suc address) bytes in
     let low : value % 256 % 256 ≡ value % 256 = mod-mod value 256 in
     let h : 8 * suc size ≡ 8 + 8 * size = omega in
     let pow : 2 ^ (8 * suc size) ≡ 256 * 2 ^ (8 * size) = rw h (pow-add 2 8 (8 * size)) in
     let dm = mod_mul_eq value 256 (2 ^ (8 * size)) omega (two-pow-pos (8 * size)) in
     rw (head_eq, low, read_tail, ih, pow) dm
-  where
-    read_congr :
-        (n a : ℕ) (f g : ℕ → ℕ) → ((i : ℕ) → f (a + i) ≡ g (a + i)) → read_le n f a ≡ read_le n g a
-    read_congr zero _ _ _ _ = refl
-    read_congr (suc n) a f g eq =
-        let h0 : f a ≡ g a = let a0 : a + 0 ≡ a = omega in subst (λ x. f x ≡ g x) a0 (eq 0) in
-        let ht =
-          read_congr n (suc a) f g
-            λ i. let ai : a + suc i ≡ suc a + i = omega in subst (λ x. f x ≡ g x) ai (eq (suc i)) in
-        rw (h0, ht) refl
 
 pub write_le_outside : (size value address a : ℕ) (bytes : ℕ → ℕ)
     → (a < address) ⊎ (address + size ≤ a)

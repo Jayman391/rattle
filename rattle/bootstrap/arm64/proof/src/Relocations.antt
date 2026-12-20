@@ -43,13 +43,14 @@ from RattleMiniArm64.Program use define, main_callee, runtime_or_nothing, usual_
 from RattleMiniArm64.Runtime use
     after_relocation, before_relocation, enter_main, input_bounds, relocation_loop, start_code
 from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.Exit use Completes, complete, exits
 from RattleMiniArm64Proof.InputBounds use loaded_inputs
 from RattleMiniArm64Proof.InputLoop use Intact, Slot as BoundsSlot, recorded, run as write_bounds
 from RattleMiniArm64Proof.Linker use
     Loaded, base, checked, core, file, places_fit, relocations, start_placed, zero_byte
 from RattleMiniArm64Proof.Placed use AtArm64, moved_arm64, size_of_mov64_fixed, split_arm64
-from RattleMiniArm64Proof.RelocationLoop use Located, at_regs, opcode, run
-from RattleMiniArm64Proof.Startup use constant, continue_from, invoke, setup
+from RattleMiniArm64Proof.RelocationLoop use Located, at_regs, boot, opcode, run
+from RattleMiniArm64Proof.Startup use constant, continue_from, invoke, setup, starting
 from RattleMiniProof.Link.Claim use definition_for
 from RattleMiniProof.Link.Entries use entries_in
 from RattleMiniProof.Machine.Placed use At, first_of, has_size, rest_of
@@ -414,6 +415,7 @@ mod _ (link : Loaded) where
     pub tls : registers.x 28 ≡ 0
     pub link_register : registers.x 30 ≡ base link + input_offset + 148 + 36
     pub preserved : Intact link.launch process at_main
+    pub on_return : Completes link registers
 
   -- The immediate before the input loop is the offset of the bounds slot.
   abbrev main_code : Code
@@ -456,8 +458,9 @@ mod _ (link : Loaded) where
       let ready = record (write_xzr true 23 (offset % 2 ^ 64) r) { pc = addr + 16 } in
       let prepared = at_regs process ready initialized in
       let fetch : Reachable (at_regs process r initialized) prepared =
-        constant link.dest f launch link.valid refl initialized intact.0 prepared 23 offset addr r
-          omega load here stays in
+        constant link.dest f launch link.valid refl (boot process initialized)
+          (starting process initialized refl intact.0) prepared 23 offset addr r omega load here
+          stays in
       let inputs = loaded_inputs link.dest f launch link.valid in
       let (u, next, kept, stable, stores) =
         write_bounds launch process goal_pc inputs known input_address bounds_slot ready initialized
@@ -465,7 +468,7 @@ mod _ (link : Loaded) where
           (grind_qf only (argv, inputs.high, inputs.pointers))
           (grind_qf only (envp, inputs.high, inputs.pointers))
           (grind_qf only (image, bounds_slot.high)) in
-      let (s, at, stack, has_base, limit, tls, lr, invoke_main) =
+      let (s, at, stack, has_base, limit, tls, lr, return_at, invoke_main) =
         invoke link.dest f launch link.valid refl sizes (core link).main (goal_pc + 148) u at_main
           stable.0 (moved_arm64 (omega only (width, body_size)) call) next (kept.0 ∙ sp)
           (kept.4 ∙ image)
@@ -482,4 +485,8 @@ mod _ (link : Loaded) where
         tls = tls;
         link_register = lr;
         preserved = stable;
+        on_return = complete link s stack has_base (
+            rw lr (
+              exits f launch link.dest sizes (calls_made link.hints) (goal_pc + 148 + 36) link.valid
+                refl refl refl return_at));
       }

@@ -6,7 +6,7 @@
 from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.object.types use PointersEnd, PointersStart
 from RattleArm64.Decode use decode, encode
-from RattleArm64.Memory use empty_arm64_memory
+from RattleArm64.Memory use seen_by
 from RattleArm64.Step use Registers, advance, exec_instr, read_xzr, write_xzr
 from RattleArm64.Syntax use
     Instr, add_sub_imm, add_sub_shift, adr, blr, branch_reg, logical_shift, mov_wide, movz, op_orr
@@ -28,7 +28,7 @@ from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
 from RattleMiniArm64Proof.Decode use rt_add_sub_shift64
 from RattleMiniArm64Proof.Placed use
     AtArm64, emit_at, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
-from RattleMiniArm64Proof.RelocationLoop use Same, at_regs, fetch_preserved, user_step
+from RattleMiniArm64Proof.RelocationLoop use Same, at_regs, boot, fetch_preserved, resume, user_step
 from RattleMiniArm64Proof.Step use constant_steps
 from RattleMiniProof.Machine.Placed use past
 from native.List use length
@@ -68,7 +68,7 @@ mod _ (file : MachOFile) (launch : DarwinLaunch) where
         let instr = logical_shift true op_orr false lsl index 0 31 (19 + index) in
         let after = save_arg index r in
         let p = init_process file launch in
-        user_step p r p.mem.ram opcode instr after p.mem.ram p.mem refl (rw pc outside) fetch
+        user_step (boot p p.mem.ram) r opcode instr after p.mem.ram p.mem refl (rw pc outside) fetch
           decoded (grind_qf only (bit_or-bitwise 0 (read_xzr r index))) refl
 
 pub continue_from : {a b c : DarwinProcess} → Reachable a b → Reachable b c → Reachable a c
@@ -98,6 +98,25 @@ save_arguments dest file fits first second third launch valid =
         (grind_qf only valid) (omega only fits) third refl in
     step_then step0 (step_then step1 (step_then step2 stays))
 
+-- Only registers change on the constant-load and call paths. After main
+-- returns, keep its memory, other tasks and trace.
+pub record Active (original current : DarwinProcess) : Type 0 where
+  pub alive : current.ended ≡ std.Option.none
+  pub bindings : current.loaded.table ≡ original.loaded.table
+  pub fetch : (r : Registers) (value : ℕ)
+      → fetch_exec_word original r.pc ≡ some value
+      → fetch_exec_word current r.pc ≡ some value
+
+pub starting : (p : DarwinProcess) (bytes : ℕ → ℕ)
+    → p.ended ≡ std.Option.none
+    → Same p (end_of (image_of_process p).code) bytes
+    → Active p (boot p bytes)
+starting p bytes live same = record {
+  alive = live;
+  bindings = refl;
+  fetch = λ r w. fetch_preserved p r bytes w same;
+}
+
 mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
     (valid : is_valid_launch dest file launch ≡ true)
     (backed : file.text.vmsize ≡ file.text.filesize) where
@@ -126,29 +145,29 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       let (free, got) = fetch_text_word dest file launch valid off range.1 range.2 in
       (opcode, enc, λ small. grind_qf only (at, got, small, range.0), rw range.0 at free)
 
-  mod _ (bytes : ℕ → ℕ) (same : Same p (end_of (image_of_process p).code) bytes)
-      (goal : DarwinProcess) where
+  mod _ (q : DarwinProcess) (active : Active p q) (goal : DarwinProcess) where
     abbrev From : Registers → Type 0
-    From r = Reachable (at_regs p r bytes) goal
+    From r = Reachable (resume q r) goal
 
-    single : (instr : Instr) (addr : ℕ) (r s : Registers)
+    pub single : (instr : Instr) (addr : ℕ) (r s : Registers)
         → placed (emit instr) addr
         → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some instr))
         → r.pc ≡ addr
         → exec_instr
-            (instruction_rights p.perms r instr)
+            (instruction_rights q.perms r instr)
             instr
-            (record { registers = r; bytes = bytes })
-          ≡ some (record { registers = s; bytes = bytes })
-        → MemStep (empty_arm64_memory bytes) 0 instr r s (empty_arm64_memory bytes)
+            (record { registers = r; bytes = seen_by q.mem 0 })
+          ≡ some (record { registers = s; bytes = seen_by q.mem 0 })
+        → MemStep q.mem 0 instr r s q.mem
         → From s
         → From r
     single instr addr r s code round here ok no_store later =
         let (opcode, enc, got, free) = fetched instr addr code in
         let (low, dec) = round opcode enc in
         step_then
-          (user_step p r bytes opcode instr s bytes (empty_arm64_memory bytes) refl (rw here free)
-            (fetch_preserved p r bytes opcode same (rw here (got low))) dec ok no_store)
+          (user_step q r opcode instr s (seen_by q.mem 0) q.mem active.alive
+            (rw (active.bindings, here) free) (active.fetch r opcode (rw here (got low))) dec ok
+            no_store)
           later
 
     pub constant : (rd val addr : ℕ) (r : Registers)
@@ -162,7 +181,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
           λ op hw h location before after has round does here.
             let instr = mov_wide true op hw h rd in
             single instr location before after has round here
-              (does (instruction_rights p.perms before instr) bytes) refl
+              (does (instruction_rights q.perms before instr) (seen_by q.mem 0)) refl
 
   save_word : (idx addr opcode : ℕ)
       → placed (mov_reg (19 + idx) idx) (base + addr)
@@ -244,27 +263,25 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       let r6 = record (write_xzr true 24 (end % 2 ^ 64) r5) { pc = pc + 56 + 16 } in
       let r7 = advance (write_xzr true 24 (base + end) r6) in
       let goal = initial_state file launch r7 in
+      let active = starting p p.mem.ram refl λ _ _. refl in
+      let one = single (boot p p.mem.ram) active goal in
+      let move = constant (boot p p.mem.ram) active goal in
       (total, r7, omega only (low, total), grind_qf only low, grind_qf only high,
         grind_qf only high, refl, refl, refl, refl,
         continue_from begins (
-          single p.mem.ram (λ _ _. refl) goal (adr false 0 22) (pc + 12) saved r1
-            (moved_arm64 (omega only) a) (λ w enc. rw (← some-injective _ w enc) (omega, refl))
-            (omega only low) (grind_qf only low) refl
-            (constant p.mem.ram (λ _ _. refl) goal 17 delta (pc + 16) r1 omega
-              (moved_arm64 (omega only) m) (omega only low)
-              (single p.mem.ram (λ _ _. refl) goal sub_op (pc + 32) r2 r3
-                (moved_arm64 (omega only sm) sub) (rt_add_sub_shift64 true false 17 22 22)
-                (omega only) (grind_qf only low) refl
-                (constant p.mem.ram (λ _ _. refl) goal 23 start (pc + 36) r3 omega
-                  (moved_arm64 (omega only sm) pos) (omega only low)
-                  (single p.mem.ram (λ _ _. refl) goal i23 (pc + 52) r4 r5
-                    (moved_arm64 (omega only (sm, ss)) add1)
+          one (adr false 0 22) (pc + 12) saved r1 (moved_arm64 (omega only) a)
+            (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only low)
+            (grind_qf only low) refl
+            (move 17 delta (pc + 16) r1 omega (moved_arm64 (omega only) m) (omega only low) (
+              one sub_op (pc + 32) r2 r3 (moved_arm64 (omega only sm) sub)
+                (rt_add_sub_shift64 true false 17 22 22) (omega only) (grind_qf only low) refl
+                (move 23 start (pc + 36) r3 omega (moved_arm64 (omega only sm) pos) (omega only low)
+                  (one i23 (pc + 52) r4 r5 (moved_arm64 (omega only (sm, ss)) add1)
                     (rt_add_sub_shift64 false false 22 23 23) (omega only)
                     (grind_qf only (high, low)) refl
-                    (constant p.mem.ram (λ _ _. refl) goal 24 end (pc + 56) r5 omega
-                      (moved_arm64 (omega only (sm, ss)) limit) (omega only low)
-                      (single p.mem.ram (λ _ _. refl) goal i24 (pc + 72) r6 r7
-                        (moved_arm64 (omega only (sm, ss, se)) add2)
+                    (move 24 end (pc + 56) r5 omega (moved_arm64 (omega only (sm, ss)) limit)
+                      (omega only low)
+                      (one i24 (pc + 72) r6 r7 (moved_arm64 (omega only (sm, ss, se)) add2)
                         (rt_add_sub_shift64 false false 22 24 24) (omega only)
                         (grind_qf only (high, low)) refl stays))))))))
 
@@ -282,6 +299,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
         × (s.x 27 ≡ launch.sp_init - stack_size)
         × (s.x 28 ≡ 0)
         × (s.x 30 ≡ addr + 36)
+        × placed (return_from_main sizes) (addr + 36)
         × Reachable (at_regs p r bytes) (at_regs p s bytes)
   unfolding emit sub_imm RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
   invoke sizes main addr r bytes same at here sp has_base small =
@@ -299,7 +317,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       let (offset, rest) =
         split_arm64 (mov64_fixed 16 main) tail (size_of_mov64_fixed_mod4 16 main) transfer in
       let (add_at, more) = split_arm64 (emit add) (emit call ++ exit) refl rest in
-      let (call_at, _) = split_arm64 (emit call) exit refl more in
+      let (call_at, exit_at) = split_arm64 (emit call) exit refl more in
       let used = size_of_mov64_fixed 16 main offset.placed.is_valid in
       let low : addr + 36 < 2 ^ 47 = omega only (used, ends_low_arm64 call_at) in
       let room : (stack_size ≤ launch.sp_init) × (launch.sp_init < 2 ^ 47) = grind_qf only valid in
@@ -310,8 +328,10 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       let r5 = advance (write_xzr true 16 (base + main) r4) in
       let r6 = record (write_xzr true 30 (addr + 36) r5) { pc = base + main } in
       let goal = at_regs p r6 bytes in
-      let one = single bytes same goal in
+      let active = starting p bytes refl same in
+      let one = single (boot p bytes) active goal in
       (r6, refl, sp, has_base, grind_qf only room, refl, grind_qf only low,
+        moved_arm64 (omega only used) exit_at,
         one copy addr r r1 copy_at (λ w enc. rw (← some-injective _ w enc) (omega, refl)) here
           (grind_qf only (sp, room)) refl
           (one sub (addr + 4) r1 r2 (moved_arm64 (omega only) sub_at)
@@ -320,7 +340,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
             (one zero_tls (addr + 8) r2 r3 (moved_arm64 (omega only) tls_at)
               (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only (here, low)) refl
               refl
-              (constant bytes same goal 16 main (addr + 12) r3 omega
+              (constant (boot p bytes) active goal 16 main (addr + 12) r3 omega
                 (moved_arm64 (omega only) offset) (omega only (here, low))
                 (one add (addr + 28) r4 r5 (moved_arm64 (omega only used) add_at)
                   (rt_add_sub_shift64 false false 22 16 16) (omega only)

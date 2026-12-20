@@ -1,0 +1,107 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Read a bound libSystem address from the loaded Mach-O image.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArm64.Words use read_congr, read_le, read_write_le_same, write_le
+from RattleDarwinProcess.Dyld use
+    LibSysSym, TrampolineTable, bind_got_slots, is_valid_libsys_sym, load_segments,
+    lookup_libsys_name, outside_bindings, prot_ro, slid_range
+from RattleDarwinProcess.MachO use Destination, GotSlot, MachOFile, libsystem_ordinal
+from RattleDarwinProcess.Process use DarwinLaunch, init_process, is_valid_launch, with_inputs
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use all
+from RattleMiniArm64.MachO use got_slots_of
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use some, some-injective
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+slots_after : (start min idx : ℕ) (used : List Bool) (names : List String)
+    → min ≤ start + 8 * idx
+    → all (λ (slot : GotSlot). leb min slot.vmaddr) (got_slots_of start idx used names) ≡ true
+slots_after _ _ _ [] _ _ = refl
+slots_after _ _ _ (_ ∷ _) [] _ = refl
+slots_after start min idx (false ∷ rest) (_ ∷ names) low =
+    slots_after start min (suc idx) rest names (omega only low)
+slots_after start min idx (true ∷ rest) (_ ∷ names) low =
+    rw (slots_after start min (suc idx) rest names (omega only low)) (grind_qf only low)
+
+mod _ (table : TrampolineTable) (slide start : ℕ) (name : String) (symbol : LibSysSym)
+    (found : lookup_libsys_name name ≡ some symbol)
+    (valid : is_valid_libsys_sym symbol ≡ true) where
+  bound : (i idx : ℕ) (used : List Bool) (names : List String) (ram : ℕ → ℕ)
+      → get_elem? used i ≡ some true
+      → get_elem? names i ≡ some name
+      → read_le 8
+          (bind_got_slots table slide (got_slots_of start idx used names) ram)
+          (slide + start + 8 * (idx + i))
+        ≡ table.addr_of symbol
+  bound _ _ [] _ _ never _ = absurd (cc only never)
+  bound _ _ _ [] _ _ never = absurd (cc only never)
+  bound zero _ (false ∷ _) _ _ never _ = absurd (cc only never)
+  bound zero idx (true ∷ rest) (first ∷ names) ram _ selected =
+      let target = table.addr_of symbol in
+      let addr = slide + start + 8 * (idx + 0) in
+      let others = got_slots_of start (suc idx) rest names in
+      let written = write_le 8 target addr ram in
+      let min = start + 8 * (suc idx) in
+      let later = bind_got_slots table slide others written in
+      let kept : (j : ℕ) → j < 8 → later (addr + j) ≡ written (addr + j) = λ j inside.
+        outside_bindings table slide (λ slot. leb min slot.vmaddr) others written (addr + j)
+          (slots_after start min (suc idx) rest names (omega only))
+          λ _ after. inl (grind_qf only (inside, after)) in
+      let preserved = read_congr 8 addr later written kept in
+      let same : slide + (start + 8 * idx) ≡ addr = omega only in
+      let small : target < 2 ^ 47 =
+        grind_qf only (table.in_island symbol valid, table.aligned_island) in
+      rw (some-injective _ _ selected, found, same)
+        (preserved ∙ read_write_le_same 8 target addr ram ∙ (omega only small))
+  bound (suc i) idx (false ∷ rest) (_ ∷ names) ram used has =
+      let same : idx + suc i ≡ suc idx + i = omega only in
+      rw same (bound i (suc idx) rest names ram used has)
+  bound (suc i) idx (true ∷ rest) (first ∷ names) ram used has =
+      let same : idx + suc i ≡ suc idx + i = omega only in
+      let slot : GotSlot = record {
+        vmaddr = start + 8 * idx;
+        symbol = first;
+        dylib_ordinal = libsystem_ordinal;
+      } in
+      rw same (bound i (suc idx) rest names (bind_got_slots table slide [ slot ] ram) used has)
+
+pub loaded_binding : (dest : Destination) (f : MachOFile) (l : DarwinLaunch)
+    → is_valid_launch dest f l ≡ true
+    → (used : List Bool) (names : List String)
+    → f.got ≡ got_slots_of f.data_const.vmaddr 0 used names
+    → (i : ℕ) (name : String) (symbol : LibSysSym) → 8 * (i + 1) ≤ f.data_const.vmsize
+    → get_elem? used i ≡ some true
+    → get_elem? names i ≡ some name
+    → lookup_libsys_name name ≡ some symbol
+    → is_valid_libsys_sym symbol ≡ true
+    → let p = init_process f l in
+      let start = l.slide + f.data_const.vmaddr + 8 * i in
+      (read_le 8 p.mem.ram start ≡ l.table.addr_of symbol)
+      × ((j : ℕ) → j < 8 → p.perms (start + j) ≡ prot_ro)
+unfolding with_inputs
+loaded_binding dest f l valid used names slots i name symbol fits enabled named found ok =
+    let p = init_process f l in
+    let start = l.slide + f.data_const.vmaddr + 8 * i in
+    let keep : (j : ℕ)
+        → j < 8
+        → (p.mem.ram (start + j) ≡ p.loaded.ram (start + j)) × (p.perms (start + j) ≡ prot_ro) =
+      λ j inside.
+        let part : in_range (slid_range l.slide f.data_const) (start + j) ≡ true =
+          grind_qf only (fits, inside) in
+        grind_qf only (valid, part) in
+    let same : read_le 8 p.mem.ram start ≡ read_le 8 p.loaded.ram start =
+      read_congr 8 start p.mem.ram p.loaded.ram λ j inside. (keep j inside).0 in
+    let points =
+      bound l.table l.slide f.data_const.vmaddr name symbol found ok i 0 used names
+        (load_segments f l.slide) enabled named in
+    let offset : 0 + i ≡ i = omega only in
+    (same ∙ (rw (← slots, offset) at points), λ j inside. (keep j inside).1)
