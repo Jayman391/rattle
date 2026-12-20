@@ -39,6 +39,8 @@ The first build checks the logic and standard library, which takes about 5 minut
 
 ## Apple bootstrap
 
+[Stage 0](compiler/backend/refinement/darwin/README.md#stage-0) uses Rattle’s own arm64 linker for a fixed MIR example. `bootstrap/arm64/smoke.sh` checks the resulting Mach-O file, proves the example’s function contracts under the documented assumptions, and runs it on macOS.
+
 The reference compiler can generate arm64 code for `macos`, `ios` and `ios-simulator`, which Xcode's assembler and linker wrap into a thin Mach-O file. AnTT then checks the instruction bytes in that file. On an Apple silicon Mac with Xcode and rustup, run these commands from this folder.
 
 ```sh

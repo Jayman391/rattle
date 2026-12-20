@@ -31,7 +31,8 @@ trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/src"
 jq '.name = "RattleMiniArm64Smoke" | .mounts.RattleMiniArm64Tests = "../tests"
-    | .mounts.RattleMiniArm64Proof = "../../proof"' \
+    | .mounts.RattleMiniArm64Proof = "../../proof"
+    | .mounts.RattleFunction = "../../../../compiler/backend/refinement/function"' \
   "$here/backend/tests/antt-project.json" > "$work/antt-project.json"
 
 # Evaluates the test library's NAME, of type TYPE, and prints its normal form.
@@ -75,17 +76,18 @@ check_image() {
   printf 'pub mod %s\n' "$module" >> "$work/src/Lib.antt"
   cat > "$work/src/$module.antt" <<SOURCE
 from Prim.Native.Nat use ℕ, ◌+◌
-from RattleDarwinProcess.MachO use $dest, MachOFile, matches_executable_bytes
+from RattleDarwinProcess.MachO use $dest, MachOFile, darwin_page_size, matches_executable_bytes
 from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Reachable, image_of_process, init_process, is_valid_launch
 from RattleDarwinProcessTests use Reached, run_calls, test_table
 from RattleLanguage.Proofs.Options use All
 from RattleMini.Code use Code, bytes_before, is_valid
+from RattleMiniArm64.Linker use bytes_from_words
 from RattleMiniArm64.MachO use linkedit_layout
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_functions
 from RattleMiniArm64Tests use
     MatchesMIR, Overflowed, constrained_stack, run_guard, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
     short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
-from native.List use replicate
+from native.List use drop, replicate, take
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
 from std.Option use get
@@ -98,6 +100,9 @@ abbrev file : MachOFile
 file = smoke_image $dest layout [
 $rows
 ]
+
+pub same_text : take layout.0 (drop darwin_page_size file.bytes) ≡ bytes_from_words (get ($text_words) tt)
+same_text = refl
 
 abbrev functions : List (ℕ × Code)
 functions = get ($bodies) tt
@@ -155,6 +160,8 @@ SOURCE
 }
 
 bodies=$(evaluate Bodies 'Option (List (ℕ × RattleMini.Code.Code))' smoke_bodies)
+# The smoke fixture has one text batch, immediately after the header.
+text_words=$(evaluate TextWords 'Option (List ℕ)' "smoke_piece $dest 1")
 layout=$(evaluate Layout 'Option (ℕ × ℕ × ℕ × ℕ)' smoke_layout)
 if "$check_only"; then
   check_image Image "$2"
@@ -164,7 +171,11 @@ fi
 count=$(evaluate Count 'ℕ' smoke_piece_count)
 : > "$work/words"
 for ((index = 0; index < count; index++)); do
-  piece=$(evaluate "Piece$index" 'Option (List ℕ)' "smoke_piece $dest $index")
+  if (( index == 1 )); then
+    piece=$text_words
+  else
+    piece=$(evaluate "Piece$index" 'Option (List ℕ)' "smoke_piece $dest $index")
+  fi
   case $piece in
     'std.Option.some std.List.[]') continue ;;
     std.Option.some*) ;;
@@ -188,6 +199,58 @@ if (( $# == 2 )); then
   echo "checked $1 layout in $2"
   exit 0
 fi
+
+# The source-level theorem is independent of the destination and the signing tool.
+printf 'pub mod Functions\n' >> "$work/src/Lib.antt"
+cat > "$work/src/Functions.antt" <<'SOURCE'
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleArm64.Processor use arm64
+from RattleDarwinProcess.MachO use Destination, darwin_page_size
+from RattleDarwinProcess.Process use DarwinLaunch, is_valid_launch
+from RattleFunction.Function use Implements
+from RattleMiniArm64.Directory use end_of_image, places
+from RattleMiniArm64.Linker use bytes_from_pieces
+from RattleMiniArm64Proof.Entering use linked_implements, supported
+from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Linker use Built, Loaded, base, executable, host
+from RattleMiniArm64Tests use smoke_source, smoke_ids, smoke_hints
+from native.List use get_or
+from std.Bool use true
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch : DarwinLaunch)
+    (built : Built smoke_source smoke_ids smoke_hints dest pieces)
+    (valid : is_valid_launch dest (executable smoke_hints dest bytes) launch ≡ true)
+    (small : end_of_image smoke_hints.sizes ≤ 2 ^ 31)
+    (text : (a : ℕ) → darwin_page_size ≤ a → a < darwin_page_size + smoke_hints.sizes.text
+        → get_or bytes a 0 ≡ get_or (bytes_from_pieces pieces) a 0) where
+  abbrev program : Loaded
+  program = record {
+    source = smoke_source; ids = smoke_ids; hints = smoke_hints; dest = dest;
+    pieces = pieces; published = bytes; launch = launch;
+    built = built; valid = valid; arm = refl; small = small; text = text;
+  }
+
+  covers_bodies : supported program ≡ true
+  unfolding RattleMini.Control.plan_for RattleMini.Control.size_for RattleMini.Operands.write
+      RattleMini.Objects.move RattleMini.Control.homes_from RattleMini.Control.plan_with
+      RattleMini.Control.in_group RattleMini.Control.in_groups RattleMini.Simple.simple
+      RattleMini.Simple.evaluate RattleMini.Operands.local RattleMini.Statements.Scalars.computed
+      RattleMini.Operands.read RattleMini.Objects.get RattleMini.Objects.set RattleMini.Objects.size
+      RattleMini.Layouts.extent RattleMini.Settled.settled RattleMini.Layouts.level
+      RattleMini.Simple.run_intrinsic RattleMini.Operands.place RattleMini.Operands.read_word
+      RattleMini.Operands.item_address RattleMini.Linker.Directory.places
+      RattleMini.Linker.Directory.look_up RattleMini.Linker.Directory.hash
+      RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items
+      Rattle.base.specs.Item.child_id
+  covers_bodies = refl
+
+  pub functions : (id : ℕ) → Implements
+      (arm64 (mini_abi (base program) (places smoke_hints))) (host program).setting id
+  functions = linked_implements program covers_bodies
+SOURCE
+"$antt" check --no-cache -j 4 "$work/src/Functions.antt"
 
 expect_exit() {
   local status=0

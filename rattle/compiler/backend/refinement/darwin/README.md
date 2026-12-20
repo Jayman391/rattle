@@ -28,7 +28,9 @@ The first command runs the program on macOS. It checks the exact output `ARM64_S
 
 For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. For every valid launch, the first three instructions save `argc`, `argv` and `envp` in X19–X21.
 
-The script passes the file words, layout and compiler output from `antt nf` to the checker. [`loaded_functions`](../../../../bootstrap/arm64/proof/src/Placed.antt) checks each function against its file slice, including code outside the tested paths. It proves that every valid launch places those bytes at the aligned, relocated address in the process model. This step trusts the script to supply the compiler output for the intended program.
+The script gives AnTT the file words, layout and compiler output from `antt nf`. It compares the entire code section, including the runtime and padding inside it. [`loaded_functions`](../../../../bootstrap/arm64/proof/src/Placed.antt) also checks each function at its relocated address. This trusts the script to supply the intended program and the right file.
+
+The [linker proof](../../../../bootstrap/arm64/proof/src/Linker.antt) starts with a successful result for each piece. It recovers the sections, pointer list and code slots, including startup, the fixed runtime routines and the requested Darwin wrappers. The BSS and thread-local jobs check their entries even though they emit no bytes. For each linked thread-local variable, the proof checks the slot against the MIR layout and shows that its bytes start writable and zero-filled.
 
 [MatchesMIR](../../../../bootstrap/arm64/backend/tests/src/Lib.antt) checks six complete runs of the same typed program. Each starts at a valid launch with a nonzero slide, checks the relocated pointer and stack bounds at `main`, and reaches an exit with the same status and full event trace as a possible MIR execution. This includes the bytes sent to `write` and the stack argument to `fcntl`. The four native cases above are joined by a short write and an interrupted `dup` in the model.
 
@@ -38,7 +40,9 @@ The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers 
 
 [`compiled_body`](../../../../bootstrap/arm64/proof/src/Invariant.antt) recovers the frame plan from a placed function. [`assignment_done`](../../../../bootstrap/arm64/proof/src/Simple.antt) covers copies, unary and binary operations, casts, pointer arithmetic and funnel shifts that lower to a single command.
 
-[`implements`](../../../../bootstrap/arm64/proof/src/Entering.antt) proves Rattle’s function contract for descriptor calls (way 1) with no specialized instances. The linker must map entry points to the placed code and resolve the overflow routine. MIR checks the argument and result types. The first six arguments arrive in X0–X5 and the rest on the stack.
+[`linked_implements`](../../../../bootstrap/arm64/proof/src/Entering.antt) proves the function contract for descriptor calls (way 1) with no specialized instances. It derives the entry addresses and instruction bytes from the directory and loader. The proof requires an Apple arm64 program, a successful build, a valid launch, an image layout at most 2 GiB and unchanged bytes in the code section. The directory check requires each valid compiled body to pass `supports_body`. If the compiler emitted an overflow stub instead, the proof covers the stub.
+
+The default smoke test specializes this theorem to the example under those build and launch conditions. It also runs the native program. MIR checks argument and result types. The first six words arrive in X0–X5 and the rest on the stack.
 
 The [stack guard](../../../../bootstrap/arm64/proof/src/Stack.antt) checks for subtraction wraparound and a stack pointer below X27. Either failure jumps to the runtime overflow routine while MIR can still decline the frame reservation. Compiler stubs use the same jump. The fixed-width jump adds 24 bytes per function. On success, execution skips it, saves X29 and X30, recovers the image base and copies the arguments into their local slots.
 
@@ -48,13 +52,13 @@ Two additional image checks start at `main` with deliberately constrained regist
 
 [Static and thread-local pointers](../../../../bootstrap/arm64/proof/src/Addressing.antt) require the linker to supply the correct offsets. The code adds X28 for thread-local storage. For [loads and stores](../../../../bootstrap/arm64/proof/src/Accesses.antt), MIR establishes which bytes the code may access. The proof checks the address and byte encoding, including unaligned accesses, zero-sized stores and the choice of NaN bits. It keeps the saved frame and unrelated locals intact.
 
-For [direct calls](../../../../bootstrap/arm64/proof/src/Calling.antt), the linker must also map each function item to the corresponding way 1 entry. The [argument proof](../../../../bootstrap/arm64/proof/src/Passing.antt) tracks the target in X9, the arguments, the result address in X8 and the return address in X30. The simulation pairs `BLR X9` with a MIR call. A matching callee exit lets the [caller resume](../../../../bootstrap/arm64/proof/src/Resuming.antt) with its other locals intact.
+For [direct calls](../../../../bootstrap/arm64/proof/src/Calling.antt), the [argument proof](../../../../bootstrap/arm64/proof/src/Passing.antt) tracks the target in X9, the arguments, the result address in X8 and the return address in X30. The simulation pairs `BLR X9` with a MIR call. A matching callee exit lets the [caller resume](../../../../bootstrap/arm64/proof/src/Resuming.antt) with its other locals intact.
 
-All four smoke functions pass `supports_body` with the required [links](../../../../bootstrap/arm64/proof/src/Host.antt). The example keeps an eight-argument sum live across a nested call that reuses a 128-bit input slot for its result. `main` reads a relocated pointer, writes the sum plus six to thread-local storage and copies the low byte through a mapped page.
+The example keeps an eight-argument sum live across a nested call that reuses a 128-bit input slot for its result. `main` reads a relocated pointer, writes the sum plus six to thread-local storage and copies the low byte through a mapped page.
 
 [Runtime calls](../../../../bootstrap/arm64/proof/src/Routines.antt) cover page mapping, unmapping and remapping, thread creation, wait, wake and named system calls. Given the linked entries, the proof checks the arguments and pairs the native call with the MIR operation through `by_routine`. It resumes the caller for every answer allowed by that contract. Named calls pass up to six words. MIR keeps the complete operand list, including path lengths.
 
-The proof assumes the runtime meets that contract. The current runtime declines thread creation and returns a null pointer for remapping. Both failures are allowed.
+At the linked panic and overflow handlers, a live thread takes the corresponding Darwin trap step if the code, execute permission and trampoline bindings are preserved. Calls through `by_routine` still assume their runtime contracts. The current runtime declines thread creation and returns a null pointer for remapping. Both failures are allowed.
 
 On a defined return, [`return_runs`](../../../../bootstrap/arm64/proof/src/Returning.antt) puts the value in X0 or the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
@@ -68,6 +72,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for indirect calls, scoped storage and other statements outside `supports_body`. The linker and runtime must establish the function hypotheses and a fair simulation with progress at every related state.
+- Stage 0 still needs proofs for indirect calls, scoped storage and other statements outside `supports_body`. A full process proof still has to establish startup and runtime behavior, including data relocation, and show fair progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

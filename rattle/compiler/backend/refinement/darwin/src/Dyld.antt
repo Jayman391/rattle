@@ -18,7 +18,6 @@ from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
-from std.Logic use inl
 from std.Option use Option, none, some
 from std.Path use refl, ◌∙◌, ◌≡◌
 
@@ -194,19 +193,18 @@ bind_got_slots table slide (slot ∷ rest) base =
       (write_le 8 (target_address table slot) (slide + slot.vmaddr) base)
 
 -- A chained fixup can change only a word in __DATA_CONST.
-pub before_got :
+pub outside_got :
     (table : TrampolineTable) (slide : ℕ) (dc : Segment64) (slots : List GotSlot) (ram : ℕ → ℕ)
     (addr : ℕ)
     → all (is_non_interposed_got dc) slots ≡ true
-    → addr < slide + dc.vmaddr
+    → in_range (slid_range slide dc) addr ≡ false
     → bind_got_slots table slide slots ram addr ≡ ram addr
-before_got _ _ _ [] _ _ _ _ = refl
-before_got table slide dc (slot ∷ rest) ram addr bound earlier =
+outside_got _ _ _ [] _ _ _ _ = refl
+outside_got table slide dc (slot ∷ rest) ram addr bound outside =
     let target = target_address table slot in
-    before_got table slide dc rest (write_le 8 target (slide + slot.vmaddr) ram) addr
-      (grind_qf only bound) earlier
-    ∙ write_le_outside 8 target (slide + slot.vmaddr) addr ram
-        (inl (grind_qf only (bound, earlier)))
+    outside_got table slide dc rest (write_le 8 target (slide + slot.vmaddr) ram) addr
+      (grind_qf only bound) outside
+    ∙ write_le_outside 8 target (slide + slot.vmaddr) addr ram (grind_qf only (bound, outside))
 
 -- Initial loaded image state before `_main` executes: `__DATA_CONST` is already sealed `R--`!
 pub record LoadedMachO : Type 0 where
@@ -229,14 +227,16 @@ seal_permissions f table slide addr = cond (in_range (slid_range slide f.text) a
       cond (in_range (slid_range slide f.data_seg) addr) prot_rw
         (cond (in_range table.island addr) prot_rx prot_none)))
 
+abbrev pub load_segments : MachOFile → (slide : ℕ) → ℕ → ℕ
+load_segments f slide =
+    let text = load_segment_bytes f.bytes f.text slide λ _. 0 in
+    let constants = load_segment_bytes f.bytes f.data_const slide text in
+    load_segment_bytes f.bytes f.data_seg slide constants
+
 abbrev pub load_macho :
     MachOFile → TrampolineTable → (slide stack_top stack_size tls_base errno_addr : ℕ) → LoadedMachO
 load_macho f table slide stack_top stack_size tls_base errno_addr =
-    let b0 : ℕ → ℕ = λ _. 0 in
-    let b1 = load_segment_bytes f.bytes f.text slide b0 in
-    let b2 = load_segment_bytes f.bytes f.data_const slide b1 in
-    let b3 = load_segment_bytes f.bytes f.data_seg slide b2 in
-    let ram = bind_got_slots table slide f.got b3 in
+    let ram = bind_got_slots table slide f.got (load_segments f slide) in
     let stack_sz = align_up_16k stack_size in
     let stack_base = stack_top - stack_sz in
     let guard_r = range (stack_base - darwin_page_size) darwin_page_size in

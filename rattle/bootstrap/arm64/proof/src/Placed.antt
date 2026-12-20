@@ -51,7 +51,7 @@ pub loaded_code : (dest : Destination) (file : MachOFile) (launch : DarwinLaunch
     → (code : Code) (offset : ℕ) → is_valid code ≡ true
     → offset % 4 ≡ 0
     → offset + size_of code ≤ file.text.filesize
-    → take (size_of code) (drop offset file.bytes) ≡ bytes_of code
+    → ((i : ℕ) → i < size_of code → get_or file.bytes (offset + i) 0 ≡ get_or (bytes_of code) i 0)
     → AtArm64 image code (launch.slide + file.text.vmaddr + offset)
 loaded_code dest file launch valid image same code offset ok aligned fits matches =
     let start = launch.slide + file.text.vmaddr in
@@ -67,12 +67,8 @@ loaded_code dest file launch valid image same code offset ok aligned fits matche
               let (value, perms, text, _) =
                 loaded_byte dest file launch valid (offset + i) (omega only (low, fits)) in
               let pos : start + offset + i ≡ start + (offset + i) = omega in
-              let byte : get_or file.bytes (offset + i) 0 ≡ get_or (bytes_of code) i 0 =
-                sym (get_or-drop offset file.bytes i 0)
-                ∙ sym (get_or-take (size_of code) (drop offset file.bytes) i 0 low)
-                ∙ ap (λ bytes. get_or bytes i 0) matches in
               ap (λ (read : ℕ → Option ℕ). read (start + offset + i)) same
-              ∙ grind_qf only (pos, text, perms, value, byte);
+              ∙ grind_qf only (pos, text, perms, value, matches i low);
         };
       };
     }
@@ -98,7 +94,10 @@ loaded_functions _ _ _ _ [] _ _ = tt
 loaded_functions dest file launch valid ((offset, code) ∷ rest) ok matches =
     (loaded_code dest file launch valid (image_of_process (init_process file launch)) refl code
         offset (grind_qf only ok) (grind_qf only ok) (grind_qf only ok)
-        (head-eq_of_cons-eq matches),
+        λ i low.
+          sym (get_or-drop offset file.bytes i 0)
+          ∙ sym (get_or-take (size_of code) (drop offset file.bytes) i 0 low)
+          ∙ ap (λ bytes. get_or bytes i 0) (head-eq_of_cons-eq matches),
       loaded_functions dest file launch valid rest (grind_qf only ok) (tail-eq_of_cons-eq matches))
 
 -- ---- Size alignment (`size_of code % 4 ≡ 0`)
