@@ -3,46 +3,51 @@
 
 -- The guard and the overflow stub run before a function can use its frame.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.object.types use symbol-Runtime as Runtime
-from RattleArm64.Decode use encode
+from RattleArm64.Decode use decode, encode
 from RattleArm64.Processor use arm64, code_bytes, fetch_same_code
-from RattleArm64.Step use Registers, exec_instr, write_xzr
+from RattleArm64.Step use MayRun, Registers, exec_instr, write_xzr
 from RattleArm64.Syntax use
-    Instr, add_sub_ext, add_sub_shift, adr, br, branch_cond, branch_reg, brk, trap, udf
+    Instr, add_sub_ext, add_sub_imm, add_sub_shift, adr, br, branch_cond, branch_reg, brk, mov_wide,
+    movz, trap, udf
 from RattleArm64.Words use Condition, lsl, sub_with_borrow, uxtx
 from RattleBehavior.Behavior use overflowed, panicked
 from RattleDarwinProcess.Process use
     DarwinProcess, DarwinStep, advancing, fetch_exec_word, image_of_process, is_exec_pc, ready
-from RattleFunction.Processor use Cpu, Image, overflow, panic
+from RattleFunction.Processor use Cpu, Image, Rights, overflow, panic
 from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Simulation use IsAt, Reaches, State, after_instruction, plain_rights
-from RattleLanguage.Options use bind
+from RattleLanguage.Options use bind, is_some
 from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Callee
 from RattleMemory.Memory use ThreadId
-from RattleMini.Code use mention, size_of, ◌++◌
+from RattleMini.Code use is_valid, mention, size_of, ◌++◌
 from RattleMini.Frames use Plan, temporary_bytes
-from RattleMini.Item use Places, routine_item
+from RattleMini.Item use Places, function_item, routine_item
 from RattleMini.Statements.Calls use or_invalid
 from RattleMiniArm64.A64 use r_limit, r_sp
-from RattleMiniArm64.Code use emit, mov64_fixed, scratch0, scratch1, sub_imm
+from RattleMiniArm64.Code use emit, mov64, mov64_fixed, scratch0, scratch1, sub_imm
+from RattleMiniArm64.Control use compiled, function_code, or_stub
 from RattleMiniArm64.Statements.Calls use
-    image_base_at, overflow_delta, overflow_jump, stack_guard, stub
+    image_base_at, open_frame, overflow_delta, overflow_jump, prologue, stack_guard, stub
 from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
 from RattleMiniArm64Proof.A64.State use WordsWellFormed, wf_after_set_gpr
-from RattleMiniArm64Proof.Decode use rt_add_sub_ext64, rt_add_sub_shift64
+from RattleMiniArm64Proof.Decode use rt_add_sub_ext64, rt_add_sub_imm, rt_add_sub_shift64, rt_movz
 from RattleMiniArm64Proof.Host use Host, mini_abi
+from RattleMiniArm64Proof.Invariant use compiled_body
 from RattleMiniArm64Proof.Linker use
-    Loaded, Present, base, core, image, in_text, loaded_at, runtime_linked
+    Loaded, Present, base, core, function_placed, host, image, in_text, loaded_at, runtime_linked
 from RattleMiniArm64Proof.Placed use
-    AtArm64, emit_at, ends_low_arm64, moved_arm64, size_of_emit_mod4, size_of_emit_some,
-    size_of_emit_valid, size_of_join_mod4, size_of_mention, size_of_mov64_fixed,
+    AtArm64, emit_at, ends_low_arm64, first_arm64, moved_arm64, size_of_emit_mod4,
+    size_of_emit_some, size_of_emit_valid, size_of_join_mod4, size_of_mention, size_of_mov64_fixed,
     size_of_sub_imm_mod4, split_arm64, valid_code
 from RattleMiniArm64Proof.Step use
-    Runs, SameMeta, emit_runs, mov64_fixed_runs, same_meta_trans, step_det, sub_imm_runs
+    Runs, SameMeta, checked_opcode, emit_runs, mov64_fixed_runs, same_meta_trans, step_det,
+    sub_imm_runs
 from RattleMiniProof.Machine.Placed use past, past-join, size_of-join
-from native.Bool use ltb
-from std.Bool use false, true
+from native.Bool use eqb, ltb
+from std.Bool use false, true, ◌&&◌
 from std.Logic use inl, ◌≢◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -105,6 +110,61 @@ mod _ {image : Image} {places : Places} {pc : ℕ} where
         size_of-join _ _
           ∙ ap (λ c. size_of (mention item) + size_of c) (ap or_invalid found ∙ sym eq)
           ∙ omega only (size_of_mention item, bytes))
+
+-- The first instruction is independent of memory permissions. Large
+-- frames start by loading the size. An overflow stub starts with ADR.
+mod _ (image : Image) (rights : Rights) (before : Cpu Registers) where
+  first : (instr : Instr)
+      → AtArm64 image (emit instr) before.registers.pc
+      → ((word : ℕ) → encode instr ≡ some word → (word < 2 ^ 32) × (decode word ≡ some instr))
+      → is_some (exec_instr rights instr before) ≡ true
+      → MayRun image rights before
+  first instr code round_trip runs =
+      let (w, fetched, decoded) = checked_opcode instr instr code round_trip in
+      record { word = w; instr = instr; fetched = fetched; decoded = decoded; runs = runs }
+
+  subtract : (n : ℕ)
+      → AtArm64 image (sub_imm scratch0 r_sp n scratch1) before.registers.pc
+      → MayRun image rights before
+  unfolding sub_imm mov64
+  subtract n placed =
+      by_test (ltb n 4096)
+        (λ small.
+          let emits : eqb n 0 && eqb scratch0 r_sp ≡ false = grind_qf only in
+          first (add_sub_imm 1 1 0 0 n r_sp scratch0) (rw (small, emits) at placed)
+            (rt_add_sub_imm 1 1 0 0 n r_sp scratch0) refl)
+        λ large.
+          by_test (ltb n (4096 * 4096) && eqb (n % 4096) 0)
+            (λ pages.
+              first (add_sub_imm 1 1 0 1 (n / 4096) r_sp scratch0) (rw (large, pages) at placed)
+                (rt_add_sub_imm 1 1 0 1 (n / 4096) r_sp scratch0) refl)
+            λ full.
+              let part = n % 2 ^ 64 % 65536 in
+              let mov = first_arm64 (first_arm64 (rw (large, full) at placed)) in
+              first (mov_wide true movz 0 part scratch1) mov (rt_movz 0 part scratch1) refl
+
+pub can_enter :
+    (link : Loaded) (callee : Callee) (offset : ℕ) (rights : Rights) (before : Cpu Registers)
+    → (host link).places (function_item callee) ≡ some offset
+    → before.registers.pc ≡ base link + offset
+    → MayRun (image link) rights before
+unfolding function_code or_stub prologue open_frame stack_guard image_base_at
+can_enter link callee offset rights before found pc =
+    let h = host link in
+    let program = h.setting.program in
+    let code = compiled program.declarations h.places (program.functions callee.id) callee offset in
+    let placed = function_placed link callee offset found in
+    by_test (is_valid code)
+      (λ valid.
+        let (prepared, _, body) = compiled_body h callee offset (rw valid at placed) in
+        let guard = first_arm64 (first_arm64 (first_arm64 body)) in
+        subtract (image link) rights before (16 + prepared.plan.size + temporary_bytes)
+          (moved_arm64 (sym pc) (first_arm64 guard)))
+      λ invalid.
+        let (_, _, jump, _) = stub_target offset (rw invalid at placed) in
+        first (image link) rights before (adr false 0 scratch1)
+          (moved_arm64 (sym pc) (first_arm64 (first_arm64 jump)))
+          (λ w encoded. rw (← some-injective _ w encoded) (omega, refl)) refl
 
 -- Image-base recovery and the overflow transfer both subtract a fixed delta from PC.
 pub record Addressed (source target : Cpu Registers) (address : ℕ) : Type 0 where

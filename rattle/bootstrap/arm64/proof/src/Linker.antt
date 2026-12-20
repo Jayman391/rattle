@@ -678,7 +678,7 @@ mod _ (link : Loaded) where
           ];
   }
 
-  same_code : code_bytes image ≡ code_bytes initial
+  pub same_code : code_bytes image ≡ code_bytes initial
   same_code =
       fun_ext λ a. by_test (in_range initial.code a) (λ inside. rw inside) λ outside. rw outside
 

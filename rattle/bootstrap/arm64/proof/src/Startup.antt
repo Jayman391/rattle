@@ -7,7 +7,7 @@ from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
 from Rattle.object.types use PointersEnd, PointersStart
 from RattleArm64.Decode use decode, encode
 from RattleArm64.Memory use seen_by
-from RattleArm64.Step use Registers, advance, exec_instr, read_xzr, write_xzr
+from RattleArm64.Step use Registers, advance, exec_instr, fetch_word, read_xzr, write_xzr
 from RattleArm64.Syntax use
     Instr, add_sub_shift, adr, blr, branch_reg, logical_shift, mov_wide, movz, op_orr
 from RattleArm64.Words use lsl
@@ -138,6 +138,16 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
   abbrev placed : Code → ℕ → Type 0
   placed = AtArm64 (image_of_process p)
 
+  pub fetched_word : (addr w : ℕ)
+      → fetch_word (image_of_process p) addr ≡ some w
+      → (p.loaded.table.resolve addr ≡ std.Option.none) × (fetch_exec_word p addr ≡ some w)
+  fetched_word addr w fetched =
+      let off = addr - base in
+      let range : (base + off ≡ addr) × (off % 4 ≡ 0) × (off + 4 ≤ file.text.filesize) =
+        grind_qf only (valid, fetched, backed) in
+      let (free, got) = fetch_text_word dest file launch valid off range.1 range.2 in
+      (rw range.0 at free, grind_qf only (fetched, got, range.0))
+
   pub fetched : (instr : Instr) (addr : ℕ)
       → placed (emit instr) addr
       → (opcode : ℕ) × (encode instr ≡ some opcode)
@@ -145,11 +155,8 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
         × (p.loaded.table.resolve addr ≡ std.Option.none)
   fetched instr addr code =
       let (opcode, enc, at) = emit_at instr code in
-      let off = addr - base in
-      let range : (base + off ≡ addr) × (off % 4 ≡ 0) × (off + 4 ≤ file.text.filesize) =
-        grind_qf only (valid, at, backed) in
-      let (free, got) = fetch_text_word dest file launch valid off range.1 range.2 in
-      (opcode, enc, λ small. grind_qf only (at, got, small, range.0), rw range.0 at free)
+      let (free, got) = fetched_word addr _ at in
+      (opcode, enc, λ small. grind_qf only (got, small), free)
 
   mod _ (q : DarwinProcess) (active : Active p q) (goal : DarwinProcess) where
     abbrev From : Registers → Type 0

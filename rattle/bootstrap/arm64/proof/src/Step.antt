@@ -11,8 +11,8 @@ from Rattle.assembler.specs.Machine use byte_count, load, stored
 from RattleArm64.Decode use decode, encode
 from RattleArm64.Processor use Abi, arm64
 from RattleArm64.Step use
-    MayRun, Registers, Step, all_read, all_write, exec_instr, fetch_word, is_stxr_fail, read_sp,
-    read_xzr, write_sp, write_xzr
+    MayRun, Registers, all_read, all_write, exec_instr, fetch_word, is_stxr_fail, read_sp, read_xzr,
+    step_outcome, write_sp, write_xzr
 from RattleArm64.Syntax use
     Instr, MovWideKind, add_sub_ext, add_sub_imm, atomic_size_bytes, branch_cond, branch_imm,
     load_store, load_u, logical_shift, mov_wide, movk, movz, op_orr, store_m, unsigned_off
@@ -43,7 +43,7 @@ from native.Bool use eqb, ltb
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, not, true, xor, ◌&&◌
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
-from std.Option use some
+from std.Option use some, some-injective
 from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ---- Byte load/store bridge between `RattleArm64.Words` and `Rattle.assembler.specs.Machine`
@@ -337,6 +337,15 @@ constant_steps image rd val from regs rd_lt placed at_pc P step last =
           (step movk 3 h3 (from + 12) r2 r3 m3 (rt_movk 3 h3 rd)
             (λ _ _. grind_qf only (low, rd_lt, c3_eq)) refl last)))
 
+pub checked_opcode : {image : Image} {pc : ℕ} (instr decoded : Instr)
+    → AtArm64 image (emit instr) pc
+    → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some decoded))
+    → (w : ℕ) × (fetch_word image pc ≡ some w) × (decode w ≡ some decoded)
+checked_opcode instr decoded placed round_trip =
+    let (w, encoded, fetched) = emit_at instr placed in
+    let (small, back) = round_trip w encoded in
+    let exact : w % 2 ^ 32 ≡ w = omega only small in (w, rw exact at fetched, back)
+
 mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
   same_meta_after : {now : State (arm64 abi)} {after : Cpu Registers}
       → SameMeta now (after_instruction (arm64 abi) setting now after)
@@ -397,11 +406,8 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
       → Reaches (arm64 abi) setting Goal (after_instruction (arm64 abi) setting now after)
       → Reaches (arm64 abi) setting Goal now
   step_det instr decoded from now after placed rt no_fail ok at_pc rest =
-      let (w, enc, fetched_mod) = emit_at instr placed in
-      let (w_lt, dec) = rt w enc in
-      let fetched : fetch_word setting.image now.cpu.registers.pc ≡ some w =
-        subst (λ x. fetch_word setting.image x ≡ some w) (sym at_pc)
-          (subst (λ v. fetch_word setting.image from ≡ some v) (omega only w_lt) fetched_mod) in
+      let (w, at, dec) = checked_opcode instr decoded placed rt in
+      let fetched : fetch_word setting.image now.cpu.registers.pc ≡ some w = rw at_pc at in
       let may : MayRun setting.image (plain_rights (arm64 abi) setting now) now.cpu = record {
         word = w;
         instr = decoded;
@@ -409,15 +415,13 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
         decoded = dec;
         runs = grind_qf only ok;
       } in
-      by_instruction may λ cpu step. elim step [
-        | Step.retires w' it' f' d' ok' ↦
-            let same_c : cpu ≡ after = grind_qf only (fetched, f', dec, d', ok, ok') in
+      by_instruction may λ cpu step. elim (step_outcome fetched dec step) [
+        | inl result ↦
+            let same = some-injective cpu after (sym result ∙ ok) in
             subst
               (λ c. Reaches (arm64 abi) setting Goal (after_instruction (arm64 abi) setting now c))
-              (sym same_c) rest
-        | Step.stxr_fails w' it' f' d' _ fail' ↦
-            let same_i : it' ≡ decoded = grind_qf only (fetched, f', dec, d') in
-            absurd (no_fail cpu (subst (λ i. is_stxr_fail i now.cpu cpu) same_i fail'))
+              (sym same) rest
+        | inr failure ↦ absurd (no_fail cpu failure)
       ]
 
   pub emit_runs : (instr : Instr) (from : ℕ) (now : State (arm64 abi)) (after : Cpu Registers)
