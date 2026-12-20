@@ -34,7 +34,7 @@ from RattleGuarantees.Crates use CrateCode, link, with_id
 from RattleGuarantees.Guarantee use main_call
 from RattleGuarantees.Typed use CrateHeaders, ProgramIsTyped, next_crate, no_crates
 from RattleIntegers.Integer use negsuc, pos, ℤ
-from RattleLanguage.Options use all, any, bind, find, is_some
+from RattleLanguage.Options use all, any, bind, find, is_some, traverse
 from RattleLanguage.Syntax use
     Constants, Function, Generics, Static, StaticId, ThreadLocal, Ty, add, aggregate_constant, arm,
     assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, deref, eq, exit,
@@ -43,7 +43,7 @@ from RattleLanguage.Syntax use
     switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u128, u64, u8,
     unary, unmap_pages, wrapping, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
-from RattleLanguage.Value use Value
+from RattleLanguage.Value use Callee, Value
 from RattleLemmas.Digits use to_le_bytes
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Text use codes
@@ -56,7 +56,7 @@ from RattleMini.Item use Item, function_item, local_item, routine_item, static_i
 from RattleMini.Linker.Slots use slot_for
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at
-from RattleMiniArm64.Code use bytes_of, is_valid, jump_back, mov64_fixed, size_of
+from RattleMiniArm64.Code use Code, bytes_of, is_valid, jump_back, mov64_fixed, size_of
 from RattleMiniArm64.Control use compiled
 from RattleMiniArm64.Directory use
     Batches, Entries, Entry, Hints, Sizes, batch, entry, file_end, hash, no_entries, offset_of,
@@ -488,6 +488,17 @@ smoke_piece_count = piece_count smoke_hints
 
 pub smoke_piece : Destination → (index : ℕ) → Option (List ℕ)
 smoke_piece = program_piece smoke_source smoke_ids smoke_hints
+
+-- Use the compiler output before the linker can replace a failed function with a stub.
+pub smoke_bodies : Option (List (ℕ × Code))
+smoke_bodies = traverse body smoke_code.functions
+  where
+    body : ℕ × Function → Option (ℕ × Code)
+    body (id, f) =
+        let callee : Callee = record { id = id; generic_args = [] } in
+        bind (places smoke_hints (function_item callee)) λ start.
+          some
+            (start, compiled smoke_program.declarations (places smoke_hints) (some f) callee start)
 
 pub smoke_layout : Option (ℕ × ℕ × ℕ × ℕ)
 smoke_layout = bind (places smoke_hints (function_item (main_callee smoke_source))) λ main.

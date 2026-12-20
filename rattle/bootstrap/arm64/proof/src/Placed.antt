@@ -14,27 +14,92 @@ from RattleArm64.Syntax use
     Instr, add_sub_ext, add_sub_imm, branch_cond, branch_imm, load_s64, load_store, load_u,
     mov_wide, movk, movz, store_m, unsigned_off
 from RattleArm64.Words use Condition, uxtx
+from RattleDarwinProcess.MachO use Destination, MachOFile
+from RattleDarwinProcess.Process use
+    DarwinLaunch, image_of_process, init_process, is_valid_launch, loaded_byte
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use All
 from RattleMini.Code use
-    Code, bytes_before, given, invalid, is_valid, mention, nothing, parts_of, piece, size_of, ◌++◌
+    Code, bytes_before, bytes_of, given, invalid, is_valid, mention, nothing, parts_of, piece,
+    size_of, ◌++◌
 from RattleMini.Item use Item
 from RattleMini.Statements.Calls use or_invalid
 from RattleMiniArm64.Code use
     add_imm, assemble, emit, invert_cond, jump, jump_back, jump_if, jump_if_size, jump_size,
     load_at, load_below, mov64, mov64_fixed, scratch0, store_at, store_below, sub_imm, width_size
 from RattleMiniProof.Machine.Placed use
-    At, ends_low, first_of, given_code, moved_to, not_invalid, past, rest_of, size_of-join,
-    size_of-nothing, split, was_given
-from native.Bool use eqb, ltb
+    At, ends_low, first_of, given_code, has_size, moved_to, not_invalid, past, rest_of,
+    size_of-join, size_of-nothing, split, was_given
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, get_or-drop, get_or-take, take
 from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], head-eq_of_cons-eq, map, tail-eq_of_cons-eq, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub record AtArm64 (image : Image) (code : Code) (from : ℕ) : Type 0 where
   pub placed : At (code_bytes image) code from
   pub aligned : from % 4 ≡ 0
+
+-- The function model supplies entries and data addresses separately. For code
+-- placement only the bytes in the executable segment have to agree.
+pub loaded_code : (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
+    → is_valid_launch dest file launch ≡ true
+    → (image : Image) → code_bytes image ≡ code_bytes (image_of_process (init_process file launch))
+    → (code : Code) (offset : ℕ) → is_valid code ≡ true
+    → offset % 4 ≡ 0
+    → offset + size_of code ≤ file.text.filesize
+    → take (size_of code) (drop offset file.bytes) ≡ bytes_of code
+    → AtArm64 image code (launch.slide + file.text.vmaddr + offset)
+loaded_code dest file launch valid image same code offset ok aligned fits matches =
+    let start = launch.slide + file.text.vmaddr in
+    let size = has_size code ok in
+    record {
+      aligned = grind_qf only (valid, aligned);
+      placed = record {
+        is_valid = ok;
+        has_text = record {
+          in_user_space = grind_qf only (valid, size, fits);
+          byte = λ i inside.
+              let low : i < size_of code = omega only (inside, size) in
+              let (value, perms, text, _) =
+                loaded_byte dest file launch valid (offset + i) (omega only (low, fits)) in
+              let pos : start + offset + i ≡ start + (offset + i) = omega in
+              let byte : get_or file.bytes (offset + i) 0 ≡ get_or (bytes_of code) i 0 =
+                sym (get_or-drop offset file.bytes i 0)
+                ∙ sym (get_or-take (size_of code) (drop offset file.bytes) i 0 low)
+                ∙ ap (λ bytes. get_or bytes i 0) matches in
+              ap (λ (read : ℕ → Option ℕ). read (start + offset + i)) same
+              ∙ grind_qf only (pos, text, perms, value, byte);
+        };
+      };
+    }
+
+-- Check every body, even those that a particular execution never calls.
+pub loaded_functions : (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
+    → is_valid_launch dest file launch ≡ true
+    → (bodies : List (ℕ × Code))
+    → all
+        (λ fn. is_valid fn.1 && eqb (fn.0 % 4) 0 && leb (fn.0 + size_of fn.1) file.text.filesize)
+        bodies
+      ≡ true
+    → map (λ fn. take (size_of fn.1) (drop fn.0 file.bytes)) bodies
+      ≡ map (λ fn. bytes_of fn.1) bodies
+    → All
+        (λ fn.
+          AtArm64
+            (image_of_process (init_process file launch))
+            fn.1
+            (launch.slide + file.text.vmaddr + fn.0))
+        bodies
+loaded_functions _ _ _ _ [] _ _ = tt
+loaded_functions dest file launch valid ((offset, code) ∷ rest) ok matches =
+    (loaded_code dest file launch valid (image_of_process (init_process file launch)) refl code
+        offset (grind_qf only ok) (grind_qf only ok) (grind_qf only ok)
+        (head-eq_of_cons-eq matches),
+      loaded_functions dest file launch valid rest (grind_qf only ok) (tail-eq_of_cons-eq matches))
 
 -- ---- Size alignment (`size_of code % 4 ≡ 0`)
 

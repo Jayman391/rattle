@@ -234,7 +234,7 @@ fetch_exec_word p pc = cond (is_exec_pc p.perms pc) (fetch_word (image_of_proces
 -- and GOT binding. The stack, guard, errno and trampoline island stay out.
 mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
     (valid : is_valid_launch dest f launch ≡ true) where
-  loaded_byte : (off : ℕ)
+  pub loaded_byte : (off : ℕ)
       → off < f.text.filesize
       → let addr = launch.slide + f.text.vmaddr + off in
         let initial = init_process f launch in

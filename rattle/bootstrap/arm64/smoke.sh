@@ -30,7 +30,8 @@ work=$(mktemp -d "$here/backend/smoke.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/src"
-jq '.name = "RattleMiniArm64Smoke" | .mounts.RattleMiniArm64Tests = "../tests"' \
+jq '.name = "RattleMiniArm64Smoke" | .mounts.RattleMiniArm64Tests = "../tests"
+    | .mounts.RattleMiniArm64Proof = "../../proof"' \
   "$here/backend/tests/antt-project.json" > "$work/antt-project.json"
 
 # Evaluates the test library's NAME, of type TYPE, and prints its normal form.
@@ -40,7 +41,7 @@ evaluate() {
   cat > "$work/src/$module.antt" <<SOURCE
 from Prim.Native.Nat use ℕ
 from RattleDarwinProcess.MachO use $dest
-from RattleMiniArm64Tests use smoke_piece, smoke_piece_count, smoke_layout
+from RattleMiniArm64Tests use smoke_bodies, smoke_piece, smoke_piece_count, smoke_layout
 from std.List use List
 from std.Option use Option
 
@@ -73,17 +74,20 @@ check_image() {
   ')
   printf 'pub mod %s\n' "$module" >> "$work/src/Lib.antt"
   cat > "$work/src/$module.antt" <<SOURCE
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌+◌
 from RattleDarwinProcess.MachO use $dest, MachOFile, matches_executable_bytes
-from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Reachable, init_process, is_valid_launch
+from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Reachable, image_of_process, init_process, is_valid_launch
 from RattleDarwinProcessTests use Reached, run_calls, test_table
+from RattleLanguage.Proofs.Options use All
+from RattleMini.Code use Code, bytes_before, is_valid
 from RattleMiniArm64.MachO use linkedit_layout
+from RattleMiniArm64Proof.Placed use AtArm64, loaded_functions
 from RattleMiniArm64Tests use
     MatchesMIR, Overflowed, constrained_stack, run_guard, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
     short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
 from native.List use replicate
 from std.Bool use false, true
-from std.List use [], ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use get
 from std.Path use refl, ◌≡◌
 
@@ -94,6 +98,15 @@ abbrev file : MachOFile
 file = smoke_image $dest layout [
 $rows
 ]
+
+abbrev functions : List (ℕ × Code)
+functions = get ($bodies) tt
+
+pub placed : (launch : DarwinLaunch) → is_valid_launch $dest file launch ≡ true
+    → All (λ (fn : ℕ × Code). AtArm64 (image_of_process (init_process file launch))
+        fn.1 (launch.slide + file.text.vmaddr + fn.0)) functions
+unfolding is_valid bytes_before replicate Rattle.object.specs.Code.little_endian
+placed launch valid = loaded_functions $dest file launch valid functions refl refl
 
 pub start : (launch : DarwinLaunch) → is_valid_launch $dest file launch ≡ true
     → Reachable (init_process file launch) (after_args file launch)
@@ -141,6 +154,7 @@ SOURCE
   "$antt" check --no-cache "$work/src/$module.antt"
 }
 
+bodies=$(evaluate Bodies 'Option (List (ℕ × RattleMini.Code.Code))' smoke_bodies)
 layout=$(evaluate Layout 'Option (ℕ × ℕ × ℕ × ℕ)' smoke_layout)
 if "$check_only"; then
   check_image Image "$2"
