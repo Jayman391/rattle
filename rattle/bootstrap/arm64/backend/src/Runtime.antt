@@ -9,10 +9,9 @@ from Prim.Native.String use String, ◌++◌ as str_append
 from Rattle.assembler.specs.Instructions use Bits64
 from Rattle.base.specs.Item use item_id
 from Rattle.object.specs.Object use Definition
-from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use
     MapPages, Overflow, Panic, PointersEnd, PointersStart, RemapPages, Spawn, Start, UnmapPages,
-    Wait, Wake, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+    Wait, Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
 from Rattle.runtime.specs.Inputs use bounds_symbol
 from RattleArm64.Syntax use
     add_sub_imm, add_sub_shift, bitfield, blr, br, branch_cond, branch_reg, brk, load_store,
@@ -21,11 +20,14 @@ from RattleArm64.Words use Condition, eq, lsl, ne
 from RattleDarwin.Rows use DarwinRow, ResultKind, darwin_rows, pointer_r, wide_r
 from RattleLanguage.Options use bind, only_if, ◌>>=◌
 from RattleLemmas.Text use codes
+from RattleMini.Control use routine_named
 from RattleMini.Item use Places, routine_item, static_item
+from RattleMini.Linker.Slots use named
+from RattleMini.Program use as_contents
 from RattleMiniArm64.Code use
-    Code, add_imm, bytes_of, emit, invalid, is_valid, jump, jump_back, jump_if, jump_if_size, jump_size,
-    load_at, mov64, mov64_fixed, mov_from_sp, mov_reg, nothing, scratch0, scratch1, size_of, store_at,
-    sub_imm, ◌++◌
+    Code, add_imm, emit, invalid, is_valid, jump, jump_back, jump_if, jump_if_size, jump_size,
+    load_at, mov64, mov64_fixed, mov_from_sp, mov_reg, nothing, scratch0, scratch1, size_of,
+    store_at, sub_imm, ◌++◌
 from RattleMiniArm64.Directory use Sizes, marker_offset
 from RattleMiniArm64.MachO use got_slot_index, got_slot_offset, same_str
 from RattleMiniArm64.Statements.Calls use image_base_at
@@ -45,16 +47,8 @@ table_space = 16384
 abbrev pub os_clock_mach_absolute_time : ℕ
 os_clock_mach_absolute_time = 32
 
-abbrev pub definition : Symbol → Contents → Definition
-definition symbol contents = record {
-  declaration = record { symbol = symbol; name = []; interface = [] };
-  contents = contents;
-}
-
 abbrev pub as_def : Symbol → Code → Option Definition
-as_def symbol code =
-    only_if (is_valid code)
-      (definition symbol (Kinds.Code (record { bytes = bytes_of code; relocations = [] })))
+as_def symbol code = only_if (is_valid code) (named symbol (as_contents code))
 
 -- Emit `x16 = *(image_base + got_slot_offset sizes idx)` at file offset `here_off`.
 -- Clobbers only `x16` and `x17`, preserving `x0..x7` untouched.
@@ -272,8 +266,7 @@ posix_syscall_code sizes here_off row =
     let head =
       push_fp_lr
       ++ cond row.last_is_variadic
-          (sub_imm 31 31 16 scratch0 ++ store_at Bits64 31 0 (length row.params - 1))
-          nothing in
+          (sub_imm 31 31 16 scratch0 ++ store_at Bits64 31 0 (length row.params - 1)) nothing in
     let call_sym =
       load_got_at sizes (here_off + size_of head) (str_append "_" row.name)
       ++ emit (branch_reg blr scratch0)
@@ -287,18 +280,18 @@ posix_syscall_code sizes here_off row =
       ++ emit (add_sub_shift true true false lsl 0 0 31 0) in
     head ++ call_sym ++ check_err ++ jump_if ne (size_of handle_err) ++ handle_err ++ pop_fp_lr_ret
 
+abbrev pub row_code : Sizes → DarwinRow → (offset : ℕ) → Code
+row_code sizes row off =
+    cond (same_str row.name "_exit" || same_str row.name "exit_group") (exit_syscall_code sizes off)
+      (cond (same_str row.name "report") (report_code sizes off) (
+        cond (same_str row.name "getdirentries64")
+          (mov64 0 (2 ^ 64 - 78) ++ emit (branch_reg ret 30)) (posix_syscall_code sizes off row)))
+
 unfoldable pub row_definition : Sizes → Places → DarwinRow → Option Definition
 row_definition sizes places row =
-    let sym = Symbol.Runtime (Runtime.SystemCall (item_id [ codes row.name ])) in
-    bind (places (routine_item (Runtime.SystemCall (item_id [ codes row.name ])))) λ off.
-      let code : Code =
-        cond (same_str row.name "_exit" || same_str row.name "exit_group")
-          (exit_syscall_code sizes off)
-          (cond (same_str row.name "report") (report_code sizes off) (
-            cond (same_str row.name "getdirentries64")
-              (mov64 0 (2 ^ 64 - 78) ++ emit (branch_reg ret 30))
-              (posix_syscall_code sizes off row))) in
-      as_def sym code
+    let name = routine_named row.name in
+    bind (places (routine_item name))
+      λ offset. as_def (Symbol.Runtime name) (row_code sizes row offset)
 
 unfoldable pub calls_among :
     Sizes → Places → (wanted : ℕ → Bool) → List DarwinRow → Option (List Definition)
@@ -329,7 +322,7 @@ runtime_definitions sizes places wanted main_off stack_size = do
   d_wait ← as_def (Symbol.Runtime Wait) (wait_code sizes wait_off)
   d_wake ← as_def (Symbol.Runtime Wake) (wake_code sizes wake_off)
   calls ← calls_among sizes places wanted darwin_rows
-  let bounds = definition bounds_symbol (Kinds.Zeroed 48 8)
+  let bounds = named bounds_symbol (Kinds.Zeroed 48 8)
   some (
       bounds ∷ d_start ∷ d_panic ∷ d_overflow ∷ d_map ∷ d_unmap ∷ d_remap ∷ d_spawn ∷ d_wait
       ∷ d_wake ∷ calls)

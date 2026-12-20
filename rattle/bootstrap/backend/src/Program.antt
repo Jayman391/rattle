@@ -116,16 +116,19 @@ mod _ (source : Source) (ids : List StaticId) where
           let code = or_stub source.declarations known body offset in only_if (is_valid code) code
     code_for _ _ = none
 
+    abbrev pub data_for : Item → Option Contents
+    data_for (descriptor_item callee) = contents_of known (descriptor_datum callee)
+    data_for (table_item it) = bind (table_datum source.declarations it) (contents_of known)
+    data_for (static_item id) = bind (only_if (is_among ids id) tt) λ _.
+        bind (source.statics id)
+          λ it. bind (static_datum source.declarations (is_among ids) known it) (contents_of known)
+    data_for (local_item id) = local_contents source.declarations id
+    data_for _ = none
+
     unfoldable pub define : Item → (offset : ℕ) → Option Contents
     define (function_item callee) offset =
         bind (code_for (function_item callee) offset) λ code. some (as_contents code)
-    define (descriptor_item callee) _ = contents_of known (descriptor_datum callee)
-    define (table_item it) _ = bind (table_datum source.declarations it) (contents_of known)
-    define (static_item id) _ = bind (only_if (is_among ids id) tt) λ _.
-        bind (source.statics id)
-          λ it. bind (static_datum source.declarations (is_among ids) known it) (contents_of known)
-    define (local_item id) _ = local_contents source.declarations id
-    define _ _ = none
+    define item _ = data_for item
 
     abbrev pub has_static : StaticId → Bool
     has_static id = elim (source.statics id) [

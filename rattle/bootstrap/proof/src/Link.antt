@@ -34,7 +34,7 @@ from RattleMini.Item use Item, routine_item
 from RattleMini.Linker use is_placed
 from RattleMini.Linker.Directory use
     Entry, Hints, end_of_image, is_defined, is_listed, offset_of, places
-from RattleMini.Linker.Slots use has_targets, is_from_runtime, item_named, named
+from RattleMini.Linker.Slots use elf, has_targets, is_from_runtime, item_named, named
 from RattleMini.Symbols use symbol_at
 from RattleMiniProof.Link.Claim use
     ArePieces, IsItem, IsLinked, IsOwn, definition_for, file_from, whole
@@ -75,9 +75,11 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
   abbrev made : Entry → Definition
   made = definition_for hints runtime define
 
-  laid_at : (at : Entry) → Contains (all_entries hints) at → IsLaid hints runtime define it.body at
+  laid_at : (at : Entry)
+      → Contains (all_entries hints) at
+      → IsLaid hints runtime define (elf hints) 4096 it.body at
   laid_at at =
-      All-Contains (IsLaid hints runtime define it.body) (all_entries hints) at
+      All-Contains (IsLaid hints runtime define (elf hints) 4096 it.body) (all_entries hints) at
         (are_laid hints runtime define it)
 
   is_named : (at : Entry)

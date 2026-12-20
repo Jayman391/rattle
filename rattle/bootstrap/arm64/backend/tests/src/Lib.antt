@@ -318,7 +318,7 @@ smoke_code = record {
 abbrev pub smoke_program : Program
 smoke_program = link apple_arm64 (record { max_type_depth = 64 }) darwin_calls [ smoke_code ]
 
-abbrev smoke_source : Source
+abbrev pub smoke_source : Source
 smoke_source = record {
   declarations = smoke_program.declarations;
   functions = smoke_program.functions;
@@ -326,7 +326,7 @@ smoke_source = record {
   main = 0;
 }
 
-abbrev smoke_ids : List StaticId
+abbrev pub smoke_ids : List StaticId
 smoke_ids = map (λ (s : Static). s.id) smoke_program.statics
 
 pub source_is_linked : program_of smoke_source smoke_ids ≡ smoke_program
@@ -442,7 +442,7 @@ smoke_sizes = record {
   locals = 16;
 }
 
-abbrev smoke_hints : Hints
+abbrev pub smoke_hints : Hints
 smoke_hints =
     let (ts, t_end) = place_seq (start_of smoke_sizes Text) smoke_text_items in
     record {
@@ -461,6 +461,45 @@ smoke_hints =
           single_batch (start_of smoke_sizes ThreadLocals) (start_of smoke_sizes ThreadLocals + 16)
             0 [ record { item = local_item 20; offset = start_of smoke_sizes ThreadLocals } ];
     }
+
+-- The two jobs immediately before __LINKEDIT reserve memory without emitting bytes.
+-- Put each entry at the end of its batch to check that both jobs reject it.
+mod _ (overrun : Bool) where
+  abbrev storage : Hints
+  storage =
+      let sizes = record smoke_sizes { text = 0 } in
+      let part = λ (start size : ℕ) (item : Item).
+        single_batch start (start + size) 0
+          [ record { item = item; offset = cond overrun (start + size) start } ] in
+      record smoke_hints {
+        sizes = sizes;
+        bss = part (start_of sizes Bss) sizes.bss (static_item 2001);
+        locals = part (start_of sizes ThreadLocals) sizes.locals (local_item 20);
+      }
+
+  abbrev zero_fill : ℕ → Option (List ℕ)
+  zero_fill distance =
+      RattleMiniArm64.Linker.piece storage mac
+        (λ _.
+          [ RattleMini.Linker.Slots.named (Symbol.Static 2001) (Rattle.object.types.Zeroed 48 8) ])
+        (RattleMiniArm64.Program.define smoke_source smoke_ids (places storage))
+        (piece_count storage - distance)
+
+pub checks_zero_fill :
+    (zero_fill false 3 ≡ some [])
+    × (zero_fill false 2 ≡ some [])
+    × (zero_fill true 3 ≡ none)
+    × (zero_fill true 2 ≡ none)
+unfolding RattleMiniArm64.Program.define RattleMini.Data.local_contents RattleMini.Layouts.extent
+    RattleMini.Settled.settled RattleMini.Layouts.level piece_count RattleMiniArm64.Linker.piece
+    RattleMiniArm64.Linker.piece_for RattleMiniArm64.Linker.jobs RattleMiniArm64.Linker.bytes_for
+    RattleMini.Linker.Slots.lay RattleMini.Linker.Slots.definition_at
+    RattleMini.Linker.Slots.is_fine RattleMini.Linker.Directory.look_up
+    RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items
+    RattleMini.Linker.Directory.compare_symbols RattleMini.Linker.Directory.same_symbol
+    RattleMini.Linker.Directory.hash offset_of RattleMini.Linker.Directory.places slot_for
+    RattleMini.Linker.pack
+checks_zero_fill = (refl, refl, refl, refl)
 
 -- ---- Focused `Code` position-invariance checks
 

@@ -10,16 +10,14 @@ from Rattle.object.types use
     FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
     symbol-Marker as Marker, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from RattleDarwinProcess.MachO use darwin_page_size
-from RattleLanguage.Options use bind, is_some, only_if
-from RattleMini.Item use Item, Places, function_item, local_item, routine_item, static_item
+from RattleLanguage.Options use is_some
+from RattleMini.Item use local_item, routine_item, static_item
 pub from RattleMini.Linker.Directory use
     Batch, Batches, Entries, Entry, Hints, Sizes, batch, batches_before, compare_items,
-    compare_symbols, entries_before, entries_of, entry, hash, no_entries, same_item, same_symbol,
-    search, search_all, search_entries, split
-from RattleMini.Symbols use symbol_at
-from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
-from std.Option use Option, none, some
+    compare_symbols, entries_before, entries_of, entry, entry_for, hash, is_defined, is_listed,
+    look_up, no_entries, place_or_zero, places, same_item, same_symbol, search, search_all,
+    search_entries, sections_for, split
+from std.Bool use Bool
 
 -- Round up strictly to a multiple of 16 KiB (so non-empty pages never alias neighbors).
 abbrev pub in_pages_16k : (size : ℕ) → ℕ
@@ -72,57 +70,19 @@ marker_offset sizes LocalsEnd = end_of_image sizes
 marker_offset _ LocalsAlign = darwin_page_size
 
 mod _ (hints : Hints) where
-  abbrev pub sections_for : Item → List Batches
-  sections_for (function_item _) = [ hints.text ]
-  sections_for (local_item _) = [ hints.locals ]
-  sections_for (routine_item _) = [ hints.text, hints.bss ]
-  sections_for _ = [ hints.variables, hints.rodata, hints.bss ]
-
-  unfoldable pub look_up : Item → Option Entry
-  look_up item =
-      bind (search_all (λ key _. key) (hash item) (sections_for item))
-        λ it. only_if (same_item it.item item) it
-
-  unfoldable pub places : Places
-  places item = bind (look_up item) λ it. some it.offset
-
-  abbrev pub place_or_zero : Item → ℕ
-  place_or_zero item = elim (places item) [ some offset ↦ offset | none ↦ 0 ]
-
   -- Whether the program makes the system call with this item id, that is, places its wrapper.
   abbrev pub calls_made : ℕ → Bool
-  calls_made id = is_some (places (routine_item (Runtime.SystemCall id)))
+  calls_made id = is_some (places hints (routine_item (Runtime.SystemCall id)))
 
   abbrev pub claimed_offset : Symbol → ℕ
   claimed_offset (Symbol.Function offset) = offset
   claimed_offset (Symbol.Descriptors offset) = offset
   claimed_offset (Symbol.Recipe offset) = offset
-  claimed_offset (Symbol.Static id) = place_or_zero (static_item id)
-  claimed_offset (Symbol.ThreadLocal id) = place_or_zero (local_item id)
-  claimed_offset (Symbol.Runtime routine) = place_or_zero (routine_item routine)
+  claimed_offset (Symbol.Static id) = place_or_zero hints (static_item id)
+  claimed_offset (Symbol.ThreadLocal id) = place_or_zero hints (local_item id)
+  claimed_offset (Symbol.Runtime routine) = place_or_zero hints (routine_item routine)
   claimed_offset (Symbol.Marker it) = marker_offset hints.sizes it
   claimed_offset _ = 0
 
   unfoldable pub offset_of : Symbol → ℕ
   offset_of symbol = min (claimed_offset symbol) (end_of_image hints.sizes)
-
-  abbrev pub entry_for : Symbol → Option Entry
-  entry_for (Symbol.Function offset) = search_all (λ _ it. it) offset [ hints.text ]
-  entry_for (Symbol.Descriptors offset) =
-      search_all (λ _ it. it) offset [ hints.variables, hints.rodata ]
-  entry_for (Symbol.Recipe offset) =
-      search_all (λ _ it. it) offset [ hints.variables, hints.rodata ]
-  entry_for (Symbol.Static id) = look_up (static_item id)
-  entry_for (Symbol.ThreadLocal id) = look_up (local_item id)
-  entry_for (Symbol.Runtime routine) = look_up (routine_item routine)
-  entry_for _ = none
-
-  unfoldable pub is_listed : Symbol → Bool
-  is_listed symbol = elim (entry_for symbol) [
-    | some it ↦ same_symbol (symbol_at it.item it.offset) symbol
-    | none ↦ false
-  ]
-
-  abbrev pub is_defined : Symbol → Bool
-  is_defined (Symbol.Marker _) = true
-  is_defined symbol = is_listed symbol

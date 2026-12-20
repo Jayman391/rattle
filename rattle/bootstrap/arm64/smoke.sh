@@ -166,6 +166,7 @@ count=$(evaluate Count 'ℕ' smoke_piece_count)
 for ((index = 0; index < count; index++)); do
   piece=$(evaluate "Piece$index" 'Option (List ℕ)' "smoke_piece $dest $index")
   case $piece in
+    'std.Option.some std.List.[]') continue ;;
     std.Option.some*) ;;
     *) echo "piece $index has no value: $piece" >&2; exit 1 ;;
   esac
