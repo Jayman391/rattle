@@ -84,14 +84,9 @@ pop_fp_lr_ret =
     ++ emit (add_sub_imm 1 0 0 0 16 31 31)
     ++ emit (branch_reg ret 30)
 
--- ---- Entry point (`_start`)
--- Called by `dyld` with `x0=argc, x1=argv, x2=envp`, `sp` 16-byte aligned.
-unfoldable pub start_code : Sizes → (here_off main_off bounds_off stack_size : ℕ) → Code
-start_code sizes here_off main_off bounds_off stack_size =
-    let save_args = mov_reg 19 0 ++ mov_reg 20 1 ++ mov_reg 21 2 in
-    let base_seq = image_base_at 22 scratch1 (here_off + size_of save_args) in
-    let ptr_start = marker_offset sizes PointersStart in
-    let ptr_end = marker_offset sizes PointersEnd in
+-- X22 holds the image base. X23 advances from PointersStart to X24.
+abbrev pub relocation_loop : Code
+relocation_loop =
     let reloc_body =
       load_at Bits64 false 23 0 scratch0
       ++ load_at Bits64 false 23 16 scratch1
@@ -100,15 +95,26 @@ start_code sizes here_off main_off bounds_off stack_size =
       ++ store_at Bits64 scratch0 0 scratch1
       ++ emit (add_sub_imm 1 0 0 0 24 23 23) in
     let reloc_test = emit (add_sub_shift true true true lsl 24 0 23 31) in
-    let reloc_loop =
-      mov64_fixed 23 ptr_start
-      ++ emit (add_sub_shift true false false lsl 22 0 23 23)
-      ++ mov64_fixed 24 ptr_end
-      ++ emit (add_sub_shift true false false lsl 22 0 24 24)
-      ++ reloc_test
-      ++ jump_if Condition.cs (size_of reloc_body + jump_size)
-      ++ reloc_body
-      ++ jump_back (size_of reloc_test + jump_if_size + size_of reloc_body + jump_size) in
+    reloc_test
+    ++ jump_if Condition.cs (size_of reloc_body + jump_size)
+    ++ reloc_body
+    ++ jump_back (size_of reloc_test + jump_if_size + size_of reloc_body + jump_size)
+
+abbrev pub before_relocation : Sizes → (here_off : ℕ) → Code
+before_relocation sizes here_off =
+    let save_args = mov_reg 19 0 ++ mov_reg 20 1 ++ mov_reg 21 2 in
+    let base_seq = image_base_at 22 scratch1 (here_off + size_of save_args) in
+    let ptr_start = marker_offset sizes PointersStart in
+    let ptr_end = marker_offset sizes PointersEnd in
+    save_args
+    ++ base_seq
+    ++ mov64_fixed 23 ptr_start
+    ++ emit (add_sub_shift true false false lsl 22 0 23 23)
+    ++ mov64_fixed 24 ptr_end
+    ++ emit (add_sub_shift true false false lsl 22 0 24 24)
+
+abbrev pub after_relocation : Sizes → (main_off bounds_off stack_size : ℕ) → Code
+after_relocation sizes main_off bounds_off stack_size =
     let init_bounds : Code =
       let scan_body = emit (add_sub_imm 1 0 0 0 8 24 24) in
       let scan_test =
@@ -142,7 +148,15 @@ start_code sizes here_off main_off bounds_off stack_size =
       ++ emit (bitfield true ubfm 0 7 0 0)
       ++ call_got_x22 sizes "__exit"
       ++ emit (trap udf 0) in
-    save_args ++ base_seq ++ reloc_loop ++ init_bounds ++ setup_regs ++ call_main
+    init_bounds ++ setup_regs ++ call_main
+
+-- ---- Entry point (`_start`)
+-- Called by `dyld` with `x0=argc, x1=argv, x2=envp`, `sp` 16-byte aligned.
+unfoldable pub start_code : Sizes → (here_off main_off bounds_off stack_size : ℕ) → Code
+start_code sizes here_off main_off bounds_off stack_size =
+    before_relocation sizes here_off
+    ++ relocation_loop
+    ++ after_relocation sizes main_off bounds_off stack_size
 
 -- ---- Runtime allocator / sync routines
 

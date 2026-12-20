@@ -3,7 +3,7 @@
 
 -- Data seen by the relocation loop after dyld has bound the imports.
 
-from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Follows use AllPass
 from Rattle.link.specs.Internal.Bytes use HasAt
@@ -15,27 +15,40 @@ from Rattle.object.specs.Contents use pointers_of, size_of
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use MayBeFilled, entries_of, lists_items
-from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed, filled_in
+from RattleArm64.Step use Registers
 from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw
-from RattleDarwinProcess.MachO use GotSlot, darwin_page_size
-from RattleDarwinProcess.Process use DarwinProcess, init_process, loaded_constant, loaded_variable
+from RattleDarwinProcess.MachO use GotSlot, darwin_page_size, word
+from RattleDarwinProcess.Process use
+    DarwinProcess, Reachable, fetch_text_word, init_process, loaded_byte, loaded_constant,
+    loaded_variable
 from RattleLanguage.Bytes use range
 from RattleLanguage.Options use all
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Proofs.Quantifiers use All-map, All_of_all
+from RattleMini.Code use Code, bytes_of, size_of as code_size
+from RattleMini.Linker.Directory use Entry as Slot
 from RattleMini.Linker.Slots use is_pointer
+from RattleMiniArm64.Code use emit, jump, jump_back, jump_if, load_at, store_at
 from RattleMiniArm64.Directory use
     Sizes, calls_made, end_of_image, file_end, offset_of, places, start_of, text_end
 from RattleMiniArm64.Linker use bytes_from_pieces
 from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names, payload
-from RattleMiniArm64.Program use define, runtime_or_nothing
-from RattleMiniArm64Proof.Linker use Loaded, base, checked, file, relocations
+from RattleMiniArm64.Program use define, runtime_or_nothing, usual_config
+from RattleMiniArm64.Runtime use after_relocation, before_relocation, relocation_loop, start_code
+from RattleMiniArm64.Statements.Calls use image_base_at
+from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.Linker use Loaded, base, checked, core, file, relocations, start_placed
+from RattleMiniArm64Proof.Placed use size_of_emit_mod4, size_of_join_mod4
+from RattleMiniArm64Proof.RelocationLoop use Kept, Located, at_regs, opcode, run
 from RattleMiniProof.Link.Claim use definition_for
 from RattleMiniProof.Link.Entries use entries_in
+from RattleMiniProof.Machine.Placed use first_of, has_size, rest_of
 from native.Bool use leb
 from native.List use drop, get_or, get_or-drop, get_or-take, length
 from std.Bool use Bool, false, true
 from std.List use List, [], map, ◌∷◌
+from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 pub same_byte : (end : ℕ) (assembled published : List ℕ)
@@ -162,12 +175,13 @@ mod _ (link : Loaded) where
   abbrev pub end : ℕ
   end = start + sizes.pointers
 
+  abbrev made : Slot → Definition
+  made =
+      definition_for link.hints (runtime_or_nothing link.source link.ids link.hints)
+        (define link.source link.ids (places link.hints))
+
   abbrev definitions : List Definition
-  definitions =
-      map
-        (definition_for link.hints (runtime_or_nothing link.source link.ids link.hints)
-          (define link.source link.ids (places link.hints)))
-        (entries_in link.hints Data)
+  definitions = map made (entries_in link.hints Data)
 
   abbrev pub entries : List Entry
   entries = flat_map (entries_of (base link) (offset_of link.hints)) definitions
@@ -183,9 +197,6 @@ mod _ (link : Loaded) where
       let hints = link.hints in
       let run = (checked link).variables.1 in
       let pointers = (checked link).pointers.1 in
-      let made =
-        definition_for hints (runtime_or_nothing link.source link.ids hints)
-          (define link.source link.ids (places hints)) in
       let same : flat_map (pointer_entries (offset_of hints)) definitions
           ≡ relocations link.source link.ids hints link.dest =
         flat_map-map (pointer_entries (offset_of hints)) made (entries_in hints Data) in
@@ -228,3 +239,80 @@ mod _ (link : Loaded) where
             }))
         start (omega only (pointers, ap length same))
         λ i inside. (loaded.pointers i (rw (← same) inside)).0 ∙ ap (λ xs. get_or xs i 0) (sym same)
+
+  abbrev prefix : Code
+  prefix = before_relocation sizes (core link).start.0
+
+  abbrev loop_offset : ℕ
+  loop_offset = (file link).entryoff + code_size prefix
+
+  abbrev pub loop_pc : ℕ
+  loop_pc = base link + loop_offset
+
+  aligned : code_size prefix % 4 ≡ 0
+  unfolding image_base_at
+  aligned =
+      size_of_join_mod4 _ _
+        (size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+          (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (size_of_emit_mod4 _)))
+        (size_of_join_mod4 _ _
+          (size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+            (size_of_join_mod4 _ _ (size_of_mov64_fixed_mod4 _ _) (size_of_emit_mod4 _)))
+          (size_of_join_mod4 _ _ (size_of_mov64_fixed_mod4 _ _) (
+            size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+              (size_of_join_mod4 _ _ (size_of_mov64_fixed_mod4 _ _) (size_of_emit_mod4 _)))))
+
+  loop_bytes : (i : ℕ)
+      → i < 40
+      → (loop_offset + i < (file link).text.filesize)
+        × (get_or (file link).bytes (loop_offset + i) 0 ≡ get_or (bytes_of relocation_loop) i 0)
+  unfolding start_code emit jump jump_if jump_back load_at store_at RattleMini.Code.◌++◌
+      RattleMini.Code.parts_of RattleMini.Code.before RattleMini.Code.given
+  loop_bytes i inside =
+      let after =
+        after_relocation sizes (core link).main (core link).bounds usual_config.stack_size in
+      let code =
+        first_of {a = relocation_loop} {b = after}
+          (rest_of {a = prefix} (start_placed link).placed) in
+      let len : length (bytes_of relocation_loop) ≡ 40 = has_size relocation_loop code.is_valid in
+      let has = code.has_text.byte i (omega only (len, inside)) in
+      let fits : loop_offset + i < (file link).text.filesize = grind_qf only has in
+      let (read, perms, _, _) =
+        loaded_byte link.dest (file link) link.launch link.valid (loop_offset + i) fits in
+      (fits, grind_qf only (read, perms, has))
+
+  loop_at : Located process loop_pc
+  loop_at i offset inside =
+      let f = file link in
+      let last = (loop_bytes (i + 3) (omega only (inside, offset))).0 in
+      let bounds : (loop_offset + i) % 4 ≡ 0 = grind_qf only (link.valid, aligned, offset) in
+      let (outside, fetched) =
+        fetch_text_word link.dest f link.launch link.valid (loop_offset + i) bounds
+          (omega only last) in
+      let same : word f.bytes (loop_offset + i) ≡ opcode i = grind_qf only ((loop_bytes i inside).1,
+        (loop_bytes (i + 1) (omega only (inside, offset))).1,
+        (loop_bytes (i + 2) (omega only (inside, offset))).1,
+        (loop_bytes (i + 3) (omega only (inside, offset))).1) in
+      let address : loop_pc + i ≡ base link + (loop_offset + i) = omega only in
+      rw address (outside, fetched ∙ ap some same)
+
+  abbrev pub initialized : ℕ → ℕ
+  initialized = filled_in (base link) entries process.mem.ram
+
+  abbrev pub Relocates : Type 0
+  Relocates =
+      (r : Registers)
+      → r.pc ≡ loop_pc
+      → r.x 22 ≡ base link
+      → r.x 23 ≡ start
+      → r.x 24 ≡ end
+      → (s : Registers) × (s.pc ≡ loop_pc + 40)
+        × Kept r s
+        × Reachable (at_regs process r process.mem.ram) (at_regs process s initialized)
+
+  pub relocates : Table → Relocates
+  relocates listed r here has_base cursor limit =
+      let low : base link + end_of_image sizes < 2 ^ 47 = grind_qf only link.valid in
+      run process loop_pc (base link) end refl (omega only) loop_at entries start r process.mem.ram
+        listed (λ _ _. refl) (omega only (low, (loop_bytes 39 omega).0)) (omega only low) here
+        has_base cursor limit
