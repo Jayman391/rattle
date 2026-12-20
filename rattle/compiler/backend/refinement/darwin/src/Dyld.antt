@@ -237,9 +237,9 @@ load_macho f table slide stack_top stack_size tls_base errno_addr =
     let stack_r = range stack_base stack_sz in
     let tls_tmpl : ℕ → ℕ =
       λ off. cond (ltb off f.tls_data_size) (read_file_byte f.bytes (f.tls_data_off + off)) 0 in
-    let perms : ℕ → PageProt = λ addr.
-      cond (in_range stack_r addr) prot_rw
-        (cond (in_range guard_r addr) prot_none (seal_permissions f table slide addr)) in
+    let perms : ℕ → PageProt = λ addr. cond (in_range stack_r addr) prot_rw (
+      cond (in_range guard_r addr) prot_none (
+        cond (in_range (range errno_addr 4) addr) prot_rw (seal_permissions f table slide addr))) in
     record {
       file = f;
       slide = slide;

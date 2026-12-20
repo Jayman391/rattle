@@ -24,7 +24,8 @@ from RattleBehavior.Behavior use
     HangingCalls, Ledger, Snapshot, Status, crashed, deadlocked, exited, overflowed, panicked,
     running
 from RattleBehavior.Budget use Resource, mapped_bytes, new_threads, unmappings
-from RattleDarwin.SystemCalls use darwin_calls
+from RattleDarwin.Rows use DarwinRow
+from RattleDarwin.SystemCalls use darwin_row
 from RattleDarwinInputs.Inputs use Inputs, are_possible
 from RattleDarwinProcess.Behavior use darwin_bytes_for
 from RattleDarwinProcess.Dyld use
@@ -38,11 +39,11 @@ from RattleDarwinProcess.LibSystem use
     AbortCallEffect, ErrorCallEffect, ExitCallEffect, MmapOutcome, MprotectOutcome, MunmapEffect,
     PosixCallEffect, PthreadCreateOutcome, PthreadDetachEffect, PthreadExitEffect,
     PthreadSelfEffect, SchedYieldEffect, TlvCallEffect, UlockWaitOutcome, UlockWakeEffect,
-    can_call_libsystem, posix_key_of, valid_call_stack
+    can_call_libsystem, posix_key_of, prepare_call, valid_call_stack
 from RattleDarwinProcess.MachO use
     Destination, MachOFile, align_up_16k, darwin_page_size, is_valid_executable
 from RattleDenotation.Platform use
-    Event, Exchange, SystemCall, SystemRequest, calls_in, replied, requested, spawn_refused
+    Event, Exchange, OpenCall, calls_in, replied, requested, spawn_refused
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, updates
 from RattleLanguage.Bytes use Range, in_range, overlap, range
 from RattleLanguage.Options use is_some
@@ -86,6 +87,12 @@ is_valid_launch dest f launch =
     let stack_base = launch.stack_top - stack_sz in
     let stack_r = range stack_base stack_sz in
     let guard_r = range (stack_base - darwin_page_size) darwin_page_size in
+    let errno = range launch.errno_addr 4 in
+    let outside_image = λ (r : Range).
+      not (overlap r (slid_range launch.slide f.text))
+      && not (overlap r (slid_range launch.slide f.data_const))
+      && not (overlap r (slid_range launch.slide f.data_seg))
+      && not (overlap r launch.table.island) in
     is_valid_executable dest f
     && is_valid_slide f launch.table launch.slide
     && are_possible (inputs_of_launch launch)
@@ -96,16 +103,14 @@ is_valid_launch dest f launch =
     && eqb (launch.sp_init % 16) 0
     && leb stack_base launch.sp_init
     && leb launch.sp_init launch.stack_top
-    && not (overlap stack_r (slid_range launch.slide f.text))
-    && not (overlap stack_r (slid_range launch.slide f.data_const))
-    && not (overlap stack_r (slid_range launch.slide f.data_seg))
-    && not (overlap stack_r launch.table.island)
-    && not (overlap guard_r (slid_range launch.slide f.text))
-    && not (overlap guard_r (slid_range launch.slide f.data_const))
-    && not (overlap guard_r (slid_range launch.slide f.data_seg))
-    && not (overlap guard_r launch.table.island)
+    && outside_image stack_r
+    && outside_image guard_r
+    && outside_image errno
+    && not (overlap errno stack_r)
+    && not (overlap errno guard_r)
     && eqb (launch.errno_addr % 4) 0
     && leb (2 ^ 32) launch.errno_addr
+    && leb (launch.errno_addr + 4) (2 ^ 47 - darwin_page_size)
 
 -- ## Per-thread tasks and process state
 
@@ -113,7 +118,7 @@ pub data DarwinTask : Type 0 where
   ready : Registers → DarwinTask
   blocked_ulock : (addr expected : ℕ) (has_timeout : Bool) (regs : Registers) → DarwinTask
   awaiting_posix :
-      (key : String) (req : SystemRequest) (errno_addr : ℕ) (regs : Registers) → DarwinTask
+      (spec : DarwinRow) (pending : OpenCall) (errno_addr : ℕ) (regs : Registers) → DarwinTask
   absent : DarwinTask
 
 pub record DarwinProcess : Type 0 where
@@ -545,33 +550,35 @@ pub data DarwinStep (p : DarwinProcess) : DarwinLabel → DarwinProcess → Type
       → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
       → UlockWakeEffect addr before after
       → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
-  -- POSIX syscall via `darwin_calls`: request step then reply step (`-1` + `*errno` on error).
+  -- The request snapshots the caller's bytes. Keep the same output buffers
+  -- until the reply even if a different thread runs in between.
   call_posix_request :
-      (tid : ThreadId) (sym : LibSysSym) (key : String) (row : SystemCall) (before : Registers)
-      (req : SystemRequest)
+      (tid : ThreadId) (sym : LibSysSym) (key : String) (spec : DarwinRow) (before : Registers)
+      (pending : OpenCall)
       → p.ended ≡ none
       → p.tasks tid ≡ ready before
       → p.loaded.table.resolve before.pc ≡ some sym
       → posix_key_of sym ≡ some key
-      → darwin_calls key ≡ some row
+      → darwin_row key ≡ some spec
       → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
-      → row.accepts req.sent ≡ true
+      → prepare_call spec before (rights_of_perms p.perms) p.mem.ram ≡ some pending
       → DarwinStep p (advancing tid) (record p {
-        tasks = set_task tid (awaiting_posix key req (p.envs tid).errno_addr before) p.tasks;
-        trace = p.trace ++ [ requested tid req ];
+        tasks = set_task tid (awaiting_posix spec pending (p.envs tid).errno_addr before) p.tasks;
+        trace = p.trace ++ [ requested tid pending.request ];
       })
   call_posix_reply :
-      (tid : ThreadId) (key : String) (row : SystemCall) (req : SystemRequest) (errno_addr : ℕ)
-      (before after : Registers) (next_ram : ℕ → ℕ) (ex : Exchange) (events : List Event)
+      (tid : ThreadId) (spec : DarwinRow) (pending : OpenCall) (errno_addr : ℕ)
+      (before after : Registers) (next_mem : Arm64Memory) (ex : Exchange)
       → p.ended ≡ none
-      → p.tasks tid ≡ awaiting_posix key req errno_addr before
-      → darwin_calls key ≡ some row
-      → ex.request ≡ req
-      → row.allows p.trace ex ≡ true
-      → PosixCallEffect tid before after p.mem.ram next_ram errno_addr ex events
+      → p.tasks tid ≡ awaiting_posix spec pending errno_addr before
+      → ex.request ≡ pending.request
+      → pending.row.allows p.trace ex ≡ true
+      → PosixCallEffect spec pending.filled before after
+          (rights_of_perms p.perms)
+          p.mem next_mem errno_addr ex
       → DarwinStep p (advancing tid) (record p {
         tasks = set_task tid (ready after) p.tasks;
-        mem = record p.mem { ram = next_ram };
+        mem = next_mem;
         trace = p.trace ++ [ replied tid ex ];
       })
   -- Process exit (`_exit` or returning from `_main` into `sym_main_return_exit`).
@@ -630,7 +637,8 @@ is_task_stuck (blocked_ulock _ _ false _) = true
 is_task_stuck _ = false
 
 abbrev pub may_stay_darwin : HangingCalls → DarwinTask → Bool
-may_stay_darwin may_hang (awaiting_posix _ req _ _) = may_hang req.name req.arguments
+may_stay_darwin may_hang (awaiting_posix _ pending _ _) =
+    may_hang pending.request.name pending.request.arguments
 may_stay_darwin _ task = is_task_stuck task
 
 -- A runnable thread must have a non-faulting step of its own. An external
@@ -763,7 +771,7 @@ step_preserves_wx (call_ulock_wait_sleep _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (wake_ulock_woken _ _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_ulock_wake _ _ _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_posix_request _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
-step_preserves_wx (call_posix_reply _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_posix_reply _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_exit _ _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_abort _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (external_kill _) wx = wx
@@ -807,7 +815,7 @@ step_keeps_unkilled (call_ulock_wait_sleep _ _ _ _ _ e _ _ _ _ _ _) ih _ = ih e
 step_keeps_unkilled (wake_ulock_woken _ _ _ _ _ _ _ e _ _) ih _ = ih e
 step_keeps_unkilled (call_ulock_wake _ _ _ _ _ e _ _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_posix_request _ _ _ _ _ _ e _ _ _ _ _ _) ih _ = ih e
-step_keeps_unkilled (call_posix_reply _ _ _ _ _ _ _ _ _ _ e _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_posix_reply _ _ _ _ _ _ _ _ e _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_exit _ _ _ _ e _ _ _ _ _) _ never = absurd (cc only never)
 step_keeps_unkilled (call_abort _ _ e _ _ _ _) _ never = absurd (cc only never)
 step_keeps_unkilled (external_kill _) _ never = absurd (cc only never)

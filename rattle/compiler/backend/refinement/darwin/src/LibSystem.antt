@@ -6,28 +6,35 @@
 -- special TLV calling convention (`X0`/`X16`/`X17`/`NZCV` only), per-thread `*__error()`,
 -- termination, and POSIX syscall dispatch bridged to `darwin_calls` (`-1` + `*errno` ↔ `-errno`).
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
-from RattleArm64.Memory use Arm64Memory, is_empty_pending
-from RattleArm64.Step use Registers
+from RattleArm64.Memory use Arm64Memory, clear_overlapping, is_empty_pending
+from RattleArm64.Step use Registers, all_read, all_write
 from RattleArm64.Words use read_le, trunc, write_le
-from RattleDarwin.Rows use darwin_rows
-from RattleDarwin.SystemCalls use darwin_calls
+from RattleDarwin.Rows use
+    DarwinRow, ParamKind, ResultKind, darwin_rows, in_buf, in_iov, narrow, out_buf, out_iov, path,
+    pointer_r, wide, wide_r
+from RattleDarwin.SystemCalls use max_path_bytes, same_name, to_system_call
 from RattleDarwinProcess.Dyld use
     LibSysSym, PageProt, prot_none, sym_clock_gettime, sym_close, sym_open, sym_posix_row, sym_read,
     sym_write
 from RattleDarwinProcess.MachO use
     align_up_16k, darwin_page_size, has_prot, vm_prot_exec, vm_prot_read, vm_prot_write
-from RattleDenotation.Platform use Event, Exchange, map_refused, replied, requested, spawn_refused
+from RattleDenotation.Platform use Buffer, Event, Exchange, OpenCall, map_refused, spawn_refused
+from RattleFunction.Processor use Rights
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use all, any, only_if, traverse, ◌>>=◌
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use Value, byte, no_provenance, uninit
+from RattleMachine.World use sent_numbers
 from RattleMemory.Memory use ThreadId
-from native.Bool use eqb, leb
-from native.List use get_elem?
-from std.Bool use Bool, false, not, true, ◌&&◌
-from std.List use List, [], ◌∷◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use ◌≡◌
 
 -- ## Darwin errno and mmap constants
 
@@ -114,12 +121,6 @@ preserves_tlv_abi before after =
     × (after.tpidrro ≡ before.tpidrro)
     × ((i : ℕ) → ¬ (i ≡ 0) → ¬ (i ≡ 16) → ¬ (i ≡ 17) → after.x i ≡ before.x i)
     × ((i : ℕ) → after.v i ≡ before.v i)
-
--- Convert a Rattle `SystemCall` integer result (`≥ 0` or `-errno`) to Darwin `libSystem` C return
--- value (`X0`) and optional `errno` value written to `*__error()`.
-abbrev pub to_darwin_c_return : ℤ → ℕ × Option ℕ
-to_darwin_c_return (pos n) = (trunc 64 n, none)
-to_darwin_c_return (negsuc n) = (map_failed, some (n + 1))
 
 -- Set `errno` cell for `tid` in `ram`.
 abbrev pub write_errno : (errno_addr err : ℕ) → (ℕ → ℕ) → ℕ → ℕ
@@ -311,22 +312,125 @@ pub record AbortCallEffect : Type 0 where
   pub signal : ℕ
   pub is_sigabrt : signal ≡ sigabrt
 
--- Bridge a POSIX `darwin_calls` exchange to Darwin `libSystem` C return (`X0`) and `*__error()`.
-pub record PosixCallEffect (tid : ThreadId) (before after : Registers)
-    (ram_before ram_after : ℕ → ℕ) (errno_addr : ℕ) (ex : Exchange) (events : List Event)
-    : Type 0 where
-  pub abi : preserves_aapcs64 before after ≡ true
-  pub retval : after.x 0 ≡ (to_darwin_c_return ex.result).0
-  pub errno_written : elim (to_darwin_c_return ex.result).1 [
-    | some err ↦ ram_after errno_addr ≡ err % 256
-    | none ↦ Unit {0}
-  ]
-  pub logged : events ≡ [ requested tid ex.request, replied tid ex ]
+-- A stack-passed variadic argument occupies the first slot. Other
+-- parameters in the Darwin table fit in the eight argument registers.
+abbrev argument : Registers → Rights → (ℕ → ℕ) → Bool → ParamKind → ℕ → Option ℕ
+argument r rights ram variadic kind index =
+    let bytes : ℕ = elim kind [ narrow ↦ 4 | _ ↦ 8 ] in
+    cond variadic
+      (only_if (leb (r.sp + bytes) (2 ^ 64) && all_read rights r.sp bytes) (read_le bytes ram r.sp))
+      (only_if (ltb index 8) (trunc (8 * bytes) (r.x index)))
 
--- Quick theorem: `to_darwin_c_return` maps every `-errno` (`negsuc n`) to `X0 = -1` and `errno = n + 1`.
-pub neg_result_sets_minus_one_and_errno :
-    (n : ℕ) → to_darwin_c_return (negsuc n) ≡ (map_failed, some (n + 1))
-neg_result_sets_minus_one_and_errno _ = refl
+-- The MIR takes an extra size for each path. Recover it by reading up
+-- through the first NUL, stopping at an inaccessible byte or the row limit.
+abbrev path_size : Rights → (ℕ → ℕ) → ℕ → ℕ → Option ℕ
+path_size _ _ _ zero = none
+path_size rights ram addr (suc fuel) = do
+  _ ← only_if (ltb addr (2 ^ 64) && all_read rights addr 1) tt
+  cond (eqb (ram addr % 256) 0) (some 1) do some (suc (← path_size rights ram (suc addr) fuel))
+
+abbrev operands :
+    Registers → Rights → (ℕ → ℕ) → Bool → ℕ → List ParamKind → Option (List Value × List Value)
+operands _ _ _ _ _ [] = some ([], [])
+operands r rights ram variadic index (kind ∷ rest) = do
+  raw ← argument r rights ram (variadic && eqb (length rest) 0) kind index
+  (args, sizes) ← operands r rights ram variadic (suc index) rest
+  let address = Value.ptr (record { address = raw; provenance = no_provenance })
+  elim kind [
+    | narrow ↦ some (Value.int u32 (pos raw) ∷ args, sizes)
+    | wide ↦ some (Value.int u64 (pos raw) ∷ args, sizes)
+    | path ↦ do
+      size ← path_size rights ram raw max_path_bytes
+      some (address ∷ args, Value.int u64 (pos size) ∷ sizes)
+    -- The table describes the iovec array but not its referenced buffers.
+    | in_iov _ ↦ none
+    | out_iov _ ↦ none
+    | _ ↦ some (address ∷ args, sizes)
+  ]
+
+abbrev send : Rights → (ℕ → ℕ) → Buffer → Option (List ℕ)
+send rights ram b = do
+  let addr = b.start.address
+  _ ← only_if (leb (addr + b.size) (2 ^ 64) && all_read rights addr b.size) tt
+  let bytes = λ (i : ℕ). byte (ram (addr + i) % 256) no_provenance
+  some (sent_numbers b.size bytes λ _. 0)
+
+abbrev pub prepare_call : DarwinRow → Registers → Rights → (ℕ → ℕ) → Option OpenCall
+prepare_call spec r rights ram = do
+  -- kevent counts structures rather than bytes. Its row does not yet
+  -- describe the full byte ranges, so it cannot justify a transition.
+  _ ← only_if (not spec.exits && not (same_name spec.name "kevent")) tt
+  (args, sizes) ← operands r rights ram spec.last_is_variadic 0 spec.params
+  let row = to_system_call spec
+  buffers ← row.footprint (λ _. uninit) (λ _. uninit) (args ++ sizes)
+  bytes ← traverse (send rights ram) buffers.sent
+  only_if (row.accepts bytes) (record {
+    row = row;
+    request = record { name = spec.name; arguments = buffers.arguments; sent = bytes };
+    filled = buffers.filled;
+  })
+
+-- Copy the actual reply prefix, leaving the rest of the destination intact.
+abbrev store_bytes : ℕ → List ℕ → (ℕ → ℕ) → ℕ → ℕ
+store_bytes _ [] ram = ram
+store_bytes addr (b ∷ rest) ram = store_bytes (suc addr) rest (write_le 1 b addr ram)
+
+abbrev receive : Rights → List Buffer → List (List ℕ) → Arm64Memory → Option Arm64Memory
+receive _ [] [] mem = some mem
+receive rights (buffer ∷ buffers) (bytes ∷ rest) mem = do
+  let addr = buffer.start.address
+  let size = length bytes
+  _ ← only_if (leb size buffer.size && all (λ b. ltb b 256) bytes) tt
+  _ ← only_if (leb (addr + size) (2 ^ 64) && all_write rights addr size) tt
+  receive rights buffers rest (record mem {
+    ram = store_bytes addr bytes mem.ram;
+    monitors = clear_overlapping addr size mem.monitors;
+  })
+receive _ _ _ _ = none
+
+-- For byte-counting calls the return register must agree with the transfer.
+abbrev transfer_count : DarwinRow → Exchange → ℕ → Bool
+transfer_count spec ex count = elim spec.result [
+  | wide_r ↦
+      let reads = any (elim [ out_buf _ true ↦ true | _ ↦ false ]) spec.params in
+      let writes = any (elim [ in_buf _ true ↦ true | _ ↦ false ]) spec.params in
+      cond reads (eqb count (length (get_or ex.received 0 [])))
+        (not writes || leb count (length (get_or ex.request.sent 0 [])))
+  | _ ↦ true
+]
+
+abbrev pub reply_memory :
+    DarwinRow → Rights → Arm64Memory → ℕ → List Buffer → Exchange → Option Arm64Memory
+reply_memory spec rights mem errno_addr buffers ex = elim ex.result [
+  | negsuc n ↦
+      only_if
+        (eqb (length ex.received) 0
+          && leb (errno_addr + 4) (2 ^ 64)
+          && all_write rights errno_addr 4)
+        (record mem {
+          ram = write_errno errno_addr (suc n) mem.ram;
+          monitors = clear_overlapping errno_addr 4 mem.monitors;
+        })
+  | pos n ↦ do _ ← only_if (transfer_count spec ex n) tt; receive rights buffers ex.received mem
+]
+
+-- Darwin returns NULL on a pointer error and -1 on an integer error.
+-- For a C int the upper half of X0 is unspecified.
+abbrev pub returned_bits : ResultKind → ℕ
+returned_bits pointer_r = 64
+returned_bits wide_r = 64
+returned_bits _ = 32
+
+abbrev pub result_value : ResultKind → ℤ → ℕ
+result_value kind (pos n) = trunc (returned_bits kind) n
+result_value pointer_r (negsuc _) = 0
+result_value kind (negsuc _) = trunc (returned_bits kind) map_failed
+
+pub record PosixCallEffect (spec : DarwinRow) (buffers : List Buffer) (before after : Registers)
+    (rights : Rights) (mem next : Arm64Memory) (errno_addr : ℕ) (ex : Exchange) : Type 0 where
+  pub abi : preserves_aapcs64 before after ≡ true
+  pub retval : trunc (returned_bits spec.result) (after.x 0) ≡ result_value spec.result ex.result
+  pub memory : reply_memory spec rights mem errno_addr buffers ex ≡ some next
 
 -- Map a `LibSysSym` to the corresponding `darwin_calls` table key, if it is a POSIX syscall.
 abbrev pub posix_key_of : LibSysSym → Option String
@@ -340,9 +444,3 @@ posix_key_of (sym_posix_row idx) = elim (get_elem? darwin_rows idx) [
   | none ↦ none
 ]
 posix_key_of _ = none
-
-pub posix_write_maps_to_darwin_calls : elim (posix_key_of sym_write) [
-  | some k ↦ elim (darwin_calls k) [ some _ ↦ Unit {0} | none ↦ ⊥ ]
-  | none ↦ ⊥
-]
-posix_write_maps_to_darwin_calls = tt

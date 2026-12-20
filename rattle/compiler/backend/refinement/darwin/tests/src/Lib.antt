@@ -13,24 +13,25 @@ from RattleArm64.Step use
 from RattleArm64.Syntax use
     a8, atomic_cas, atomic_rmw, branch_reg, hint, ldadd, load_store, load_store_pair,
     load_store_simd, mov_wide, movz, nop, pair_pre, ret, store_exclusive, store_m, unsigned_off
-from RattleArm64.Words use trunc, write_le
+from RattleArm64.Words use read_le, trunc, write_le
 from RattleArm64Tests use copy_code, copy_implemented, test_abi, test_setting
 from RattleBehavior.Behavior use
     HangingCalls, Shows, crashed, exited, has_returned, is_running, running as proc_running
-from RattleDarwin.Rows use darwin_rows
-from RattleDarwin.SystemCalls use darwin_calls
+from RattleDarwin.Rows use DarwinRow, darwin_rows
+from RattleDarwin.SystemCalls use darwin_calls, darwin_row, to_system_call
 from RattleDarwinInputs.Inputs use Inputs, are_possible, darwin_loader
 from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, Explains, darwin_as_loaded
 from RattleDarwinProcess.Claim use
     KeepsClaim, MeetsClaim, codesign_preserves_claim, executable_meets_claim
 from RattleDarwinProcess.Dyld use
-    LibSysSym, TrampolineTable, is_valid_libsys_sym, lookup_libsys_name, main_registers, prot_ro,
-    prot_rw, prot_rx, slid_range, sym_abort, sym_clock_gettime, sym_close, sym_error, sym_exit,
-    sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_open, sym_os_sync_wait,
+    LibSysSym, TrampolineTable, is_valid_libsys_sym, lookup_libsys_name, main_registers, prot_none,
+    prot_ro, prot_rw, prot_rx, slid_range, sym_abort, sym_clock_gettime, sym_close, sym_error,
+    sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_open, sym_os_sync_wait,
     sym_os_sync_wait_deadline, sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row,
     sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read,
     sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
 from RattleDarwinProcess.Executable use IsCompiledFrom, LoadedSlicesPreserved, darwin_launched
+from RattleDarwinProcess.LibSystem use PosixCallEffect, prepare_call, reply_memory
 from RattleDarwinProcess.Library use
     EmbedsExport, IsCompiledLibraryFrom, codesign_preserves_library, library_implements_exports
 from RattleDarwinProcess.MachO use
@@ -40,28 +41,29 @@ from RattleDarwinProcess.MachO use
     with_code_signature
 from RattleDarwinProcess.Process use
     DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DefinedAt,
-    IsDarwinStart, MemStep, Reachable, absent, advancing, fetch_exec_word, halted_step,
-    init_process, inputs_of_launch, instruction_rights, is_valid_launch, ready, set_task, snapshot,
-    stays, step_then
+    IsDarwinStart, MemStep, Reachable, absent, advancing, awaiting_posix, fetch_exec_word,
+    halted_step, init_process, inputs_of_launch, instruction_rights, is_valid_launch, ready,
+    rights_of_perms, set_task, snapshot, stays, step_then
 from RattleDarwinProcess.Threads use HasFairSimulation, darwin_simulation_runs_as
 from RattleDarwinProcessTests.Starting use
     IsFresh, darwin_apart, darwin_as_usual, darwin_inputs_start, darwin_starts_fresh, world_from
 from RattleDenotation.Operations use call, for_frame, reserve
-from RattleDenotation.Platform use Event, calls_in
+from RattleDenotation.Platform use
+    Buffer, Event, Exchange, OpenCall, SystemRequest, calls_in, requested
 from RattleDenotation.Program use Program, enter
 from RattleFunction.Function use Implements
 from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, NoIo, main_call
 from RattleGuarantees.Typed use CrateHeaders, next_crate, no_crates
 from RattleGuarantees.Verified use IsVerified
-from RattleIntegers.Integer use pos
+from RattleIntegers.Integer use negsuc, pos
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use bind
 from RattleLanguage.Syntax use
     AbortKind, Function, constant, int, return, skip, stack_overflow, u8, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use scalar
-from RattleLanguage.Value use Value
+from RattleLanguage.Value use Value, no_provenance
 from RattleMachine.Fairness use IsFair, Run, in_calls
 from RattleMachine.Machine use
     Outcome, Starts, State, Step, StepBy, Steps, aborted, cleans_up, ending, exhausts, first_step,
@@ -82,7 +84,7 @@ from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use Option, get, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
 from text.TextEquality use path_by_compare
 
@@ -680,7 +682,7 @@ mod _ (launch : DarwinLaunch)
             (launch.slide + 0x100000000 + off)
           ≡ true =
         grind_qf only lt12 in
-      grind_qf only (not_st, not_gd, in_tx)
+      grind_qf only (valid, lt12, not_st, not_gd, in_tx)
 
   text_not_island :
       (off : ℕ) → off < 12 → launch.table.resolve (launch.slide + 0x100000000 + off) ≡ none
@@ -992,7 +994,7 @@ mod _ (launch : DarwinLaunch)
       let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
       absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
   only_from_ready p _ _ _ _ _ task0 task_s _ _ _ _ _ _ _ _ _
-        (DarwinStep.call_posix_reply tid _ _ _ _ _ _ _ _ _ _ eq_t _ _ _ _) =
+        (DarwinStep.call_posix_reply tid _ _ _ _ _ _ _ _ eq_t _ _ _) =
       let tid0 = tid_is_zero p.tasks tid _ task_s eq_t λ h. cc only h in
       absurd (cc only (subst (λ t. p.tasks t ≡ _) tid0 eq_t, task0))
   only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
@@ -1178,7 +1180,7 @@ mod _ (launch : DarwinLaunch)
         ∙ ap (λ x. launch.table.resolve x.pc) eq_r
         ∙ launch.table.round_trip sym_main_return_exit refl) in
       absurd (cc only (subst (λ x. RattleDarwinProcess.LibSystem.posix_key_of x ≡ some _) eq_s pk))
-  only_from_exit _ _ (DarwinStep.call_posix_reply tid _ _ _ _ _ _ _ _ _ _ eq_t _ _ _ _) =
+  only_from_exit _ _ (DarwinStep.call_posix_reply tid _ _ _ _ _ _ _ _ eq_t _ _ _) =
       let tid0 = tid_is_zero lp3.tasks tid _ (λ _. grind_qf) eq_t λ h. cc only h in
       absurd (cc only (subst (λ t. lp3.tasks t ≡ _) tid0 eq_t))
   only_from_exit _ _ (DarwinStep.call_exit tid _ regs code _ eq_t _ _ _ eff) =
@@ -1241,7 +1243,7 @@ mod _ (launch : DarwinLaunch)
       absurd (cc only (sym e ∙ e'))
   only_from_ended _ _ _ _ e (DarwinStep.call_posix_request _ _ _ _ _ _ e' _ _ _ _ _ _) =
       absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ _ e' _ _ _ _ _) =
+  only_from_ended _ _ _ _ e (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ e' _ _ _ _) =
       absurd (cc only (sym e ∙ e'))
   only_from_ended _ _ _ _ e (DarwinStep.call_exit _ _ _ _ e' _ _ _ _ _) =
       absurd (cc only (sym e ∙ e'))
@@ -1760,7 +1762,7 @@ bad_no_step (DarwinStep.call_ulock_wake _ _ _ _ _ _ task sym _ _ _) =
     absurd (bad_not_symbol task sym)
 bad_no_step (DarwinStep.call_posix_request _ _ _ _ _ _ _ task sym _ _ _ _) =
     absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ _ _ task _ _ _ _) = absurd (cc only task)
+bad_no_step (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ task _ _ _) = absurd (cc only task)
 bad_no_step (DarwinStep.call_exit _ _ _ _ _ task sym _ _ _) = absurd (bad_not_symbol task sym)
 bad_no_step (DarwinStep.call_abort _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
 
@@ -1778,7 +1780,7 @@ abbrev data_base : ℕ
 data_base = test_exec_macho.data_seg.vmaddr
 
 abbrev operands : Registers
-operands = record bad_regs {
+operands = record (lr0 test_launch test_launch_is_valid) {
   x = λ i. cond (eqb i 0) data_base (cond (eqb i 1) 7 19);
   v = λ _. 2 ^ 111 + 3;
 }
@@ -1882,6 +1884,161 @@ pub compare_and_swap_mismatch :
       (advance (write_xzr true 1 0 operands))
       initial_mem
 compare_and_swap_mismatch = refl
+
+-- ABI probes for arguments, buffer bounds, and effects on the rest of memory.
+abbrev io_regs : Registers
+io_regs = record operands {
+  pc = test_table.addr_of sym_write;
+  x = λ i. cond (eqb i 0) (2 ^ 32 + 1) (cond (eqb i 1) data_base (cond (eqb i 2) 3 0));
+}
+
+abbrev io_process : DarwinProcess
+io_process = record (init_process test_exec_macho test_launch) {
+  tasks = set_task 0 (ready io_regs) λ _. absent;
+  mem = empty_arm64_memory (write_le 3 0x434241 data_base initial_mem.ram);
+}
+
+abbrev io_rights : RattleFunction.Processor.Rights
+io_rights = rights_of_perms io_process.perms
+
+abbrev write_spec : DarwinRow
+write_spec = get (darwin_row "write") tt
+
+abbrev read_spec : DarwinRow
+read_spec = get (darwin_row "read") tt
+
+abbrev pending_write : OpenCall
+pending_write = record {
+  row = to_system_call write_spec;
+  request = record { name = "write"; arguments = [ 1, data_base, 3 ]; sent = [ [ 65, 66, 67 ] ] };
+  filled = [];
+}
+
+abbrev writing : DarwinProcess
+writing = record io_process {
+  tasks =
+      set_task 0 (awaiting_posix write_spec pending_write test_launch.errno_addr io_regs)
+        io_process.tasks;
+  trace = [ requested 0 pending_write.request ];
+}
+
+pub write_from_registers : DarwinStep io_process (advancing 0) writing
+unfolding test_table
+write_from_registers =
+    DarwinStep.call_posix_request 0 sym_write "write" write_spec io_regs pending_write refl refl
+      refl refl refl refl refl
+
+abbrev write_exchange : ℕ → Exchange
+write_exchange n = record { request = pending_write.request; result = pos n; received = [] }
+
+pub short_write_returns_count :
+    let after = record (write_xzr true 0 2 io_regs) { pc = io_regs.x 30 } in
+    DarwinStep writing (advancing 0) (record writing {
+      tasks = set_task 0 (ready after) writing.tasks;
+      trace = [ requested 0 pending_write.request,
+          RattleDenotation.Platform.replied 0 (write_exchange 2) ];
+    })
+short_write_returns_count =
+    DarwinStep.call_posix_reply 0 write_spec pending_write test_launch.errno_addr io_regs
+      (record (write_xzr true 0 2 io_regs) { pc = io_regs.x 30 }) writing.mem (write_exchange 2)
+      refl refl refl refl (record { abi = refl; retval = refl; memory = refl })
+
+pub rejects_long_write :
+    reply_memory write_spec io_rights io_process.mem test_launch.errno_addr [] (write_exchange 4)
+    ≡ none
+rejects_long_write = refl
+
+pub cannot_forge_write : (pending : OpenCall)
+    → prepare_call write_spec io_regs io_rights io_process.mem.ram ≡ some pending
+    → pending.request ≡ pending_write.request
+unfolding test_table
+cannot_forge_write pending found =
+    ap (λ c. c.request) (some-injective pending pending_write (sym found))
+
+pub unreadable_write :
+    prepare_call write_spec io_regs (rights_of_perms λ _. prot_none) io_process.mem.ram ≡ none
+unreadable_write = refl
+
+-- The mode passed to open lives in the first variadic stack slot.
+pub open_path_and_mode :
+    let sp = test_launch.stack_top - 16 in
+    let r = record io_regs { sp = sp; x = λ i. cond (eqb i 0) data_base 9 } in
+    let ram = write_le 4 420 sp (write_le 3 0x782f data_base io_process.mem.ram) in
+    let spec = get (darwin_row "open") tt in
+    std.Option.map (λ c. c.request) (prepare_call spec r io_rights ram)
+    ≡ some (record { name = "open"; arguments = [ data_base, 9, 420 ]; sent = [ [ 47, 120, 0 ] ] })
+unfolding test_table
+open_path_and_mode = refl
+
+abbrev read_buffer : Buffer
+read_buffer = record {
+  start = record { address = data_base; provenance = no_provenance };
+  size = 3;
+}
+
+abbrev read_exchange : ℕ → List ℕ → Exchange
+read_exchange n bytes = record {
+  request = record { name = "read"; arguments = [ 1, data_base, 3 ]; sent = [] };
+  result = pos n;
+  received = [ bytes ];
+}
+
+abbrev read_reply : ℕ → List ℕ → Option Arm64Memory
+read_reply n bytes =
+    reply_memory read_spec io_rights io_process.mem test_launch.errno_addr [ read_buffer ]
+      (read_exchange n bytes)
+
+pub short_read_preserves_tail :
+    std.Option.map (λ m. read_le 3 m.ram data_base) (read_reply 1 [ 90 ]) ≡ some 0x43425a
+unfolding test_table
+short_read_preserves_tail = refl
+
+pub rejects_long_read : read_reply 4 [ 1, 2, 3, 4 ] ≡ none
+rejects_long_read = refl
+
+pub rejects_misreported_read : read_reply 3 [ 1 ] ≡ none
+rejects_misreported_read = refl
+
+pub rejects_nonbyte : read_reply 1 [ 256 ] ≡ none
+rejects_nonbyte = refl
+
+pub rejects_read_into_code :
+    let buffer = record read_buffer {
+      start = record read_buffer.start { address = test_exec_macho.text.vmaddr };
+    } in
+    reply_memory read_spec io_rights io_process.mem test_launch.errno_addr
+      [ buffer ]
+      (read_exchange 1 [ 99 ])
+    ≡ none
+rejects_read_into_code = refl
+
+abbrev close_spec : DarwinRow
+close_spec = get (darwin_row "close") tt
+
+abbrev close_request : SystemRequest
+close_request = record { name = "close"; arguments = [ 1 ]; sent = [] }
+
+pub close_leaves_memory : (before after : Registers) (mem next : Arm64Memory)
+    → PosixCallEffect close_spec [] before after io_rights mem next test_launch.errno_addr
+        (record { request = close_request; received = []; result = pos 0 })
+    → next ≡ mem
+close_leaves_memory _ _ mem next effect = some-injective next mem (sym effect.memory)
+
+pub failed_close_updates_errno :
+    let addr = test_launch.errno_addr in
+    let mem = empty_arm64_memory (write_le 4 0xffffffff addr io_process.mem.ram) in
+    let ex : Exchange = record { request = close_request; received = []; result = negsuc 8 } in
+    reply_memory close_spec io_rights mem addr [] ex
+    ≡ some (record mem { ram = write_le 4 9 addr mem.ram })
+unfolding test_table
+failed_close_updates_errno = refl
+
+pub errno_cannot_alias_text :
+    is_valid_launch Destination.device test_exec_macho
+      (record test_launch { errno_addr = test_exec_macho.text.vmaddr })
+    ≡ false
+unfolding test_table
+errno_cannot_alias_text = refl
 
 -- `codesign` transport over `LC_CODE_SIGNATURE` in `__LINKEDIT`.
 abbrev pub test_sig : CodeSignature

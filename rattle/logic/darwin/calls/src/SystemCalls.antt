@@ -31,6 +31,9 @@ abbrev pub is_errno : ℤ → Bool
 is_errno (negsuc n) = ltb n 4095
 is_errno (pos _) = false
 
+abbrev pub max_path_bytes : ℕ
+max_path_bytes = 4096
+
 abbrev pub max_iosize : ℕ
 max_iosize = 64 * 1024 * 1024
 
@@ -72,7 +75,7 @@ build_param ops idx _ ParamKind.wide = elim (arg_nat_at ops idx) [
 build_param ops idx size_idx path = elim (get_elem? ops idx) [
   | some (ptr p) ↦ elim (arg_nat_at ops size_idx) [
     | some sz ↦
-        cond (ltb 0 sz && leb sz 4096)
+        cond (ltb 0 sz && leb sz max_path_bytes)
           (some ([ p.address ], [ record { start = p; size = sz } ], [])) none
     | none ↦ none
   ]
@@ -156,13 +159,13 @@ collect_params ops idx size_idx (p ∷ rest) = elim (build_param ops idx size_id
   | some (args0, sent0, fill0) ↦
       let next = cond (is_path p) (size_idx + 1) size_idx in
       elim (collect_params ops (idx + 1) next rest) [
-    | none ↦ none
-    | some fp ↦ some (record {
-      arguments = args0 ++ fp.arguments;
-      sent = sent0 ++ fp.sent;
-      filled = fill0 ++ fp.filled;
-    })
-  ]
+        | none ↦ none
+        | some fp ↦ some (record {
+          arguments = args0 ++ fp.arguments;
+          sent = sent0 ++ fp.sent;
+          filled = fill0 ++ fp.filled;
+        })
+      ]
 ]
 
 -- Darwin reads a path up to its first zero.
@@ -184,11 +187,6 @@ has_paths [] _ = true
 has_paths (path ∷ kinds) sent =
     ends_at_first_zero (get_or sent 0 []) && has_paths kinds (drop 1 sent)
 has_paths (kind ∷ kinds) sent = has_paths kinds (cond (sends kind) (drop 1 sent) sent)
-
-abbrev pub valid_received : List Buffer → List (List ℕ) → Bool
-valid_received [] [] = true
-valid_received (b ∷ bs) (r ∷ rs) = leb (length r) b.size && valid_received bs rs
-valid_received _ _ = false
 
 abbrev pub to_system_call : DarwinRow → SystemCall
 to_system_call r = record {
@@ -212,8 +210,8 @@ to_system_call r = record {
     go_ans wide_r = refl
     go_ans pointer_r = refl
 
+abbrev pub darwin_row : String → Option DarwinRow
+darwin_row name = find (λ (r : DarwinRow). same_name r.name name) darwin_rows
+
 abbrev pub darwin_calls : String → Option SystemCall
-darwin_calls name = elim (find (λ (r : DarwinRow). same_name r.name name) darwin_rows) [
-  | some r ↦ some (to_system_call r)
-  | none ↦ none
-]
+darwin_calls name = elim (darwin_row name) [ some r ↦ some (to_system_call r) | none ↦ none ]

@@ -6,14 +6,14 @@
 from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
 from Prim.Native.String use String
 from RattleDarwin.Rows use
-    DarwinRow, ParamKind, darwin_rows, in_buf, in_fixed, in_iov, inout_fixed, out_buf, out_fixed,
-    out_iov, path, pollfds
+    DarwinRow, ParamKind, in_buf, in_fixed, in_iov, inout_fixed, out_buf, out_fixed, out_iov, path,
+    pollfds
 from RattleDarwin.SystemCalls use
-    arg_nat_at, build_param, collect_params, darwin_calls, extract_nat, is_path, max_iosize,
-    same_name, to_system_call
+    arg_nat_at, build_param, collect_params, darwin_calls, darwin_row, extract_nat, is_path,
+    max_iosize, to_system_call
 from RattleDenotation.Platform use Buffer, Event, Exchange, Footprint, SystemCall, calls_in
 from RattleLanguage.Bytes use Bytes
-from RattleLanguage.Options use find, only_if
+from RattleLanguage.Options use only_if
 from RattleLanguage.Value use Value, ptr
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
@@ -27,11 +27,10 @@ pub darwin_ignores_refusals :
     (name : String) (row : SystemCall) (trace : List Event) (ex : Exchange)
     → darwin_calls name ≡ some row
     → row.allows trace ex ≡ row.allows (calls_in trace) ex
-darwin_ignores_refusals name row trace ex found =
-    go (find (λ (r : DarwinRow). same_name r.name name) darwin_rows) refl found
+darwin_ignores_refusals name row trace ex found = go (darwin_row name) refl found
   where
     go : (opt : Option DarwinRow)
-        → find (λ (r : DarwinRow). same_name r.name name) darwin_rows ≡ opt
+        → darwin_row name ≡ opt
         → darwin_calls name ≡ some row
         → row.allows trace ex ≡ row.allows (calls_in trace) ex
     go none eq_opt never = absurd (grind_qf only (eq_opt, never))
@@ -466,11 +465,10 @@ collect_params_ignores_block_ids ops1 ops2 idx size_idx (p ∷ rest) same =
 pub darwin_header_ignores_block_ids : (name : String) (row : SystemCall) (ops1 ops2 : List Value)
     → darwin_calls name ≡ some row
     → row.header ops1 ≡ row.header ops2
-darwin_header_ignores_block_ids name row ops1 ops2 found =
-    go (find (λ (r : DarwinRow). same_name r.name name) darwin_rows) refl found
+darwin_header_ignores_block_ids name row ops1 ops2 found = go (darwin_row name) refl found
   where
     go : (opt : Option DarwinRow)
-        → find (λ (r : DarwinRow). same_name r.name name) darwin_rows ≡ opt
+        → darwin_row name ≡ opt
         → darwin_calls name ≡ some row
         → row.header ops1 ≡ row.header ops2
     go none eq_opt never = absurd (grind_qf only (eq_opt, never))
@@ -482,11 +480,10 @@ pub darwin_list_ignores_block_ids :
     (name : String) (row : SystemCall) (h1 h2 : Bytes) (ops1 ops2 : List Value)
     → darwin_calls name ≡ some row
     → row.list h1 ops1 ≡ row.list h2 ops2
-darwin_list_ignores_block_ids name row h1 h2 ops1 ops2 found =
-    go (find (λ (r : DarwinRow). same_name r.name name) darwin_rows) refl found
+darwin_list_ignores_block_ids name row h1 h2 ops1 ops2 found = go (darwin_row name) refl found
   where
     go : (opt : Option DarwinRow)
-        → find (λ (r : DarwinRow). same_name r.name name) darwin_rows ≡ opt
+        → darwin_row name ≡ opt
         → darwin_calls name ≡ some row
         → row.list h1 ops1 ≡ row.list h2 ops2
     go none eq_opt never = absurd (grind_qf only (eq_opt, never))
@@ -500,10 +497,10 @@ pub darwin_footprint_ignores_block_ids :
     → SameAddresses ops1 ops2
     → same_fp_addrs (row.footprint h1 l1 ops1) (row.footprint h2 l2 ops2)
 darwin_footprint_ignores_block_ids name row h1 h2 l1 l2 ops1 ops2 found same =
-    go (find (λ (r : DarwinRow). same_name r.name name) darwin_rows) refl found
+    go (darwin_row name) refl found
   where
     go : (opt : Option DarwinRow)
-        → find (λ (r : DarwinRow). same_name r.name name) darwin_rows ≡ opt
+        → darwin_row name ≡ opt
         → darwin_calls name ≡ some row
         → same_fp_addrs (row.footprint h1 l1 ops1) (row.footprint h2 l2 ops2)
     go none eq_opt never = absurd (grind_qf only (eq_opt, never))

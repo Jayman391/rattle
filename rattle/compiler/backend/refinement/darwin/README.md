@@ -18,8 +18,10 @@ A model of an arm64 Mach-O process on macOS (platform 1), iOS (2) and the iOS si
 
 Stores use the decoded operands and the registers before writeback. Atomic updates require read and write access to every affected byte. Exclusive stores must report a status consistent with the memory change.
 
+The POSIX call model reconstructs arguments from registers and the variadic stack slot, then uses the [Darwin call table](../../../../logic/darwin/calls/src/Rows.antt) to read the outgoing buffers. It saves the output destinations until the reply. A successful reply can overwrite only the returned prefixes of writable buffers. An error updates the thread's four-byte `errno` cell. These writes invalidate overlapping exclusive monitors.
+
 ## Open obligations
 
 - A compiler must still construct the fair simulation, including progress at every related state. The stage-0 compiler has no such proof yet.
 - A `MachOFile` supplies parsed fields. The signing proofs assume the loaded byte slices are preserved.
-- POSIX calls and new threads still need tighter constraints on registers and memory.
+- The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.
