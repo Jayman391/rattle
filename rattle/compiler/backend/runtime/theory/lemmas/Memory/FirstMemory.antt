@@ -12,10 +12,11 @@ from Rattle.object.specs.Contents use size_of
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use symbol-Symbol as Symbols
-from Rattle.runtime_theory.specs.Lemmas.Bounds use HoldsEach, holds_bounds
+from Rattle.runtime_theory.specs.Lemmas.Bounds use HoldsEach, bound_words, holds_bounds
 from Rattle.runtime_theory.specs.Lemmas.Environment use
-    addresses_from, bounds_of, holds_lists, holds_strings, lists_are_below, lists_start,
-    pointer_is_high, ram_of, strings_are_above, strings_are_below, strings_start, top_is_low
+    addresses_from, bounds_from, bounds_of, holds_lists, holds_strings, lists_are_below,
+    lists_start, pointer_is_high, ram_of, strings_are_above, strings_are_below, strings_start,
+    top_is_low
 from Rattle.runtime_theory.specs.Lemmas.Memory.Finished use
     IsFinished, finished_bounds, finished_item, finished_strings
 from Rattle.runtime_theory.specs.Lemmas.Memory.FirstMemory.Arrays use
@@ -94,7 +95,7 @@ initial_bytes program placement item context layout =
 abbrev bytes_of : Program → Filling → Array → Option Bytes
 bytes_of program contents it = contents (static_of it) (context_of program) (whole_layout it)
 
-has_position : (wanted : StaticId) (more own : List Static) (index : ℕ)
+pub has_position : (wanted : StaticId) (more own : List Static) (index : ℕ)
     → position_of wanted more ≡ some index
     → (id : BlockId) × (position_of wanted (own ++ more) ≡ some id) × id ≤ length own + index
 has_position _ _ [] index found = (index, found, omega only)
@@ -102,6 +103,128 @@ has_position wanted more (first ∷ rest) index is_there =
     let (id, found, is_early) = has_position wanted more rest index is_there in
     by_test (eqb first.id wanted) (λ here. (0, rw here, omega only))
       λ later. (id + 1, rw (later, found), omega only is_early)
+
+-- The static is a real block at this address.
+abbrev pub IsAt : (memory : Memory) (program : Program)
+    → Placement program.declarations.target
+    → StaticId
+    → (address : ℕ) → Type 0
+IsAt memory program placement id address =
+    (block : BlockId) × (position_of id program.statics ≡ some block)
+    × (placement.of_static id ≡ address)
+    × (block_is is_real memory block ≡ true)
+
+abbrev pub vector_words : (start : ℕ) (args env : List (List ℕ)) → List ℕ
+vector_words start args env =
+    addresses_from start args ++ (addresses_from (start + length (terminated args)) env ++ [])
+
+abbrev pub bound_constants : (middle end : ℕ) (argv envp : List Constant) → List Constant
+bound_constants middle end argv envp =
+    map (static_constant input_bytes_id) [ 0, middle, end ]
+    ++ map (static_constant input_pointers_id) [ 0, 8 * length argv, 8 * length (argv ++ envp) ]
+
+-- The byte and pointer encodings are the same for both 64-bit loaders.
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (program : Program)
+    (placement : Placement program.declarations.target) where
+  in_digits : (test : Bool) (n word i : ℕ) (provenance : Provenance) (own : Bytes)
+      → only_if test (digits n provenance) ≡ some own
+      → Encodes Describes memory (Byte.byte (word_bytes n i) provenance) (word_bytes word i)
+      → Encodes Describes memory (own i) (word_bytes word i)
+  in_digits test n word i provenance _ found =
+      subst (λ it. Encodes Describes memory it (word_bytes word i))
+        (sym (digits-word_bytes n provenance i) ∙ λ j.
+          (only_if_found test (digits n provenance) found).1 j i)
+
+  pub bytes_stand : (numbers : List ℕ)
+      → EachStands Describes memory program placement input_bytes_id
+          (int_layout x86_64 u8)
+          (map (scalar_constant (Ty.int u8)) numbers)
+          numbers
+  bytes_stand [] = tt
+  bytes_stand (n ∷ rest) =
+      (λ _ nans i own has_value found.
+          let (is_byte, is_value) = only_if_found (ltb n 256) (Value.int u8 (pos n)) (
+            sym (byte_value program placement input_bytes_id (context_of program) n) ∙ has_value) in
+          let is_same : n ≡ n % 256 = grind_qf only is_byte in
+          in_digits (fits u8 (pos n)) (n % 256) n i no_provenance own
+            (ap ((int_layout x86_64 u8).encode nans) is_value ∙ found)
+            (λ j. word_bytes (is_same j) i, tt),
+        bytes_stand rest)
+
+  points : (least : ℕ) (inside id : StaticId) {address : ℕ}
+      → IsAt memory program placement id address
+      → (offset : ℕ) (value : Value) (nans i : ℕ) (own : Bytes)
+      → value_of_constant program placement inside (context_of program) (static_constant id offset)
+        ≡ some value
+      → (pointer_layout x86_64 least).encode nans value ≡ some own
+      → Encodes Describes memory (own i) (word_bytes (address + offset) i)
+  points least _ _ {address} (block, is_found, is_at, is_public) offset value nans i own has_value
+        found =
+      let it = pointer_into block (address + offset) in
+      let is_value = some-injective (ptr it) value (
+        sym (λ j. bind (is_found j) λ index. some (ptr (pointer_into index (is_at j + offset))))
+        ∙ has_value) in
+      in_digits (leb least it.address && ltb it.address (256 ^ 8)) it.address it.address i
+        it.provenance own (ap ((pointer_layout x86_64 least).encode nans) is_value ∙ found)
+        (refl, is_public)
+
+  mod _ {start : ℕ} (has_strings : IsAt memory program placement input_bytes_id start) where
+    pointers_stand : (offset at : ℕ) (texts : List (List ℕ)) (more : List Constant) (words : List ℕ)
+        → start + offset ≡ at
+        → EachStands Describes memory program placement input_pointers_id
+            (pointer_layout x86_64 0)
+            more words
+        → EachStands Describes memory program placement input_pointers_id
+            (pointer_layout x86_64 0)
+            (pointers_to offset texts ++ more)
+            (addresses_from at texts ++ words)
+    pointers_stand _ _ [] _ _ _ later =
+        (λ value nans i own has_value found.
+            in_digits true 0 0 i no_provenance own
+              (ap ((pointer_layout x86_64 0).encode nans)
+                  (only_if_found _ (ptr (record { address = 0; provenance = no_provenance }))
+                    has_value).1
+                ∙ found)
+              (refl, tt),
+          later)
+    pointers_stand offset at (first ∷ rest) more words is_at later =
+        (subst
+            (StandsFor Describes memory program placement input_pointers_id
+              (pointer_layout x86_64 0) (static_constant input_bytes_id offset))
+            is_at (points 0 input_pointers_id input_bytes_id has_strings offset),
+          pointers_stand (offset + length first + 1) (at + length first + 1) rest more words
+            (omega only is_at) later)
+
+    pub vectors_stand : (args env : List (List ℕ))
+        → EachStands Describes memory program placement input_pointers_id
+            (pointer_layout x86_64 0)
+            (pointers_to 0 args ++ pointers_to (length (terminated args)) env)
+            (vector_words start args env)
+    vectors_stand args env =
+        let middle = length (terminated args) in
+        let tail = pointers_to middle env in
+        let words = addresses_from (start + middle) env ++ [] in
+        pointers_stand 0 start args tail words (omega only)
+          (rw (append-nil tail) at (pointers_stand middle (start + middle) env [] [] refl tt))
+
+    pub bounds_stand : {list : ℕ}
+        → IsAt memory program placement input_pointers_id list
+        → (args env : List (List ℕ))
+        → let middle = length (terminated args) in
+          let argv = pointers_to 0 args in
+          let envp = pointers_to middle env in
+          EachStands Describes memory program placement input_bounds_id
+            (pointer_layout x86_64 1)
+            (bound_constants middle (length (terminated args ++ terminated env)) argv envp)
+            (bound_words (bounds_from start list args env))
+    bounds_stand has_lists args env =
+        let middle = length (terminated args) in
+        let argv = pointers_to 0 args in
+        let envp = pointers_to middle env in
+        let bytes = points 1 input_bounds_id input_bytes_id has_strings in
+        let lists = points 1 input_bounds_id input_pointers_id has_lists in
+        (bytes 0, (bytes middle, (bytes (length (terminated args ++ terminated env)), (lists 0,
+          (lists (8 * length argv), (lists (8 * length (argv ++ envp)), tt))))))
 
 mod _ (mapped : Mapped) where
   -- The block is a static's, and starts that static's definition.
@@ -223,10 +346,7 @@ mod _ (mapped : Mapped) where
     start = (bounds_range mapped).start;
     element = Ty.non_null;
     one = pointer_layout x86_64 1;
-    constants =
-        map (static_constant input_bytes_id) [ 0, middle, length text ]
-        ++ map (static_constant input_pointers_id)
-            [ 0, 8 * length argv, 8 * length (argv ++ envp) ];
+    constants = bound_constants middle (length text) argv envp;
     is_scalar = λ _. refl;
     has_layout = refl;
     is_low = omega only (bounds_fit, place_is_real mapped mapped.input_bounds.1);
@@ -296,7 +416,7 @@ mod _ (mapped : Mapped) where
 
       mod _ (program : Program) (placement : Placement program.declarations.target) where
         abbrev Stand : Array → List Constant → List ℕ → Type 0
-        Stand it = EachStands it Describes memory ram program placement
+        Stand it = EachStands Describes memory program placement it.id it.one
 
         abbrev AllAgree : Array → Type 0
         AllAgree it =
@@ -312,109 +432,36 @@ mod _ (mapped : Mapped) where
             array_agrees it Describes memory ram program placement words (placement.of_nans it.id)
               bytes found stand holds
 
-        in_digits : (test : Bool) (n word i : ℕ) (provenance : Provenance) (own : Bytes)
-            → only_if test (digits n provenance) ≡ some own
-            → Encodes Describes memory (Byte.byte (word_bytes n i) provenance) (word_bytes word i)
-            → Encodes Describes memory (own i) (word_bytes word i)
-        in_digits test n word i provenance _ found =
-            subst (λ it. Encodes Describes memory it (word_bytes word i))
-              (sym (digits-word_bytes n provenance i) ∙ λ j.
-                (only_if_found test (digits n provenance) found).1 j i)
-
-        bytes_stand :
-            (numbers : List ℕ) → Stand strings (map (scalar_constant (Ty.int u8)) numbers) numbers
-        bytes_stand [] = tt
-        bytes_stand (n ∷ rest) =
-            (λ _ nans i own has_value found.
-                let (is_byte, is_value) = only_if_found (ltb n 256) (Value.int u8 (pos n)) (
-                  sym (byte_value program placement input_bytes_id (context_of program) n)
-                  ∙ has_value) in
-                let is_same : n ≡ n % 256 = grind_qf only is_byte in
-                in_digits (fits u8 (pos n)) (n % 256) n i no_provenance own
-                  (ap (strings.one.encode nans) is_value ∙ found)
-                  (λ j. word_bytes (is_same j) i, tt),
-              bytes_stand rest)
-
-        -- The static is a real block at this address.
-        abbrev IsAt : StaticId → (address : ℕ) → Type 0
-        IsAt id address =
-            (block : BlockId) × (position_of id program.statics ≡ some block)
-            × (placement.of_static id ≡ address)
-            × (block_is is_real memory block ≡ true)
-
-        points : (least : ℕ) (inside id : StaticId) {address : ℕ}
-            → IsAt id address
-            → (offset : ℕ) (value : Value) (nans i : ℕ) (own : Bytes)
-            → value_of_constant program placement inside
-                (context_of program)
-                (static_constant id offset)
-              ≡ some value
-            → (pointer_layout x86_64 least).encode nans value ≡ some own
-            → Encodes Describes memory (own i) (word_bytes (address + offset) i)
-        points least _ _ {address} (block, is_found, is_at, is_public) offset value nans i own
-              has_value found =
-            let it = pointer_into block (address + offset) in
-            let is_value = some-injective (ptr it) value (
-              sym
-                (λ j. bind (is_found j) λ index. some (ptr (pointer_into index (is_at j + offset))))
-              ∙ has_value) in
-            in_digits (leb least it.address && ltb it.address (256 ^ 8)) it.address it.address i
-              it.provenance own (ap ((pointer_layout x86_64 least).encode nans) is_value ∙ found)
-              (refl, is_public)
-
         strings_agree : AllAgree strings
-        strings_agree = by_words strings text (bytes_stand text) (
-            holds_strings mapped.is_valid (in_range (first_stack mapped))
-              (λ _ above below. grind_qf only (above, below)) ram
-              λ address inside.
-                finished_strings finished is_space address inside
-                ∙ keeps_stack mapped space is_space address inside)
+        strings_agree =
+            by_words strings text (bytes_stand Describes memory program placement text) (
+              holds_strings mapped.is_valid (in_range (first_stack mapped))
+                (λ _ above below. grind_qf only (above, below)) ram
+                λ address inside.
+                  finished_strings finished is_space address inside
+                  ∙ keeps_stack mapped space is_space address inside)
 
-        mod _ (has_strings : IsAt input_bytes_id start) where
-          pointers_stand :
-              (offset at : ℕ) (texts : List (List ℕ)) (more : List Constant) (words : List ℕ)
-              → start + offset ≡ at
-              → Stand lists more words
-              → Stand lists (pointers_to offset texts ++ more) (addresses_from at texts ++ words)
-          pointers_stand _ _ [] _ _ _ later =
-              (λ value nans i own has_value found.
-                  in_digits true 0 0 i no_provenance own
-                    (ap (lists.one.encode nans)
-                        (only_if_found _ (ptr (record { address = 0; provenance = no_provenance }))
-                          has_value).1
-                      ∙ found)
-                    (refl, tt),
-                later)
-          pointers_stand offset at (first ∷ rest) more words is_at later =
-              (subst
-                  (StandsFor lists Describes memory ram program placement
-                    (static_constant input_bytes_id offset))
-                  is_at (points 0 input_pointers_id input_bytes_id has_strings offset),
-                pointers_stand (offset + length first + 1) (at + length first + 1) rest more words
-                  (omega only is_at) later)
-
+        mod _ (has_strings : IsAt memory program placement input_bytes_id start) where
           lists_agree : AllAgree lists
           lists_agree =
               let inputs = inputs_of mapped.launch in
-              let variables = addresses_from (start + middle) inputs.environment ++ [] in
-              by_words lists (addresses_from start inputs.arguments ++ variables)
-                (pointers_stand 0 start inputs.arguments envp variables (omega only) (
-                  subst (λ own. Stand lists own variables) (append-nil envp)
-                    (pointers_stand middle (start + middle) inputs.environment [] [] refl tt)))
+              by_words lists (vector_words start inputs.arguments inputs.environment)
+                (vectors_stand Describes memory program placement has_strings inputs.arguments
+                  inputs.environment)
                 (holds_lists mapped.is_valid (in_range (first_stack mapped))
                   (λ _ above below. grind_qf only (above, below)) ram
                   λ address inside.
                     finished_strings finished is_space address inside
                     ∙ keeps_stack mapped space is_space address inside)
 
-          bounds_agree : IsAt input_pointers_id lists.start → AllAgree bounds
+          bounds_agree :
+              IsAt memory program placement input_pointers_id lists.start → AllAgree bounds
           bounds_agree has_lists =
               let it = bounds_of mapped.is_valid in
-              let to_text = points 1 input_bounds_id input_bytes_id has_strings in
-              let to_list = points 1 input_bounds_id input_pointers_id has_lists in
-              by_words bounds [ it.start, it.middle, it.end, it.argv, it.envp, it.after_envp ]
-                (to_text 0, (to_text middle, (to_text (length text), (to_list 0,
-                  (to_list (8 * length argv), (to_list (8 * length (argv ++ envp)), tt))))))
+              let inputs = inputs_of mapped.launch in
+              by_words bounds (bound_words it)
+                (bounds_stand Describes memory program placement has_strings has_lists
+                  inputs.arguments inputs.environment)
                 (holds_bounds (bounds_range mapped).start it (ram_of mapped.process) ram
                   λ address inside.
                     finished_bounds finished is_space address inside
@@ -624,10 +671,8 @@ mod _ (mapped : Mapped) where
               are_resident = are_resident;
               agree = λ is_space finished has_tables id block address found.
                   let Holds = Agrees is_space finished memory in
-                  let has_strings : IsAt is_space finished memory loaded placement input_bytes_id
-                      start =
-                    (first, has_first, strings_are_at,
-                      are_real first (omega only (is_early, has_count))) in
+                  let has_strings : IsAt memory loaded placement input_bytes_id start = (first,
+                    has_first, strings_are_at, are_real first (omega only (is_early, has_count))) in
                   each_at Holds memory
                     (each_weaken Was Holds
                       (λ other. elim [

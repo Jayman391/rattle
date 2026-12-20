@@ -86,6 +86,22 @@ pub record Array : Type 0 where
   pub is_low : (0 < start) × (start + length constants * one.size < 2 ^ 47)
   pub is_aligned : start % one.align ≡ 0
 
+-- The value of an element depends on its owner and scalar layout. The
+-- array address matters only when comparing the encoding against RAM.
+mod _ (Describes : Provenance → Type 0) (memory : Memory) (program : Program)
+    (placement : Placement program.declarations.target) (id : StaticId) (one : Layout) where
+  abbrev pub StandsFor : Constant → (word : ℕ) → Type 0
+  StandsFor constant word =
+      (value : Value) (nans i : ℕ) (bytes : Bytes)
+      → value_of_constant program placement id (context_of program) constant ≡ some value
+      → one.encode nans value ≡ some bytes
+      → Encodes Describes memory (bytes i) (word_bytes word i)
+
+  abbrev pub EachStands : List Constant → (words : List ℕ) → Type 0
+  EachStands [] _ = Unit
+  EachStands (first ∷ rest) (word ∷ words) = StandsFor first word × EachStands rest words
+  EachStands _ _ = ⊥
+
 mod _ (it : Array) where
   abbrev pub range_of : Range
   range_of = range it.start (length it.constants * it.one.size)
@@ -162,18 +178,6 @@ mod _ (it : Array) where
 
   mod _ (Describes : Provenance → Type 0) (memory : Memory) (ram : ℕ → ℕ) (program : Program)
       (placement : Placement program.declarations.target) where
-    abbrev pub StandsFor : Constant → (word : ℕ) → Type 0
-    StandsFor constant word =
-        (value : Value) (nans i : ℕ) (bytes : Bytes)
-        → value_of_constant program placement it.id (context_of program) constant ≡ some value
-        → it.one.encode nans value ≡ some bytes
-        → Encodes Describes memory (bytes i) (word_bytes word i)
-
-    abbrev pub EachStands : List Constant → (words : List ℕ) → Type 0
-    EachStands [] _ = Unit
-    EachStands (first ∷ rest) (word ∷ words) = StandsFor first word × EachStands rest words
-    EachStands _ _ = ⊥
-
     elements_agree :
         (nans i : ℕ) (constants : List Constant) (words : List ℕ) (offset at : ℕ) (values : Values)
         (bytes : Bytes)
@@ -181,7 +185,7 @@ mod _ (it : Array) where
         → values_of_constants program placement it.id (context_of program) (constants_of constants)
           ≡ some values
         → encode_fields nans (elements it.one offset (length constants)) values ≡ some bytes
-        → EachStands constants words
+        → EachStands Describes memory program placement it.id it.one constants words
         → HoldsEach it.one.size ram words at
         → Encodes Describes memory (bytes i) (ram (it.start + i))
     elements_agree nans i [] _ _ _ values bytes _ has_values found _ _ =
@@ -225,7 +229,7 @@ mod _ (it : Array) where
             (value_of_constant program placement it.id (context_of program) static_of.initial)
             (whole_layout.encode nans)
           ≡ some bytes
-        → EachStands it.constants words
+        → EachStands Describes memory program placement it.id it.one it.constants words
         → HoldsEach it.one.size ram words it.start
         → (address : ℕ) → has_byte address (block_with bytes) ≡ true
         → Encodes Describes memory ((block_with bytes).contents address) (ram address)
