@@ -840,11 +840,11 @@ reject 'TypeMismatch: in' --verify --linked macos "$work/pair.rt" "$work/macos-p
 # Same export name, different instructions.
 sed 's/0xfedcba9876543210/0x0123456789abcdef/' "$work/pair.rt" > "$work/other.rt"
 reject 'TypeMismatch: in' --verify --linked macos "$work/other.rt" "$work/macos-caller"
-# Relocatable object with an extra unverified symbol must be rejected by --verify --object.
-echo 'int extra_unverified(void) { return 7; }' > "$work/extra.c"
-xcrun --sdk macosx clang -arch arm64 -c "$work/extra.c" -o "$work/extra.o"
-xcrun --sdk macosx ld -r "$work/macos-export.o" "$work/extra.o" -o "$work/combined.o"
+# Both exports verify together. Claiming just one must fail the exact object check.
+cat "$work/export.rt" "$work/word.rt" > "$work/combined.rt"
+./build.sh --object macos "$work/combined.rt" "$work/combined.o"
 reject 'TypeMismatch: in' --verify --object macos "$work/export.rt" "$work/combined.o"
+grep -Fq 'object_info' "$work/log"
 # Overflow and fault checks.
 echo '#[unsafe(no_mangle)] pub extern "C" fn bad(x: u8) -> u8 { x + 1 }' > "$work/other.rt"
 reject 'the goal fails, at' --object macos "$work/other.rt" "$work/refused"
