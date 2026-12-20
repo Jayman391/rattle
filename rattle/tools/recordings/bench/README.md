@@ -9,7 +9,7 @@ What it costs to implement small Linux tools in Rattle, rung by rung (`ladder.ts
 - `common.sh` is what `record.sh` and `measure.sh` share: the ladder's row, rung 1's build and the seeded bytes.
 - `bench_test.sh` tests the shell parts without Linux, a tracer or Bazel: run `bash bench_test.sh`, or `bazel test //tools/recordings/bench:all` from the `rattle/` folder.
 
-`TARGET` is the crate's Bazel label. Rung 2's crate is the worked example, `//tools/recordings/example/cat:cat`. The other rungs' crates are here, one folder each: `hello`, `cat_file`, `wc_l`.
+`TARGET` is the crate's Bazel label. Rung 2's crate is the worked example, `//tools/recordings/example/cat:cat`. The other rungs' crates are here, one folder each: `hello`, `cat_file`, `wc_l`, `cp`, `ls`.
 
 ## Method
 
@@ -29,6 +29,8 @@ Figures compare rows. They are not absolute: each rung is one sample, and timing
 | 2 | `cat < FILE` | 146,616 | 173 | 1 | 50 / 55 / 332 | 290 s | 6,883.0 MB/s | 7,669.6 MB/s | 7,669.6 MB/s |
 | 3 | `cat FILE` | 398,453 | 1,478 | 5 | 132 / 135 / 721 | 303 s | 5,711.4 MB/s | 6,391.3 MB/s | 7,456.5 MB/s |
 | 4 | `wc -l < FILE` | 314,558 | 1,133 | 2 | 99 / 92 / 517 | 602 s | 4,400.6 MB/s | 2,255.8 MB/s | 5,478.3 MB/s |
+| 5 | `cp A B` | 466,977 | 1,685 | 2 | 174 / 166 / 1,009 | 280 s | 2,130.4 MB/s | 2,147.5 MB/s | 1,959.4 MB/s |
+| 6 | `ls DIR` | 339,423 | 1,208 | 2 | 244 / 126 / 447 | 285 s | 4.993 s per 1,000 runs | 3.449 s | 3.090 s |
 
 How to read it:
 
@@ -37,6 +39,8 @@ How to read it:
 - `cat` runs at the same speed at dev and at O3, since it spends its time in `read`. `wc -l` spends more than half of its time in its own loop, and O3 makes that 2.4 times as fast.
 - `rattle/tests/programs/cat` is the same program as rung 2's with a buffer of 4,096 bytes, and copied the same input at 4,129.8 MB/s. Rung 2's 131,072 bytes come from the recordings of the original.
 - `hello` starts faster than its original because it is static.
+- `cp` at O3 came out slower than at dev in the run that the table shows. A second run, with a later `measure.sh`, gave 2,003.2 MB/s for the original, 2,182.4 MB/s at dev and 2,218.5 MB/s at O3, so the order did not repeat: between the two runs the original differs by about 6% and O3 by about 13%. That run's profile has 84 of the copy's 122 ms in `write` and 37 in `read`.
+- Rungs 3, 5 and 6 ran after the skill gained what rung 1 found. Rung 5's session copied `is_path` and its proof from `rattle/tests/programs/cp/named`, which is closer help than the other rungs had.
 
 What no recording covers, from the sessions' own reports:
 
@@ -44,3 +48,5 @@ What no recording covers, from the sessions' own reports:
 - `cat`: no recording fills the buffer of 131,072 bytes.
 - `cat FILE`: every recorded run succeeds. After a failed call the original writes a message to descriptor 2 and still closes 1 and 2; this program stops at the failed call, and the spec allows only that. The original opens with flags 0, and the library's `openat` needs `O_NOCTTY`, so the spec allows either. With no argument, several, or a path of 4,096 bytes or more, this program ends with status 2 and makes no call.
 - `wc -l`: a failed read, after which the original prints the count so far and this program prints nothing and ends with status 1; and a count of 2^64 or more.
+- `cp`: no recorded run has a failed call or an existing target. The target must be new (`O_EXCL`), so this program ends with status 1 where the original overwrites. The mode is the recorded 0644, which the original takes from the source. That the target's content equals the source's is read off the spec's rules for status 0, and is not a checked theorem about file contents.
+- `ls`: `getdents64` is not kept, so the spec does not tie the names written to the directory's. With status 0 it forbids output that is not names in strictly ascending byte order, each followed by a newline, and any other call; it does not forbid a listing that leaves names out or makes them up. That the program reads the directory is shown only by running it. Given a regular file, the original prints its name and this program ends with status 2.
