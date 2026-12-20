@@ -59,7 +59,9 @@ impl Hold {
     }
 }
 
-/// The bytes of memory that this process holds resident, if the system says. On macOS, the footprint.
+/// What this process holds of the machine's memory, in bytes, if the system says. On macOS that is the footprint, which
+/// differs from the resident size that Linux gives: it leaves out unchanged pages of files, such as the program's own, and
+/// counts what was compressed or swapped out.
 /// It allocates nothing and takes no lock, so a host's `fork` on another thread cannot catch it holding one.
 #[cfg(target_os = "macos")]
 pub fn resident() -> Option<u64> {
