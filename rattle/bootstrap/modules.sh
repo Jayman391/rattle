@@ -44,3 +44,20 @@ each() {
 list() { for term; do printf '%s ∷ ' "$term"; done; echo '[]'; }
 
 export -f define evaluate
+
+# AnTT consumes bounded rows of little-endian words.
+image_words() {
+  if (( $(wc -c < "$1") % 8 )); then
+    echo "incomplete Mach-O word" >&2
+    return 1
+  fi
+  od -An -v -tu8 < "$1" | awk '
+    { for (i = 1; i <= NF; i++) {
+        if (n % 64 == 0) printf "  [ "
+        printf "%s, ", $i
+        if (++n % 64 == 0) print "],"
+      }
+    }
+    END { if (n % 64) print "]," }
+  '
+}

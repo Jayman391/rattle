@@ -9,6 +9,7 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+source "$here/../modules.sh"
 antt=$here/../../../antt/target/release/antt
 case ${1-} in
   ""|macos|ios|ios-simulator|--check-layout) ;;
@@ -30,13 +31,13 @@ work=$(mktemp -d "$here/backend/smoke.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/src"
-jq '.name = "RattleMiniArm64Smoke" | .mounts.RattleMiniArm64Tests = "../tests"
+jq '.name = "Build" | .mounts.RattleMiniArm64Tests = "../tests"
     | .mounts.RattleMiniArm64Proof = "../../proof"
     | .mounts.RattleFunction = "../../../../compiler/backend/refinement/function"' \
   "$here/backend/tests/antt-project.json" > "$work/antt-project.json"
 
 # Evaluates the test library's NAME, of type TYPE, and prints its normal form.
-evaluate() {
+smoke_value() {
   local module=$1 type=$2 value=$3
   printf 'pub mod %s\n' "$module" >> "$work/src/Lib.antt"
   cat > "$work/src/$module.antt" <<SOURCE
@@ -60,19 +61,7 @@ SOURCE
 # changes the header, so each image must pass its own check.
 check_image() {
   local rows scenario wrap module=$1 image=$2
-  if (( $(wc -c < "$image") % 8 )); then
-    echo "incomplete Mach-O word" >&2
-    exit 1
-  fi
-  rows=$(od -An -v -tu8 < "$image" | awk '
-    { for (i = 1; i <= NF; i++) {
-        if (n % 64 == 0) printf "  [ "
-        printf "%s, ", $i
-        if (++n % 64 == 0) print "],"
-      }
-    }
-    END { if (n % 64) print "]," }
-  ')
+  rows=$(image_words "$image")
   printf 'pub mod %s\n' "$module" >> "$work/src/Lib.antt"
   cat > "$work/src/$module.antt" <<SOURCE
 from Prim.Native.Nat use ℕ, ◌+◌
@@ -159,22 +148,22 @@ SOURCE
   "$antt" check --no-cache "$work/src/$module.antt"
 }
 
-bodies=$(evaluate Bodies 'Option (List (ℕ × RattleMini.Code.Code))' smoke_bodies)
+bodies=$(smoke_value Bodies 'Option (List (ℕ × RattleMini.Code.Code))' smoke_bodies)
 # The smoke fixture has one text batch, immediately after the header.
-text_words=$(evaluate TextWords 'Option (List ℕ)' "smoke_piece $dest 1")
-layout=$(evaluate Layout 'Option (ℕ × ℕ × ℕ × ℕ)' smoke_layout)
+text_words=$(smoke_value TextWords 'Option (List ℕ)' "smoke_piece $dest 1")
+layout=$(smoke_value Layout 'Option (ℕ × ℕ × ℕ × ℕ)' smoke_layout)
 if "$check_only"; then
   check_image Image "$2"
   exit 0
 fi
 
-count=$(evaluate Count 'ℕ' smoke_piece_count)
+count=$(smoke_value Count 'ℕ' smoke_piece_count)
 : > "$work/words"
 for ((index = 0; index < count; index++)); do
   if (( index == 1 )); then
     piece=$text_words
   else
-    piece=$(evaluate "Piece$index" 'Option (List ℕ)' "smoke_piece $dest $index")
+    piece=$(smoke_value "Piece$index" 'Option (List ℕ)' "smoke_piece $dest $index")
   fi
   case $piece in
     'std.Option.some std.List.[]') continue ;;
@@ -200,57 +189,14 @@ if (( $# == 2 )); then
   exit 0
 fi
 
-# The source-level theorem is independent of the destination and the signing tool.
-printf 'pub mod Functions\n' >> "$work/src/Lib.antt"
-cat > "$work/src/Functions.antt" <<'SOURCE'
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from RattleArm64.Processor use arm64
-from RattleDarwinProcess.MachO use Destination, darwin_page_size
-from RattleDarwinProcess.Process use DarwinLaunch, is_valid_launch
-from RattleFunction.Function use Implements
-from RattleMiniArm64.Directory use end_of_image, places
-from RattleMiniArm64.Linker use bytes_from_pieces
-from RattleMiniArm64Proof.Entering use linked_implements, supported
-from RattleMiniArm64Proof.Host use mini_abi
-from RattleMiniArm64Proof.Linker use Built, Loaded, base, executable, host
-from RattleMiniArm64Tests use smoke_source, smoke_ids, smoke_hints
-from native.List use get_or
-from std.Bool use true
-from std.List use List
-from std.Path use refl, ◌≡◌
-
-mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch : DarwinLaunch)
-    (built : Built smoke_source smoke_ids smoke_hints dest pieces)
-    (valid : is_valid_launch dest (executable smoke_hints dest bytes) launch ≡ true)
-    (small : end_of_image smoke_hints.sizes ≤ 2 ^ 31)
-    (text : (a : ℕ) → darwin_page_size ≤ a → a < darwin_page_size + smoke_hints.sizes.text
-        → get_or bytes a 0 ≡ get_or (bytes_from_pieces pieces) a 0) where
-  abbrev program : Loaded
-  program = record {
-    source = smoke_source; ids = smoke_ids; hints = smoke_hints; dest = dest;
-    pieces = pieces; published = bytes; launch = launch;
-    built = built; valid = valid; arm = refl; small = small; text = text;
-  }
-
-  covers_bodies : supported program ≡ true
-  unfolding RattleMini.Control.plan_for RattleMini.Control.size_for RattleMini.Operands.write
-      RattleMini.Objects.move RattleMini.Control.homes_from RattleMini.Control.plan_with
-      RattleMini.Control.in_group RattleMini.Control.in_groups RattleMini.Simple.simple
-      RattleMini.Simple.evaluate RattleMini.Operands.local RattleMini.Statements.Scalars.computed
-      RattleMini.Operands.read RattleMini.Objects.get RattleMini.Objects.set RattleMini.Objects.size
-      RattleMini.Layouts.extent RattleMini.Settled.settled RattleMini.Layouts.level
-      RattleMini.Simple.run_intrinsic RattleMini.Operands.place RattleMini.Operands.read_word
-      RattleMini.Operands.item_address RattleMini.Linker.Directory.places
-      RattleMini.Linker.Directory.look_up RattleMini.Linker.Directory.hash
-      RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items
-      Rattle.base.specs.Item.child_id
-  covers_bodies = refl
-
-  pub functions : (id : ℕ) → Implements
-      (arm64 (mini_abi (base program) (places smoke_hints))) (host program).setting id
-  functions = linked_implements program covers_bodies
-SOURCE
-"$antt" check --no-cache -j 4 "$work/src/Functions.antt"
+# Check the same function theorem as the general assembler.
+for input in Whole:source Layout:hints Statics:ids; do
+  printf 'pub mod %s\n' "${input%:*}" >> "$work/src/Lib.antt"
+  printf 'pub from RattleMiniArm64Tests use smoke_%s as value\n' "${input#*:}" > "$work/src/${input%:*}.antt"
+done
+cp "$here/Compiled.antt" "$work/src"
+printf 'pub mod Compiled\n' >> "$work/src/Lib.antt"
+"$antt" check --no-cache -j 4 "$work/src/Compiled.antt"
 
 expect_exit() {
   local status=0

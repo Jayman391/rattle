@@ -1,8 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
 
-# stage0.sh --unproved CRATES OUTPUT: compiles crates to an executable, with nothing but antt.
+# stage0.sh --unproved [--target TARGET] CRATES OUTPUT
+# AnTT compiles the crates. Apple targets also use codesign.
 #
 # Each line of the file CRATES has a crate's name, its root file and the earlier crates that it uses.
 # The first is core, and the last has main. antt reads no files, and frees no memory while it
@@ -17,24 +18,58 @@ if [ "${1:-}" != --unproved ]; then
   exit 2
 fi
 shift
+target=linux
+if [[ ${1:-} = --target ]]; then
+  target=${2:-}
+  shift
+  if (( $# )); then shift; fi
+fi
+if (( $# != 2 )); then
+  echo "usage: $0 --unproved [--target linux|macos|ios|ios-simulator] CRATES OUTPUT" >&2
+  exit 2
+fi
+case "$target" in
+  linux) platform=linux; proof=proof/src/Theorem.antt ;;
+  macos|ios|ios-simulator)
+    platform=${target%-simulator}
+    proof=arm64/proof/src/Entering.antt
+    # A cached name or MIR module may depend on a crate's targets attribute.
+    if [[ -n ${WORK:-} ]]; then WORK=$WORK/$target; fi ;;
+  *) echo "unsupported stage 0 target: $target" >&2; exit 2 ;;
+esac
+platform=RattleReference.Names.Declarations.$platform
 
 here=$(dirname "$(realpath "$0")") manifest=$(realpath "$1") output=$(realpath "$2")
 rm -f "$output"
 for list in ${SKIPPED:-} ${UNCOMPILED:-}; do [ -f "$list" ] || { echo "error: there is no file $list" >&2; exit 2; }; done
-"$here/../mounts/generate.sh" --check
-"$here/../../bootstrap/mounts/generate.sh"
+bash "$here/../mounts/generate.sh" --check
+bash "$here/../../bootstrap/mounts/generate.sh"
 mkdir -p "${WORK:=$(mktemp -d)}/src" && cd "$WORK"
 
+apple_mounts=
+if [[ $target != linux ]]; then
+  apple_mounts=$(printf '"%s": "%s",' \
+    RattleMiniArm64 "$here/../../bootstrap/arm64/backend" \
+    RattleMiniArm64Proof "$here/../../bootstrap/arm64/proof" \
+    RattleFunction "$here/../../compiler/backend/refinement/function" \
+    RattleArm64 "$here/../../compiler/backend/refinement/arm64" \
+    RattleDarwinProcess "$here/../../compiler/backend/refinement/darwin")
+fi
 sed "s|: \"\\([.m]\\)|: \"$here/../\\1|; s|\"RattleReference\"|\"Build\"|
   s|\"mounts\": {|& \"RattleReference\": \"$here/..\", \"RattleStage0\": \"$here\",\
  \"RattleMini\": \"$here/../../bootstrap/backend\", \"RattleMiniProof\": \"$here/../../bootstrap/proof\",\
- $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
+ $apple_mounts $(for it in link linux object; do printf '"Rattle.%s": "%s",' $it "$here/../../build/mounts/$it"; done)|" "$here/../antt-project.json" > antt-project.json
+# The Apple proofs unfold the backend’s symbol IDs. The reference compiler
+# has a separate Rattle.base.specs mount with the same source names.
+if [[ $target != linux ]]; then
+  sed -i -E "s|\"Rattle.base.specs\": \"[^\"]*\"|\"Rattle.base\": \"$here/../../build/mounts/base\"|" antt-project.json
+fi
 touch src/Lib.antt
 export imports=$here/imports
 source "$here/../../bootstrap/modules.sh"
 
 # The backend's proof comes first, so that a broken one doesn't wait for the front end.
-"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/proof/src/Theorem.antt" > proof.log 2>&1 ||
+"$ANTT" check --step-limit 400000000000 --memory-limit 256GiB "$here/../../bootstrap/$proof" > proof.log 2>&1 ||
   { cat proof.log >&2; exit 1; }
 
 # Writes "104 ∷ 105 ∷" as 'text "hi" ++', which antt checks and loads several times faster.
@@ -125,15 +160,15 @@ while read -r name root dependencies || [ "$name" ]; do
   # Expanding all of a crate's own macros in one process may take too much memory.
   if grep -qs macro_rules! "pieces/$name".*; then
     for ((part = 1; ; part++)); do
-      echo "read_part 600 $crate ($(list $parts))" | step "Part${part}_$name" Part $syntax $parts "${crates[@]}"
+      echo "read_part $platform 600 $crate ($(list $parts))" | step "Part${part}_$name" Part $syntax $parts "${crates[@]}"
       parts+=" Part${part}_$name"
       ! grep -q '^record {failures = \[\]; unread = none' "Part${part}_$name" || break
     done
   fi
   if (($(cat "pieces/$name".* | wc -c) < 400000)); then
-    echo "name_crate $crate ($(list $parts))" | step "Crate_$name" Named $syntax $parts "${crates[@]}"
+    echo "name_crate $platform $crate ($(list $parts))" | step "Crate_$name" Named $syntax $parts "${crates[@]}"
   else
-    echo "import_crate $crate ($(list $parts))" | step "Imported_$name" Named $syntax $parts "${crates[@]}"
+    echo "import_crate $platform $crate ($(list $parts))" | step "Imported_$name" Named $syntax $parts "${crates[@]}"
     echo "finish_crate $items Imported_$name" | step "Crate_$name" Named "Imported_$name" "${crates[@]}"
   fi
 
@@ -186,14 +221,14 @@ search() {
 echo "built_in_traits Every" | step BuiltIn 'List (List ℕ × ℕ)' Every
 echo "definers Every" | step Definers 'List (ℕ × ℕ)' Every
 echo "main_id Every" | evaluate Main ℕ Every
-echo "program_of $limits BuiltIn Definers $(cat Main) (λ id. $(search 0 $((${#cuts[@]} - 1))))" |
+echo "program_of $platform $limits BuiltIn Definers $(cat Main) (λ id. $(search 0 $((${#cuts[@]} - 1))))" |
   define Whole Source BuiltIn Definers $(printf 'Mir%s ' "${cuts[@]:0:${#cuts[@]}-1}")
 
 # The program has every static, even one that only uncompiled code names. The backend wants their ids out of order.
 { grep -oh 'of_static record {id = [0-9]*' src/Mir*.antt || [ $? = 1 ]; } |
   awk '{ print NR * 7919 % 10007, $NF }' | sort -n | cut -d' ' -f2 > statics
 
-"$here/../../bootstrap/assemble.sh" made
+bash "$here/../../bootstrap/assemble.sh" made "$target"
 
 # The functions that weren't compiled. One whose MIR faults would leave the theorem with nothing to say.
 rm -f Uncompiled

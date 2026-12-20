@@ -39,7 +39,7 @@ The first build checks the logic and standard library, which takes about 5 minut
 
 ## Apple bootstrap
 
-[Stage 0](compiler/backend/refinement/darwin/README.md#stage-0) uses Rattle’s own arm64 linker for a fixed MIR example. `bootstrap/arm64/smoke.sh` checks the resulting Mach-O file, proves the example’s function contracts under the documented assumptions, and runs it on macOS.
+[Stage 0](reference/stage0/README.md#apple-targets) compiles Rattle source to arm64 Mach-O with Rattle’s own linker. AnTT checks the [function contracts and file layout](compiler/backend/refinement/darwin/README.md#what-is-proved). The full runtime and process proofs are still open.
 
 The reference compiler can generate arm64 code for `macos`, `ios` and `ios-simulator`, which Xcode's assembler and linker wrap into a thin Mach-O file. AnTT then checks the instruction bytes in that file. On an Apple silicon Mac with Xcode and rustup, run these commands from this folder.
 
@@ -50,7 +50,7 @@ cat > build/hello.rt <<'PROGRAM'
 fn main() -> u8 {
     let bytes = b"Hello from Rattle!\n";
     let n = unsafe { core::darwin::write(1, &raw const bytes[0], 19) };
-    if n == 19 { 0 } else if n == -1 { 2 } else { 1 }
+    if n == 19 { 0 } else if n < 0 { 2 } else { 1 }
 }
 PROGRAM
 bootstrap/apple/build.sh macos build/hello.rt build/hello

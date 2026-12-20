@@ -10,9 +10,10 @@ from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use is_some
 from RattleLanguage.Syntax use
-    IntTy, Ty, bool, float, i128, i16, i32, i64, i8, int, maybe_nan, non_null, raw_pointer, u128,
-    u16, u32, u64, u8
+    Function, IntTy, Ty, bool, float, i128, i16, i32, i64, i8, int, maybe_nan, non_null,
+    raw_pointer, u128, u16, u32, u64, u8
 from RattleLanguage.Types use
     Concrete, GenericArgs, a_const, array_of, instance_of, maybe_uninit_of, next_arg, no_args,
     scalar, simd_of, to_args, witness_of
@@ -31,7 +32,7 @@ from RattleMini.Source use Source
 from RattleMini.Statements.Calls use stub
 from native.Bool use ltb
 from native.List use length
-from std.Bool use false, true
+from std.Bool use Bool, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, bind, none, some
 
@@ -91,10 +92,10 @@ mutual
   arguments_text (next_arg first rest) =
       applied "C.next_arg" (type_text first) (arguments_text rest)
 
-pub callee : ℕ → GenericArgs → Callee
+abbrev pub callee : ℕ → GenericArgs → Callee
 callee id arguments = record { id = id; generic_args = RattleLanguage.Types.from_args arguments }
 
-pub at : Item → (offset : ℕ) → Entry
+abbrev pub at : Item → (offset : ℕ) → Entry
 at item offset = record { item = item; offset = offset }
 
 callee_text : Callee → String
@@ -125,12 +126,16 @@ item_text (routine_item it) = "routine_item " ++ routine_text it
 
 -- ---- Lines
 
--- The runtime has every routine, and the static with the program's arguments.
-needs : List Item → String
-needs [] = ""
-needs (first ∷ rest) = elim (is_from_runtime first) [
-  | true ↦ needs rest
-  | false ↦ "needs " ++ (item_text first ++ (";" ++ needs rest))
+-- Darwin selects named calls as they are reached. Linux provides them up front.
+provided : Bool → Item → Bool
+provided prelinked (routine_item (Runtime.SystemCall _)) = prelinked
+provided _ item = is_from_runtime item
+
+needs : Bool → List Item → String
+needs _ [] = ""
+needs prelinked (first ∷ rest) = elim (provided prelinked first) [
+  | true ↦ needs prelinked rest
+  | false ↦ "needs " ++ (item_text first ++ (";" ++ needs prelinked rest))
 ]
 
 words : List String → String
@@ -151,20 +156,36 @@ of_datum item (some it) =
       | _ ↦ elim (needs_in it.chunks) [ [] ↦ "constant" | _ ↦ "data" ]
     ] in
     line kind (total it.chunks) it.align (length (needs_in it.chunks)) item
-    ++ needs (needs_in it.chunks)
+    ++ needs true (needs_in it.chunks)
 
-of_code : Item → Code → String
-of_code item code = elim (is_valid code) [
-  | true ↦ line "code" (size_of code) 1 0 item ++ needs (mentions_before code [])
-  | false ↦ line "stub" (size_of (stub anywhere 0)) 1 0 item
-]
+of_definition : Item → Definition → String
+of_definition item it =
+    let kind : String = elim it.contents [ Kinds.Code _ ↦ "code" | _ ↦ "zeros" ] in
+    line kind (contents_size it.contents) (align_of it.contents) 0 item
 
-mod _ (source : Source) where
+mod _ (source : Source) (compile : Option Function → Callee → ℕ → Code) (stub_code : Code)
+    (calls : Option (ℕ → Option Definition)) where
   survey_one : Item → String
   survey_one (function_item it) = elim (source.functions it.id) [
-    | some f ↦ of_code (function_item it) (compiled source.declarations anywhere (some f) it 0)
+    | some f ↦
+        let code = compile (some f) it 0 in
+        elim (is_valid code) [
+          | true ↦
+              line "code" (size_of code) 1 0 (function_item it)
+              ++ needs (not (is_some calls)) (mentions_before code [])
+          | false ↦ line "stub" (size_of stub_code) 1 0 (function_item it)
+        ]
     | none ↦ line "missing" 0 1 0 (function_item it)
   ]
+  survey_one (routine_item (Runtime.SystemCall id)) =
+      let item = routine_item (Runtime.SystemCall id) in
+      elim calls [
+        | none ↦ ""
+        | some emit ↦ elim (emit id) [
+          | some it ↦ of_definition item it
+          | none ↦ line "missing" 0 1 0 item
+        ]
+      ]
   survey_one (descriptor_item it) = of_datum (descriptor_item it) (some (descriptor_datum it))
   survey_one (table_item it) = of_datum (table_item it) (table_datum source.declarations it)
   survey_one (static_item id) =
@@ -176,20 +197,19 @@ mod _ (source : Source) where
   ]
   survey_one _ = ""
 
-  pub survey : List Item → List String
-  survey [] = []
-  survey (first ∷ rest) = survey_one first ∷ survey rest
+  pub survey_with : List Item → List String
+  survey_with [] = []
+  survey_with (first ∷ rest) = survey_one first ∷ survey_with rest
 
-of_definitions : List Definition → List String
+pub survey : Source → List Item → List String
+survey source = survey_with source (compiled source.declarations anywhere) (stub anywhere 0) none
+
+pub of_definitions : List Definition → List String
 of_definitions [] = []
-of_definitions (first ∷ rest) =
-    let kind : String = elim first.contents [ Kinds.Code _ ↦ "code" | _ ↦ "zeros" ] in
-    elim (item_named (symbol_of first)) [
-      | some item ↦
-          line kind (contents_size first.contents) (align_of first.contents) 0 item
-          ∷ of_definitions rest
-      | none ↦ of_definitions rest
-    ]
+of_definitions (first ∷ rest) = elim (item_named (symbol_of first)) [
+  | some item ↦ of_definition item first ∷ of_definitions rest
+  | none ↦ of_definitions rest
+]
 
 pub survey_runtime : List String
 survey_runtime =
@@ -199,4 +219,4 @@ survey_runtime =
     ]
 
 pub first_need : Source → List String
-first_need source = [ needs [ function_item (callee source.main no_args) ] ]
+first_need source = [ needs true [ function_item (callee source.main no_args) ] ]

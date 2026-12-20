@@ -141,7 +141,7 @@ for crate in "${!folder[@]}"; do
   mv $out.new/Lib.antt $src/Lib.antt
   {
     printf '{\n  "name": "Mounted_%s",\n  "mounts": {\n    "Rattle.%s": "."' $crate $crate
-    { grep -RhoE '\bRattle\.[a-z0-9_]+\.|\b(Rattle[A-Za-z0-9]+|X86|X86User|std|native|text|reals|mathlib|seplogic)\.[A-Z]' $src || true; } |
+    { find -L "$src" -type f -name '*.antt' -exec grep -hoE '\bRattle\.[a-z0-9_]+\.|\b(Rattle[A-Za-z0-9]+|X86|X86User|std|native|text|reals|mathlib|seplogic)\.[A-Z]' {} + || true; } |
       sed -E 's/\.[A-Z]?$//' | sort -u | while read -r name; do
       if [[ $name = Rattle.* ]]; then
         [ $name = Rattle.$crate ] || printf ',\n    "%s": "../%s"' $name ${name#Rattle.}

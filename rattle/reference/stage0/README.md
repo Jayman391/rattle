@@ -1,6 +1,6 @@
 # Compiling from source with AnTT
 
-`stage0.sh` takes Rattle source to an x86-64 Linux executable, using only AnTT, Bash and the GNU utilities. The grammar's spec parses, the reference resolves, types and elaborates, the typed body's spec lowers to MIR, and [the backend](../../bootstrap/README.md) writes the machine code.
+`stage0.sh` compiles Rattle source with AnTT, Bash and the GNU utilities. It builds an x86-64 Linux executable by default. The grammar's spec parses, the reference resolves, types and elaborates, the typed body's spec lowers to MIR, and [the backend](../../bootstrap/README.md) writes the machine code.
 
 ```sh
 cat > crates <<END
@@ -27,6 +27,30 @@ Each line of `crates` has a crate's name, its root file relative to that list, a
 | `MAX_TYPE_DEPTH`, `SEARCH_DEPTH`, `MAX_MACRO_DEPTH` | The limits, as the compiler's options of those names give them | The compiler's |
 | `SKIPPED`, `UNCOMPILED` | Files that list the items which may be skipped, but for functions' bodies, and the functions which may be left uncompiled | Any may |
 | `WORK` | A folder for the steps' results. A run goes on from what is there, so empty it when the source changes. | A new one |
+
+## Apple targets
+
+Use `--target macos`, `--target ios` or `--target ios-simulator` for arm64. On macOS, put Bash 5, GNU coreutils, GNU sed and GNU findutils on `PATH` before the system tools. Set `ANTT` to the absolute path of the release binary. From `rattle/`, run
+
+```sh
+mkdir -p build/example
+cat > build/example/main.rt <<'END'
+fn plus(x: u8) -> u8 { x + 3 }
+fn main() -> u8 { plus(34) }
+END
+printf 'core ../../bootstrap/apple/core.rt\napp main.rt core\n' > build/example/crates
+reference/stage0/stage0.sh --unproved --target macos build/example/crates build/example/plus
+build/example/plus
+echo "$?"  # 37
+```
+
+The example uses [Apple core](../../bootstrap/apple/core.rt). The full standard library still targets Linux. If a crate declares `#![targets(...)]`, use `"aarch64-macos"` for macOS and `"aarch64-ios"` for both iOS destinations. Each Apple target uses its own folder under `WORK`.
+
+`write` and `close` return `-errno` on failure. Test for a negative result so the same code also handles the `-1` returned by `bootstrap/apple/build.sh`.
+
+Rattle links the Mach-O file and `codesign` signs it ad hoc. Running on an iPhone requires a provisioned app and a developer signature. AnTT checks the function proof and the file layout before and after signing. The [proof scope](../../compiler/backend/refinement/darwin/README.md#what-is-proved) explains the assumptions. The front end still requires `--unproved`.
+
+## Limits
 
 A function, constant or static that the reference refuses is skipped with a note, and is an error only if the program needs it. The program has every static that isn't skipped, so it needs all that those name. So is a function, or any item outside the dialect, whose header is refused. So is an impl, but a function that calls through that overflows as it starts. A look-up passes over a refused header, which can be wrong code with only that note, so give `SKIPPED` where it matters.
 
