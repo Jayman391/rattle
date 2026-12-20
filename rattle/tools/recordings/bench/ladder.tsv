@@ -1,0 +1,7 @@
+rung	name	original	invocation	keep	must_not_allow
+1	hello	hello/hello	hello	write:1	any output other than exactly "hello" and a newline.
+2	cat-stdin	/bin/cat	cat < FILE	read:0,write:1	output that is not exactly the input, in order.
+3	cat-file	/bin/cat	cat FILE	openat,close,read,write:1	output that is not exactly the content of the file named by the argument, in order.
+4	wc-l	/usr/bin/wc	wc -l < FILE	read:0,write:1	output other than the count of newline bytes in the input, as a decimal number and a newline.
+5	cp	/bin/cp	cp A B	openat,close,read,write	a B whose content differs from A, or writes to any file other than B.
+6	ls	/bin/ls	LC_ALL=C ls DIR | cat	openat,close,write:1	output that is not the names in DIR, one per line, in byte order, excluding . and ..
