@@ -1,35 +1,30 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- A function's body on AArch64 Darwin, reusing `RattleMini.{Simple,Operands,Objects,Arithmetic}`.
+-- AArch64 control flow uses the common frame layout and switch tests.
 
-from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Prim.Native.String use String
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits64, LockedOp
-from Rattle.base.specs.Item use item_id
 from Rattle.object.types use symbol-Runtime as Runtime
-from Rattle.x64_refinement.specs.Convention use padded
 from RattleDenotation.Context use Context, concrete
 from RattleDenotation.Denotation use context_of
 from RattleDenotation.Tables use late_method
 from RattleLanguage.Options use all, bind, is_some, only_if, traverse, ◌>>=◌
 from RattleLanguage.Syntax use
-    AbortKind, Arms, Body, Function, FunctionId, FunctionRef, IntTy, Intrinsic, Operand, Rvalue,
-    Statement, Ty, abort, arm, assign, atomic_load, atomic_store, block, call, compare_exchange,
-    constant, copy, exit, fence, fetch, int, intrinsic, label, local_types, loop, map_pages,
-    otherwise, remap_pages, return, skip, spawn, swap, switch, system_call, unmap_pages,
-    unreachable, user_abort, wait, wake, with_storage, with_witness, ◌⨾◌
-from RattleLanguage.Types use Concrete, Declarations, scalar
-from RattleLanguage.Value use Callee, is_signed, unsigned_of, width
-from RattleLemmas.Text use codes
-from RattleMini.Arithmetic use extended
-from RattleMini.Frames use Home, Plan, first_home
-from RattleMini.Item use Item, Places, routine_item
-from RattleMini.Numbers use Number, literal
+    Arms, Body, Function, FunctionId, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty, abort,
+    arm, assign, atomic_load, atomic_store, block, call, compare_exchange, constant, exit, fence,
+    fetch, intrinsic, label, loop, map_pages, otherwise, remap_pages, return, skip, spawn, swap,
+    switch, system_call, unmap_pages, unreachable, wait, wake, with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Callee
+from RattleMini.Control use bits_of, is_one_of, plan_for, routine_named, storage_at, trap_for
+from RattleMini.Frames use Home, Plan
+from RattleMini.Item use Places, routine_item
+from RattleMini.Numbers use Number
 from RattleMini.Objects use alignment, size
 use RattleMini.Operands
 use RattleMini.Simple
-from RattleMini.Words use Word, below, binary, choose, is_equal, number, remainder, store, subtract
+from RattleMini.Words use Word, below, store
 from RattleMiniArm64.A64 use jump_if_zero
 from RattleMiniArm64.Code use
     Code, given, invalid, is_valid, jump, jump_back, jump_size, nothing, size_of, ◌++◌
@@ -40,123 +35,13 @@ from RattleMiniArm64.Statements.Calls use
     Passed, a_number, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
     routine_call, stub
 from RattleMiniArm64.Statements.Floats use float_code
-from native.Bool use eqb, leb, ltb
-from native.List use drop, get_elem?, length, take
+from native.Bool use leb, ltb
+from native.List use get_elem?, length, take
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌++◌ as append, ◌∷◌
 from std.Option use Option, none, some
 
-abbrev pub round_up : (n unit : ℕ) → ℕ
-round_up n unit = (n + (unit - 1)) / unit * unit
-
-unfoldable pub in_groups : {A : Type 0} (count : ℕ) → List A → List (List A)
-in_groups zero _ = []
-in_groups (suc count) all = take 32 all ∷ in_groups count (drop 32 all)
-
-unfoldable pub in_group : {A : Type 0} → List (List A) → (index : ℕ) → Option A
-in_group groups index = bind (get_elem? groups (index / 32)) λ group. get_elem? group (index % 32)
-
-mod _ (context : Context) where
-  unfoldable pub size_for : Ty → Option ℕ
-  size_for ty = concrete context ty >>= size context.declarations
-
-  unfoldable pub homes_from : (depth : ℕ) → List Ty → Option (List Home × ℕ)
-  homes_from depth [] = some ([], depth)
-  homes_from depth (ty ∷ rest) = do
-    own ← concrete context ty
-    bytes ← size context.declarations own
-    later ← homes_from (depth + padded bytes) rest
-    some (record { depth = depth + padded bytes; size = bytes; type = own } ∷ later.0, later.1)
-
-  unfoldable pub storage_at : (top bytes align : ℕ) → ℕ × Word
-  storage_at top bytes align = elim (eqb (16 % align) 0) [
-    | true ↦ let depth = round_up (top + bytes) align in (depth, below depth)
-    | false ↦
-        let highest = below (top + bytes) in
-        (top + bytes + align, binary subtract highest (binary remainder highest (number align)))
-  ]
-
-  abbrev pub or_zero : Option ℕ → ℕ
-  or_zero (some n) = n
-  or_zero none = 0
-
-  abbrev pub constants_size : List Operand → ℕ
-  constants_size [] = 0
-  constants_size (copy _ ∷ rest) = constants_size rest
-  constants_size (constant ty _ ∷ rest) = padded (or_zero (size_for ty)) + constants_size rest
-
-  abbrev pub most : ℕ × ℕ → ℕ × ℕ → ℕ × ℕ
-  most a b = (max a.0 b.0, max a.1 b.1)
-
-  abbrev mutual
-    pub needs : Statement → (top : ℕ) → ℕ × ℕ
-    needs (call _ _ arguments) top = (top + constants_size arguments, length arguments)
-    needs (with_storage _ ty body) top =
-        let align = or_zero (concrete context ty >>= alignment context.declarations) in
-        body_needs body (storage_at top (or_zero (size_for ty)) align).0
-    needs (Statement.cond _ on_true on_false) top =
-        most (body_needs on_true top) (body_needs on_false top)
-    needs (switch _ arms) top = arms_need arms top
-    needs (block body) top = body_needs body top
-    needs (loop body) top = body_needs body top
-    needs _ top = (top, 0)
-
-    pub body_needs : Body → (top : ℕ) → ℕ × ℕ
-    body_needs skip top = (top, 0)
-    body_needs (first ⨾ rest) top = most (needs first top) (body_needs rest top)
-
-    pub arms_need : Arms → (top : ℕ) → ℕ × ℕ
-    arms_need (arm _ body rest) top = most (body_needs body top) (arms_need rest top)
-    arms_need (otherwise body) top = body_needs body top
-
-  unfoldable pub plan_with : List Home → (end limit size : ℕ) → Option Plan
-  plan_with homes end limit bytes =
-      let groups = in_groups (length homes / 32 + 1) homes in
-      only_if (leb end limit && (leb limit bytes && (ltb bytes (2 ^ 30) && eqb (bytes % 16) 0)))
-        (record { home = in_group groups; homes_end = end; limit = limit; size = bytes })
-
-  unfoldable pub plan_for : Function → Option Plan
-  plan_for f = bind (homes_from first_home (local_types f)) λ homes.
-      let needed = body_needs f.body homes.1 in
-      plan_with homes.0 homes.1 needed.0 (round_up (needed.0 + 8 * (needed.1 - 6)) 16)
-
-abbrev pub trap_for : AbortKind → Item
-trap_for user_abort = routine_item Runtime.Panic
-trap_for _ = routine_item Runtime.Overflow
-
-abbrev pub routine_named : String → Runtime
-routine_named name = Runtime.SystemCall (item_id [ codes name ])
-
-unfoldable pub has_key : (is_long : Bool) → Number → (key : ℕ) → Word
-has_key false bits key = elim (ltb key (2 ^ 64)) [
-  | true ↦ binary is_equal bits.low (number key)
-  | false ↦ number 0
-]
-has_key true bits key = elim (ltb key (2 ^ 128)) [
-  | true ↦
-      choose (binary is_equal bits.low (literal key).low)
-        (binary is_equal bits.high (literal key).high) (number 0)
-  | false ↦ number 0
-]
-
-unfoldable pub is_one_of : (is_long : Bool) → Number → (keys : List ℕ) → Word
-is_one_of _ _ [] = number 0
-is_one_of is_long bits [ key ] = has_key is_long bits key
-is_one_of is_long bits (key ∷ next ∷ rest) =
-    choose (has_key is_long bits key) (number 1) (is_one_of is_long bits (next ∷ rest))
-
-abbrev pub integer_type : Concrete → Option IntTy
-integer_type (scalar (int ty)) = some ty
-integer_type _ = none
-
-unfoldable pub without_sign : IntTy → Number → Number
-without_sign ty it = elim (is_signed ty) [ true ↦ extended (unsigned_of ty) it | false ↦ it ]
-
 mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
-  unfoldable pub bits_of : Operand → Option (Bool × Number)
-  bits_of a = bind (Operands.type_of context plan places a >>= integer_type) λ ty.
-      bind (Operands.read context plan places a) λ it. some (ltb 64 (width ty), without_sign ty it)
-
   unfoldable pub branch : (test : Word) (if_nonzero if_zero : Code) → Code
   branch test first second =
       let skips = first ++ jump_over (size_of second) in
@@ -238,7 +123,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
               branch test.low (run_body on_true top exits (before later position)) later
           | none ↦ invalid
         ]
-    run_statement (switch a arms) top exits position = elim (bits_of a) [
+    run_statement (switch a arms) top exits position = elim (bits_of places context plan result a) [
       | some bits ↦ run_arms arms bits.0 bits.1 top exits position
       | none ↦ invalid
     ]

@@ -32,7 +32,9 @@ For each smoke image, AnTT checks the file before and after signing. The check c
 
 These are individual executions. The [test driver](tests/src/Lib.antt) drains stores in order and supplies specific library replies. It checks each step against `DarwinStep`. Other schedules, replies and programs still require a compiler proof.
 
-The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers every stage-0 command, including overlapping moves. Given aligned code, a valid frame and the access rights in `CanRun`, the arm64 instructions produce the specified bytes outside temporary storage and preserve the saved registers. [`statement_runs`](../../../../bootstrap/arm64/proof/src/Invariant.antt) applies this result when `simple` selects a command. It still requires a proof that the command implements the MIR statement (`IsDoneBy`). Run `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/` to check these proofs.
+The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers every stage-0 command, including overlapping moves. Given aligned code, a valid frame and the access rights in `CanRun`, the arm64 instructions produce the specified bytes outside temporary storage and preserve the saved registers.
+
+[`compiled_body`](../../../../bootstrap/arm64/proof/src/Invariant.antt) recovers the frame plan from a placed function. For assignments that `simple` lowers to a command, [`assignment_done`](../../../../bootstrap/arm64/proof/src/Simple.antt) proves the MIR effect for operand copies, unary and binary operations, casts, pointer arithmetic and funnel shifts. `before_assignment` combines this with the instruction proof, given a valid frame and a proof for the rest of the body. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
 `fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
 
@@ -44,6 +46,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- A compiler must still construct the fair simulation, including progress at every related state. The stage-0 compiler has no such proof yet.
+- Stage 0 still needs proofs for the other statements, function entry and return, and a fair simulation with progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

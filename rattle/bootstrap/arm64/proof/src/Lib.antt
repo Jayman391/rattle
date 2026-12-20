@@ -10,3 +10,4 @@ pub mod Streams
 pub mod Commands
 pub mod Host
 pub mod Invariant
+pub mod Simple
