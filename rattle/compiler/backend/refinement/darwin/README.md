@@ -22,11 +22,15 @@ bootstrap/arm64/smoke.sh ios-simulator build/smoke-sim
 bootstrap/arm64/smoke.sh ios build/smoke-ios
 ```
 
-The first command runs the program on macOS and checks for `ARM64_STAGE0_OK` and exit status 42. The others write ad hoc signed executables. For a provisioned app, run `bootstrap/arm64/smoke.sh --check-layout ios Example.app/Example` after signing. Stage 0 imports the public address-wait APIs and targets macOS 14.4 or iOS 17.4 and later.
+The first command runs the program on macOS. It checks the exact output `ARM64_STAGE0_OK` followed by a newline and exit status 42. Closing stdout, occupying descriptor 100 and opening descriptor 9999 exercise exits 1, 2 and 3. The other commands write ad hoc signed executables. For a provisioned app, run `bootstrap/arm64/smoke.sh --check-layout ios Example.app/Example` after signing. Stage 0 targets macOS 14.4 or iOS 17.4 and later.
 
 ## What is proved
 
-For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. It requires a concrete valid launch. For every valid launch, the first three instructions save `argc`, `argv` and `envp` in X19–X21. The script supplies the file words and layout to AnTT.
+For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. For every valid launch, the first three instructions save `argc`, `argv` and `envp` in X19–X21. The script supplies the file words and layout to AnTT.
+
+[MatchesMIR](../../../../bootstrap/arm64/backend/tests/src/Lib.antt) checks six complete runs of the same typed program. Each starts at a valid launch with a nonzero slide, checks the relocated pointer and stack bounds at `main`, and reaches an exit with the same status and full event trace as a possible MIR execution. This includes the bytes sent to `write` and the stack argument to `fcntl`. The four native cases above are joined by a short write and an interrupted `dup` in the model.
+
+These are individual executions. The [test driver](tests/src/Lib.antt) drains stores in order and supplies specific library replies. It checks each step against `DarwinStep`. Other schedules, replies and programs still require a compiler proof.
 
 `fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
 

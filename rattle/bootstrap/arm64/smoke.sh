@@ -30,8 +30,7 @@ work=$(mktemp -d "$here/backend/smoke.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/src"
-jq '.name = "RattleMiniArm64Smoke" | .mounts.RattleMiniArm64Tests = "../tests"
-    | .mounts.RattleDarwinProcessTests = (.mounts.RattleDarwinProcess + "/tests")' \
+jq '.name = "RattleMiniArm64Smoke" | .mounts.RattleMiniArm64Tests = "../tests"' \
   "$here/backend/tests/antt-project.json" > "$work/antt-project.json"
 
 # Evaluates the test library's NAME, of type TYPE, and prints its normal form.
@@ -58,7 +57,7 @@ SOURCE
 # Feed back the file itself as bounded rows of little-endian words. Signing
 # changes the header, so each image must pass its own check.
 check_image() {
-  local rows module=$1 image=$2
+  local rows scenario module=$1 image=$2
   if (( $(wc -c < "$image") % 8 )); then
     echo "incomplete Mach-O word" >&2
     exit 1
@@ -74,33 +73,56 @@ check_image() {
   ')
   printf 'pub mod %s\n' "$module" >> "$work/src/Lib.antt"
   cat > "$work/src/$module.antt" <<SOURCE
+from Prim.Native.Nat use ℕ
 from RattleDarwinProcess.MachO use $dest, MachOFile, matches_executable_bytes
 from RattleDarwinProcess.Process use DarwinLaunch, Reachable, init_process, is_valid_launch
-from RattleDarwinProcessTests use test_launch, test_island
-from RattleMiniArm64.MachO use linkedit_layout, main_stack_size
-from RattleMiniArm64Tests use after_args, save_arguments, smoke_image
+from RattleDarwinProcessTests use Reached, run_calls, test_table
+from RattleMiniArm64.MachO use linkedit_layout
+from RattleMiniArm64Tests use
+    MatchesMIR, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
+    short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
 from native.List use replicate
 from std.Bool use true
 from std.List use [], ◌∷◌
+from std.Option use get
 from std.Path use refl, ◌≡◌
 
+abbrev layout : ℕ × ℕ × ℕ
+layout = get ($layout) tt
+
 abbrev file : MachOFile
-file = smoke_image $dest $layout [
+file = smoke_image $dest layout [
 $rows
 ]
-
-pub launchable : is_valid_launch $dest file (record test_launch { stack_size = main_stack_size }) ≡ true
-unfolding matches_executable_bytes linkedit_layout replicate Rattle.base.specs.Item.child_id
-launchable = grind_qf only test_island
 
 pub start : (launch : DarwinLaunch) → is_valid_launch $dest file launch ≡ true
     → Reachable (init_process file launch) (after_args file launch)
 start = save_arguments $dest file omega refl refl refl
 SOURCE
+  for scenario in success short_write closed_stdout other_fd interrupted_dup valid_dup; do
+    cat >> "$work/src/$module.antt" <<SOURCE
+
+pub launch_$scenario : is_valid_launch $dest file (smoke_launch $scenario) ≡ true
+unfolding test_table matches_executable_bytes linkedit_layout replicate Rattle.base.specs.Item.child_id
+launch_$scenario = refl
+
+abbrev entry_$scenario : Reached (init_process file (smoke_launch $scenario))
+unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+entry_$scenario = get (startup file layout.2 $scenario) tt
+
+abbrev path_$scenario : Reached entry_$scenario.0
+unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+path_$scenario = get (run_calls (actions $scenario) entry_$scenario.0) tt
+
+pub run_$scenario : MatchesMIR file layout.2 $scenario
+unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+run_$scenario = match_run file layout.2 $scenario entry_$scenario path_$scenario refl refl refl refl
+SOURCE
+  done
   "$antt" check --no-cache "$work/src/$module.antt"
 }
 
-layout=$(evaluate Layout 'ℕ × ℕ' smoke_layout)
+layout=$(evaluate Layout 'Option (ℕ × ℕ × ℕ)' smoke_layout)
 if "$check_only"; then
   check_image Image "$2"
   exit 0
@@ -133,10 +155,22 @@ if (( $# == 2 )); then
   exit 0
 fi
 
-status=0
-output=$("$work/smoke") || status=$?
-if [[ $output != ARM64_STAGE0_OK || $status != 42 ]]; then
-  echo "expected ARM64_STAGE0_OK and status 42, got '$output' and $status" >&2
-  exit 1
-fi
-echo "smoke: ARM64_STAGE0_OK, status 42"
+expect_exit() {
+  local status=0
+  "$work/smoke" || status=$?
+  if (( status != $1 )); then
+    echo "expected exit $1, got $status" >&2
+    exit 1
+  fi
+}
+
+# Occupying fd 100 changes F_DUPFD's result. Opening fd 9999 makes dup succeed.
+limit=$(ulimit -Sn)
+if [[ $limit != unlimited ]] && (( limit < 10000 )); then ulimit -Sn 10000; fi
+printf 'ARM64_STAGE0_OK\n' > "$work/expected"
+expect_exit 42 > "$work/normal"
+expect_exit 1 >&-
+expect_exit 2 100</dev/null > "$work/fcntl"
+expect_exit 3 9999</dev/null > "$work/dup"
+for output in normal fcntl dup; do cmp "$work/expected" "$work/$output"; done
+echo "smoke: ARM64_STAGE0_OK, status 42. Closed stdout, busy fd 100 and open fd 9999 exited 1, 2 and 3."

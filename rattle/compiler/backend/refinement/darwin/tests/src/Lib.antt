@@ -7,9 +7,10 @@
 pub mod Starting
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleArm64.Decode use decode
-from RattleArm64.Memory use Arm64Memory, empty_arm64_memory, plain_store, seen_by
+from RattleArm64.Memory use Arm64Memory, empty_arm64_memory, flush_unordered, plain_store, seen_by
 from RattleArm64.Step use
     Registers, Step as A64Step, advance, exclusive_result, exec_instr, write_xzr
+use RattleArm64.Syntax as A64
 from RattleArm64.Syntax use
     a8, atomic_cas, atomic_rmw, branch_reg, hint, ldadd, load_store, load_store_pair,
     load_store_simd, mov_wide, movz, nop, pair_pre, ret, store_exclusive, store_m, unsigned_off
@@ -24,7 +25,7 @@ from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, Explain
 from RattleDarwinProcess.Claim use
     KeepsClaim, MeetsClaim, codesign_preserves_claim, executable_meets_claim
 from RattleDarwinProcess.Dyld use
-    LibSysSym, TrampolineTable, fixed_imports, imports_resolve, is_valid_libsys_sym,
+    LibSysSym, PageProt, TrampolineTable, fixed_imports, imports_resolve, is_valid_libsys_sym,
     lookup_libsys_name, main_registers, prot_none, prot_ro, prot_rw, sym_abort, sym_clock_gettime,
     sym_close, sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap,
     sym_open, sym_os_sync_wait, sym_os_sync_wait_deadline, sym_os_sync_wait_timeout,
@@ -32,17 +33,19 @@ from RattleDarwinProcess.Dyld use
     sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read, sym_sched_yield,
     sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
 from RattleDarwinProcess.Executable use IsCompiledFrom, LoadedSlicesPreserved, darwin_launched
-from RattleDarwinProcess.LibSystem use PosixCallEffect, prepare_call, reply_memory
+from RattleDarwinProcess.LibSystem use
+    MmapOutcome, PosixCallEffect, can_call_libsystem, is_valid_darwin_prot, posix_key_of,
+    prepare_call, preserves_aapcs64, prot_of_darwin_flags, reply_memory, result_value, returned_bits
 from RattleDarwinProcess.Library use
     EmbedsExport, IsCompiledLibraryFrom, codesign_preserves_library, library_implements_exports
 from RattleDarwinProcess.MachO use
-    CodeSignature, Destination, HasNoWritableCode, MachOFile, Segment64, cpu_subtype_arm64_all,
-    cpu_type_arm64, darwin_page_size, dyld_path, is_valid_executable, libsystem_path,
-    matches_executable_bytes, mh_dyldlink, mh_execute, mh_magic_64, mh_noundefs, mh_object, mh_pie,
-    mh_twolevel, read_file_byte, with_code_signature
+    CodeSignature, Destination, HasNoWritableCode, MachOFile, Segment64, align_up_16k,
+    cpu_subtype_arm64_all, cpu_type_arm64, darwin_page_size, dyld_path, is_valid_executable,
+    libsystem_path, matches_executable_bytes, mh_dyldlink, mh_execute, mh_magic_64, mh_noundefs,
+    mh_object, mh_pie, mh_twolevel, read_file_byte, with_code_signature
 from RattleDarwinProcess.Process use
-    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DefinedAt,
-    IsDarwinStart, MemStep, Reachable, absent, advancing, awaiting_posix, fetch_entry,
+    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DarwinTask,
+    DefinedAt, IsDarwinStart, MemStep, Reachable, absent, advancing, awaiting_posix, fetch_entry,
     fetch_exec_word, fetch_text_word, halted_step, init_process, inputs_of_launch,
     instruction_rights, is_valid_launch, ready, rights_of_perms, set_task, snapshot, stays,
     step_then
@@ -58,9 +61,9 @@ from RattleGuarantees.Crates use CrateCode, link
 from RattleGuarantees.Guarantee use Claim, IsCorrect, MayEndAs, NoIo, main_call
 from RattleGuarantees.Typed use CrateHeaders, next_crate, no_crates
 from RattleGuarantees.Verified use IsVerified
-from RattleIntegers.Integer use negsuc, pos
+from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Bytes use in_range, range
-from RattleLanguage.Options use bind, repeat
+from RattleLanguage.Options use bind, repeat, ◌>>=◌
 from RattleLanguage.Syntax use
     AbortKind, Function, constant, int, return, skip, stack_overflow, u8, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
@@ -81,9 +84,9 @@ from RattleMemory.ThreadLocals use cleanup
 from RattleTrees.Node use op, ret
 from RattleTrees.Tree use node, pure, root
 from RattleTypeCheck.Headers use Signature
-from native.Bool use eqb, leb, ltb
+from native.Bool use all_below, eqb, leb, ltb, of_all_below
 from native.List use get_elem?, length, set, take
-from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
 from std.List use List, [], flat_map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, get, none, none-ne-some, some, some-injective
@@ -128,7 +131,8 @@ slot_sym n =
     cond (ltb n (length fixed)) (get_elem? fixed n)
       (cond (ltb idx (length darwin_rows)) (some (sym_posix_row idx)) none)
 
-slot_round_trip : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → slot_sym (sym_slot s) ≡ some s
+pub slot_round_trip :
+    (s : LibSysSym) → is_valid_libsys_sym s ≡ true → slot_sym (sym_slot s) ≡ some s
 slot_round_trip sym_main_return_exit _ = refl
 slot_round_trip sym_pthread_exit _ = refl
 slot_round_trip sym_mmap _ = refl
@@ -163,7 +167,7 @@ slot_round_trip (sym_posix_row idx) valid =
 rows_fit : length darwin_rows < 4070
 rows_fit = omega
 
-slot_bound : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → sym_slot s < 4096
+pub slot_bound : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → sym_slot s < 4096
 slot_bound sym_main_return_exit _ = omega
 slot_bound sym_pthread_exit _ = omega
 slot_bound sym_mmap _ = omega
@@ -196,7 +200,7 @@ slot_bound (sym_posix_row idx) valid =
 abbrev island_base : ℕ
 island_base = 0x180000000
 
-pub test_table : TrampolineTable
+unfoldable pub test_table : TrampolineTable
 test_table = record {
   island = range island_base darwin_page_size;
   addr_of = λ s. island_base + 4 * sym_slot s;
@@ -224,10 +228,6 @@ test_table = record {
         (sym out) refl;
 }
 
-pub test_island : test_table.island ≡ range 0x180000000 darwin_page_size
-unfolding test_table
-test_island = refl
-
 pub lookup_write_ok : lookup_libsys_name "_write" ≡ some sym_write
 lookup_write_ok = refl
 
@@ -242,6 +242,230 @@ pub no_internal_import :
     imports_resolve [ record { vmaddr = 0; dylib_ordinal = 1; symbol = "__rattle_main_exit" } ]
     ≡ false
 no_internal_import = refl
+
+-- One concrete schedule, with each store drained before the next instruction.
+-- Every successful step carries its DarwinStep, including the store flushes.
+abbrev found : {A : Type 0} (o : Option A) → Option ((x : A) × (o ≡ some x))
+found none = none
+found (some x) = some (x, refl)
+
+abbrev missing : {A : Type 0} (o : Option A) → Option (o ≡ none)
+missing none = some refl
+missing (some _) = none
+
+abbrev running_task : (task : DarwinTask) → Option ((r : Registers) × (task ≡ ready r))
+running_task (ready r) = some (r, refl)
+running_task _ = none
+
+mod _ (m : Arm64Memory) (r after : Registers) where
+  abbrev ordinary_memory :
+      (i : A64.Instr) → Option ((next : Arm64Memory) × MemStep m 0 i r after next)
+  ordinary_memory (A64.load_store _ store_m _ _ _) = some (_, refl)
+  ordinary_memory (A64.load_store_simd _ false _ _ _) = some (_, refl)
+  ordinary_memory (A64.load_store_pair _ false _ _ _ _ _ _ _) = some (_, refl)
+  ordinary_memory (A64.load_acquire _ _ _) = none
+  ordinary_memory (A64.store_release _ _ _) = none
+  ordinary_memory (A64.load_exclusive _ _ _ _) = none
+  ordinary_memory (A64.store_exclusive _ _ _ _ _) = none
+  ordinary_memory (A64.clrex _) = none
+  ordinary_memory (A64.atomic_cas _ _ _ _ _ _) = none
+  ordinary_memory (A64.atomic_rmw _ _ _ _ _ _ _) = none
+  ordinary_memory (A64.dmb _) = none
+  ordinary_memory (A64.trap _ _) = none
+  ordinary_memory _ = some (m, refl)
+
+abbrev advance_main : (p : DarwinProcess)
+    → Option ((q : DarwinProcess) × (label : DarwinLabel) × DarwinStep p label q)
+advance_main p = do
+  live ← missing p.ended
+  elim (p.mem.pending_stores 0) [
+    | _ ∷ _ ↦ do
+      (next, flush) ← found (flush_unordered p.mem 0 0)
+      some (_, _, DarwinStep.flush_store 0 0 next live flush)
+    | [] ↦ do
+      (r, task) ← running_task (p.tasks 0)
+      user ← missing (p.loaded.table.resolve r.pc)
+      (w, fetch) ← found (fetch_exec_word p r.pc)
+      (i, decoded) ← found (decode w)
+      let rights = instruction_rights p.perms r i
+      let before : RattleFunction.Processor.Cpu Registers = record {
+        registers = r;
+        bytes = seen_by p.mem 0;
+      }
+      (cpu, done) ← found (exec_instr rights i before)
+      (next, effect) ← ordinary_memory p.mem r cpu.registers i
+      some (_, _,
+          DarwinStep.exec_user 0 r w i cpu next live task user fetch decoded
+            (A64Step.retires w i (grind_qf only fetch) decoded done) effect)
+  ]
+
+abbrev pub Reached : DarwinProcess → Type 0
+Reached start = (p : DarwinProcess) × Reachable start p
+
+abbrev at_call : DarwinProcess → Bool
+at_call p = elim (p.tasks 0) [
+  | ready r ↦ RattleLanguage.Options.is_some (p.loaded.table.resolve r.pc)
+  | _ ↦ false
+]
+
+mod _ (stop : DarwinProcess → Bool) where
+  abbrev pub run_main : (fuel : ℕ) (p : DarwinProcess) → Option (Reached p)
+  run_main zero _ = none
+  run_main (suc n) p = elim (stop p) [
+    | true ↦ some (p, stays)
+    | false ↦ do
+      (q, _, step) ← advance_main p
+      (last, rest) ← run_main n q
+      some (last, step_then step rest)
+  ]
+
+abbrev checked : (b : Bool) → Option (b ≡ true)
+checked true = some refl
+checked false = none
+
+abbrev returning : Registers → ℕ → Registers
+returning r result = record (write_xzr true 0 result r) { pc = trunc 64 (r.x 30) }
+
+pub append_steps :
+    {start p last : DarwinProcess} → Reachable start p → Reachable p last → Reachable start last
+append_steps stays rest = rest
+append_steps (step_then step path) rest = step_then step (append_steps path rest)
+
+abbrev continue_from : {start : DarwinProcess}
+    → Option (Reached start)
+    → ((p : DarwinProcess) → Option (Reached p))
+    → Option (Reached start)
+continue_from path next = do
+  (p, before) ← path
+  (q, after) ← next p
+  some (q, append_steps before after)
+
+-- This reply must be allowed for the actual request, reconstructed from
+-- the caller's registers, stack and RAM before the model can resume it.
+abbrev pub answer_call : ℤ → (p : DarwinProcess) → Option (Reached p)
+answer_call result p = do
+  live ← missing p.ended
+  (r, task) ← running_task (p.tasks 0)
+  (sym, resolved) ← found (p.loaded.table.resolve r.pc)
+  (key, name) ← found (posix_key_of sym)
+  (spec, row) ← found (darwin_row key)
+  callable ← checked (can_call_libsystem r p.mem 0 (p.envs 0).stack)
+  let rights = rights_of_perms p.perms
+  (pending, prepared) ← found (prepare_call spec r rights p.mem.ram)
+  let ex : Exchange = record { request = pending.request; result = result; received = [] }
+  allowed ← checked (pending.row.allows (p.trace ++ [ requested 0 pending.request ]) ex)
+  let err = (p.envs 0).errno_addr
+  (next, memory) ← found (reply_memory spec rights p.mem err pending.filled ex)
+  let value = result_value spec.result result
+  let after = returning r value
+  abi ← checked (preserves_aapcs64 r after)
+  return_ok ← checked (eqb (trunc (returned_bits spec.result) (after.x 0)) value)
+  some (_,
+      step_then
+        (DarwinStep.call_posix_request 0 sym key spec r pending live task resolved name row callable
+          prepared)
+        (step_then
+          (DarwinStep.call_posix_reply 0 spec pending err r after next ex live refl refl allowed
+            (record { abi = abi; retval = grind_qf only return_ok; memory = memory }))
+          stays))
+
+-- The smoke program maps one anonymous page and releases it. Check that
+-- the whole page is free before choosing this address for the model's reply.
+abbrev pub test_page : ℕ
+test_page = 0x200000000
+
+abbrev free_byte : (ℕ → PageProt) → ℕ → Bool
+free_byte perms offset =
+    let prot = perms (test_page + offset) in
+    not prot.readable && not prot.writable && not prot.executable
+
+pub page_free : (perms : ℕ → PageProt)
+    → all_below darwin_page_size (free_byte perms) ≡ true
+    → (a : ℕ) → in_range (range test_page darwin_page_size) a ≡ true
+    → perms a ≡ prot_none
+page_free perms checked_all a inside =
+    let off = a - test_page in
+    let byte_free =
+      of_all_below darwin_page_size (free_byte perms) checked_all off (grind_qf only inside) in
+    let eq_addr : test_page + off ≡ a = grind_qf only inside in grind_qf only (eq_addr, byte_free)
+
+mod _ (p : DarwinProcess) (r : Registers) (live : p.ended ≡ none) (task : p.tasks 0 ≡ ready r)
+    (callable : can_call_libsystem r p.mem 0 (p.envs 0).stack ≡ true) where
+  abbrev service : (s : LibSysSym) → p.loaded.table.resolve r.pc ≡ some s → Option (Reached p)
+  service sym_mmap resolved = do
+    _ ← checked (
+        eqb (r.x 0) 0
+        && eqb (r.x 2) 3
+        && eqb (r.x 3) 0x1002
+        && eqb (r.x 4) (2 ^ 64 - 1)
+        && eqb (r.x 5) 0)
+    size ← checked (eqb (r.x 1) darwin_page_size)
+    valid ← checked (is_valid_darwin_prot (r.x 2))
+    free ← checked (all_below darwin_page_size (free_byte p.perms))
+    let inside = in_range (range test_page darwin_page_size)
+    let ram : ℕ → ℕ = λ a. cond (inside a) 0 (p.mem.ram a)
+    let perms : ℕ → PageProt = λ a. cond (inside a) (prot_of_darwin_flags (r.x 2)) (p.perms a)
+    let after = returning r test_page
+    abi ← checked (preserves_aapcs64 r after)
+    some (_,
+        step_then
+          (DarwinStep.call_mmap 0 r after ram perms [] live task resolved callable (
+            MmapOutcome.mmap_ok test_page darwin_page_size (grind_qf only size) (grind_qf only size)
+              refl omega omega valid (page_free p.perms free) refl abi (λ _ eq. rw eq refl)
+              (λ _ eq. rw eq refl) (λ _ eq. rw eq refl) (λ _ eq. rw eq refl) refl))
+          stays)
+  service sym_munmap resolved = do
+    base ← checked (eqb (r.x 0) test_page)
+    size ← checked (eqb (r.x 1) darwin_page_size)
+    let inside = in_range (range (r.x 0) (align_up_16k (r.x 1)))
+    let perms : ℕ → PageProt = λ a. cond (inside a) prot_none (p.perms a)
+    let after = returning r 0
+    abi ← checked (preserves_aapcs64 r after)
+    some (_,
+        step_then
+          (DarwinStep.call_munmap 0 r after p.mem.ram perms live task resolved callable (record {
+            abi = abi;
+            aligned = grind_qf only base;
+            positive = grind_qf only size;
+            returns_zero = refl;
+            unmapped = λ _ eq. rw eq refl;
+            kept_perms = λ _ eq. rw eq refl;
+            kept_ram = refl;
+          }))
+          stays)
+  service sym_error resolved = do
+    let addr = (p.envs 0).errno_addr
+    let after = returning r addr
+    abi ← checked (preserves_aapcs64 r after)
+    fits ← checked (ltb addr (2 ^ 64))
+    some (_,
+        step_then
+          (DarwinStep.call_error 0 r after live task resolved callable
+            (record { abi = abi; returns_errno_ptr = grind_qf only fits }))
+          stays)
+  service sym_exit resolved = some (_,
+      step_then
+        (DarwinStep.call_exit 0 sym_exit r (r.x 0 % 256) live task resolved refl callable
+          (record { exit_code = refl }))
+        stays)
+  service _ _ = none
+
+abbrev pub runtime_call : (p : DarwinProcess) → Option (Reached p)
+runtime_call p = do
+  live ← missing p.ended
+  (r, task) ← running_task (p.tasks 0)
+  (target, resolved) ← found (p.loaded.table.resolve r.pc)
+  callable ← checked (can_call_libsystem r p.mem 0 (p.envs 0).stack)
+  service p r live task callable target resolved
+
+-- Between library calls, only real instruction steps and store flushes
+-- advance the machine. Running out of fuel fails the check.
+abbrev pub run_calls :
+    List ((p : DarwinProcess) → Option (Reached p)) → (p : DarwinProcess) → Option (Reached p)
+run_calls [] p = some (p, stays)
+run_calls (answer ∷ rest) p =
+    continue_from (run_main at_call 1024 p)
+      λ waiting. continue_from (answer waiting) (run_calls rest)
 
 -- ## 2. Concrete 16 KiB `MH_EXECUTE` Mach-O image (`nop; movz w0, #0; ret`)
 

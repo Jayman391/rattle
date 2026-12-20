@@ -408,23 +408,24 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
     abbrev pub ending_from : Result Memory → Option Ending
     ending_from = ending_with reply_choice
 
-    pub by_running_with : (reply : ReplyChoice) (last : Ending)
-        → ending_with reply first_memory ≡ some last
+    pub by_running_with :
+        (places : Placement program.declarations.target) (reply : ReplyChoice) (last : Ending)
+        → ending_with reply (initial_memory program places) ≡ some last
         → MayEnd program invocation last.0 last.1
-    by_running_with reply last found = from_memory first_memory refl found
+    by_running_with places reply last found = from_memory (initial_memory program places) refl found
       where
         from_memory : (initial : Result Memory)
-            → first_memory ≡ initial
+            → initial_memory program places ≡ initial
             → ending_with reply initial ≡ some last
             → MayEnd program invocation last.0 last.1
         from_memory (done memory) first reached =
             let (it, _, same) = bind_found (attempt reply memory) _ reached in
             subst (λ (end : Ending). MayEnd program invocation end.0 end.1)
               (some-injective it.0 last same) (state_of (first_state memory),
-                (placement, ap (start invocation) first ∙ rw root-node), it.1 tt)
+                (places, ap (start invocation) first ∙ rw root-node), it.1 tt)
         from_memory _ _ never = absurd (none-ne-some last never)
 
     pub by_running : (last : Ending)
         → ending_from first_memory ≡ some last
         → MayEnd program invocation last.0 last.1
-    by_running = by_running_with reply_choice
+    by_running = by_running_with placement reply_choice

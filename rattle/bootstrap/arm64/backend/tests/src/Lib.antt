@@ -3,7 +3,7 @@
 
 -- Formal and executable smoke tests for `RattleMiniArm64`.
 
-from Prim.Native.Nat use bit_or-bitwise, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from Rattle.base.specs.Item use item_id
 from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
@@ -15,9 +15,11 @@ from Rattle.object.types use
 from RattleArm64.Decode use decode
 from RattleArm64.Step use Registers, Step as A64Step, advance, read_xzr, write_xzr
 from RattleArm64.Syntax use logical_shift, op_orr
-from RattleArm64.Words use lsl
+from RattleArm64.Words use lsl, read_le
+from RattleBehavior.Behavior use exited
+from RattleBehavior.Budget use mapped_bytes, unmappings
 from RattleDarwin.Rows use DarwinRow, darwin_rows, pointer_r, wide_r, zero_r
-from RattleDarwin.SystemCalls use same_name
+from RattleDarwin.SystemCalls use darwin_calls, same_name
 from RattleDarwinProcess.Dyld use imports_resolve, main_registers
 from RattleDarwinProcess.MachO use
     Destination, HasNoWritableCode, MachOFile, darwin_page_size, device, is_valid_executable, mac,
@@ -25,6 +27,13 @@ from RattleDarwinProcess.MachO use
 from RattleDarwinProcess.Process use
     DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, fetch_exec_word,
     fetch_text_word, init_process, is_valid_launch, ready, set_task, stays, step_then
+from RattleDarwinProcessTests use
+    Reached, answer_call, run_main, runtime_call, test_launch, test_page
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link, with_id
+from RattleGuarantees.Guarantee use main_call
+from RattleGuarantees.Typed use CrateHeaders, ProgramIsTyped, next_crate, no_crates
+from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Options use all, any, bind, find, is_some
 from RattleLanguage.Syntax use
     Constants, Function, Generics, Static, StaticId, ThreadLocal, Ty, add, aggregate_constant, arm,
@@ -34,10 +43,15 @@ from RattleLanguage.Syntax use
     switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u64, u8, unary,
     unmap_pages, wrapping, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Value use Value
 from RattleLemmas.Digits use to_le_bytes
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Text use codes
 from RattleLemmas.Widths use w32
+from RattleMachine.Machine use MayEnd, Outcome, returned
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachineTests.Run use ReplyChoice, by_running_with, ending_with, placement
+from RattleMachineTests.Script use no_scripts
 from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
 from RattleMini.Linker.Slots use slot_for
 from RattleMini.Source use Source
@@ -46,17 +60,19 @@ from RattleMiniArm64.Code use bytes_of, is_valid, jump_back, mov64_fixed, size_o
 from RattleMiniArm64.Control use compiled
 from RattleMiniArm64.Directory use
     Batches, Entries, Entry, Hints, Sizes, batch, entry, file_end, hash, no_entries, offset_of,
-    same_symbol, start_of, text_end
+    places, same_symbol, start_of, text_end
 from RattleMiniArm64.Linker use bytes_from_pieces, piece_count
 from RattleMiniArm64.MachO use
-    bound_names, got_page_bytes, got_slot_index, header_page, linkedit_layout, macho_file_from
-from RattleMiniArm64.Program use anywhere, piece as program_piece, usual_config
+    bound_names, got_page_bytes, got_slot_index, header_page, linkedit_layout, macho_file_from,
+    main_stack_size, stack_size
+from RattleMiniArm64.Program use
+    anywhere, main_callee, piece as program_piece, program_of, usual_config
 from RattleMiniArm64.Runtime use
     posix_syscall_code, runtime_definitions, test_success, wait_code, wake_code
 from RattleMiniArm64.Survey use dummy_sizes
 from native.Bool use eqb, leb, ltb
 from native.List use length, replicate, set, take
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use fun_ext, refl, subst, sym, ◌≡◌
@@ -242,14 +258,14 @@ fn_main = record {
   generics = no_generics;
   parameters = [];
   result = int u8;
-  variables = [ raw_pointer, raw_pointer, int u64, Ty.bool, int u64, int u64, int u64, raw_pointer,
-      int u64, raw_pointer, int u8, int u8, Ty.unit, int u64, Ty.bool, int u64, Ty.bool ];
+  variables = [ raw_pointer, raw_pointer, Ty.isize, Ty.bool, int u64, int u64, int u64, raw_pointer,
+      int u64, raw_pointer, int u8, int u8, Ty.unit, Ty.isize, Ty.bool, Ty.isize, Ty.bool ];
   body =
       assign 0 (static_pointer 11)
       ⨾ assign 1 (load (deref (copy 0) raw_pointer))
       ⨾ assign 2
           (intrinsic (system_call "write") [ constant (int u64) 1, copy 1, constant (int u64) 16 ])
-      ⨾ assign 3 (binary ne (int u64) (copy 2) (constant (int u64) 16))
+      ⨾ assign 3 (binary ne Ty.isize (copy 2) (constant Ty.isize 16))
       ⨾ mir_cond (copy 3) (return (constant (int u8) 1) ⨾ skip) skip
       ⨾ call 4 (function 1 []) [ constant (int u64) 1, constant (int u64) 2, constant (int u64) 3,
           constant (int u64) 4, constant (int u64) 5, constant (int u64) 6, constant (int u64) 7,
@@ -259,45 +275,67 @@ fn_main = record {
       ⨾ assign 7 (thread_local_pointer 20)
       ⨾ store (deref (copy 7) (int u64)) (copy 6)
       ⨾ assign 8 (load (deref (copy 7) (int u64)))
-      ⨾ assign 9 (intrinsic map_pages [ constant (int u64) 16384 ])
+      ⨾ assign 9 (intrinsic map_pages [ constant Ty.usize darwin_page_size ])
       ⨾ assign 10 (truncating_cast (int u64) (int u8) (copy 8))
       ⨾ store (deref (copy 9) (int u8)) (copy 10)
       ⨾ assign 11 (load (deref (copy 9) (int u8)))
-      ⨾ assign 12 (intrinsic unmap_pages [ copy 9, constant (int u64) 16384 ])
+      ⨾ assign 12 (intrinsic unmap_pages [ copy 9, constant Ty.usize darwin_page_size ])
       ⨾ assign 13 (
           intrinsic (system_call "fcntl")
             [ constant (int u64) 1, constant (int u64) 0, constant (int u64) 100 ])
-      ⨾ assign 14 (binary ne (int u64) (copy 13) (constant (int u64) 100))
+      ⨾ assign 14 (binary ne Ty.isize (copy 13) (constant Ty.isize 100))
       ⨾ mir_cond (copy 14) (return (constant (int u8) 2) ⨾ skip) skip
       ⨾ assign 15 (intrinsic (system_call "dup") [ constant (int u64) 9999 ])
-      ⨾ assign 16 (binary ne (int u64) (copy 15) (constant (int u64) (2 ^ 64 - 9)))
+      ⨾ assign 16 (binary ne Ty.isize (copy 15) (constant Ty.isize (2 ^ 64 - 9)))
       ⨾ mir_cond (copy 16) (return (constant (int u8) 3) ⨾ skip) skip
       ⨾ return (copy 11)
       ⨾ skip;
 }
 
+abbrev smoke_code : CrateCode
+smoke_code = record {
+  types = [];
+  impls = [];
+  functions = [ (0, fn_main), (1, fn_add8), (2, fn_math_test) ];
+  statics = [ msg_static, msg_ptr_static ];
+  thread_locals = [ (20, tls_counter) ];
+}
+
+abbrev pub smoke_program : Program
+smoke_program = link apple_arm64 (record { max_type_depth = 64 }) darwin_calls [ smoke_code ]
+
 abbrev smoke_source : Source
 smoke_source = record {
-  declarations = record {
-    target = apple_arm64;
-    limits = record { max_type_depth = 64 };
-    types = λ _. none;
-    impls = λ _. none;
-    any_trait = 0;
-    thread_locals = λ id. cond (eqb id 20) (some tls_counter) none;
-  };
-  functions = elim [
-    | zero ↦ some fn_main
-    | suc zero ↦ some fn_add8
-    | suc (suc zero) ↦ some fn_math_test
-    | _ ↦ none
-  ];
-  statics = λ id. cond (eqb id 10) (some msg_static) (cond (eqb id 11) (some msg_ptr_static) none);
+  declarations = smoke_program.declarations;
+  functions = smoke_program.functions;
+  statics = with_id (map (λ (s : Static). (s.id, s)) smoke_program.statics);
   main = 0;
 }
 
 abbrev smoke_ids : List StaticId
-smoke_ids = [ 10, 11 ]
+smoke_ids = map (λ (s : Static). s.id) smoke_program.statics
+
+pub source_is_linked : program_of smoke_source smoke_ids ≡ smoke_program
+source_is_linked = refl
+
+abbrev smoke_headers : CrateHeaders
+smoke_headers = record {
+  type_kinds = [];
+  impl_kinds = [];
+  traits = [];
+  imported = [];
+  signatures =
+      map
+        (λ (pair : ℕ × Function). record {
+          scope = record { generics = pair.1.generics; kinds = [] };
+          parameters = pair.1.parameters;
+          result = pair.1.result;
+        })
+        smoke_code.functions;
+}
+
+pub smoke_typed : ProgramIsTyped apple_arm64 smoke_program.declarations.limits [] [ smoke_code ]
+smoke_typed = record { each = next_crate smoke_code smoke_headers refl no_crates; agree = refl }
 
 abbrev call_id : String → ℕ
 call_id name = item_id [ codes name ]
@@ -436,10 +474,12 @@ smoke_piece_count = piece_count smoke_hints
 pub smoke_piece : Destination → (index : ℕ) → Option (List ℕ)
 smoke_piece = program_piece smoke_source smoke_ids smoke_hints
 
-pub smoke_layout : ℕ × ℕ
-smoke_layout = (smoke_sizes.text, offset_of smoke_hints (Symbol.Runtime Start))
+pub smoke_layout : Option (ℕ × ℕ × ℕ)
+smoke_layout =
+    bind (places smoke_hints (function_item (main_callee smoke_source)))
+      λ main. some (smoke_sizes.text, offset_of smoke_hints (Symbol.Runtime Start), main)
 
-abbrev pub smoke_image : Destination → (layout : ℕ × ℕ) → List (List ℕ) → MachOFile
+abbrev pub smoke_image : Destination → (layout : ℕ × ℕ × ℕ) → List (List ℕ) → MachOFile
 smoke_image dest layout chunks =
     macho_file_from dest (record smoke_sizes { text = layout.0 }) smoke_wanted layout.1
       (bytes_from_pieces chunks)
@@ -507,6 +547,161 @@ save_arguments dest file fits first second third launch valid =
       save_step file launch dest valid r2 2 (entry + 8) _ (grind_qf only (valid, fits))
         (grind_qf only valid) (omega only fits) third refl in
     step_then step0 (step_then step1 (step_then step2 stays))
+
+-- Compare runs at the same relocated addresses, including the pointer
+-- passed to write. MIR chooses its own internal heap and TLS addresses.
+abbrev base_launch : DarwinLaunch
+base_launch = record test_launch {
+  stack_size = main_stack_size;
+  slide = 0x40000;
+  -- The zero-filled stack holds two empty, null-terminated arrays.
+  argv_addr = test_launch.stack_top - 16;
+  envp_addr = test_launch.stack_top - 8;
+  sp_init = test_launch.stack_top - 16;
+}
+
+abbrev smoke_places : MachOFile → Placement apple_arm64
+smoke_places file =
+    let defaults = placement smoke_program (no_scripts smoke_program) in
+    record defaults {
+      of_static = λ id.
+          cond (eqb id msg_static.id) (base_launch.slide + file.data_seg.vmaddr - darwin_page_size)
+            (base_launch.slide + file.data_seg.vmaddr);
+    }
+
+abbrev at_main : (address : ℕ) → DarwinProcess → Bool
+at_main address p = elim (p.tasks 0) [ ready r ↦ eqb r.pc address | _ ↦ false ]
+
+abbrev prepared : (file : MachOFile) (address : ℕ) → DarwinProcess → Bool
+prepared file address p =
+    let base = base_launch.slide + file.text.vmaddr in
+    let bounds = base_launch.slide + file.data_seg.vmaddr + file.data_seg.filesize in
+    let static = (smoke_places file).of_static in
+    at_main address p
+    && eqb (read_le 8 p.mem.ram (static msg_ptr_static.id)) (static msg_static.id)
+    && eqb (read_le 8 p.mem.ram (bounds + 24)) base_launch.argv_addr
+    && eqb (read_le 8 p.mem.ram (bounds + 32)) base_launch.envp_addr
+    && eqb (read_le 8 p.mem.ram (bounds + 40)) base_launch.envp_addr
+    && elim (p.tasks 0) [
+      | ready r ↦ eqb (r.x 22) base && eqb (r.x 27) (r.sp - stack_size) && eqb (r.x 28) 0
+      | _ ↦ false
+    ]
+
+pub data Scenario : Type 0 where
+  success short_write closed_stdout other_fd interrupted_dup valid_dup : Scenario
+
+abbrev pub smoke_launch : Scenario → DarwinLaunch
+smoke_launch scenario = record base_launch {
+  open_fds = λ fd. elim scenario [
+    | closed_stdout ↦ eqb fd 0 || eqb fd 2
+    | other_fd ↦ ltb fd 3 || eqb fd 100
+    | valid_dup ↦ ltb fd 3 || eqb fd 9999
+    | _ ↦ ltb fd 3
+  ];
+}
+
+abbrev status : Scenario → ℕ
+status success = 42
+status short_write = 1
+status closed_stdout = 1
+status other_fd = 2
+status interrupted_dup = 3
+status valid_dup = 3
+
+abbrev wrote : Scenario → ℤ
+wrote short_write = pos 2
+wrote closed_stdout = negsuc 8
+wrote _ = pos 16
+
+abbrev descriptor : Scenario → ℤ
+descriptor other_fd = pos 101
+descriptor _ = pos 100
+
+abbrev duplicate : Scenario → ℤ
+duplicate interrupted_dup = negsuc 3
+duplicate valid_dup = pos 3
+duplicate _ = negsuc 8
+
+abbrev replies : Scenario → ReplyChoice
+replies scenario _ _ pending =
+    let name = pending.request.name in
+    ([],
+      cond (same_name name "write") (wrote scenario)
+        (cond (same_name name "fcntl") (descriptor scenario) (duplicate scenario)))
+
+-- Calls through the GOT, in order. The failure paths in fn_main return
+-- early. Both dup errors pass through ___error before reaching __exit.
+abbrev pub actions : Scenario → List ((p : DarwinProcess) → Option (Reached p))
+actions scenario = answer_call (wrote scenario) ∷ elim scenario [
+  | short_write ↦ [ runtime_call ]
+  | closed_stdout ↦ [ runtime_call, runtime_call ]
+  | full ↦ runtime_call ∷ runtime_call ∷ answer_call (descriptor full) ∷ elim full [
+    | other_fd ↦ [ runtime_call ]
+    | valid_dup ↦ [ answer_call (duplicate valid_dup), runtime_call ]
+    | remaining ↦ [ answer_call (duplicate remaining), runtime_call, runtime_call ]
+  ]
+]
+
+abbrev observed : Scenario → DarwinProcess → Bool
+observed short_write p = eqb (p.ledger.asked mapped_bytes) 0
+observed closed_stdout p =
+    eqb (p.ledger.asked mapped_bytes) 0 && eqb (read_le 4 p.mem.ram base_launch.errno_addr) 9
+observed scenario p =
+    let locals = base_launch.slide + p.loaded.file.linkedit.vmaddr - darwin_page_size in
+    let err : ℕ = elim scenario [ success ↦ 9 | interrupted_dup ↦ 4 | _ ↦ 0 ] in
+    eqb (read_le 8 p.mem.ram locals) 42
+    && eqb (read_le 4 p.mem.ram base_launch.errno_addr) err
+    && eqb (p.ledger.asked mapped_bytes) darwin_page_size
+    && eqb (p.ledger.asked unmappings) 1
+    && not (p.perms test_page).readable
+    && not (p.perms test_page).writable
+
+mod _ (file : MachOFile) (main_offset : ℕ) where
+  abbrev address : ℕ
+  address = base_launch.slide + file.text.vmaddr + main_offset
+
+  mod _ (scenario : Scenario) where
+    abbrev pub startup : Option (Reached (init_process file (smoke_launch scenario)))
+    startup = run_main (at_main address) 128 (init_process file (smoke_launch scenario))
+
+    abbrev result : Outcome
+    result = returned (Value.int u8 (pos (status scenario)))
+
+    pub record MatchesMIR : Type 0 where
+      pub entered : DarwinProcess
+      pub initialized : Reachable (init_process file (smoke_launch scenario)) entered
+      pub relocated : prepared file address entered ≡ true
+      pub last : DarwinProcess
+      pub execution : Reachable entered last
+      pub exit_status : last.ended ≡ some (exited (status scenario))
+      pub effects : observed scenario last ≡ true
+      pub same_trace : MayEnd smoke_program (main_call smoke_source.main) result last.trace
+
+    pub match_run :
+        (entry : Reached (init_process file (smoke_launch scenario))) (path : Reached entry.0)
+        → prepared file address entry.0 ≡ true
+        → path.0.ended ≡ some (exited (status scenario))
+        → observed scenario path.0 ≡ true
+        → ending_with smoke_program
+            (no_scripts smoke_program)
+            (main_call smoke_source.main)
+            []
+            (replies scenario)
+            (initial_memory smoke_program (smoke_places file))
+          ≡ some (result, path.0.trace)
+        → MatchesMIR
+    match_run (first, prelude) (p, run) ready_main ended effects mirror = record {
+      entered = first;
+      initialized = prelude;
+      relocated = ready_main;
+      last = p;
+      execution = run;
+      exit_status = ended;
+      effects = effects;
+      same_trace =
+          by_running_with smoke_program (no_scripts smoke_program) (main_call smoke_source.main) []
+            (smoke_places file) (replies scenario) (result, p.trace) mirror;
+    }
 
 -- ---- Mach-O header & metadata validity checks
 
