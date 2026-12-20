@@ -1,0 +1,132 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Copies the file that its one argument names to its output, as GNU `cat FILE` does.
+
+#![never_panics]
+
+use std::env::{self, Args};
+use std::io::{self, Errno};
+use std::os::linux;
+
+const OUTPUT: u32 = 1;
+const ERRORS: u32 = 2;
+
+/// Linux's `AT_FDCWD`.
+const WORKING_DIRECTORY: u32 = 0xffff_ff9c;
+
+/// `O_RDONLY` is 0. `os::linux` opens nothing without `O_NOCTTY`.
+const O_NOCTTY: u32 = 0x100;
+
+/// Whether Linux can take the text as a path: it has no zero byte, and with one it is at most 4096 bytes.
+fn is_path(text: &[u8]) -> bool
+    ensures { result ≡ specs.is_path text.now }
+{
+    for &byte in text {
+        if byte == 0 {
+            return false;
+        }
+    }
+    text.len() < 4096
+}
+
+/// The second argument, if it can be a path and there is no third.
+fn path_argument(mut arguments: Args) -> Option<&'static [u8]>
+    ensures { specs.Chosen arguments (specs.bytes_of result) }
+{
+    let Some(_program) = arguments.next_bytes() else {
+        return None;
+    };
+    let Some(path) = arguments.next_bytes() else {
+        return None;
+    };
+    if let Some(_) = arguments.next_bytes() {
+        return None;
+    }
+    if !is_path(path) {
+        return None;
+    }
+    Some(path)
+}
+
+/// The path as Linux takes it, with a zero at its end.
+fn terminated(path: &[u8]) -> Vec<u8>
+    ensures { result ≡ path.now ++ [ 0 ] }
+{
+    let mut name = path.to_vec();
+    name.push(0);
+    name
+}
+
+/// A write may take only some of the bytes.
+fn write_all(path: &[u8], input: u32, mut bytes: &[u8]) -> Result<(), Errno>
+    requires io { specs.Behind path.now input io.old bytes.now × (length bytes.now ≤ 131072) }
+    always io { specs.Own (specs.Copying path.now) io.log }
+    ensures io { elim result [ Ok _ ↦ specs.Behind path.now input io.new [] | Err _ ↦ specs.HasFailed io.new ] }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+/// Copies the open file `input` to the output, up to its end.
+fn copy_from(path: &[u8], input: u32) -> Result<(), Errno>
+    requires io { specs.Behind path.now input io.old [] }
+    always io { specs.Own (specs.Copying path.now) io.log }
+    ensures io { elim result [ Ok _ ↦ specs.AtEnd path.now input io.new | Err _ ↦ specs.HasFailed io.new ] }
+{
+    let mut buffer = [0; 131072];
+    loop {
+        let count = io::read(input, &mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        write_all(path, input, buffer.split_at(count).0)?;
+    }
+}
+
+/// Opens the file, copies it, and closes it and the two standard outputs, as GNU cat does. It stops at the
+/// first call that fails.
+fn copy(path: &[u8]) -> u8
+    requires { specs.is_path path.now ≡ true }
+    requires io { io.old ≡ [] }
+    always io { specs.Own (specs.Copying path.now) io.log }
+    ensures io { specs.Exits path.now result io.new }
+{
+    let name = terminated(path);
+    let answer = linux::openat(WORKING_DIRECTORY, name.as_slice(), O_NOCTTY, 0);
+    if answer < 0 {
+        return 1;
+    }
+    let input = answer as u32;
+    match copy_from(path, input) {
+        Ok(()) => {}
+        Err(_) => return 1,
+    }
+    let first = unsafe { linux::close(input) };
+    if first < 0 {
+        return 1;
+    }
+    let second = unsafe { linux::close(OUTPUT) };
+    if second < 0 {
+        return 1;
+    }
+    let third = unsafe { linux::close(ERRORS) };
+    if third < 0 {
+        return 1;
+    }
+    0
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own (specs.Serving this-call.inputs.arguments) io.log }
+    ensures io { specs.Ends this-call.inputs.arguments result (specs.all_calls io.log) }
+{
+    let Some(path) = path_argument(env::args()) else {
+        return 2;
+    };
+    copy(path)
+}

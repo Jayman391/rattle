@@ -1,0 +1,209 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one more read or write does to the calls so far, and facts about the spec's functions.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.std.specs.Lemmas.Io use
+    all_and_one_more, append_assoc, append_nothing, count_is, is_a_read, is_a_write, or_true,
+    read_adds_input, read_adds_no_output, take-drop, write_adds_no_input, write_adds_output
+from Rattle.std.specs.System.Io use
+    Exchange, Reads, StartsWith, Writes, bytes_in, bytes_out, bytes_read, count_of, decode,
+    is_transfer
+from Rattle.std.types use io-Errno
+from Rattle.wc_l.specs use
+    Counting, Ended, HasFailed, Reading, Writing, decimal, digits, has_succeeded, is_counting,
+    line, lines_in, newlines
+from RattleGenerated.Prelude use Err, Ok, Result, ◌%◌, ◌/◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all
+from native.Bool use ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub as_error : ℕ → Result ℕ io-Errno
+as_error error = Err (record { field-0 = error })
+
+pub take_shortens : (count : ℕ) (bytes : List ℕ) → length (take count bytes) ≤ length bytes
+take_shortens zero _ = omega
+take_shortens (suc _) [] = omega
+take_shortens (suc count) (_ ∷ rest) = omega (take_shortens count rest)
+
+pub empty_if_no_length : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
+empty_if_no_length [] _ = refl
+empty_if_no_length (_ ∷ _) empty = absurd omega
+
+pub length-replicate : (count byte : ℕ) → length (replicate count byte) ≡ count
+unfolding replicate
+length-replicate zero _ = refl
+length-replicate (suc count) byte = ap suc (length-replicate count byte)
+
+pub newlines_append : (a b : List ℕ) → newlines (a ++ b) ≡ newlines a + newlines b
+newlines_append [] _ = omega
+newlines_append (_ ∷ a) b = omega (newlines_append a b)
+
+pub calls_assoc : (a b c : List Exchange) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+calls_assoc [] _ _ = refl
+calls_assoc (x ∷ a) b c = ap (x ∷◌) (calls_assoc a b c)
+
+pub no_lines : lines_in [] ≡ 0
+unfolding lines_in
+no_lines = refl
+
+-- ---- The fuel of `digits`
+
+pick : (test : Bool) (x y : List ℕ) → (test ≡ false → x ≡ y) → cond test [] x ≡ cond test [] y
+pick true _ _ _ = refl
+pick false _ _ same = same refl
+
+-- Any fuel above the number gives the same digits.
+pub enough_fuel : (f g n : ℕ) → n < f → n < g → digits f n ≡ digits g n
+enough_fuel zero _ _ low _ = absurd (omega only low)
+enough_fuel (suc _) zero _ _ low = absurd (omega only low)
+enough_fuel (suc f) (suc g) n low_f low_g =
+    ap (λ front. front ++ [ 48 + (n % 10) ])
+      (pick (ltb n 10) (digits f (n / 10)) (digits g (n / 10)) λ big.
+        let ten : 10 ≤ n = (ltb-eq-false_iff n 10).0 big in
+        enough_fuel f g (n / 10) (omega only (ten, low_f)) (omega only (ten, low_g)))
+
+pub decimal_small : (n : ℕ) → n < 10 → decimal n ≡ [ 48 + (n % 10) ]
+decimal_small n small =
+    ap (λ front. front ++ [ 48 + (n % 10) ])
+      (ap (λ test. cond test [] (digits n (n / 10))) ((ltb-eq-true_iff n 10).1 small))
+
+pub decimal_big : (n : ℕ) → 10 ≤ n → decimal n ≡ decimal (n / 10) ++ [ 48 + (n % 10) ]
+decimal_big n big =
+    ap (λ front. front ++ [ 48 + (n % 10) ])
+      (ap (λ test. cond test [] (digits n (n / 10))) ((ltb-eq-false_iff n 10).1 big)
+        ∙ enough_fuel n (suc (n / 10)) (n / 10) (omega only big) omega)
+
+-- ---- One more call
+
+mod _ (io after : List Exchange) where
+  still_counting : (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → is_counting call ≡ true
+      → all is_counting after ≡ all is_counting io
+  still_counting call is_next counts =
+      ap (all is_counting) (sym is_next) ∙ all_and_one_more is_counting io call counts
+
+  still_succeeding : {count : ℕ} (call : Exchange)
+      → io ++ [ call ] ≡ after
+      → call.result ≡ pos count
+      → all has_succeeded after ≡ all has_succeeded io
+  still_succeeding call is_next answered =
+      ap (all has_succeeded) (sym is_next)
+      ∙ all_and_one_more has_succeeded io call
+          λ i. has_succeeded (record call { result = answered i })
+
+  a_read_counts : {size : ℕ} (it : Reads 0 size io after) → is_counting it.call ≡ true
+  a_read_counts it = ap (◌|| is_transfer "write" 1 it.call) (is_a_read it)
+
+  a_write_counts : {bytes : List ℕ} (it : Writes 1 bytes io after) → is_counting it.call ≡ true
+  a_write_counts it = ap (is_transfer "read" 0 it.call ||◌) (is_a_write it) ∙ or_true _
+
+  lines_after_read : {size : ℕ} (it : Reads 0 size io after)
+      → lines_in after ≡ lines_in io + newlines (bytes_read it.call)
+  unfolding lines_in
+  lines_after_read it =
+      ap newlines (read_adds_input it) ∙ newlines_append (bytes_in 0 io) (bytes_read it.call)
+
+  lines_after_write : {bytes : List ℕ} (it : Writes 1 bytes io after) → lines_in after ≡ lines_in io
+  unfolding lines_in
+  lines_after_write it = ap newlines (write_adds_no_input it 0 ∙ append_nothing (bytes_in 0 io))
+
+  no_output_after_read : {size : ℕ} (it : Reads 0 size io after)
+      → bytes_out 1 io ≡ []
+      → bytes_out 1 after ≡ []
+  no_output_after_read it quiet =
+      read_adds_no_output it 1 ∙ append_nothing (bytes_out 1 io) ∙ quiet
+
+  pub read_counts : {size : ℕ} (count : ℕ) → Reading io count → Reads 0 size io after → Counting after
+  read_counts _ before it =
+      (still_counting it.call it.is_next (a_read_counts it) ∙ before.0,
+        line (lines_in after),
+        ap (λ front. front ++ line (lines_in after)) (no_output_after_read it before.2))
+
+  written_so_far : {waiting : List ℕ} (it : Writes 1 waiting io after)
+      → bytes_out 1 io ++ waiting ≡ line (lines_in io)
+      → bytes_out 1 after ++ drop (count_of it.call) waiting ≡ line (lines_in after)
+  written_so_far {waiting} it before =
+      let count = count_of it.call in
+      ap (◌++ drop count waiting) (write_adds_output it)
+      ∙ append_assoc (bytes_out 1 io) _ _
+      ∙ ap (bytes_out 1 io ++◌) (take-drop count waiting)
+      ∙ before
+      ∙ ap line (sym (lines_after_write it))
+
+  pub write_counts :
+      (waiting : List ℕ) → Writing io waiting → Writes 1 waiting io after → Counting after
+  write_counts waiting before it =
+      (still_counting it.call it.is_next (a_write_counts it) ∙ before.1,
+        drop (count_of it.call) waiting,
+        written_so_far it before.3)
+
+  still_ended : {waiting : List ℕ} (it : Writes 1 waiting io after) → Ended io → Ended after
+  still_ended it (before, last, since, is, reads, empty, writes) =
+      (before, last, since ++ [ it.call ],
+        sym (calls_assoc before (last ∷ since) [ it.call ]) ∙ ap (◌++ [ it.call ]) is ∙ it.is_next,
+        reads, empty,
+        all_and_one_more (is_transfer "write" 1) since it.call (is_a_write it) ∙ writes)
+
+  mod _ (result : Result ℕ io-Errno) where
+    abbrev pub Outcome : (IfOk : ℕ → Type 0) → Type 0
+    Outcome IfOk =
+        ((count : ℕ) × (result ≡ Ok count) × IfOk count)
+        ⊎ ((error : io-Errno) × (result ≡ Err error) × HasFailed after)
+
+    by_answer : (IfOk : ℕ → Type 0) (call : Exchange) (answer : ℤ)
+        → io ++ [ call ] ≡ after
+        → is_counting call ≡ true
+        → call.result ≡ answer
+        → result ≡ decode Ok as_error answer
+        → ((count : ℕ) → call.result ≡ pos count → IfOk count)
+        → Outcome IfOk
+    by_answer _ _ (pos count) _ _ answered is if_ok = inl (count, is, if_ok count answered)
+    by_answer _ call (negsuc error) is_next counts answered is _ =
+        inr (_, is, (io, call, is_next, (counts, error, answered)))
+
+    -- A read that gives bytes adds their newlines, and one that gives none ends the input.
+    pub was_read : (size count : ℕ) (buffer : List ℕ)
+        → Reading io count
+        → (it : Reads 0 size io after) × StartsWith buffer it.call
+          × (result ≡ decode Ok as_error it.call.result)
+        → Outcome λ got.
+            Reading after (count + newlines (take got buffer))
+            × (got ≡ 0 → Writing after (line count))
+    was_read _ count buffer before (it, starts, is) =
+        by_answer _ it.call it.call.result it.is_next (a_read_counts it) refl is λ got answered.
+          let reading : Reading after (count + newlines (take got buffer)) =
+            subst (λ bytes. Reading after (count + newlines bytes))
+              (sym starts ∙ ap (λ n. take n buffer) (count_is it.call got answered))
+              (still_counting it.call it.is_next (a_read_counts it) ∙ before.0,
+                still_succeeding it.call it.is_next answered ∙ before.1,
+                no_output_after_read it before.2,
+                lines_after_read it ∙ ap (λ n. n + newlines (bytes_read it.call)) before.3) in
+          (reading,
+            λ is_zero.
+              let at_end : Reading after (count + newlines (take 0 buffer)) =
+                subst (λ n. Reading after (count + newlines (take n buffer))) is_zero reading in
+              let plus : count + 0 ≡ count = omega in
+              let same : lines_in after ≡ count = at_end.3 ∙ plus in
+              ((io, it.call, [], it.is_next, is_a_read it, answered ∙ ap pos is_zero, refl),
+                reading.0, reading.1,
+                ap (λ front. front ++ line count) reading.2 ∙ ap line (sym same)))
+
+    pub was_written : (waiting : List ℕ)
+        → Writing io waiting
+        → (it : Writes 1 waiting io after) × (result ≡ decode Ok as_error it.call.result)
+        → Outcome λ count. Writing after (drop count waiting)
+    was_written waiting before (it, is) =
+        by_answer _ it.call it.call.result it.is_next (a_write_counts it) refl is λ count answered.
+          subst (λ n. Writing after (drop n waiting)) (count_is it.call count answered)
+            (still_ended it before.0,
+              still_counting it.call it.is_next (a_write_counts it) ∙ before.1,
+              still_succeeding it.call it.is_next answered ∙ before.2,
+              written_so_far it before.3)

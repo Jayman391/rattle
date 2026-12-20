@@ -1,0 +1,18 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+# ../ with proofs/Runs.antt planted, so it must not build: runs/small.strace here is ../runs/small.strace
+# with the byte "1" of its write changed to "2", and proofs/Runs.antt is converted from it and from
+# ../runs/empty.strace and ../runs/big.strace.
+# Named `wc_l` so the modules keep the names (Rattle.wc_l...) that the crate's proofs use.
+rattle_binary(
+    name = "wc_l",
+    proofs = ["proofs/Runs.antt"] + ["//tools/recordings/bench/wc_l:proofs/%s.antt" % it for it in ["Steps", "Evidence", "Invariants", "Lib"]],
+    root = "//tools/recordings/bench/wc_l:src/main.rt",
+    specs = ["//tools/recordings/bench/wc_l:specs/Lib.antt"],
+    srcs = ["//tools/recordings/bench/wc_l:src/main.rt"],
+    tags = ["manual"],
+    deps = ["//library/std"],
+)

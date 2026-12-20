@@ -1,0 +1,27 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌
+from Rattle.cat_file.crate.given use copy_from-given, is_path-given, write_all-given
+from Rattle.cat_file.specs use Behind, lacks_zero
+from native.List use length
+from std.List use []
+from std.Path use ◌≡◌
+
+abbrev pub is_path {𝓁} : is_path-given {𝓁, _}
+is_path = record { loop-byte = λ now. lacks_zero now.byte-iterator ≡ lacks_zero now.args.text.now }
+
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record {
+  loop-bytes = λ now.
+      Behind now.args.path.now now.args.input now.io.now now.bytes.now
+      × (length now.bytes.now ≤ 131072);
+}
+
+abbrev pub copy_from {𝓁} : copy_from-given {𝓁, _}
+copy_from = record {
+  loop-count = λ now. Behind now.args.path.now now.args.input now.io.now [] × (length now.buffer ≡ 131072);
+}

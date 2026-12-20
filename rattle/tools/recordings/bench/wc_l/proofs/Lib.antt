@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Steps
+mod Runs
+mod Evidence
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.std.specs.Lemmas.Claims use only_own
+from Prim.Native.Nat use ◌+◌
+from Rattle.std.specs.Lemmas.Io use append_assoc
+from Rattle.wc_l.crate.needs use
+    count-loop-size-preserved-goal, count-read-size-always-goal,
+    count-returns-then-more-total-goal, count-returns-then-size-eq0-goal, main-needs,
+    push_decimal-returns-goal, write_all-needs
+from Rattle.wc_l.crate.proofs.Steps use
+    decimal_big, decimal_small, empty_if_no_length, no_lines, read_counts, was_read, was_written,
+    write_counts
+from Rattle.wc_l.specs use Reading, Writing, decimal, newlines
+from RattleGenerated.Prelude use ◌%◌, ◌/◌
+from std.List use [], ◌++◌, ◌∷◌
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.List use drop, length, take
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub write_all {𝓁} : write_all-needs {𝓁}
+write_all = record {
+  loop-bytes-init = λ known. known.requires.io;
+  write-written-requires = λ known. record { plain = tt; io = omega };
+  write-written-always = λ known. own_steps λ _. write_counts _ _ _ known.loop-bytes.invariant;
+  returns-in_err-written = λ known. elim (was_written _ _ known.write-written.result known.loop-bytes.bytes.now known.loop-bytes.invariant known.write-written.ensures.io) [
+    | inl (_, is, _) ↦ absurd cc
+    | inr (_, _, has_failed) ↦ record { plain = tt; io = has_failed }
+  ];
+  split_at-bytes-requires = λ known. grind;
+  loop-bytes-preserved = λ known. elim (was_written _ _ known.write-written.result known.loop-bytes.bytes.now known.loop-bytes.invariant known.write-written.ensures.io) [
+    | inl (count, is, it) ↦
+        let waiting = known.loop-bytes.bytes.now in
+        let same : drop count waiting ≡ known.split_at-bytes.result.1.now = cc in
+        subst (Writing known.write-written.io) same it
+    | inr (_, is, _) ↦ absurd cc
+  ];
+  returns = λ known. record { plain = tt; io = subst (Writing known.loop-bytes.io) (empty_if_no_length known.loop-bytes.bytes.now (omega)) known.loop-bytes.invariant };
+}
+
+pub count-read-size-always {𝓁} : count-read-size-always-goal {𝓁}
+count-read-size-always known = own_steps λ _. read_counts _ _ _ known.loop-size.invariant.0
+
+pub count-returns-then-size-eq0 {𝓁} : count-returns-then-size-eq0-goal {𝓁}
+count-returns-then-size-eq0 known = elim (was_read _ _ known.read-size.result _ _ known.borrow-read.new known.loop-size.invariant.0 known.read-size.ensures.io) [
+  | inl (got, is, it) ↦ record { plain = tt; io = it.1 cc }
+  | inr (_, is, _) ↦ absurd cc
+]
+
+pub count-returns-then-more-total {𝓁} : count-returns-then-more-total-goal {𝓁}
+count-returns-then-more-total known = elim (was_read _ _ known.read-size.result _ _ known.borrow-read.new known.loop-size.invariant.0 known.read-size.ensures.io) [
+  | inl (got, is, it) ↦
+      let same : take got known.borrow-read.new ≡ known.split_at.result.0.now = cc in
+      let reading : Reading known.read-size.io (known.loop-size.total + newlines known.split_at.result.0.now) =
+        subst (λ bytes. Reading known.read-size.io (known.loop-size.total + newlines bytes)) same it.0 in
+      record {
+        plain = tt;
+        io = inr (reading.2,
+          omega only (reading.3, known.newlines_in-more.ensures.value, known.if-more-total.is));
+      }
+  | inr (_, is, _) ↦ absurd cc
+]
+
+pub count-loop-size-preserved {𝓁} : count-loop-size-preserved-goal {𝓁}
+count-loop-size-preserved known = elim (was_read _ _ known.read-size.result _ _ known.borrow-read.new known.loop-size.invariant.0 known.read-size.ensures.io) [
+  | inl (got, is, it) ↦
+      let same : take got known.borrow-read.new ≡ known.split_at.result.0.now = cc in
+      let reading : Reading known.read-size.io (known.loop-size.total + newlines known.split_at.result.0.now) =
+        subst (λ bytes. Reading known.read-size.io (known.loop-size.total + newlines bytes)) same it.0 in
+      let sum : known.loop-size.total + newlines known.split_at.result.0.now ≡ known.total.result =
+        omega only (known.total.is, known.newlines_in-more.ensures.value) in
+      (subst (Reading known.read-size.io) sum reading,
+        known.read-size.ensures.plain.same_length ∙ known.loop-size.invariant.1)
+  | inr (_, is, _) ↦ absurd cc
+]
+
+pub push_decimal-returns {𝓁} : push_decimal-returns-goal {𝓁}
+push_decimal-returns known =
+    let number = known.args.number in
+    let old = known.args.text.old in
+    elim known.if-number-ge10.branch [
+      | inl way ↦
+          known.push.ensures.value
+          ∙ ap (λ front. front ++ [ 48 + (number % 10) ]) (way.text-is ∙ way.push_decimal.ensures.value)
+          ∙ append_assoc old (decimal (number / 10)) [ 48 + (number % 10) ]
+          ∙ ap (λ back. old ++ back) (sym (decimal_big number way.if-number-ge10.is))
+      | inr way ↦
+          known.push.ensures.value
+          ∙ ap (λ front. front ++ [ 48 + (number % 10) ]) way.text-is
+          ∙ ap (λ back. old ++ back) (sym (decimal_small number way.if-number-ge10.is))
+    ]
+
+pub main {𝓁} : main-needs {𝓁}
+main = record {
+  report-requires = λ _. record { plain = tt; io = (refl, refl, refl, no_lines) };
+  report-always = λ _ _ counting. counting;
+  returns = λ known _ ends. rw (only_own ends) (elim known.match-report.branch [
+    | inl way ↦ record { plain = tt; io = inl (way.value-is, rw way.in-Ok.is at known.report.ensures.io) }
+    | inr way ↦ record { plain = tt; io = inr (way.value-is, rw way.in-Err.is at known.report.ensures.io) }
+  ]);
+}

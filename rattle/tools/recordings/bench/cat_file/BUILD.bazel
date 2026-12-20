@@ -1,0 +1,13 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//tests:defs.bzl", "program_test")
+
+# With no argument it exits with 2. The interpreter has no files.
+program_test(
+    name = "cat_file",
+    interpret = False,
+    optimize_too = True,
+    status = 2,
+    deps = ["//library/std"],
+)

@@ -1,0 +1,210 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each recording in `Runs` meets the spec, with the argument that it was recorded with: its calls meet
+-- `Serving` after each call, as `main`'s `always io` claims, and its status and calls meet `Ends`, as
+-- `main`'s `ensures io` claims. The program's own name is not in a recording, so these hold for any.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+use Rattle.cat_file.crate.proofs.Runs as Runs
+use Rattle.cat_file.specs as specs
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, is_transfer
+from Rattle.std.specs.System.Linux use request
+from RattleGenerated.Prelude use Some
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from native.Bool use leb, leb-eq-true_iff
+from native.List use drop, get_or, length, take
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- `Claim` holds of every prefix of `calls`, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall _ [] = Unit {0}
+AtEachCall Claim (call ∷ rest) = Claim [ call ] × AtEachCall (λ later. Claim (call ∷ later)) rest
+
+each_follows : (P Q : List Exchange → Type 0)
+    → ((calls : List Exchange) → P calls → Q calls)
+    → (calls : List Exchange) → AtEachCall P calls → AtEachCall Q calls
+each_follows _ _ _ [] _ = tt
+each_follows P Q follows (call ∷ rest) (first, others) =
+    (follows [ call ] first,
+      each_follows (λ later. P (call ∷ later)) (λ later. Q (call ∷ later))
+        (λ later. follows (call ∷ later)) rest others)
+
+-- What is read but not yet written, if the output so far is a prefix of what was read.
+abbrev pub lag : (file : ℕ) → List Exchange → List ℕ
+lag file copies = drop (length (bytes_out 1 copies)) (bytes_in file copies)
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+-- So that each step of a recording is checked by computing: pass `refl` seven times. The calls are GNU cat's
+-- open, then `copies`, then `closes`.
+pub copying_at : (path : List ℕ) (file : ℕ) (calls copies closes : List Exchange)
+    → get_or calls 0 nothing ∷ (copies ++ closes) ≡ calls
+    → (get_or calls 0 nothing).request ≡ request "openat" [ 0xffffff9c, 0, 0 ] [ path ++ [ 0 ] ]
+    → (get_or calls 0 nothing).result ≡ pos file
+    → all (specs.is_copying file) copies ≡ true
+    → bytes_out 1 copies ++ lag file copies ≡ bytes_in file copies
+    → leb (length (lag file copies)) specs.buffer ≡ true
+    → specs.Closes file closes
+    → specs.Copying path calls
+copying_at path file calls copies closes whole asks gave copy lags fits ends =
+    (get_or calls 0 nothing, copies ++ closes, whole, inl asks,
+      inr (file, gave, copies, closes, lag file copies, refl, (copy, lags),
+        (leb-eq-true_iff _ _).0 fits, ends))
+
+-- A whole recording that ended with status 0: the open, `copies` up to a read of nothing, and `closes`.
+pub done_at : (path : List ℕ) (file : ℕ) (calls copies closes : List Exchange)
+    → (get_or calls 0 nothing ∷ copies) ++ closes ≡ calls
+    → (get_or calls 0 nothing).request ≡ request "openat" [ 0xffffff9c, 0, 0 ] [ path ++ [ 0 ] ]
+    → (get_or calls 0 nothing).result ≡ pos file
+    → specs.Lags file copies []
+    → all specs.has_succeeded copies ≡ true
+    → specs.EndsWith (get_or calls 0 nothing ∷ copies)
+        (λ last. (is_transfer "read" file last ≡ true) × (last.result ≡ pos 0))
+    → specs.requests closes ≡ specs.closing file
+    → all specs.has_succeeded closes ≡ true
+    → specs.Exits path 0 calls
+done_at path file calls copies closes whole asks gave lags fine ends are_closes closed =
+    inl (refl,
+      (file, get_or calls 0 nothing ∷ copies, closes, whole,
+        ((get_or calls 0 nothing, copies, refl, inl asks, gave, lags, fine), ends), are_closes, closed))
+
+-- The arguments that the recordings were made with: in/empty, in/small and in/big.
+abbrev in_empty : List ℕ
+in_empty = [ 105, 110, 47, 101, 109, 112, 116, 121 ]
+
+abbrev in_small : List ℕ
+in_small = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev in_big : List ℕ
+in_big = [ 105, 110, 47, 98, 105, 103 ]
+
+mod _ (path : List ℕ) (calls : List Exchange) where
+  serves : (program : List ℕ)
+      → specs.path_in [ program, path ] ≡ Some path
+      → AtEachCall (specs.Copying path) calls
+      → AtEachCall (specs.Serving [ program, path ]) calls
+  serves program names =
+      each_follows (specs.Copying path) (specs.Serving [ program, path ])
+        (λ _ copying. (path, names, copying)) calls
+
+-- ---- empty: the open, a read of 0 bytes, and the three closes.
+
+empty-copying : AtEachCall (specs.Copying in_empty) Runs.empty-calls
+empty-copying =
+    let calls = Runs.empty-calls in
+    let copies = take 1 (drop 1 calls) in
+    (copying_at in_empty 3 (take 1 calls) [] [] refl refl refl refl refl refl refl,
+      (copying_at in_empty 3 (take 2 calls) copies [] refl refl refl refl refl refl refl,
+        (copying_at in_empty 3 (take 3 calls) copies (take 1 (drop 2 calls)) refl refl refl refl refl refl refl,
+          (copying_at in_empty 3 (take 4 calls) copies (take 2 (drop 2 calls)) refl refl refl refl refl refl refl,
+            (copying_at in_empty 3 calls copies (drop 2 calls) refl refl refl refl refl refl refl, tt)))))
+
+empty-exits : specs.Exits in_empty Runs.empty-status Runs.empty-calls
+empty-exits =
+    let calls = Runs.empty-calls in
+    done_at in_empty 3 calls (take 1 (drop 1 calls)) (drop 2 calls) refl refl refl (refl, refl) refl
+      (take 1 calls, get_or calls 1 nothing, refl, (refl, refl)) refl refl
+
+pub empty-always : (program : List ℕ) → AtEachCall (specs.Serving [ program, in_empty ]) Runs.empty-calls
+empty-always program = serves in_empty Runs.empty-calls program refl empty-copying
+
+pub empty-ends : (program : List ℕ) → specs.Ends [ program, in_empty ] Runs.empty-status Runs.empty-calls
+empty-ends _ = inl (in_empty, refl, empty-exits)
+
+-- ---- small: the open, a read of "hello\n", its write, a read of 0 bytes, and the three closes.
+
+small-copying : AtEachCall (specs.Copying in_small) Runs.small-calls
+small-copying =
+    let calls = Runs.small-calls in
+    let copies = take 3 (drop 1 calls) in
+    (copying_at in_small 3 (take 1 calls) [] [] refl refl refl refl refl refl refl,
+      (copying_at in_small 3 (take 2 calls) (take 1 (drop 1 calls)) [] refl refl refl refl refl refl refl,
+        (copying_at in_small 3 (take 3 calls) (take 2 (drop 1 calls)) [] refl refl refl refl refl refl refl,
+          (copying_at in_small 3 (take 4 calls) copies [] refl refl refl refl refl refl refl,
+            (copying_at in_small 3 (take 5 calls) copies (take 1 (drop 4 calls)) refl refl refl refl refl refl refl,
+              (copying_at in_small 3 (take 6 calls) copies (take 2 (drop 4 calls)) refl refl refl refl refl refl refl,
+                (copying_at in_small 3 calls copies (drop 4 calls) refl refl refl refl refl refl refl, tt)))))))
+
+small-exits : specs.Exits in_small Runs.small-status Runs.small-calls
+small-exits =
+    let calls = Runs.small-calls in
+    done_at in_small 3 calls (take 3 (drop 1 calls)) (drop 4 calls) refl refl refl (refl, refl) refl
+      (take 3 calls, get_or calls 3 nothing, refl, (refl, refl)) refl refl
+
+pub small-always : (program : List ℕ) → AtEachCall (specs.Serving [ program, in_small ]) Runs.small-calls
+small-always program = serves in_small Runs.small-calls program refl small-copying
+
+pub small-ends : (program : List ℕ) → specs.Ends [ program, in_small ] Runs.small-status Runs.small-calls
+small-ends _ = inl (in_small, refl, small-exits)
+
+-- ---- big: the open, three reads (131072, 131072 and 37856 bytes) with a write after each, a read of 0
+-- bytes, and the three closes. Each prefix is a statement of its own, to stay within the checker's limit of
+-- steps for one.
+
+abbrev big : List Exchange
+big = Runs.big-calls
+
+abbrev big-copies : List Exchange
+big-copies = take 7 (drop 1 big)
+
+big-at-1 : specs.Copying in_big (take 1 big)
+big-at-1 = copying_at in_big 3 (take 1 big) [] [] refl refl refl refl refl refl refl
+
+big-at-2 : specs.Copying in_big (take 2 big)
+big-at-2 = copying_at in_big 3 (take 2 big) (take 1 (drop 1 big)) [] refl refl refl refl refl refl refl
+
+big-at-3 : specs.Copying in_big (take 3 big)
+big-at-3 = copying_at in_big 3 (take 3 big) (take 2 (drop 1 big)) [] refl refl refl refl refl refl refl
+
+big-at-4 : specs.Copying in_big (take 4 big)
+big-at-4 = copying_at in_big 3 (take 4 big) (take 3 (drop 1 big)) [] refl refl refl refl refl refl refl
+
+big-at-5 : specs.Copying in_big (take 5 big)
+big-at-5 = copying_at in_big 3 (take 5 big) (take 4 (drop 1 big)) [] refl refl refl refl refl refl refl
+
+big-at-6 : specs.Copying in_big (take 6 big)
+big-at-6 = copying_at in_big 3 (take 6 big) (take 5 (drop 1 big)) [] refl refl refl refl refl refl refl
+
+big-at-7 : specs.Copying in_big (take 7 big)
+big-at-7 = copying_at in_big 3 (take 7 big) (take 6 (drop 1 big)) [] refl refl refl refl refl refl refl
+
+big-at-8 : specs.Copying in_big (take 8 big)
+big-at-8 = copying_at in_big 3 (take 8 big) big-copies [] refl refl refl refl refl refl refl
+
+big-at-9 : specs.Copying in_big (take 9 big)
+big-at-9 = copying_at in_big 3 (take 9 big) big-copies (take 1 (drop 8 big)) refl refl refl refl refl refl refl
+
+big-at-10 : specs.Copying in_big (take 10 big)
+big-at-10 = copying_at in_big 3 (take 10 big) big-copies (take 2 (drop 8 big)) refl refl refl refl refl refl refl
+
+big-at-11 : specs.Copying in_big big
+big-at-11 = copying_at in_big 3 big big-copies (drop 8 big) refl refl refl refl refl refl refl
+
+big-copying : AtEachCall (specs.Copying in_big) Runs.big-calls
+big-copying =
+    (big-at-1, (big-at-2, (big-at-3, (big-at-4, (big-at-5, (big-at-6, (big-at-7, (big-at-8,
+                    (big-at-9, (big-at-10, (big-at-11, tt)))))))))))
+
+big-exits : specs.Exits in_big Runs.big-status Runs.big-calls
+big-exits =
+    done_at in_big 3 big big-copies (drop 8 big) refl refl refl (refl, refl) refl
+      (take 7 big, get_or big 7 nothing, refl, (refl, refl)) refl refl
+
+pub big-always : (program : List ℕ) → AtEachCall (specs.Serving [ program, in_big ]) Runs.big-calls
+big-always program = serves in_big Runs.big-calls program refl big-copying
+
+pub big-ends : (program : List ℕ) → specs.Ends [ program, in_big ] Runs.big-status Runs.big-calls
+big-ends _ = inl (in_big, refl, big-exits)

@@ -1,0 +1,99 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Counts the newline bytes of its input, and prints the count on a line. The input may never end.
+
+#![never_panics]
+
+use std::io::{self, Errno};
+
+const INPUT: u32 = 0;
+const OUTPUT: u32 = 1;
+
+/// A write may take only some of the bytes.
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno>
+    requires io { specs.Writing io.old bytes.now }
+    always io { specs.Own specs.Counting io.log }
+    ensures io { elim result [ Ok _ ↦ specs.Writing io.new [] | Err _ ↦ specs.HasFailed io.new ] }
+{
+    while bytes.len() > 0 {
+        let written = io::write(OUTPUT, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+fn newlines_in(bytes: &[u8]) -> u64
+    requires { length bytes.now ≤ 16384 }
+    ensures { result ≡ specs.newlines bytes.now }
+{
+    let mut found: u64 = 0;
+    for &byte in bytes {
+        if byte == 10 {
+            found += 1;
+        }
+    }
+    found
+}
+
+/// Reads to the end of the input. A count that does not fit in 64 bits is reported as EOVERFLOW.
+fn count() -> Result<u64, Errno>
+    requires io { specs.Reading io.old 0 }
+    always io { specs.Own specs.Counting io.log }
+    ensures io { elim result [ Ok total ↦ specs.Writing io.new (specs.line total) | Err _ ↦ specs.Stopped io.new ] }
+{
+    let mut buffer = [0; 16384];
+    let mut total: u64 = 0;
+    loop {
+        let size = io::read(INPUT, &mut buffer)?;
+        if size == 0 {
+            return Ok(total);
+        }
+        let more = newlines_in(buffer.split_at(size).0);
+        if more > 18446744073709551615 - total {
+            return Err(Errno(75));
+        }
+        total += more;
+    }
+}
+
+/// Appends the decimal digits of the number.
+fn push_decimal(number: u64, text: &mut Vec<u8>)
+    ensures { text.new ≡ text.old ++ specs.decimal number }
+{
+    if number >= 10 {
+        push_decimal(number / 10, text);
+    }
+    text.push(48 + (number % 10) as u8);
+}
+
+fn render(count: u64) -> Vec<u8>
+    ensures { result ≡ specs.line count }
+{
+    let mut text = Vec::new();
+    push_decimal(count, &mut text);
+    text.push(10);
+    text
+}
+
+fn report() -> Result<(), Errno>
+    requires io { specs.Reading io.old 0 }
+    always io { specs.Own specs.Counting io.log }
+    ensures io { elim result [ Ok _ ↦ specs.Done io.new | Err _ ↦ specs.Stopped io.new ] }
+{
+    let total = count()?;
+    let text = render(total);
+    write_all(text.as_slice())?;
+    Ok(())
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Counting io.log }
+    ensures io { specs.Exits result (specs.all_calls io.log) }
+{
+    match report() {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}

@@ -1,0 +1,165 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Events
+mod Runs
+mod Evidence
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.cat_file.crate.needs use
+    copy-close-second-always-goal, copy-close-third-always-goal, copy-openat-answer-requires-goal,
+    copy-returns-goal, copy_from-needs, main-returns-goal, write_all-needs
+from Rattle.cat_file.crate.proofs.Events use
+    all_succeeded, closing_copies, drop_shortens, empty_if_no_length, is_a_string, length-replicate,
+    read_copies, take_shortens, three_closes, three_more, two_closes, two_more, was_granted,
+    was_read, was_written, write_copies
+from Rattle.cat_file.specs use AtEnd, Behind, Chosen, bytes_of, path_in
+from Rattle.std.specs.Lemmas.Claims use only_own
+from Rattle.std.specs.System.Linux use is_string
+from RattleGenerated.Prelude use Some
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.List use drop, length, take
+from std.Bool use true
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub write_all {𝓁} : write_all-needs {𝓁}
+write_all = record {
+  loop-bytes-init = λ known. known.requires.io;
+  write-written-requires = λ known. record { plain = tt; io = omega };
+  write-written-always = λ known.
+      own_steps λ _. write_copies known.args.path.now known.args.input _ _ _ known.loop-bytes.invariant;
+  returns-in_err-written = λ known. elim (was_written known.args.path.now known.args.input _ _ known.write-written.result known.loop-bytes.bytes.now known.loop-bytes.invariant.0 known.write-written.ensures.io) [
+    | inl (_, is, _) ↦ absurd cc
+    | inr (_, _, has_failed) ↦ record { plain = tt; io = has_failed }
+  ];
+  split_at-bytes-requires = λ known. grind;
+  loop-bytes-preserved = λ known. elim (was_written known.args.path.now known.args.input _ _ known.write-written.result known.loop-bytes.bytes.now known.loop-bytes.invariant.0 known.write-written.ensures.io) [
+    | inl (count, is, it) ↦
+        let waiting = known.loop-bytes.bytes.now in
+        let same : drop count waiting ≡ known.split_at-bytes.result.1.now = cc in
+        (subst (Behind known.args.path.now known.args.input known.write-written.io) same it,
+          omega only (drop_shortens count waiting, ap length same, known.loop-bytes.invariant.1))
+    | inr (_, is, _) ↦ absurd cc
+  ];
+  returns = λ known. record {
+    plain = tt;
+    io =
+        subst (Behind known.args.path.now known.args.input known.loop-bytes.io)
+          (empty_if_no_length known.loop-bytes.bytes.now (omega)) known.loop-bytes.invariant.0;
+  };
+}
+
+pub copy_from {𝓁} : copy_from-needs {𝓁}
+copy_from = record {
+  loop-count-init = λ known. (known.requires.io, length-replicate 131072 0);
+  read-count-requires = λ known. record { plain = tt; io = omega known.loop-count.invariant.1 };
+  read-count-always = λ known.
+      own_steps λ _. read_copies known.args.path.now known.args.input _ _ _ known.loop-count.invariant;
+  returns-in_err-count = λ known. elim (was_read known.args.path.now known.args.input _ _ known.read-count.result _ known.borrow-read.new known.loop-count.invariant.0 known.read-count.ensures.io) [
+    | inl (_, is, _) ↦ absurd cc
+    | inr (_, _, has_failed) ↦ record { plain = tt; io = has_failed }
+  ];
+  returns-then-count-eq0 = λ known. elim (was_read known.args.path.now known.args.input _ _ known.read-count.result _ known.borrow-read.new known.loop-count.invariant.0 known.read-count.ensures.io) [
+    | inl (count, is, it) ↦ record { plain = tt; io = it.1 cc }
+    | inr (_, is, _) ↦ absurd cc
+  ];
+  split_at-requires = λ known. grind;
+  write_all-requires = λ known. elim (was_read known.args.path.now known.args.input _ _ known.read-count.result _ known.borrow-read.new known.loop-count.invariant.0 known.read-count.ensures.io) [
+    | inl (count, is, it) ↦
+        let same : take count known.borrow-read.new ≡ known.split_at.result.0.now = cc in
+        let is_full = known.read-count.ensures.plain.same_length ∙ known.loop-count.invariant.1 in
+        record {
+          plain = tt;
+          io = (subst (Behind known.args.path.now known.args.input known.read-count.io) same it.0,
+            omega only (take_shortens count known.borrow-read.new, ap length same, is_full));
+        }
+    | inr (_, is, _) ↦ absurd cc
+  ];
+  write_all-always = λ _ _ copying. copying;
+  returns-in_err-write_all = λ known. record { plain = tt; io = rw known.in_err-write_all.is at known.write_all.ensures.io };
+  loop-count-preserved = λ known. (rw known.in_ok-write_all.is at known.write_all.ensures.io, known.read-count.ensures.plain.same_length ∙ known.loop-count.invariant.1);
+}
+
+-- ---- `copy`: the open and the three closes
+
+pub copy-openat-answer-requires {𝓁} : copy-openat-answer-requires-goal {𝓁}
+copy-openat-answer-requires known =
+    let path = known.args.path.now in
+    let named : known.as_slice.result.now ≡ path ++ [ 0 ] =
+      known.as_slice.ensures.value ∙ known.terminated-name.ensures.value in
+    record {
+      plain = record {
+        string_2 =
+            subst (λ name. is_string name ≡ true) (sym named) (is_a_string path known.requires.plain);
+        may_pass = refl;
+      };
+      io = tt;
+    }
+
+pub copy-close-second-always {𝓁} : copy-close-second-always-goal {𝓁}
+copy-close-second-always known =
+    let path = known.args.path.now in
+    let input = known.input.result in
+    let at_end : AtEnd path input known.copy_from.io =
+      rw known.in-Ok.is at known.copy_from.ensures.io in
+    let (first, _) = known.close-first.ensures.io in
+    own_steps λ now second.
+      closing_copies path input known.copy_from.io [ first.call, second.call ] now at_end
+        (two_more known.copy_from.io first.call second.call first.is_next second.is_next)
+        (two_closes path input first.call second.call first.is_call.0 second.is_call.0)
+
+pub copy-close-third-always {𝓁} : copy-close-third-always-goal {𝓁}
+copy-close-third-always known =
+    let path = known.args.path.now in
+    let input = known.input.result in
+    let at_end : AtEnd path input known.copy_from.io =
+      rw known.in-Ok.is at known.copy_from.ensures.io in
+    let (first, _) = known.close-first.ensures.io in
+    let (second, _) = known.close-second.ensures.io in
+    own_steps λ now third.
+      closing_copies path input known.copy_from.io [ first.call, second.call, third.call ] now at_end
+        (three_more known.copy_from.io first.call second.call third.call first.is_next
+          second.is_next third.is_next)
+        (three_closes path input first.call second.call third.call first.is_call.0
+          second.is_call.0 third.is_call.0)
+
+pub copy-returns {𝓁} : copy-returns-goal {𝓁}
+copy-returns known =
+    let path = known.args.path.now in
+    let input = known.input.result in
+    let at_end : AtEnd path input known.copy_from.io =
+      rw known.in-Ok.is at known.copy_from.ensures.io in
+    let (first, (first_is, _)) = known.close-first.ensures.io in
+    let (second, (second_is, _)) = known.close-second.ensures.io in
+    let (third, (third_is, _)) = known.close-third.ensures.io in
+    let (a, first_gave) = was_granted known.close-first.result known.if-first-lt0.is in
+    let (b, second_gave) = was_granted known.close-second.result known.if-second-lt0.is in
+    let (c, third_gave) = was_granted known.close-third.result known.if-third-lt0.is in
+    record {
+      plain = tt;
+      io = inl (refl,
+          (input, known.copy_from.io, [ first.call, second.call, third.call ],
+            three_more known.copy_from.io first.call second.call third.call first.is_next
+              second.is_next third.is_next,
+            at_end,
+            three_closes path input first.call second.call third.call first.is_call.0
+              second.is_call.0 third.is_call.0,
+            all_succeeded first.call second.call third.call a b c (sym first_is ∙ first_gave)
+              (sym second_is ∙ second_gave) (sym third_is ∙ third_gave)));
+    }
+
+-- ---- `main`
+
+pub main-returns {𝓁} : main-returns-goal {𝓁}
+main-returns known _ ends =
+    let path = known.in-Some.field-0.now in
+    let chosen =
+      subst (λ it. Chosen known.args-1.result (bytes_of it)) known.in-Some.is
+        known.path_argument-path.ensures.value in
+    let names = subst (λ given. path_in given ≡ Some path) known.args-1.ensures.value chosen.0 in
+    rw (only_own ends) (record { plain = tt; io = inl (path, names, known.copy.ensures.io) })
