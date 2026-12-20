@@ -136,14 +136,14 @@ prot_of_darwin_flags prot = record {
   executable = has_prot prot vm_prot_exec;
 }
 
--- Entry precondition for any external `libSystem.B.dylib` call:
--- 16-byte aligned `SP`, live stack above the guard page, and all prior plain stores flushed.
+-- Draining earlier stores can delay a call. Only a bad stack is an ABI fault.
+abbrev pub valid_call_stack : Registers → Range → Bool
+valid_call_stack regs stack =
+    eqb (regs.sp % 16) 0 && leb stack.start regs.sp && leb regs.sp (stack.start + stack.size)
+
 abbrev pub can_call_libsystem : Registers → Arm64Memory → ThreadId → Range → Bool
 can_call_libsystem regs mem tid stack =
-    eqb (regs.sp % 16) 0
-    && is_empty_pending (mem.pending_stores tid)
-    && leb stack.start regs.sp
-    && leb regs.sp (stack.start + stack.size)
+    valid_call_stack regs stack && is_empty_pending (mem.pending_stores tid)
 
 -- ## State-independent contracts for individual `libSystem` calls
 

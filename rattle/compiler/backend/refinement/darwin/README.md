@@ -10,13 +10,16 @@ A model of an arm64 Mach-O process on macOS (platform 1), iOS (2) and the iOS si
 | `Behavior`, `Traces` | What a run shows, reusing `RattleBehavior` |
 | `Process` | Threads, steps and fair runs, over `RattleArm64` |
 | `Executable`, `Claim`, `Library` | `IsCompiledFrom`, `MeetsClaim` and `IsCompiledLibraryFrom` |
-| `Threads` | `darwin_threads_are_correct` |
+| `Threads` | `darwin_simulation_runs_as` derives `RunsAs` from a fair simulation |
 
-## What these statements are worth today
+## What is proved
 
-They are weaker than their Linux counterparts, and no compiler proves them yet.
+`IsCompiledFrom` requires a defined `main` and a valid launch. On every permitted launch of a safe source, `RunsAs` requires each runnable thread to have a non-crashing step once its stores drain. A pending buffer can flush its oldest store. The [tests](tests/src/Lib.antt) prove the exit-zero example and rule out replacing its first instruction with a store to an unmapped page.
 
-- `RunsAs` has no `is_defined`, and an instruction with no step makes the process stop silently. So a file that hangs at once meets `IsCompiledFrom` for any program.
-- A store's address and value, and the memory after a POSIX call or at a thread's start, aren't tied to the registers. LSE atomics can't step.
-- A `MachOFile` is a record, not parsed from bytes, so the code-signing lemmas only show that fields no one reads don't matter.
-- `darwin_threads_are_correct` takes the simulation that it concludes from as a premise.
+Stores use the decoded operands and the registers before writeback. Atomic updates require read and write access to every affected byte. Exclusive stores must report a status consistent with the memory change.
+
+## Open obligations
+
+- A compiler must still construct the fair simulation, including progress at every related state. The stage-0 compiler has no such proof yet.
+- A `MachOFile` supplies parsed fields. The signing proofs assume the loaded byte slices are preserved.
+- POSIX calls and new threads still need tighter constraints on registers and memory.

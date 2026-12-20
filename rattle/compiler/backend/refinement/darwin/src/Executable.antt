@@ -16,9 +16,9 @@ from RattleDarwinProcess.MachO use
     codesign_preserves_valid_exec, codesign_preserves_wx, is_valid_executable, read_file_byte,
     with_code_signature
 from RattleDarwinProcess.Process use
-    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, HasWxFreePerms,
-    IsDarwinStart, IsNeverKilled, Reachable, init_process, inputs_of_launch, is_valid_launch,
-    snapshot, stays, step_then
+    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, Defined,
+    HasWxFreePerms, IsDarwinStart, IsNeverKilled, Reachable, fetch_exec_word, image_of_process,
+    init_process, inputs_of_launch, is_exec_pc, is_valid_launch, snapshot, stays, step_then
 from RattleDenotation.Operations use call
 from RattleDenotation.Program use Program
 from RattleGuarantees.Guarantee use main_call
@@ -44,6 +44,7 @@ MayShow source seen = ∥ (
 
 pub record RunsAs (source : DarwinSource) (may_hang : HangingCalls) (start : DarwinProcess)
     : Type 0 where
+  pub is_defined : Defined start
   pub wx_free : (now : DarwinProcess) → Reachable start now → HasWxFreePerms now
   pub is_explained : (now : DarwinProcess) → Reachable start now → MayShow source (snapshot now)
   pub is_allowed : (run : DarwinRun start)
@@ -78,6 +79,7 @@ darwin_source_of config program main = record {
 pub record IsExecutableOf (source : DarwinSource) (dest : Destination) (file : MachOFile)
     : Type 0 where
   pub valid_exec : is_valid_executable dest file ≡ true
+  pub launchable : (launch : DarwinLaunch) × (is_valid_launch dest file launch ≡ true)
   pub no_writable_code : HasNoWritableCode file
   pub locals_size : ℕ
   pub locals_need_it : LocalsNeed source.program.declarations locals_size
@@ -90,9 +92,11 @@ pub record IsCompiledFrom (defaults : DarwinRuntimeConfig) (program : Program) (
     (dest : Destination) (file : MachOFile) : Type 0 where
   pub is_for_darwin :
       (program.declarations.target ≡ apple_arm64) × (program.system_calls ≡ darwin_calls)
-  pub has_signature : (f : Function)
-      → program.functions main ≡ some f
-      → (f.generics.parameter_count ≡ 0) × (f.parameters ≡ []) × (f.result ≡ Ty.int u8)
+  pub has_signature :
+      (f : Function) × (program.functions main ≡ some f)
+      × (f.generics.parameter_count ≡ 0)
+      × (f.parameters ≡ [])
+      × (f.result ≡ Ty.int u8)
   pub is_executable :
       IsExecutableOf
         (record {
@@ -248,6 +252,22 @@ same_loaded_after_codesign dest f sig new_bytes launch valid kept =
 abbrev pub with_loaded : LoadedMachO → DarwinProcess → DarwinProcess
 with_loaded ld p = record p { loaded = ld }
 
+same_image : (ld : LoadedMachO) (p : DarwinProcess)
+    → p.loaded.slide ≡ ld.slide
+    → p.loaded.file.text ≡ ld.file.text
+    → image_of_process (with_loaded ld p) ≡ image_of_process p
+same_image ld p slide text = λ i. record (image_of_process p) {
+  code = range (sym slide i + (sym text i).vmaddr) (sym text i).vmsize;
+}
+
+same_fetch : (ld : LoadedMachO) (p : DarwinProcess)
+    → p.loaded.slide ≡ ld.slide
+    → p.loaded.file.text ≡ ld.file.text
+    → (pc : ℕ) → fetch_exec_word (with_loaded ld p) pc ≡ fetch_exec_word p pc
+same_fetch ld p slide text pc =
+    ap (λ image. cond (is_exec_pc p.perms pc) (RattleArm64.Step.fetch_word image pc) none)
+      (same_image ld p slide text)
+
 same_table_step : (ld : LoadedMachO) {a b : DarwinProcess} {lbl : DarwinLabel}
     → a.loaded.slide ≡ ld.slide
     → a.loaded.table ≡ ld.table
@@ -256,117 +276,49 @@ same_table_step : (ld : LoadedMachO) {a b : DarwinProcess} {lbl : DarwinLabel}
     → DarwinStep (with_loaded ld a) lbl (with_loaded ld b)
 same_table_step ld {a} sl tb tx
       (DarwinStep.exec_user tid regs w instr after_cpu nm e task_r res fc dc step ms) =
-    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
-        ≡ RattleDarwinProcess.Process.image_of_process a =
-      ap
-        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
-          record (RattleDarwinProcess.Process.image_of_process a) {
-            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
-          })
-        λ i. (sym sl i, sym tx i) in
     DarwinStep.exec_user tid regs w instr after_cpu nm e task_r
-      (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res)
+      (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res) (same_fetch ld a sl tx regs.pc ∙ fc) dc
       (subst
         (λ im.
-          cond (RattleDarwinProcess.Process.is_exec_pc a.perms regs.pc)
-            (RattleArm64.Step.fetch_word im regs.pc) none
-          ≡ some w)
-        (sym img_eq) fc)
-      dc
-      (subst
-        (λ im.
-          RattleArm64.Step.Step im (RattleDarwinProcess.Process.rights_of_perms a.perms)
+          RattleArm64.Step.Step im
+            (RattleDarwinProcess.Process.instruction_rights a.perms regs instr)
             (record { registers = regs; bytes = RattleArm64.Memory.seen_by a.mem tid }) after_cpu)
-        (sym img_eq) step)
+        (sym (same_image ld a sl tx)) step)
       ms
 same_table_step _ _ _ _ (DarwinStep.flush_store tid idx nm e fl) =
     DarwinStep.flush_store tid idx nm e fl
 same_table_step ld {a} sl tb tx (DarwinStep.trap_panic tid regs w imm e task_r res fc dc) =
-    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
-        ≡ RattleDarwinProcess.Process.image_of_process a =
-      ap
-        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
-          record (RattleDarwinProcess.Process.image_of_process a) {
-            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
-          })
-        λ i. (sym sl i, sym tx i) in
     DarwinStep.trap_panic tid regs w imm e task_r (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res)
-      (subst
-        (λ im.
-          cond (RattleDarwinProcess.Process.is_exec_pc a.perms regs.pc)
-            (RattleArm64.Step.fetch_word im regs.pc) none
-          ≡ some w)
-        (sym img_eq) fc)
-      dc
+      (same_fetch ld a sl tx regs.pc ∙ fc) dc
 same_table_step ld {a} sl tb tx (DarwinStep.trap_overflow tid regs w imm e task_r res fc dc) =
-    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
-        ≡ RattleDarwinProcess.Process.image_of_process a =
-      ap
-        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
-          record (RattleDarwinProcess.Process.image_of_process a) {
-            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
-          })
-        λ i. (sym sl i, sym tx i) in
     DarwinStep.trap_overflow tid regs w imm e task_r (ap (λ t. t.resolve regs.pc) (sym tb) ∙ res)
-      (subst
-        (λ im.
-          cond (RattleDarwinProcess.Process.is_exec_pc a.perms regs.pc)
-            (RattleArm64.Step.fetch_word im regs.pc) none
-          ≡ some w)
-        (sym img_eq) fc)
-      dc
+      (same_fetch ld a sl tx regs.pc ∙ fc) dc
 same_table_step ld {a} sl tb tx (DarwinStep.trap_fault tid regs e task_r reason) =
-    let img_eq : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
-        ≡ RattleDarwinProcess.Process.image_of_process a =
-      ap
-        (λ (pair : ℕ × RattleDarwinProcess.MachO.Segment64).
-          record (RattleDarwinProcess.Process.image_of_process a) {
-            code = range (pair.0 + pair.1.vmaddr) pair.1.vmsize;
-          })
-        λ i. (sym sl i, sym tx i) in
-    DarwinStep.trap_fault tid regs e task_r (map_fault tid regs img_eq reason)
+    DarwinStep.trap_fault tid regs e task_r
+      (map_fault tid regs (same_fetch ld a sl tx regs.pc) reason)
   where
     map_fault :
         (t_id : RattleMemory.Memory.ThreadId) (r_regs : RattleArm64.Step.Registers)
-        (ie : RattleDarwinProcess.Process.image_of_process (with_loaded ld a)
-          ≡ RattleDarwinProcess.Process.image_of_process a)
-        → (((a.loaded.table.resolve r_regs.pc ≡ none)
-              × (RattleDarwinProcess.Process.fetch_exec_word a r_regs.pc ≡ none))
+        (ie : fetch_exec_word (with_loaded ld a) r_regs.pc ≡ fetch_exec_word a r_regs.pc)
+        → (((a.loaded.table.resolve r_regs.pc ≡ none) × (fetch_exec_word a r_regs.pc ≡ none))
             ⊎ ((a.loaded.table.resolve r_regs.pc ≡ none)
-                × (w : ℕ) × (RattleDarwinProcess.Process.fetch_exec_word a r_regs.pc ≡ some w)
+                × (w : ℕ) × (fetch_exec_word a r_regs.pc ≡ some w)
                 × (RattleArm64.Decode.decode w ≡ none))
             ⊎ ((s : RattleDarwinProcess.Dyld.LibSysSym) × (a.loaded.table.resolve r_regs.pc
                   ≡ some s)
-                × (RattleDarwinProcess.LibSystem.can_call_libsystem r_regs a.mem t_id
-                      (a.envs t_id).stack
+                × (RattleDarwinProcess.LibSystem.valid_call_stack r_regs (a.envs t_id).stack
                     ≡ false)))
         → ((ld.table.resolve r_regs.pc ≡ none)
-            × (RattleDarwinProcess.Process.fetch_exec_word (with_loaded ld a) r_regs.pc ≡ none))
+            × (fetch_exec_word (with_loaded ld a) r_regs.pc ≡ none))
           ⊎ ((ld.table.resolve r_regs.pc ≡ none)
-              × (w : ℕ) × (RattleDarwinProcess.Process.fetch_exec_word (with_loaded ld a) r_regs.pc
-                  ≡ some w)
+              × (w : ℕ) × (fetch_exec_word (with_loaded ld a) r_regs.pc ≡ some w)
               × (RattleArm64.Decode.decode w ≡ none))
           ⊎ ((s : RattleDarwinProcess.Dyld.LibSysSym) × (ld.table.resolve r_regs.pc ≡ some s)
-              × (RattleDarwinProcess.LibSystem.can_call_libsystem r_regs a.mem t_id
-                    (a.envs t_id).stack
-                  ≡ false))
+              × (RattleDarwinProcess.LibSystem.valid_call_stack r_regs (a.envs t_id).stack ≡ false))
     map_fault _ r_regs ie (std.Logic.inl (res, nf)) =
-        std.Logic.inl (ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ res,
-          subst
-            (λ im.
-              cond (RattleDarwinProcess.Process.is_exec_pc a.perms r_regs.pc)
-                (RattleArm64.Step.fetch_word im r_regs.pc) none
-              ≡ none)
-            (sym ie) nf)
-    map_fault _ r_regs ie (std.Logic.inr (std.Logic.inl (res, w, fw, dw))) = std.Logic.inr (
-        std.Logic.inl (ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ res, w,
-          subst
-            (λ im.
-              cond (RattleDarwinProcess.Process.is_exec_pc a.perms r_regs.pc)
-                (RattleArm64.Step.fetch_word im r_regs.pc) none
-              ≡ some w)
-            (sym ie) fw,
-          dw))
+        std.Logic.inl (ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ res, ie ∙ nf)
+    map_fault _ r_regs ie (std.Logic.inr (std.Logic.inl (res, w, fw, dw))) =
+        std.Logic.inr (std.Logic.inl (ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ res, w, ie ∙ fw, dw))
     map_fault _ r_regs _ (std.Logic.inr (std.Logic.inr (s, rs, nc))) =
         std.Logic.inr (std.Logic.inr (s, ap (λ t. t.resolve r_regs.pc) (sym tb) ∙ rs, nc))
 same_table_step _ _ tb _ (DarwinStep.call_error tid b af e task_r res can eff) =
@@ -455,6 +407,10 @@ step_keeps_loaded (DarwinStep.call_abort _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.external_kill _) = refl
 step_keeps_loaded (DarwinStep.ended_stays _ _) = refl
 
+reachable_loaded : {a b : DarwinProcess} → Reachable a b → b.loaded ≡ a.loaded
+reachable_loaded stays = refl
+reachable_loaded (step_then step rest) = reachable_loaded rest ∙ step_keeps_loaded step
+
 same_table_reachable : (ld : LoadedMachO) {a b : DarwinProcess}
     → a.loaded.slide ≡ ld.slide
     → a.loaded.table ≡ ld.table
@@ -509,6 +465,9 @@ pub codesign_preserves_executable :
 unfolding same_table_run
 codesign_preserves_executable {source} {dest} {f} sig new_bytes kept exec = record {
   valid_exec = codesign_preserves_valid_exec dest f sig new_bytes kept.grew exec.valid_exec;
+  launchable = (exec.launchable.0,
+      grind_qf only (exec.launchable.1,
+        codesign_preserves_valid_exec dest f sig new_bytes kept.grew exec.valid_exec));
   no_writable_code = codesign_preserves_wx f sig new_bytes exec.no_writable_code;
   locals_size = exec.locals_size;
   locals_need_it = exec.locals_need_it;
@@ -529,6 +488,16 @@ codesign_preserves_executable {source} {dest} {f} sig new_bytes kept exec = reco
       let lift_runs : RunsAs (darwin_launched launch exec.locals_size source) may_hang
           (with_loaded ld_sign orig_start) =
         record {
+          is_defined = λ now reach live tid active drained.
+              let back = same_table_reachable ld_orig (sym eqs.0) (sym eqs.1) (sym eqs.11) reach in
+              let (next, step, safe) =
+                orig_runs.is_defined (with_loaded ld_orig now) back live tid active drained in
+              let same = sym (reachable_loaded reach) in
+              (with_loaded now.loaded next,
+                same_table_step now.loaded (sym eqs.0 ∙ ap (λ l. l.slide) same)
+                  (sym eqs.1 ∙ ap (λ l. l.table) same) (sym eqs.11 ∙ ap (λ l. l.file.text) same)
+                  step,
+                safe);
           wx_free = λ now reach.
               let back = same_table_reachable ld_orig (sym eqs.0) (sym eqs.1) (sym eqs.11) reach in
               orig_runs.wx_free (with_loaded ld_orig now) back;

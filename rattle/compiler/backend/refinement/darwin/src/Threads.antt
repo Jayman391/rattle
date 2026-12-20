@@ -1,73 +1,28 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- Darwin multi-threaded refinement linking `RattleFunction.Implements (arm64 abi)`,
--- `RattleArm64.Memory`, `libSystem` stubs, and `darwin_calls` to `RattleDarwinProcess.Executable.RunsAs`.
+-- A fair forward simulation gives process refinement for a valid Darwin launch.
 
 from Prim.Native.Nat use suc, zero, ℕ
-from Prim.Native.String use String
-from RattleArm64.Processor use Abi, arm64
 from RattleBehavior.Behavior use HangingCalls
-from RattleDarwin.Proofs use darwin_ignores_refusals
-from RattleDarwin.SystemCalls use darwin_calls
 from RattleDarwinProcess.Behavior use DarwinSource, Explains, StartsIn
-from RattleDarwinProcess.Dyld use TrampolineTable
 from RattleDarwinProcess.Executable use RunsAs
-from RattleDarwinProcess.MachO use Destination, HasNoWritableCode, MachOFile, is_valid_executable
+from RattleDarwinProcess.MachO use Destination, MachOFile
 from RattleDarwinProcess.Process use
-    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, IsDarwinStart,
-    IsNeverKilled, Reachable, darwin_process_preserves_wx, init_process_preserves_wx, snapshot,
-    stays, step_then
-from RattleDenotation.Platform use Event, Exchange, SystemCall, calls_in
-from RattleFunction.Function use Implements
-from RattleFunction.Processor use Setting
-from RattleLanguage.Syntax use FunctionId
-from RattleLanguage.Target use apple_arm64
+    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DefinedAt,
+    IsDarwinStart, IsNeverKilled, Reachable, darwin_process_preserves_wx, init_process_preserves_wx,
+    snapshot, stays, step_then
 from RattleMachine.Fairness use IsFair, Run, in_calls
 from RattleMachine.Machine use State, Step
 from native.Bool use eqb, leb
 from std.Bool use Bool, cond, false, true
-from std.List use List
-from std.Option use some
 from std.Path use refl, subst, sym, ◌≡◌
-
--- ## Linked Darwin build and runtime stub obligations
-
-pub record DarwinBuild (abi : Abi) : Type 1 where
-  pub source : DarwinSource
-  pub dest : Destination
-  pub file : MachOFile
-  pub launch : DarwinLaunch
-  pub is_arm64 : source.program.declarations.target ≡ apple_arm64
-  pub same_calls : (name : String) → source.program.system_calls name ≡ darwin_calls name
-  pub ignores_refusals : (name : String) (row : SystemCall) (trace : List Event) (ex : Exchange)
-      → darwin_calls name ≡ some row
-      → row.allows trace ex ≡ row.allows (calls_in trace) ex
-
-pub record DarwinStubs (abi : Abi) (build : DarwinBuild abi) : Type 0 where
-  pub table : TrampolineTable
-  pub has_table : build.launch.table ≡ table
-
-pub record IsDarwinLinked (abi : Abi) (build : DarwinBuild abi) : Type 1 where
-  pub implements : (setting : Setting)
-      → setting.program ≡ build.source.program
-      → (f : FunctionId) → Implements (arm64 abi) setting f
-  pub stubs : DarwinStubs abi build
-  pub valid_exec : is_valid_executable build.dest build.file ≡ true
-  pub no_wx : HasNoWritableCode build.file
-
-pub darwin_build_ignores_refusals :
-    (name : String) (row : SystemCall) (trace : List Event) (ex : Exchange)
-    → darwin_calls name ≡ some row
-    → row.allows trace ex ≡ row.allows (calls_in trace) ex
-darwin_build_ignores_refusals = darwin_ignores_refusals
-
--- ## Forward simulation with well-founded fairness witness
 
 pub record HasFairSimulation (source : DarwinSource) (may_hang : HangingCalls)
     (start : DarwinProcess) : Type 1 where
   pub Inv : DarwinProcess → State → Type 0
   pub at_start : (first : State) × StartsIn source first × Inv start first
+  pub progress : {p : DarwinProcess} {s : State} → Inv p s → DefinedAt p
   pub step_sim : {a b : DarwinProcess} {lbl : DarwinLabel} {s : State}
       → Inv a s
       → DarwinStep a lbl b
@@ -162,20 +117,27 @@ mod _ {source : DarwinSource} {may_hang : HangingCalls} {start : DarwinProcess}
       freach r1 (suc t) (subst (StartsIn source) (sym r1_0) starts)
         (subst (sim.Inv _) (sym r1_st) next.2) rest
 
+  reached : (now : DarwinProcess)
+      → Reachable start now
+      → (r : Run source.program) × (t : ℕ) × StartsIn source (r.state 0) × sim.Inv now (r.state t)
+  reached now reach =
+      let r : Run source.program = record {
+        state = λ _. sim.at_start.0;
+        step = λ _. RattleMachine.Machine.pauses sim.at_start.0;
+      } in
+      freach r 0 sim.at_start.1 sim.at_start.2 reach
+
   pub darwin_simulation_runs_as : (file : MachOFile) (launch : DarwinLaunch) (dest : Destination)
       → IsDarwinStart dest file launch start
       → RunsAs source may_hang start
   unfolding fmir_run fpair
   darwin_simulation_runs_as file launch _ is_start = record {
+    is_defined = λ now reach. sim.progress (reached now reach).3;
     wx_free = λ now reach. darwin_process_preserves_wx reach (
         subst RattleDarwinProcess.Process.HasWxFreePerms (sym is_start.1)
           (init_process_preserves_wx file launch));
     is_explained = λ now reach.
-        let r0 : Run source.program = record {
-          state = λ _. sim.at_start.0;
-          step = λ _. RattleMachine.Machine.pauses sim.at_start.0;
-        } in
-        let (r', t', starts', inv') = freach r0 0 sim.at_start.1 sim.at_start.2 reach in
+        let (r', t', starts', inv') = reached now reach in
         ∣ (r', t', starts', sim.explains_at {run = r'} {t = t'} inv' refl) ∣₁;
     is_allowed = λ run fair unkilled.
         let mr = fmir_run run in
@@ -190,13 +152,3 @@ mod _ {source : DarwinSource} {may_hang : HangingCalls} {start : DarwinProcess}
           explains = λ t. sim.explains_at {run = fmir_run run} {t = t} (fpair run t).1 refl;
         } ∣₁;
   }
-
--- Top-level Darwin multi-threaded compiler correctness theorem.
-pub darwin_threads_are_correct :
-    {abi : Abi} (build : DarwinBuild abi) (may_hang : HangingCalls) (start : DarwinProcess)
-    → IsDarwinLinked abi build
-    → IsDarwinStart build.dest build.file build.launch start
-    → HasFairSimulation build.source may_hang start
-    → RunsAs build.source may_hang start
-darwin_threads_are_correct build _ start _ is_start sim =
-    darwin_simulation_runs_as sim build.file build.launch build.dest is_start

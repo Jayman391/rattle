@@ -87,6 +87,14 @@ write_vec reg value r = record r { v = λ i. cond (eqb i reg) (trunc 128 value) 
 abbrev pub advance : Registers → Registers
 advance r = record r { pc = trunc 64 (r.pc + 4) }
 
+abbrev pub store_value : Bool → (bytes : ℕ) → Registers → (rt : ℕ) → ℕ
+store_value simd bytes regs rt =
+    cond simd (trunc (8 * bytes) (regs.v rt)) (read_gpr_w (eqb bytes 8) regs rt)
+
+abbrev pub exclusive_result : Registers → (rs status : ℕ) → Registers
+exclusive_result regs rs status =
+    advance (write_xzr false rs status (record regs { exclusive = none }))
+
 abbrev pub fetch_word : Image → (address : ℕ) → Option ℕ
 fetch_word image address =
     cond
@@ -383,7 +391,7 @@ exec_instr rights (load_store size kind mode rn rt) cpu =
     cond (not (sp_aligned cpu.registers rn)) none (elim kind [
       | store_m ↦
           cond (not (all_write rights ea nbytes)) none
-            let val = read_gpr_w (eqb nbytes 8) cpu.registers rt in
+            let val = store_value false nbytes cpu.registers rt in
               some (record {
                 registers = advance (apply_wb rn wb cpu.registers);
                 bytes = write_le nbytes val ea cpu.bytes;
@@ -404,7 +412,7 @@ exec_instr rights (load_store_simd nbytes is_load mode rn vt) cpu =
         (cond (not (all_write rights ea nbytes)) none (
           some (record {
             registers = advance (apply_wb rn wb cpu.registers);
-            bytes = write_le nbytes (trunc (8 * nbytes) (cpu.registers.v vt)) ea cpu.bytes;
+            bytes = write_le nbytes (store_value true nbytes cpu.registers vt) ea cpu.bytes;
           }))))
 exec_instr rights (load_store_pair is_simd is_load is_signed nbytes mode simm7 rn rt rt2) cpu =
     let (ea, wb) = pair_addr nbytes mode simm7 cpu.registers rn in
@@ -422,12 +430,8 @@ exec_instr rights (load_store_pair is_simd is_load is_signed nbytes mode simm7 r
                   write_xzr sf rt2 v2 (write_xzr sf rt v1 cpu.registers) in
             some (record cpu { registers = advance (apply_wb rn wb r1) }))
         (cond (not (all_write rights ea nbytes && all_write rights ea2 nbytes)) none
-          let v1 =
-              cond is_simd (trunc (8 * nbytes) (cpu.registers.v rt))
-                (read_gpr_w (eqb nbytes 8) cpu.registers rt) in
-            let v2 =
-              cond is_simd (trunc (8 * nbytes) (cpu.registers.v rt2))
-                (read_gpr_w (eqb nbytes 8) cpu.registers rt2) in
+          let v1 = store_value is_simd nbytes cpu.registers rt in
+            let v2 = store_value is_simd nbytes cpu.registers rt2 in
             some (record {
               registers = advance (apply_wb rn wb cpu.registers);
               bytes = write_le nbytes v2 ea2 (write_le nbytes v1 ea cpu.bytes);
@@ -448,7 +452,7 @@ exec_instr rights (store_release size rn rt) cpu =
       none
       (some (record {
         registers = advance cpu.registers;
-        bytes = write_le nbytes (read_gpr_w (eqb nbytes 8) cpu.registers rt) ea cpu.bytes;
+        bytes = write_le nbytes (store_value false nbytes cpu.registers rt) ea cpu.bytes;
       }))
 exec_instr rights (load_exclusive size _ rn rt) cpu =
     let nbytes = atomic_size_bytes size in
@@ -469,16 +473,12 @@ exec_instr rights (store_exclusive size _ rs rn rt) cpu =
       (elim cpu.registers.exclusive [
         | some mon ↦
             cond (eqb mon.address ea && eqb mon.size nbytes)
-              (let val = read_gpr_w (eqb nbytes 8) cpu.registers rt in
-                let r1 = write_xzr false rs 0 (record cpu.registers { exclusive = none }) in
-                some (record { registers = advance r1; bytes = write_le nbytes val ea cpu.bytes }))
-              (some (record cpu {
-                registers =
-                    advance (write_xzr false rs 1 (record cpu.registers { exclusive = none }));
+              (some (record {
+                registers = exclusive_result cpu.registers rs 0;
+                bytes = write_le nbytes (store_value false nbytes cpu.registers rt) ea cpu.bytes;
               }))
-        | none ↦ some (record cpu {
-          registers = advance (write_xzr false rs 1 (record cpu.registers { exclusive = none }));
-        })
+              (some (record cpu { registers = exclusive_result cpu.registers rs 1 }))
+        | none ↦ some (record cpu { registers = exclusive_result cpu.registers rs 1 })
       ])
 exec_instr _ (clrex _) cpu =
     some (record cpu { registers = advance (record cpu.registers { exclusive = none }) })
@@ -692,9 +692,8 @@ exec_instr _ (vec_fp_sqrt fmt rn rd) cpu = some (record cpu {
 
 -- Spurious failure of `stxr`/`stlxr`: clears monitor and sets Ws = 1 without writing memory.
 abbrev pub is_stxr_fail : Instr → Cpu Registers → Cpu Registers → Type 0
-is_stxr_fail (store_exclusive _ _ rs _ _) before after = after ≡ record before {
-  registers = advance (write_xzr false rs 1 (record before.registers { exclusive = none }));
-}
+is_stxr_fail (store_exclusive _ _ rs _ _) before after =
+    after ≡ record before { registers = exclusive_result before.registers rs 1 }
 is_stxr_fail _ _ _ = ⊥
 
 pub record MayRun (image : Image) (rights : Rights) (cpu : Cpu Registers) : Type 0 where

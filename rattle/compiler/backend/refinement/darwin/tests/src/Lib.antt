@@ -7,13 +7,16 @@
 pub mod Starting
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleArm64.Decode use decode
-from RattleArm64.Memory use Arm64Memory, seen_by
-from RattleArm64.Step use Registers, Step as A64Step, advance, exec_instr, write_xzr
-from RattleArm64.Syntax use branch_reg, hint, mov_wide, movz, nop, ret
-from RattleArm64.Words use trunc
+from RattleArm64.Memory use Arm64Memory, empty_arm64_memory, plain_store, seen_by
+from RattleArm64.Step use
+    Registers, Step as A64Step, advance, exclusive_result, exec_instr, write_xzr
+from RattleArm64.Syntax use
+    a8, atomic_cas, atomic_rmw, branch_reg, hint, ldadd, load_store, load_store_pair,
+    load_store_simd, mov_wide, movz, nop, pair_pre, ret, store_exclusive, store_m, unsigned_off
+from RattleArm64.Words use trunc, write_le
 from RattleArm64Tests use copy_code, copy_implemented, test_abi, test_setting
 from RattleBehavior.Behavior use
-    HangingCalls, Shows, exited, has_returned, is_running, running as proc_running
+    HangingCalls, Shows, crashed, exited, has_returned, is_running, running as proc_running
 from RattleDarwin.Rows use darwin_rows
 from RattleDarwin.SystemCalls use darwin_calls
 from RattleDarwinInputs.Inputs use Inputs, are_possible, darwin_loader
@@ -21,12 +24,12 @@ from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, Explain
 from RattleDarwinProcess.Claim use
     KeepsClaim, MeetsClaim, codesign_preserves_claim, executable_meets_claim
 from RattleDarwinProcess.Dyld use
-    LibSysSym, TrampolineTable, is_valid_libsys_sym, lookup_libsys_name, main_registers, prot_rx,
-    slid_range, sym_abort, sym_clock_gettime, sym_close, sym_error, sym_exit, sym_main_return_exit,
-    sym_mmap, sym_mprotect, sym_munmap, sym_open, sym_os_sync_wait, sym_os_sync_wait_deadline,
-    sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row, sym_pthread_create,
-    sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read, sym_sched_yield,
-    sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
+    LibSysSym, TrampolineTable, is_valid_libsys_sym, lookup_libsys_name, main_registers, prot_ro,
+    prot_rw, prot_rx, slid_range, sym_abort, sym_clock_gettime, sym_close, sym_error, sym_exit,
+    sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_open, sym_os_sync_wait,
+    sym_os_sync_wait_deadline, sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row,
+    sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read,
+    sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
 from RattleDarwinProcess.Executable use IsCompiledFrom, LoadedSlicesPreserved, darwin_launched
 from RattleDarwinProcess.Library use
     EmbedsExport, IsCompiledLibraryFrom, codesign_preserves_library, library_implements_exports
@@ -36,9 +39,10 @@ from RattleDarwinProcess.MachO use
     mh_execute, mh_magic_64, mh_noundefs, mh_object, mh_pie, mh_twolevel, read_file_byte,
     with_code_signature
 from RattleDarwinProcess.Process use
-    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, IsDarwinStart,
-    MemStep, Reachable, advancing, fetch_exec_word, halted_step, init_process, inputs_of_launch,
-    is_plain_nonstore_instr, is_valid_launch, ready, set_task, snapshot, stays, step_then
+    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DefinedAt,
+    IsDarwinStart, MemStep, Reachable, absent, advancing, fetch_exec_word, halted_step,
+    init_process, inputs_of_launch, instruction_rights, is_valid_launch, ready, set_task, snapshot,
+    stays, step_then
 from RattleDarwinProcess.Threads use HasFairSimulation, darwin_simulation_runs_as
 from RattleDarwinProcessTests.Starting use
     IsFresh, darwin_apart, darwin_as_usual, darwin_inputs_start, darwin_starts_fresh, world_from
@@ -74,7 +78,7 @@ from RattleTrees.Node use op, ret
 from RattleTrees.Tree use node, pure, root
 from RattleTypeCheck.Headers use Signature
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length
+from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -604,6 +608,17 @@ zero_step_non_stxr _ _ _ _ _ _ _ fetched decoded not_stxr _
 abbrev lpk : DarwinProcess → DarwinProcess
 lpk p = record p { ended = some (exited 137); was_killed = true }
 
+single_thread_progress : {p next : DarwinProcess}
+    → DarwinStep p (advancing 0) next
+    → (next.ended ≡ some crashed → ⊥)
+    → ((k : ℕ) → p.tasks (suc k) ≡ absent)
+    → DefinedAt p
+single_thread_progress step safe _ _ zero _ _ = (_, step, safe)
+single_thread_progress _ _ others _ (suc k) active _ = absurd (grind_qf only (active, others k))
+
+ended_progress : {p : DarwinProcess} → (p.ended ≡ none → ⊥) → DefinedAt p
+ended_progress ended live = absurd (ended live)
+
 mod _ (launch : DarwinLaunch)
     (valid : is_valid_launch Destination.device test_exec_macho launch ≡ true) where
   abbrev lp0 : DarwinProcess
@@ -759,8 +774,7 @@ mod _ (launch : DarwinLaunch)
   step_lp0 =
       DarwinStep.exec_user 0 lr0 0xd503201f (hint nop)
         (record { registers = lr1; bytes = lp0.mem.ram }) lp0.mem refl refl not_island_0 fetch_w0
-        refl (A64Step.retires 0xd503201f (hint nop) (grind_qf only fetch_w0) refl refl)
-        (MemStep.ms_plain (hint nop) lr0 lr1 refl)
+        refl (A64Step.retires 0xd503201f (hint nop) (grind_qf only fetch_w0) refl refl) refl
 
   step_lp1 : DarwinStep lp1 (advancing 0) lp2
   step_lp1 =
@@ -768,7 +782,7 @@ mod _ (launch : DarwinLaunch)
         (record { registers = lr2; bytes = lp1.mem.ram }) lp1.mem refl refl not_island_1 fetch_w1
         refl
         (A64Step.retires 0x52800000 (mov_wide false movz 0 0 0) (grind_qf only fetch_w1) refl refl)
-        (MemStep.ms_plain (mov_wide false movz 0 0 0) lr1 lr2 refl)
+        refl
 
   step_lp2 : DarwinStep lp2 (advancing 0) lp3
   step_lp2 =
@@ -777,7 +791,7 @@ mod _ (launch : DarwinLaunch)
         refl
         (A64Step.retires 0xd65f03c0 (branch_reg ret 30) (grind_qf only fetch_w2) refl
           (grind_qf only exit_addr_fits))
-        (MemStep.ms_plain (branch_reg ret 30) lr2 lr3 refl)
+        refl
 
   can_exit_lp3 :
       RattleDarwinProcess.LibSystem.can_call_libsystem lr3 lp3.mem 0 (lp3.envs 0).stack ≡ true
@@ -803,39 +817,6 @@ mod _ (launch : DarwinLaunch)
   tid_is_zero _ zero _ _ _ _ = refl
   tid_is_zero _ (suc k) _ task_s eq_t not_abs = absurd (not_abs (sym eq_t ∙ task_s k))
 
-  plain_nonstore_mem :
-      {mem : Arm64Memory} {tid : ℕ} {it : RattleArm64.Syntax.Instr} {before after : Registers}
-      {next_mem : Arm64Memory}
-      → is_plain_nonstore_instr it ≡ true
-      → MemStep mem tid it before after next_mem
-      → next_mem ≡ mem
-  plain_nonstore_mem _ (MemStep.ms_plain _ _ _ _) = refl
-  plain_nonstore_mem nonst (MemStep.ms_plain_store _ _ _ _ _ _ is_st) = absurd (go nonst is_st)
-    where
-      go : {i : RattleArm64.Syntax.Instr}
-          → is_plain_nonstore_instr i ≡ true
-          → RattleDarwinProcess.Process.is_plain_store_instr i ≡ true
-          → ⊥
-      go {i} a b = grind_qf only (a, b)
-  plain_nonstore_mem nonst (MemStep.ms_pair_store _ _ _ _ _ _ _ _ is_ps) = absurd (go nonst is_ps)
-    where
-      go : {i : RattleArm64.Syntax.Instr}
-          → is_plain_nonstore_instr i ≡ true
-          → RattleDarwinProcess.Process.is_pair_store_instr i ≡ true
-          → ⊥
-      go {i} a b = grind_qf only (a, b)
-  plain_nonstore_mem nonst (MemStep.ms_acquire _ _ _ _ _ _ _ _ _) = absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_release _ _ _ _ _ _ _ _ _ _) = absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_ldxr _ _ _ _ _ _ _ _ _ _ _) = absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_stxr_ok _ _ _ _ _ _ _ _ _ _ _ _) = absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_stxr_fail _ _ _ _ _ _ _) = absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_clrex _ _ _) = absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_cas _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) =
-      absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_rmw _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) =
-      absurd (false≢true nonst)
-  plain_nonstore_mem nonst (MemStep.ms_dmb _ _ _ _ _) = absurd (false≢true nonst)
-
   only_from_ready :
       (p : DarwinProcess) (r : Registers) (w : ℕ) (it : RattleArm64.Syntax.Instr)
       (exp_r : Registers)
@@ -846,12 +827,14 @@ mod _ (launch : DarwinLaunch)
       → p.loaded.table.resolve r.pc ≡ none
       → fetch_exec_word p r.pc ≡ some w
       → decode w ≡ some it
-      → is_plain_nonstore_instr it ≡ true
+      → ((tid : ℕ) (regs after : Registers) (next : Arm64Memory)
+          → MemStep p.mem tid it regs after next
+          → next ≡ p.mem)
       → ((c1 c2 : RattleFunction.Processor.Cpu Registers)
           → RattleArm64.Step.is_stxr_fail it c1 c2
           → ⊥)
       → exec_instr
-          (RattleDarwinProcess.Process.rights_of_perms p.perms)
+          (instruction_rights p.perms r it)
           it
           (record { registers = r; bytes = p.mem.ram })
         ≡ some (record { registers = exp_r; bytes = p.mem.ram })
@@ -867,17 +850,16 @@ mod _ (launch : DarwinLaunch)
       let seen_eq : seen_by p.mem tid ≡ p.mem.ram = grind_qf only (pend tid) in
       let cpu_eq : after_cpu ≡ record { registers = exp_r; bytes = p.mem.ram } =
         zero_step_non_stxr (RattleDarwinProcess.Process.image_of_process p)
-          (RattleDarwinProcess.Process.rights_of_perms p.perms)
-          (record { registers = r; bytes = p.mem.ram }) after_cpu
+          (instruction_rights p.perms r it) (record { registers = r; bytes = p.mem.ram }) after_cpu
           (record { registers = exp_r; bytes = p.mem.ram }) w it (grind_qf only fc) dc
           (not_stxr _ _) ex
           (subst
-            (λ c.
+            (λ (c : RattleFunction.Processor.Cpu Registers).
               A64Step (RattleDarwinProcess.Process.image_of_process p)
-                (RattleDarwinProcess.Process.rights_of_perms p.perms) c after_cpu)
-            (λ i. record { registers = eq_r i; bytes = seen_eq i }) astep) in
+                (instruction_rights p.perms c.registers it) c after_cpu)
+            (λ i. record { registers = eq_r i; bytes = seen_eq i }) (rw eq_it at astep)) in
       let mem_eq : next_mem ≡ p.mem =
-        plain_nonstore_mem nonst
+        nonst tid regs after_cpu.registers next_mem
           (subst (λ i. MemStep p.mem tid i regs after_cpu.registers next_mem) eq_it mstep) in
       inl λ i. record p {
         tasks = set_task (tid0 i) (ready (cpu_eq i).registers) p.tasks;
@@ -885,7 +867,7 @@ mod _ (launch : DarwinLaunch)
       }
   only_from_ready p _ _ _ _ _ _ _ pend _ _ _ _ _ _ _ _ (DarwinStep.flush_store tid idx nm _ fl) =
       absurd (cc only (pend tid, fl))
-  only_from_ready p r w it _ _ task0 task_s _ _ fc dc nonst _ _ _ _
+  only_from_ready p r w it _ _ task0 task_s _ _ fc dc _ _ ex _ _
         (DarwinStep.trap_panic tid regs w' imm _ eq_t _ fc' dc') =
       let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
       let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
@@ -893,8 +875,15 @@ mod _ (launch : DarwinLaunch)
         some-injective _ _ (sym fc' ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc) in
       let eq_it : RattleArm64.Syntax.trap RattleArm64.Syntax.udf imm ≡ it =
         some-injective _ _ (sym dc' ∙ ap decode eq_w ∙ dc) in
-      absurd (false≢true (subst (λ i. is_plain_nonstore_instr i ≡ true) (sym eq_it) nonst))
-  only_from_ready p r w it _ _ task0 task_s _ _ fc dc nonst _ _ _ _
+      absurd (
+        none-ne-some _ (
+          ap
+            (λ i.
+              exec_instr (instruction_rights p.perms r i) i
+                (record { registers = r; bytes = p.mem.ram }))
+            eq_it
+          ∙ ex))
+  only_from_ready p r w it _ _ task0 task_s _ _ fc dc _ _ ex _ _
         (DarwinStep.trap_overflow tid regs w' imm _ eq_t _ fc' dc') =
       let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
       let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
@@ -902,7 +891,14 @@ mod _ (launch : DarwinLaunch)
         some-injective _ _ (sym fc' ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc) in
       let eq_it : RattleArm64.Syntax.trap RattleArm64.Syntax.brk imm ≡ it =
         some-injective _ _ (sym dc' ∙ ap decode eq_w ∙ dc) in
-      absurd (false≢true (subst (λ i. is_plain_nonstore_instr i ≡ true) (sym eq_it) nonst))
+      absurd (
+        none-ne-some _ (
+          ap
+            (λ i.
+              exec_instr (instruction_rights p.perms r i) i
+                (record { registers = r; bytes = p.mem.ram }))
+            eq_it
+          ∙ ex))
   only_from_ready p r w _ _ _ task0 task_s _ res fc dc _ _ _ _ _
         (DarwinStep.trap_fault tid regs _ eq_t reason) =
       let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
@@ -1052,20 +1048,7 @@ mod _ (launch : DarwinLaunch)
             sym res
             ∙ ap (λ x. launch.table.resolve x.pc) eq_r
             ∙ launch.table.round_trip sym_main_return_exit refl)
-        | inr (inr (_, _, nc)) ↦
-            let can_t =
-              subst
-                (λ t.
-                  RattleDarwinProcess.LibSystem.can_call_libsystem regs lp3.mem t (lp3.envs t).stack
-                  ≡ false)
-                tid0 nc in
-            let can_r =
-              subst
-                (λ x.
-                  RattleDarwinProcess.LibSystem.can_call_libsystem x lp3.mem 0 (lp3.envs 0).stack
-                  ≡ false)
-                eq_r can_t in
-            false≢true (sym can_r ∙ can_exit_lp3)
+        | inr (inr (_, _, nc)) ↦ grind_qf only (can_exit_lp3, nc, tid0, eq_r)
       ] in
       absurd bad
   only_from_exit _ _ (DarwinStep.call_error tid regs _ _ eq_t rs _ _) =
@@ -1270,19 +1253,20 @@ mod _ (launch : DarwinLaunch)
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp0 lbl' b → (b ≡ lp1) ⊎ (b ≡ lpk lp0)
   step_from_lp0 =
       only_from_ready lp0 lr0 0xd503201f (hint nop) lr1 refl refl (λ _. grind_qf) (λ _. refl)
-        not_island_0 fetch_w0 refl refl (λ _ _ h. h) refl
+        not_island_0 fetch_w0 refl (λ _ _ _ _ same. same) (λ _ _ h. h) refl
 
   pub step_from_lp1 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp1 lbl' b → (b ≡ lp2) ⊎ (b ≡ lpk lp1)
   step_from_lp1 =
       only_from_ready lp1 lr1 0x52800000 (mov_wide false movz 0 0 0) lr2 refl refl (λ _. grind_qf)
-        (λ _. refl) not_island_1 fetch_w1 refl refl (λ _ _ h. h) refl
+        (λ _. refl) not_island_1 fetch_w1 refl (λ _ _ _ _ same. same) (λ _ _ h. h) refl
 
   pub step_from_lp2 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp2 lbl' b → (b ≡ lp3) ⊎ (b ≡ lpk lp2)
   step_from_lp2 =
       only_from_ready lp2 lr2 0xd65f03c0 (branch_reg ret 30) lr3 refl refl (λ _. grind_qf)
-        (λ _. refl) not_island_2 fetch_w2 refl refl (λ _ _ h. h) (grind_qf only exit_addr_fits)
+        (λ _. refl) not_island_2 fetch_w2 refl (λ _ _ _ _ same. same) (λ _ _ h. h)
+        (grind_qf only exit_addr_fits)
 
   pub run_stays_p4 : (run : DarwinRun lp0)
       → run.state 4 ≡ lp4
@@ -1370,16 +1354,10 @@ pub zero_is_compiled :
     IsCompiledFrom zero_defaults zero_program 0 Destination.device test_exec_macho
 zero_is_compiled = record {
   is_for_darwin = (refl, refl);
-  has_signature = λ f eq.
-      let eq_f : zero_fn ≡ f = some-injective _ _ eq in
-      subst
-        (λ fn_i.
-          (fn_i.generics.parameter_count ≡ 0)
-          × (fn_i.parameters ≡ [])
-          × (fn_i.result ≡ RattleLanguage.Syntax.Ty.int u8))
-        eq_f (refl, refl, refl);
+  has_signature = (zero_fn, refl, refl, refl, refl);
   is_executable = record {
     valid_exec = test_exec_is_valid;
+    launchable = (test_launch, test_launch_is_valid);
     no_writable_code = test_exec_no_wx;
     locals_size = 0;
     locals_need_it = ([], tt, omega);
@@ -1519,6 +1497,21 @@ zero_is_compiled = record {
           Inv = Inv;
           at_start = (s0, (darwin_apart, ap (RattleMachine.Machine.start (main_call 0)) eq_mem),
               inl (is_start.1, refl));
+          progress = λ inv. elim inv [
+            | inl (e, _) ↦
+                subst DefinedAt (sym e)
+                  (single_thread_progress (step_lp0 launch valid) (λ h. cc only h) λ _. grind_qf)
+            | inr (inl (e, _)) ↦
+                subst DefinedAt (sym e)
+                  (single_thread_progress (step_lp1 launch valid) (λ h. cc only h) λ _. grind_qf)
+            | inr (inr (inl (e, _))) ↦
+                subst DefinedAt (sym e)
+                  (single_thread_progress (step_lp2 launch valid) (λ h. cc only h) λ _. grind_qf)
+            | inr (inr (inr (inl (e, _)))) ↦
+                subst DefinedAt (sym e)
+                  (single_thread_progress (step_lp3 launch valid) (λ h. cc only h) λ _. grind_qf)
+            | inr (inr (inr (inr ended))) ↦ ended_progress λ live. grind_qf only (ended, live)
+          ];
           step_sim = λ {a} {b} {lbl} {s} inv st. elim inv [
             | inl (ea, es) ↦
                 let st0 = subst (λ x. DarwinStep x lbl b) ea st in
@@ -1689,6 +1682,206 @@ unfolding test_init
 test_keeps_claim =
     (zero_meets_claim.runs test_launch (λ _ _. false) test_init (test_launch_is_valid, refl)).keeps
       test_halted test_reaches_exit
+
+-- STR X1, [X0, #8] at entry with argc=0 writes into the unmapped page.
+-- There is an external kill transition, but no step the thread can take.
+abbrev bad_file : MachOFile
+bad_file = record test_exec_macho { bytes = [ 0x01, 0x04, 0x00, 0xf9 ] ++ drop 4 test_exec_bytes }
+
+abbrev bad_start : DarwinProcess
+bad_start = init_process bad_file test_launch
+
+abbrev bad_regs : Registers
+bad_regs = main_registers bad_start.loaded 0 0 0 test_launch.sp_init
+
+abbrev bad_store : RattleArm64.Syntax.Instr
+bad_store = load_store a8 store_m (unsigned_off 1) 0 1
+
+bad_cannot_retire : {after : RattleFunction.Processor.Cpu Registers}
+    → A64Step
+        (RattleDarwinProcess.Process.image_of_process bad_start)
+        (instruction_rights bad_start.perms bad_regs bad_store)
+        (record { registers = bad_regs; bytes = bad_start.mem.ram })
+        after
+    → ⊥
+unfolding test_table
+bad_cannot_retire (A64Step.retires w i fetch decode_it result) =
+    let word : w ≡ 0xf9000401 = some-injective _ _ (sym fetch) in
+    let instr : i ≡ bad_store = some-injective _ _ (sym (rw word at decode_it)) in
+    none-ne-some _ (rw instr at result)
+bad_cannot_retire (A64Step.stxr_fails w i fetch decode_it _ fail) =
+    let word : w ≡ 0xf9000401 = some-injective _ _ (sym fetch) in
+    let instr : i ≡ bad_store = some-injective _ _ (sym (rw word at decode_it)) in rw instr at fail
+
+bad_not_symbol : {r : Registers} {s : LibSysSym}
+    → bad_start.tasks 0 ≡ ready r
+    → bad_start.loaded.table.resolve r.pc ≡ some s
+    → ⊥
+unfolding test_table
+bad_not_symbol {r} {s} task sym =
+    let eq : r ≡ bad_regs = cc only task in none-ne-some s (rw eq at sym)
+
+bad_no_step :
+    {after : DarwinProcess} → DarwinStep bad_start (advancing 0) after → after.ended ≡ some crashed
+unfolding test_table
+bad_no_step (DarwinStep.exec_user _ r w i cpu _ _ task _ fetch decode_it step _) =
+    let eq : r ≡ bad_regs = cc only task in
+    let word : w ≡ 0xf9000401 = some-injective _ _ (sym (rw eq at fetch)) in
+    let instr : i ≡ bad_store = some-injective _ _ (sym (rw word at decode_it)) in
+    absurd (bad_cannot_retire {after = cpu} (rw (eq, instr) at step))
+bad_no_step (DarwinStep.trap_fault _ _ _ _ _) = refl
+bad_no_step (DarwinStep.trap_panic _ r w _ _ task _ fetch decode_it) =
+    let eq : r ≡ bad_regs = cc only task in
+    let word : w ≡ 0xf9000401 = some-injective _ _ (sym (rw eq at fetch)) in
+    absurd (cc only (rw word at decode_it))
+bad_no_step (DarwinStep.trap_overflow _ r w _ _ task _ fetch decode_it) =
+    let eq : r ≡ bad_regs = cc only task in
+    let word : w ≡ 0xf9000401 = some-injective _ _ (sym (rw eq at fetch)) in
+    absurd (cc only (rw word at decode_it))
+bad_no_step (DarwinStep.call_error _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_tlv _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_mmap _ _ _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_munmap _ _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_mprotect _ _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ task sym _ _ _ _ _) =
+    absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_pthread_create_refused _ _ _ _ _ task sym _ _) =
+    absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_pthread_detach _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_pthread_self _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_pthread_exit _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_sched_yield _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ _ task sym _ _ _) =
+    absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ _ task sym _ _ _ _) =
+    absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ _ task _) = absurd (cc only task)
+bad_no_step (DarwinStep.call_ulock_wake _ _ _ _ _ _ task sym _ _ _) =
+    absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_posix_request _ _ _ _ _ _ _ task sym _ _ _ _) =
+    absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ _ _ task _ _ _ _) = absurd (cc only task)
+bad_no_step (DarwinStep.call_exit _ _ _ _ _ task sym _ _ _) = absurd (bad_not_symbol task sym)
+bad_no_step (DarwinStep.call_abort _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+
+pub cannot_compile_stuck_store :
+    IsCompiledFrom zero_defaults zero_program 0 Destination.device bad_file → ⊥
+unfolding test_table
+cannot_compile_stuck_store compiled =
+    let meets = executable_meets_claim zero_is_verified bad_file compiled in
+    let run = meets.runs test_launch (λ _ _. false) bad_start (refl, refl) in
+    let (_, step, safe) = run.is_defined bad_start stays refl 0 refl refl in safe (bad_no_step step)
+
+-- Concrete arm64 encodings for stores and atomic operations. The memory
+-- transition uses the same register operands as the instruction step.
+abbrev data_base : ℕ
+data_base = test_exec_macho.data_seg.vmaddr
+
+abbrev operands : Registers
+operands = record bad_regs {
+  x = λ i. cond (eqb i 0) data_base (cond (eqb i 1) 7 19);
+  v = λ _. 2 ^ 111 + 3;
+}
+
+abbrev initial_mem : Arm64Memory
+initial_mem = empty_arm64_memory λ _. 0
+
+abbrev str_x1 : RattleArm64.Syntax.Instr
+str_x1 = load_store a8 store_m (unsigned_off 1) 0 1
+
+pub store_exact : (m : Arm64Memory)
+    → MemStep initial_mem 0 str_x1 operands (advance operands) m
+    → m.pending_stores 0 ≡ [ record { address = data_base + 8; size = 8; value = 7 } ]
+store_exact m step = rw step
+
+pub store_cannot_redirect : (addr value : ℕ)
+    → MemStep initial_mem 0 str_x1 operands
+        (advance operands)
+        (plain_store initial_mem 0 addr 8 value)
+    → (addr ≡ data_base + 8) × (value ≡ 7)
+store_cannot_redirect addr value step = grind_qf only (store_exact _ step)
+
+pub vector_store :
+    MemStep initial_mem 0
+      (load_store_simd 16 false (unsigned_off 1) 0 1)
+      operands
+      (advance operands)
+      (plain_store initial_mem 0 (data_base + 16) 16 (2 ^ 111 + 3))
+vector_store = refl
+
+pub pair_store :
+    MemStep initial_mem 0
+      (load_store_pair false false false 8 pair_pre 2 0 1 2)
+      operands
+      (advance (write_xzr true 0 (data_base + 16) operands))
+      (plain_store (plain_store initial_mem 0 (data_base + 16) 8 7) 0 (data_base + 24) 8 19)
+pair_store = refl
+
+abbrev reserved_mem : Arm64Memory
+reserved_mem = record initial_mem {
+  monitors = λ i. cond (eqb i 0) (some (record { address = data_base; size = 8 })) none;
+}
+
+abbrev reserved_regs : Registers
+reserved_regs = record operands { exclusive = reserved_mem.monitors 0 }
+
+abbrev exclusive_store : RattleArm64.Syntax.Instr
+exclusive_store = store_exclusive a8 true 3 0 1
+
+pub exclusive_failure_preserves_ram : (m : Arm64Memory)
+    → MemStep reserved_mem 0 exclusive_store reserved_regs (exclusive_result reserved_regs 3 1) m
+    → m.ram ≡ reserved_mem.ram
+exclusive_failure_preserves_ram _ (inl (same, _, _)) = absurd (cc only (ap (λ r. r.x 3) same))
+exclusive_failure_preserves_ram _ (inr (_, same)) = rw same
+
+pub invalidated_exclusive_cannot_succeed : (m : Arm64Memory)
+    → MemStep initial_mem 0 exclusive_store reserved_regs (exclusive_result reserved_regs 3 0) m
+    → ⊥
+invalidated_exclusive_cannot_succeed m (inl (_, _, step)) = none-ne-some m step
+invalidated_exclusive_cannot_succeed _ (inr (same, _)) = cc only (ap (λ r. r.x 3) same)
+
+-- LDADDAL X1, X2, [X0] reads zero, returns it in X2 and writes seven.
+abbrev add_program : DarwinProcess
+add_program =
+    let file = record test_exec_macho {
+      bytes = [ 0x02, 0x00, 0xe1, 0xf8 ] ++ drop 4 test_exec_bytes;
+    } in
+    record (init_process file test_launch) { tasks = set_task 0 (ready operands) λ _. absent }
+
+abbrev add_op : RattleArm64.Syntax.Instr
+add_op = atomic_rmw a8 ldadd true true 1 0 2
+
+pub atomic_add_steps :
+    let after = advance (write_xzr true 2 0 operands) in
+    DarwinStep add_program (advancing 0) (record add_program {
+      tasks = set_task 0 (ready after) add_program.tasks;
+      mem = record add_program.mem { ram = write_le 8 7 data_base add_program.mem.ram };
+    })
+unfolding test_table
+atomic_add_steps =
+    DarwinStep.exec_user 0 operands 0xf8e10002 add_op
+      (record {
+        registers = advance (write_xzr true 2 0 operands);
+        bytes = write_le 8 7 data_base add_program.mem.ram;
+      })
+      _ refl refl refl refl refl (A64Step.retires 0xf8e10002 add_op refl refl refl) refl
+
+pub atomic_add_needs_every_byte :
+    let perms = λ (a : ℕ). cond (eqb a (data_base + 7)) prot_ro prot_rw in
+    exec_instr
+      (instruction_rights perms operands add_op)
+      add_op
+      (record { registers = operands; bytes = initial_mem.ram })
+    ≡ none
+atomic_add_needs_every_byte = refl
+
+pub compare_and_swap_mismatch :
+    MemStep initial_mem 0
+      (atomic_cas a8 true true 1 0 2)
+      operands
+      (advance (write_xzr true 1 0 operands))
+      initial_mem
+compare_and_swap_mismatch = refl
 
 -- `codesign` transport over `LC_CODE_SIGNATURE` in `__LINKEDIT`.
 abbrev pub test_sig : CodeSignature

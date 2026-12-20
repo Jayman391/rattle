@@ -24,8 +24,8 @@ from RattleDarwinProcess.MachO use
     CodeSignature, Destination, HasNoWritableCode, MachOFile, is_valid_executable,
     with_code_signature
 from RattleDarwinProcess.Process use
-    DarwinFairRun, DarwinLaunch, DarwinProcess, DarwinRun, HasWxFreePerms, IsDarwinStart, Reachable,
-    inputs_of_launch, run_unkilled_when_alive, snapshot
+    DarwinFairRun, DarwinLaunch, DarwinProcess, DarwinRun, Defined, HasWxFreePerms, IsDarwinStart,
+    Reachable, inputs_of_launch, is_valid_launch, run_unkilled_when_alive, snapshot
 from RattleDarwinProcess.Traces use
     HeldBeforeExit, before_exit, count_grows, count_in, no_exit_at_start, only_grows, same_parts
 from RattleDenotation.Operations use Builtin, abort, await_reply, on_world
@@ -70,6 +70,7 @@ pub record KeepsClaim {κ μ} (claim : Claim {κ, μ}) (seen : Snapshot) : Type 
 
 pub record RunsWell {κ μ} (source : DarwinSource) (claim : Claim {κ, μ}) (may_hang : HangingCalls)
     (start : DarwinProcess) : Type (κ ⊔ μ) where
+  pub is_defined : Defined start
   pub wx_free : (now : DarwinProcess) → Reachable start now → HasWxFreePerms now
   pub keeps : (now : DarwinProcess) → Reachable start now → KeepsClaim claim (snapshot now)
   pub is_explained : (now : DarwinProcess) → Reachable start now → MayShow source (snapshot now)
@@ -93,6 +94,7 @@ pub record RunsWell {κ μ} (source : DarwinSource) (claim : Claim {κ, μ}) (ma
 pub record MeetsClaim {κ μ} (defaults : DarwinRuntimeConfig) (program : Program) (main : FunctionId)
     (claim : Inputs → Claim {κ, μ}) (dest : Destination) (file : MachOFile) : Type (κ ⊔ μ) where
   pub valid_exec : is_valid_executable dest file ≡ true
+  pub launchable : (launch : DarwinLaunch) × (is_valid_launch dest file launch ≡ true)
   pub no_writable_code : HasNoWritableCode file
   pub locals_size : ℕ
   pub locals_need_it : LocalsNeed program.declarations locals_size
@@ -383,6 +385,7 @@ mod _ {κ μ} (config : DarwinRuntimeConfig) (program : Program) (main : Functio
       → RunsAs source may_hang start
       → RunsWell source claim may_hang start
   runs_well {may_hang} start_unkilled on_darwin runs = record {
+    is_defined = runs.is_defined;
     wx_free = runs.wx_free;
     keeps = λ now reached.
         let shown = runs.is_explained now reached in
@@ -423,6 +426,7 @@ pub correct_meets_claim {κ μ} :
     → MeetsClaim config program main claim dest file
 correct_meets_claim {config} {program} {main} is_correct file compiled = record {
   valid_exec = compiled.is_executable.valid_exec;
+  launchable = compiled.is_executable.launchable;
   no_writable_code = compiled.is_executable.no_writable_code;
   locals_size = compiled.is_executable.locals_size;
   locals_need_it = compiled.is_executable.locals_need_it;
