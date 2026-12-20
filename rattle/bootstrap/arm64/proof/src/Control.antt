@@ -27,13 +27,13 @@ from RattleInstances.Thread use ThreadStep, chooses
 from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
-    Arms, Body, Local, Operand, Rvalue, Statement, address_of, arm, assign, block, call, exit,
+    Arms, Body, Local, Operand, Rvalue, Statement, Ty, address_of, arm, assign, block, call, exit,
     function, intrinsic, label, load, local_types, loop, otherwise, return, skip, static_pointer,
-    store, switch, thread_local_pointer, unreachable, ◌⨾◌
+    store, switch, thread_local_pointer, unreachable, with_storage, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, given, invalid, nothing, size_of, ◌++◌
-from RattleMini.Control use bits_of, is_one_of
+from RattleMini.Control use begin_storage, bits_of, is_one_of
 from RattleMini.Frames use Plan
 from RattleMini.Numbers use Number
 use RattleMini.Operands
@@ -41,7 +41,7 @@ from RattleMini.Simple use simple
 from RattleMini.Words use Command, Word
 from RattleMiniArm64.A64 use jump_if_zero
 from RattleMiniArm64.Code use jump, jump_back, jump_size
-from RattleMiniArm64.Commands use branch_code, jump_over
+from RattleMiniArm64.Commands use branch_code, command_code, jump_over
 from RattleMiniArm64.Control use
     before as offset_before, run_arms as compile_arms, run_body as compile_body,
     run_statement as compile_statement
@@ -60,13 +60,15 @@ from RattleMiniArm64Proof.Placed use
     AtArm64, first_arm64, given_arm64, jump_at, jump_back_at, loop_back, not_invalid_arm64,
     was_given_arm64
 from RattleMiniArm64Proof.Resuming use Continuation, resume_call
-from RattleMiniArm64Proof.Returning use Exits, finish, return_runs
+from RattleMiniArm64Proof.Returning use Exits, Unwind, finish, return_runs
 from RattleMiniArm64Proof.Routines use routine_runs
 from RattleMiniArm64Proof.Simple use
     after_scratch, assignment_done, faulted, from_operands, no_late_method, on_arm64, reads, scene
 from RattleMiniArm64Proof.Step use jump_back_step, jump_runs
+from RattleMiniArm64Proof.Storage use begin, release
 from RattleMiniArm64Proof.TargetBridge use ctx_as_arm64_eq, ctx_as_x86, read_as_x86
 from RattleMiniProof.Control.Atomics.Spelling use some_found
+from RattleMiniProof.Control.Inside use Inside, ending
 from RattleMiniProof.Control.Routines use is_runtime
 from RattleMiniProof.Control.Tests use bits_found, is_bool, tests_keys
 from RattleMiniProof.Invariant use Heap
@@ -117,6 +119,7 @@ mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Pl
     supports_body (call _ (function _ _) _ ⨾ tail) = is_some links.functions && supports_body tail
     supports_body (switch _ arms ⨾ tail) = supports_arms arms && supports_body tail
     supports_body (block body ⨾ tail) = supports_body body && supports_body tail
+    supports_body (with_storage _ _ body ⨾ tail) = supports_body body && supports_body tail
     supports_body (loop body ⨾ tail) = supports_body body && supports_body tail
     supports_body (exit _ ⨾ _) = true
     supports_body _ = false
@@ -126,16 +129,13 @@ mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Pl
     supports_arms (arm _ body rest) = supports_body body && supports_arms rest
 
 mod _ {image_base : ℕ} (this : Activation image_base) where
-  abbrev scope : Scope this
-  scope = initial_scope this
-
-  abbrev code_for : List ℕ → Body → ℕ → Code
-  code_for exits body =
+  abbrev code_for : Scope this → List ℕ → Body → ℕ → Code
+  code_for scope exits body =
       compile_body this.host.places this.prepared.context this.prepared.plan this.prepared.result
         body scope.top exits
 
-  abbrev statement_at : List ℕ → Statement → ℕ → Code
-  statement_at exits stmt =
+  abbrev statement_at : Scope this → List ℕ → Statement → ℕ → Code
+  statement_at scope exits stmt =
       compile_statement this.host.places this.prepared.context this.prepared.plan
         this.prepared.result stmt scope.top exits
 
@@ -154,57 +154,71 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   abbrev turn : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
   turn body locals = body_tree body locals >>= λ flow. pure (after_iteration flow)
 
-  abbrev inner : List ℕ → ℕ → Body → Code
-  inner exits position body = code_for ((position + jump_size) ∷ exits) body (position + jump_size)
+  abbrev inner : Scope this → List ℕ → ℕ → Body → Code
+  inner scope exits position body =
+      code_for scope ((position + jump_size) ∷ exits) body (position + jump_size)
 
   -- The continuation at a loop head has to be recoverable after any number
   -- of iterations. Describe it with the code that remains in the function.
-  data Tail : List ℕ → (position pc : ℕ) → (Flow → Computation) → Type 0 where
-    end_of_body : (pc : ℕ) → Tail [] 0 pc (finish this)
-    more : {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} (body : Body)
+  data Tail : Scope this → List ℕ → (position pc : ℕ) → (Flow → Computation) → Type 0 where
+    end_of_body : (pc : ℕ) → Tail (initial_scope this) [] 0 pc (finish this)
+    more :
+        {scope : Scope this} {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
+        (body : Body)
         → Supported body
-        → Placed (code_bytes this.host.setting.image) (code_for exits body position) pc
-        → Tail exits position (past (code_for exits body position) pc) rest
-        → Tail exits
-            (position + size_of (code_for exits body position))
+        → Placed (code_bytes this.host.setting.image) (code_for scope exits body position) pc
+        → Tail scope exits position (past (code_for scope exits body position) pc) rest
+        → Tail scope exits
+            (position + size_of (code_for scope exits body position))
             pc
             λ flow. and_then (body_tree body) flow >>= rest
-    past_arm : {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} (distance : ℕ)
+    past_arm :
+        {scope : Scope this} {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
+        (distance : ℕ)
         → AtArm64 this.host.setting.image (jump_over distance) pc
-        → Tail exits position (past (jump_over distance) pc + distance) rest
-        → Tail exits (position + distance + size_of (jump_over distance)) pc rest
-    end_block : {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
-        → Tail exits position pc rest
-        → Tail (position ∷ exits) position pc λ flow. pure (after_block flow) >>= rest
-    end_turn : {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} (body : Body)
+        → Tail scope exits position (past (jump_over distance) pc + distance) rest
+        → Tail scope exits (position + distance + size_of (jump_over distance)) pc rest
+    end_block : {scope : Scope this} {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
+        → Tail scope exits position pc rest
+        → Tail scope (position ∷ exits) position pc λ flow. pure (after_block flow) >>= rest
+    end_turn :
+        {scope : Scope this} {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
+        (body : Body)
         → Supported body
-        → AtArm64 this.host.setting.image (statement_at exits (loop body) position) pc
-        → Tail exits position (past (statement_at exits (loop body) position) pc) rest
-        → Tail
+        → AtArm64 this.host.setting.image (statement_at scope exits (loop body) position) pc
+        → Tail scope exits position (past (statement_at scope exits (loop body) position) pc) rest
+        → Tail scope
             ((position + jump_size) ∷ exits)
             (position + jump_size)
-            (past (inner exits position body) pc)
+            (past (inner scope exits position body) pc)
             λ flow. again (turn body) (after_iteration flow) >>= rest
+    end_storage :
+        {scope : Scope this} {ty : Ty} {exits : List ℕ} {position pc : ℕ}
+        {rest : Flow → Computation} (it : Inside this.prepared.context scope ty)
+        → Tail scope exits position pc rest
+        → Tail it.inner exits position pc (ending this.prepared.context it rest)
 
   pub record Paused (now : State machine) : Type 0 where
+    scope : Scope this
     exits : List ℕ
     position : ℕ
     pc : ℕ
     body : Body
     rest : Flow → Computation
     ok : Supported body
-    placed : AtArm64 this.host.setting.image (statement_at exits (loop body) position) pc
-    tail : Tail exits position (past (statement_at exits (loop body) position) pc) rest
+    placed : AtArm64 this.host.setting.image (statement_at scope exits (loop body) position) pc
+    tail : Tail scope exits position (past (statement_at scope exits (loop body) position) pc) rest
     locals : Locals
     ready : Ready this scope locals now.memory now.cpu
     thread :
         now.thread ≡ resumed (step (statement_tree (loop body) locals >>= rest)) this.site.callers
     frames : now.frames ≡ scope.frames
-    at_pc : now.cpu.registers.pc ≡ past (inner exits position body) pc
+    at_pc : now.cpu.registers.pc ≡ past (inner scope exits position body) pc
 
   -- Unlike the machine call stack, the simulation records only the code
   -- that remains to run when the callee returns.
   pub record Waiting (now : State machine) : Type 0 where
+    scope : Scope this
     exits : List ℕ
     position : ℕ
     end : ℕ
@@ -212,561 +226,636 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     target : Local
     rest : Flow → Computation
     pending : Pending this scope locals target rest end now
-    tail : Tail exits position end rest
+    tail : Tail scope exits position end rest
 
   abbrev pub Stop : GoalArm64 this
   Stop now = Exits this now ⊎ (Paused now ⊎ Waiting now)
 
-  abbrev AtBody : Computation → Heap → ℕ → Cpu Registers → Type 0
-  AtBody = At this Stop scope.frames
+  mod _ (scope : Scope this) where
+    abbrev AtBody : Computation → Heap → ℕ → Cpu Registers → Type 0
+    AtBody = At this Stop scope.frames
 
-  abbrev Matches : Locals → Heap → Cpu Registers → Type 0
-  Matches locals h cpu = Ready this scope locals h.memory cpu
+    abbrev Matches : Locals → Heap → Cpu Registers → Type 0
+    Matches locals h cpu = Ready this scope locals h.memory cpu
 
-  abbrev Falls : (Flow → Computation) → ℕ → Type 0
-  Falls rest pc = Continuation this scope pc rest Stop
+    abbrev Falls : (Flow → Computation) → ℕ → Type 0
+    Falls rest pc = Continuation this scope pc rest Stop
 
-  -- Positions count back from the same end of the function. An exit skips
-  -- the remaining statements and lands at its enclosing block or loop.
-  record Continues (exits : List ℕ) (position pc : ℕ) (rest : Flow → Computation) : Type 0 where
-    tail : Tail exits position pc rest
-    falls : Falls rest pc
-    returns : (v : Value) → rest (returning v) ≡ finish this (returning v)
-    leaves : (depth target to : ℕ)
-        → get_elem? exits depth ≡ some target
-        → to + target ≡ pc + position
-        → to % 4 ≡ 0
-        → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
-        → AtBody (rest (exiting depth locals)) h to cpu
+    -- Positions count back from the same end of the function. An exit skips
+    -- the remaining statements and lands at its enclosing block or loop.
+    record Continues (exits : List ℕ) (position pc : ℕ) (rest : Flow → Computation) : Type 0 where
+      tail : Tail scope exits position pc rest
+      falls : Falls rest pc
+      returns : Unwind this scope rest
+      leaves : (depth target to : ℕ)
+          → get_elem? exits depth ≡ some target
+          → to + target ≡ pc + position
+          → to % 4 ≡ 0
+          → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
+          → AtBody (rest (exiting depth locals)) h to cpu
 
-  abbrev Runs : List ℕ → ℕ → (Flow → Computation) → Locals → Code → Tree (Op ⊕ Call) Flow → Type 0
-  Runs exits position rest locals code tree =
-      (pc : ℕ)
-      → AtArm64 this.host.setting.image code pc
-      → Continues exits position (past code pc) rest
-      → (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
-      → AtBody (tree >>= rest) h pc cpu
+    abbrev Runs : List ℕ → ℕ → (Flow → Computation) → Locals → Code → Tree (Op ⊕ Call) Flow → Type 0
+    Runs exits position rest locals code tree =
+        (pc : ℕ)
+        → AtArm64 this.host.setting.image code pc
+        → Continues exits position (past code pc) rest
+        → (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
+        → AtBody (tree >>= rest) h pc cpu
 
-  abbrev CorrectBody : Body → Type 0
-  CorrectBody body =
-      (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (locals : Locals)
-      → Runs exits position rest locals (code_for exits body position) (body_tree body locals)
+    abbrev CorrectBody : Body → Type 0
+    CorrectBody body =
+        (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (locals : Locals)
+        → Runs exits position rest locals (code_for scope exits body position)
+            (body_tree body locals)
 
-  abbrev CorrectStatement : Statement → Type 0
-  CorrectStatement stmt =
-      (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (locals : Locals)
-      → Runs exits position rest locals (statement_at exits stmt position)
-          (statement_tree stmt locals)
+    abbrev CorrectStatement : Statement → Type 0
+    CorrectStatement stmt =
+        (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (locals : Locals)
+        → Runs exits position rest locals (statement_at scope exits stmt position)
+            (statement_tree stmt locals)
 
-  -- When the first arm falls through it must jump past the second one.
-  pass_over : (distance from : ℕ) (rest : Flow → Computation)
-      → AtArm64 this.host.setting.image (jump_over distance) from
-      → Falls rest (past (jump_over distance) from + distance)
-      → Falls rest from
-  pass_over distance from rest code next _ locals h cpu ready cur thread mem frames touched current
-        at_pc =
-      assumes λ valid.
-        let now = subst⁻¹ (Ready this scope locals h.memory) current ready in
-        passes distance from cur code (rw current at_pc) now.registers.words valid.0.has_bytes
-          λ later meta bytes pc aligned kept.
-            next aligned locals h later.cpu
-              (record {
-                frame = subst⁻¹ (IsFrame this scope locals h.memory) bytes now.frame;
-                registers = has_registers_kept this now.registers kept;
-              })
-              later (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
-              (meta.touched ∙ touched) refl pc
-
-  finish_body : (pc : ℕ) → Continues [] 0 pc (finish this)
-  finish_body pc = record {
-    tail = end_of_body pc;
-    falls = λ _ _ h cpu _. faulted this scope Stop h pc cpu;
-    returns = λ _. refl;
-    leaves = λ _ _ _ _ _ _ _ h cpu _. faulted this scope Stop h _ cpu;
-  }
-
-  mod _ {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} where
-    before_tail : (body : Body)
-        → Supported body
-        → CorrectBody body
-        → Placed (code_bytes this.host.setting.image) (code_for exits body position) pc
-        → Continues exits position (past (code_for exits body position) pc) rest
-        → Continues exits
-            (position + size_of (code_for exits body position))
-            pc
-            λ flow. and_then (body_tree body) flow >>= rest
-    before_tail body ok correct placed next = record {
-      tail = more body ok placed next.tail;
-      falls = λ aligned locals.
-          correct exits position rest locals pc (record { placed = placed; aligned = aligned })
-            next;
-      returns = λ v. pure-bind (returning v) rest ∙ next.returns v;
-      leaves = λ depth target to at lands aligned locals.
-          rw (pure-bind (exiting depth locals) rest)
-            (next.leaves depth target to at (omega only lands) aligned locals);
-    }
-
-    before_jump : (distance : ℕ)
-        → AtArm64 this.host.setting.image (jump_over distance) pc
-        → Continues exits position (past (jump_over distance) pc + distance) rest
-        → Continues exits (position + distance + size_of (jump_over distance)) pc rest
-    before_jump distance code next = record {
-      tail = past_arm distance code next.tail;
-      falls = pass_over distance pc rest code next.falls;
-      returns = next.returns;
-      leaves = λ depth target to at lands. next.leaves depth target to at (omega only lands);
-    }
-
-    -- Both kinds of scope consume exit 0. Higher exits keep their address
-    -- and lose one level as they cross the scope boundary.
-    inside : (target from : ℕ) (follow : Flow → Computation)
-        → Continues exits position pc rest
-        → from + target ≡ pc + position
-        → Tail (target ∷ exits) target from follow
-        → Falls follow from
-        → ((ls : Locals) → follow (exiting 0 ls) ≡ follow (normally ls))
-        → ((d : ℕ) (ls : Locals) → follow (exiting (suc d) ls) ≡ rest (exiting d ls))
-        → ((v : Value) → follow (returning v) ≡ rest (returning v))
-        → Continues (target ∷ exits) target from follow
-    inside target from follow next ends tail falls here outer returns = record {
-      tail = tail;
-      falls = falls;
-      returns = λ v. returns v ∙ next.returns v;
-      leaves = leave;
-    }
-      where
-        leave : (depth dest to : ℕ)
-            → get_elem? (target ∷ exits) depth ≡ some dest
-            → to + dest ≡ from + target
-            → to % 4 ≡ 0
-            → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
-            → AtBody (follow (exiting depth locals)) h to cpu
-        leave zero dest to at lands aligned locals =
-            let same : to ≡ from = omega only (lands, some-injective _ _ at) in
-            rw (same, here locals) (falls (rw same at aligned) locals)
-        leave (suc d) dest to at lands aligned locals =
-            rw (outer d locals) (next.leaves d dest to at (lands ∙ ends) aligned locals)
-
-    in_block :
-        Continues exits position pc rest
-        → Continues (position ∷ exits) position pc λ flow. pure (after_block flow) >>= rest
-    in_block next =
-        inside position pc (λ flow. pure (after_block flow) >>= rest) next refl
-          (end_block next.tail)
-          (λ aligned locals. rw (pure-bind (normally locals) rest) (next.falls aligned locals))
-          (λ _. refl) (λ d ls. pure-bind (exiting d ls) rest) λ v. pure-bind (returning v) rest
-
-  mod _ {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} where
-    in_loop : (body : Body)
-        → Supported body
-        → AtArm64 this.host.setting.image (statement_at exits (loop body) position) pc
-        → Continues exits position (past (statement_at exits (loop body) position) pc) rest
-        → Continues
-            ((position + jump_size) ∷ exits)
-            (position + jump_size)
-            (past (inner exits position body) pc)
-            λ flow. again (turn body) (after_iteration flow) >>= rest
-    unfolding compile_statement
-    in_loop body ok placed next =
-        let code = inner exits position body in
-        let distance = size_of code + jump_size in
-        let back = loop_back code placed in
-        let ends = (jump_back_at distance back).3 in
-        inside (position + jump_size) (past code pc)
-          (λ flow. again (turn body) (after_iteration flow) >>= rest) next
-          (omega only (ends, size_of-join code (jump_back distance)))
-          (end_turn body ok placed next.tail)
-          (λ _ locals h cpu ready cur thread mem frames _ current at_pc. arrives (inr (inl (record {
-            exits = exits;
-            position = position;
-            pc = pc;
-            body = body;
-            rest = rest;
-            ok = ok;
-            placed = placed;
-            tail = next.tail;
-            locals = locals;
-            ready =
-                subst⁻¹ (Ready this scope locals cur.memory) current
-                  (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready);
-            thread = rw (step-bind (statement_tree (loop body) locals) rest) at thread;
-            frames = frames;
-            at_pc = rw current at_pc;
-          }))))
-          (λ _. refl) (λ d ls. pure-bind (exiting d ls) rest) λ v. pure-bind (returning v) rest
-
-  mod _ (locals : Locals) where
-    abbrev Tests : Word → Bool → Type 0
-    Tests word b =
-        (h : Heap) (cpu : Cpu Registers) (ready : Matches locals h cpu)
-        (wf : IsWellFormed this.host.setting h.memory cpu.bytes)
-        → Is (scene this {h = h} ready wf) word (bit b)
-
-    branches :
-        (exits : List ℕ) (position : ℕ) (test : Word) (b : Bool) (first second : Code)
-        (positive negative : Tree (Op ⊕ Call) Flow) (rest : Flow → Computation)
-        → Tests test b
-        → Runs exits (offset_before second position) rest locals first positive
-        → Runs exits position rest locals second negative
-        → Runs exits position rest locals
-            (branch_code this.host.places test first second)
-            (cond b positive negative)
-    unfolding station_of
-    branches exits position test b first second positive negative rest holds on_true on_false pc
-          placed next h cpu ready cur thread mem frames touched current at_pc =
+    -- When the first arm falls through it must jump past the second one.
+    pass_over : (distance from : ℕ) (rest : Flow → Computation)
+        → AtArm64 this.host.setting.image (jump_over distance) from
+        → Falls rest (past (jump_over distance) from + distance)
+        → Falls rest from
+    pass_over distance from rest code next _ locals h cpu ready cur thread mem frames touched
+          current at_pc =
         assumes λ valid.
-          let skips = first ++ jump_over (size_of second) in
-          let check = jump_if_zero this.host.places test 0 (size_of skips) in
-          let start = past check pc in
-          let done = past-join check (skips ++ second) pc ∙ past-join skips second start in
-          let (p_test, p_first, p_over, p_second) =
-            split_branch this.host.places test first second placed in
-          let heap : Heap = record { memory = cur.memory; touched = cur.touched } in
-          let now : Matches locals heap cur.cpu =
-            subst⁻¹ (Ready this scope locals cur.memory) current
-              (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready) in
-          let word = holds heap cur.cpu now valid.0 in
-          let frame = now.frame.is_laid_out in
-          let station = station_of this cur frame valid in
-          let at = is_at_of this now.registers valid.0.has_bytes frame.has_image in
-          let still : (s : Cpu Registers)
-              → Kept (stack_pointer this) 0 cur.cpu s
-              → Matches locals heap s =
-            λ s kept. record {
-              registers = has_registers_kept this now.registers (kept_is_saved kept);
-              frame = after_scratch this {h = heap} now valid.0 s.bytes λ a outside.
-                  kept.bytes a
-                    (omega only (outside, (is_ordered this).has_plan, (is_ordered this).has_frame));
-            } in
-          jump_if_zero_runs station cur.cpu.bytes test 0 (size_of skips) pc word.can_compute p_test
-            at (rw current at_pc)
-            (λ zero later meta target change.
-              let chose : b ≡ false = grind_qf only (word.has_value, zero) in
-              on_false _ p_second (rw done at next) heap later.cpu
-                (still later.cpu (working_is_kept change)) later
-                (meta.thread ∙ (rw chose at thread)) meta.memory (meta.frames ∙ frames) meta.touched
-                refl target)
-            λ nonzero later meta target change.
-              let chose : b ≡ true = grind_qf only (word.has_value, nonzero) in
-              let end =
-                done ∙ ap (past second) (past-join first (jump_over (size_of second)) start) in
-              on_true _ p_first (before_jump (size_of second) p_over (rw end at next)) heap
-                later.cpu (still later.cpu (working_is_kept change)) later
-                (meta.thread ∙ (rw chose at thread)) meta.memory (meta.frames ∙ frames) meta.touched
-                refl target
+          let now = subst⁻¹ (Ready this scope locals h.memory) current ready in
+          passes distance from cur code (rw current at_pc) now.registers.words valid.0.has_bytes
+            λ later meta bytes pc aligned kept.
+              next aligned locals h later.cpu
+                (record {
+                  frame = subst⁻¹ (IsFrame this scope locals h.memory) bytes now.frame;
+                  registers = has_registers_kept this now.registers kept;
+                })
+                later (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
+                (meta.touched ∙ touched) refl pc
 
-    bool_test : (a : Operand) (test : Number) (b : Bool)
-        → Operands.read this.prepared.context this.prepared.plan this.host.places a ≡ some test
-        → bind (Mir.read this.prepared.context locals a) as_bool ≡ some b
-        → Tests test.low b
-    unfolding Operands.read Operands.local
-    bool_test a test b compiled found h cpu ready wf =
-        let (it, got, converted) =
-          bind_found (Mir.read this.prepared.context locals a) as_bool found in
-        let c = this.prepared.context in
-        let same : Operands.read (ctx_as_x86 c) this.prepared.plan this.host.places a ≡ some test =
-          subst⁻¹ (λ d. Operands.read d this.prepared.plan this.host.places a ≡ some test)
-            (ctx_as_arm64_eq c (on_arm64 this)) compiled in
-        let view = scene this {h = h} ready wf in
-        let has = read_as_x86 c (on_arm64 this) locals a ∙ got ∙ ap some (is_bool it b converted) in
-        let low =
-          low_is view test _
-            ((reads this {h = h} ready wf).number a test (bool b) _ same has refl).0 in
-        record { can_compute = low.can_compute; has_value = grind_qf only low.has_value }
+    mod _ {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} where
+      before_tail : (body : Body)
+          → Supported body
+          → CorrectBody body
+          → Placed (code_bytes this.host.setting.image) (code_for scope exits body position) pc
+          → Continues exits position (past (code_for scope exits body position) pc) rest
+          → Continues exits
+              (position + size_of (code_for scope exits body position))
+              pc
+              λ flow. and_then (body_tree body) flow >>= rest
+      before_tail body ok correct placed next = record {
+        tail = more body ok placed next.tail;
+        falls = λ aligned locals.
+            correct exits position rest locals pc (record { placed = placed; aligned = aligned })
+              next;
+        returns = λ v. rw (pure-bind (returning v) rest) (next.returns v);
+        leaves = λ depth target to at lands aligned locals.
+            rw (pure-bind (exiting depth locals) rest)
+              (next.leaves depth target to at (omega only lands) aligned locals);
+      }
 
-    keys_test : (a : Operand) (bits : Bool × Number) (n : ℕ) (keys : List ℕ)
+      before_jump : (distance : ℕ)
+          → AtArm64 this.host.setting.image (jump_over distance) pc
+          → Continues exits position (past (jump_over distance) pc + distance) rest
+          → Continues exits (position + distance + size_of (jump_over distance)) pc rest
+      before_jump distance code next = record {
+        tail = past_arm distance code next.tail;
+        falls = pass_over distance pc rest code next.falls;
+        returns = next.returns;
+        leaves = λ depth target to at lands. next.leaves depth target to at (omega only lands);
+      }
+
+      -- Both kinds of scope consume exit 0. Higher exits keep their address
+      -- and lose one level as they cross the scope boundary.
+      inside : (target from : ℕ) (follow : Flow → Computation)
+          → Continues exits position pc rest
+          → from + target ≡ pc + position
+          → Tail scope (target ∷ exits) target from follow
+          → Falls follow from
+          → ((ls : Locals) → follow (exiting 0 ls) ≡ follow (normally ls))
+          → ((d : ℕ) (ls : Locals) → follow (exiting (suc d) ls) ≡ rest (exiting d ls))
+          → ((v : Value) → follow (returning v) ≡ rest (returning v))
+          → Continues (target ∷ exits) target from follow
+      inside target from follow next ends tail falls here outer returns = record {
+        tail = tail;
+        falls = falls;
+        returns = λ v. rw (returns v) (next.returns v);
+        leaves = leave;
+      }
+        where
+          leave : (depth dest to : ℕ)
+              → get_elem? (target ∷ exits) depth ≡ some dest
+              → to + dest ≡ from + target
+              → to % 4 ≡ 0
+              → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
+              → AtBody (follow (exiting depth locals)) h to cpu
+          leave zero dest to at lands aligned locals =
+              let same : to ≡ from = omega only (lands, some-injective _ _ at) in
+              rw (same, here locals) (falls (rw same at aligned) locals)
+          leave (suc d) dest to at lands aligned locals =
+              rw (outer d locals) (next.leaves d dest to at (lands ∙ ends) aligned locals)
+
+      in_block :
+          Continues exits position pc rest
+          → Continues (position ∷ exits) position pc λ flow. pure (after_block flow) >>= rest
+      in_block next =
+          inside position pc (λ flow. pure (after_block flow) >>= rest) next refl
+            (end_block next.tail)
+            (λ aligned locals. rw (pure-bind (normally locals) rest) (next.falls aligned locals))
+            (λ _. refl) (λ d ls. pure-bind (exiting d ls) rest) λ v. pure-bind (returning v) rest
+
+    mod _ {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation} where
+      in_loop : (body : Body)
+          → Supported body
+          → AtArm64 this.host.setting.image (statement_at scope exits (loop body) position) pc
+          → Continues exits position (past (statement_at scope exits (loop body) position) pc) rest
+          → Continues
+              ((position + jump_size) ∷ exits)
+              (position + jump_size)
+              (past (inner scope exits position body) pc)
+              λ flow. again (turn body) (after_iteration flow) >>= rest
+      unfolding compile_statement
+      in_loop body ok placed next =
+          let code = inner scope exits position body in
+          let distance = size_of code + jump_size in
+          let back = loop_back code placed in
+          let ends = (jump_back_at distance back).3 in
+          inside (position + jump_size) (past code pc)
+            (λ flow. again (turn body) (after_iteration flow) >>= rest) next
+            (omega only (ends, size_of-join code (jump_back distance)))
+            (end_turn body ok placed next.tail)
+            (λ _ locals h cpu ready cur thread mem frames _ current at_pc. arrives (inr (
+              inl (record {
+                scope = scope;
+                exits = exits;
+                position = position;
+                pc = pc;
+                body = body;
+                rest = rest;
+                ok = ok;
+                placed = placed;
+                tail = next.tail;
+                locals = locals;
+                ready =
+                    subst⁻¹ (Ready this scope locals cur.memory) current
+                      (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready);
+                thread = rw (step-bind (statement_tree (loop body) locals) rest) at thread;
+                frames = frames;
+                at_pc = rw current at_pc;
+              }))))
+            (λ _. refl) (λ d ls. pure-bind (exiting d ls) rest) λ v. pure-bind (returning v) rest
+
+    mod _ (locals : Locals) where
+      abbrev Tests : Word → Bool → Type 0
+      Tests word b =
+          (h : Heap) (cpu : Cpu Registers) (ready : Matches locals h cpu)
+          (wf : IsWellFormed this.host.setting h.memory cpu.bytes)
+          → Is (scene this {h = h} ready wf) word (bit b)
+
+      branches :
+          (exits : List ℕ) (position : ℕ) (test : Word) (b : Bool) (first second : Code)
+          (positive negative : Tree (Op ⊕ Call) Flow) (rest : Flow → Computation)
+          → Tests test b
+          → Runs exits (offset_before second position) rest locals first positive
+          → Runs exits position rest locals second negative
+          → Runs exits position rest locals
+              (branch_code this.host.places test first second)
+              (cond b positive negative)
+      unfolding station_of
+      branches exits position test b first second positive negative rest holds on_true on_false pc
+            placed next h cpu ready cur thread mem frames touched current at_pc =
+          assumes λ valid.
+            let skips = first ++ jump_over (size_of second) in
+            let check = jump_if_zero this.host.places test 0 (size_of skips) in
+            let start = past check pc in
+            let done = past-join check (skips ++ second) pc ∙ past-join skips second start in
+            let (p_test, p_first, p_over, p_second) =
+              split_branch this.host.places test first second placed in
+            let heap : Heap = record { memory = cur.memory; touched = cur.touched } in
+            let now : Matches locals heap cur.cpu =
+              subst⁻¹ (Ready this scope locals cur.memory) current
+                (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready) in
+            let word = holds heap cur.cpu now valid.0 in
+            let frame = now.frame.is_laid_out in
+            let station = station_of this cur frame valid in
+            let at = is_at_of this now.registers valid.0.has_bytes frame.has_image in
+            let still : (s : Cpu Registers)
+                → Kept (stack_pointer this) 0 cur.cpu s
+                → Matches locals heap s =
+              λ s kept. record {
+                registers = has_registers_kept this now.registers (kept_is_saved kept);
+                frame = after_scratch this {h = heap} now valid.0 s.bytes λ a outside.
+                    kept.bytes a (
+                      omega only (outside, scope.has_top, (is_ordered this).has_plan,
+                        (is_ordered this).has_frame));
+              } in
+            jump_if_zero_runs station cur.cpu.bytes test 0 (size_of skips) pc word.can_compute
+              p_test at (rw current at_pc)
+              (λ zero later meta target change.
+                let chose : b ≡ false = grind_qf only (word.has_value, zero) in
+                on_false _ p_second (rw done at next) heap later.cpu
+                  (still later.cpu (working_is_kept change)) later
+                  (meta.thread ∙ (rw chose at thread)) meta.memory (meta.frames ∙ frames)
+                  meta.touched refl target)
+              λ nonzero later meta target change.
+                let chose : b ≡ true = grind_qf only (word.has_value, nonzero) in
+                let end =
+                  done ∙ ap (past second) (past-join first (jump_over (size_of second)) start) in
+                on_true _ p_first (before_jump (size_of second) p_over (rw end at next)) heap
+                  later.cpu (still later.cpu (working_is_kept change)) later
+                  (meta.thread ∙ (rw chose at thread)) meta.memory (meta.frames ∙ frames)
+                  meta.touched refl target
+
+      bool_test : (a : Operand) (test : Number) (b : Bool)
+          → Operands.read this.prepared.context this.prepared.plan this.host.places a ≡ some test
+          → bind (Mir.read this.prepared.context locals a) as_bool ≡ some b
+          → Tests test.low b
+      unfolding Operands.read Operands.local
+      bool_test a test b compiled found h cpu ready wf =
+          let (it, got, converted) =
+            bind_found (Mir.read this.prepared.context locals a) as_bool found in
+          let c = this.prepared.context in
+          let same : Operands.read (ctx_as_x86 c) this.prepared.plan this.host.places a
+              ≡ some test =
+            subst⁻¹ (λ d. Operands.read d this.prepared.plan this.host.places a ≡ some test)
+              (ctx_as_arm64_eq c (on_arm64 this)) compiled in
+          let view = scene this {h = h} ready wf in
+          let has =
+            read_as_x86 c (on_arm64 this) locals a ∙ got ∙ ap some (is_bool it b converted) in
+          let low =
+            low_is view test _
+              ((reads this {h = h} ready wf).number a test (bool b) _ same has refl).0 in
+          record { can_compute = low.can_compute; has_value = grind_qf only low.has_value }
+
+      keys_test : (a : Operand) (bits : Bool × Number) (n : ℕ) (keys : List ℕ)
+          → bits_of this.host.places this.prepared.context this.prepared.plan this.prepared.result a
+            ≡ some bits
+          → bind (Mir.read this.prepared.context locals a) as_bits ≡ some n
+          → Tests (is_one_of bits.0 bits.1 keys) (is_some (find (eqb n) keys))
+      unfolding bits_of Operands.type_of Operands.read Operands.local
+      keys_test a bits n keys compiled found h cpu ready wf =
+          let (it, got, converted) =
+            bind_found (Mir.read this.prepared.context locals a) as_bits found in
+          let c = this.prepared.context in
+          let same : bits_of this.host.places (ctx_as_x86 c) this.prepared.plan this.prepared.result
+                a
+              ≡ some bits =
+            subst⁻¹
+              (λ d.
+                bits_of this.host.places d this.prepared.plan this.prepared.result a ≡ some bits)
+              (ctx_as_arm64_eq c (on_arm64 this)) compiled in
+          tests_keys bits.0
+            (bits_found {plan = this.prepared.plan} {places = this.host.places}
+              {result = this.prepared.result} (reads this {h = h} ready wf) a bits it n same
+              (read_as_x86 c (on_arm64 this) locals a ∙ got) converted)
+            keys
+
+      -- A failed compile cannot occur in placed code. A failed MIR read is a fault.
+      select :
+          (exits : List ℕ) (position : ℕ) {A B : Type 0} (compiled : Option A) (found : Option B)
+          (code : A → Code) (tree : B → Tree (Op ⊕ Call) Flow) (rest : Flow → Computation)
+          → ((a : A) (b : B)
+              → compiled ≡ some a
+              → found ≡ some b
+              → Runs exits position rest locals (code a) (tree b))
+          → Runs exits position rest locals
+              (elim compiled [ some it ↦ code it | none ↦ invalid ])
+              (or_fault found >>= tree)
+      select _ _ none _ _ _ _ _ = λ _ never. absurd (not_invalid_arm64 never)
+      select _ _ (some _) none _ tree rest _ =
+          λ pc _ _ h cpu _. rw (fault-bind tree, fault-bind rest) (faulted this scope Stop h pc cpu)
+      select _ _ (some a) (some b) _ tree rest run = rw (pure-bind b tree) (run a b refl refl)
+
+    -- Compile backwards from the tail. Its first instruction only needs to
+    -- be aligned when the preceding statement can fall through.
+    sequence : (stmt : Statement) (tail : Body)
+        → late_method stmt ≡ none
+        → CorrectStatement stmt
+        → Supported tail
+        → (Supported tail → CorrectBody tail)
+        → CorrectBody (stmt ⨾ tail)
+    unfolding compile_body
+    sequence stmt tail early first ok later exits position rest locals pc placed next h cpu ready =
+        let code = code_for scope exits tail position in
+        let offset = position + size_of code in
+        let front = statement_at scope exits stmt offset in
+        let follow = and_then (body_tree tail) in
+        let both = rw early at placed in
+        let whole = rw early at next in
+        let after = rw (past-join front code pc) at whole in
+        rw (early, bind_assoc (statement_tree stmt locals) follow rest)
+          (first exits offset (λ flow. follow flow >>= rest) locals pc (first_arm64 both)
+            (before_tail tail ok (later ok) (rest_of both.placed) after) h cpu ready)
+
+    condition : (a : Operand) (left right : Body)
+        → CorrectBody left
+        → CorrectBody right
+        → CorrectStatement (Statement.cond a left right)
+    unfolding compile_statement
+    condition a left right first second exits position rest locals =
+        let later = code_for scope exits right position in
+        let offset = offset_before later position in
+        select locals exits position
+          (Operands.read this.prepared.context this.prepared.plan this.host.places a)
+          (bind (Mir.read this.prepared.context locals a) as_bool)
+          (λ test. branch_code this.host.places test.low (code_for scope exits left offset) later)
+          (λ b. cond b (body_tree left locals) (body_tree right locals)) rest
+          λ test b compiled found.
+            branches locals exits position test.low b _ _ _ _ rest
+              (bool_test locals a test b compiled found) (first exits offset rest locals)
+              (second exits position rest locals)
+
+    abbrev arms_code : List ℕ → Arms → (Bool × Number) → ℕ → Code
+    arms_code exits arms bits =
+        compile_arms this.host.places this.prepared.context this.prepared.plan this.prepared.result
+          arms bits.0 bits.1 scope.top exits
+
+    abbrev arms_tree : Arms → ℕ → Locals → Tree (Op ⊕ Call) Flow
+    arms_tree = run_arms this.prepared.context (local_types this.prepared.f)
+
+    abbrev CorrectArms : Arms → Type 0
+    CorrectArms arms =
+        (a : Operand) (bits : Bool × Number) (exits : List ℕ) (position : ℕ)
         → bits_of this.host.places this.prepared.context this.prepared.plan this.prepared.result a
           ≡ some bits
+        → (rest : Flow → Computation) (locals : Locals) (n : ℕ)
         → bind (Mir.read this.prepared.context locals a) as_bits ≡ some n
-        → Tests (is_one_of bits.0 bits.1 keys) (is_some (find (eqb n) keys))
-    unfolding bits_of Operands.type_of Operands.read Operands.local
-    keys_test a bits n keys compiled found h cpu ready wf =
-        let (it, got, converted) =
-          bind_found (Mir.read this.prepared.context locals a) as_bits found in
-        let c = this.prepared.context in
-        let same : bits_of this.host.places (ctx_as_x86 c) this.prepared.plan this.prepared.result a
-            ≡ some bits =
-          subst⁻¹
-            (λ d. bits_of this.host.places d this.prepared.plan this.prepared.result a ≡ some bits)
-            (ctx_as_arm64_eq c (on_arm64 this)) compiled in
-        tests_keys bits.0
-          (bits_found {plan = this.prepared.plan} {places = this.host.places}
-            {result = this.prepared.result} (reads this {h = h} ready wf) a bits it n same
-            (read_as_x86 c (on_arm64 this) locals a ∙ got) converted)
-          keys
+        → Runs exits position rest locals (arms_code exits arms bits position)
+            (arms_tree arms n locals)
 
-    -- A failed compile cannot occur in placed code. A failed MIR read is a fault.
-    select :
-        (exits : List ℕ) (position : ℕ) {A B : Type 0} (compiled : Option A) (found : Option B)
-        (code : A → Code) (tree : B → Tree (Op ⊕ Call) Flow) (rest : Flow → Computation)
-        → ((a : A) (b : B)
-            → compiled ≡ some a
-            → found ≡ some b
-            → Runs exits position rest locals (code a) (tree b))
-        → Runs exits position rest locals
-            (elim compiled [ some it ↦ code it | none ↦ invalid ])
-            (or_fault found >>= tree)
-    select _ _ none _ _ _ _ _ = λ _ never. absurd (not_invalid_arm64 never)
-    select _ _ (some _) none _ tree rest _ =
-        λ pc _ _ h cpu _. rw (fault-bind tree, fault-bind rest) (faulted this scope Stop h pc cpu)
-    select _ _ (some a) (some b) _ tree rest run = rw (pure-bind b tree) (run a b refl refl)
+    switch_runs : (a : Operand) (arms : Arms) → CorrectArms arms → CorrectStatement (switch a arms)
+    unfolding compile_statement
+    switch_runs a arms correct exits position rest locals =
+        select locals exits position
+          (bits_of this.host.places this.prepared.context this.prepared.plan this.prepared.result a)
+          (bind (Mir.read this.prepared.context locals a) as_bits)
+          (λ bits. arms_code exits arms bits position) (λ n. arms_tree arms n locals) rest
+          λ bits n compiled. correct a bits exits position compiled rest locals n
 
-  -- Compile backwards from the tail. Its first instruction only needs to
-  -- be aligned when the preceding statement can fall through.
-  sequence : (stmt : Statement) (tail : Body)
-      → late_method stmt ≡ none
-      → CorrectStatement stmt
-      → Supported tail
-      → (Supported tail → CorrectBody tail)
-      → CorrectBody (stmt ⨾ tail)
-  unfolding compile_body
-  sequence stmt tail early first ok later exits position rest locals pc placed next h cpu ready =
-      let code = code_for exits tail position in
-      let offset = position + size_of code in
-      let front = statement_at exits stmt offset in
-      let follow = and_then (body_tree tail) in
-      let both = rw early at placed in
-      let whole = rw early at next in
-      let after = rw (past-join front code pc) at whole in
-      rw (early, bind_assoc (statement_tree stmt locals) follow rest)
-        (first exits offset (λ flow. follow flow >>= rest) locals pc (first_arm64 both)
-          (before_tail tail ok (later ok) (rest_of both.placed) after) h cpu ready)
+    registers_after_jump : {locals : Locals} {h : Heap} {old new : Cpu Registers} (to : ℕ)
+        → Matches locals h old
+        → new.bytes ≡ old.bytes
+        → new.registers ≡ record old.registers { pc = to }
+        → Matches locals h new
+    registers_after_jump {locals} {h} {old} {new} to ready bytes registers =
+        let changed : Cpu Registers = record old { registers = record old.registers { pc = to } } in
+        let same : new ≡ changed =
+          ap (λ r. record new { registers = r }) registers
+          ∙ ap (λ b. record changed { bytes = b }) bytes in
+        subst⁻¹ (Matches locals h) same (record {
+          frame = ready.frame;
+          registers = record {
+            words = ready.registers.words;
+            sp = ready.registers.sp;
+            fp = ready.registers.fp;
+            saved_gpr = ready.registers.saved_gpr;
+            saved_simd = ready.registers.saved_simd;
+            tpidrro = ready.registers.tpidrro;
+          };
+        })
 
-  condition : (a : Operand) (left right : Body)
-      → CorrectBody left
-      → CorrectBody right
-      → CorrectStatement (Statement.cond a left right)
+    exit_runs : (depth : ℕ) (tail : Body) → CorrectBody (exit depth ⨾ tail)
+    unfolding compile_body compile_statement
+    exit_runs depth tail exits position rest locals pc placed next h cpu ready =
+        let front = statement_at scope exits (exit depth) offset in
+        let follow = and_then (body_tree tail) in
+        rw (pure-bind (exiting depth locals) follow, pure-bind (exiting depth locals) rest)
+          (at_target (get_elem? exits depth) refl (first_arm64 placed)
+            (rw (past-join front code pc) at next))
+      where
+        code : Code
+        code = code_for scope exits tail position
+
+        offset : ℕ
+        offset = position + size_of code
+
+        at_target : (dest : Option ℕ)
+            → get_elem? exits depth ≡ dest
+            → let front : Code = elim dest [
+              | some target ↦ given (leb target offset) (jump (offset - target))
+              | none ↦ invalid
+            ] in
+              AtArm64 this.host.setting.image front pc
+              → Continues exits position (past code (past front pc)) rest
+              → AtBody (rest (exiting depth locals)) h pc cpu
+        at_target none _ never = absurd (not_invalid_arm64 never)
+        at_target (some target) listed addresses =
+            λ after cur thread mem frames touched current at_pc.
+              let distance = offset - target in
+              let (ok, eq) = was_given_arm64 _ _ addresses in
+              let own = given_arm64 _ _ addresses in
+              let (aligned, _, sized, _) = jump_at distance own in
+              let destination = pc + jump_size + distance in
+              let now = subst⁻¹ (Ready this scope locals h.memory) current ready in
+              jump_runs distance pc cur own (rw current at_pc) λ later meta bytes regs.
+                after.leaves depth target destination listed
+                  (grind_qf only (ok, ap size_of eq, sized))
+                  (omega only (addresses.aligned, aligned)) locals h later.cpu
+                  (registers_after_jump {h = h} destination now bytes regs) later
+                  (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
+                  (meta.touched ∙ touched) refl (ap (λ (r : Registers). r.pc) regs)
+
+    loop_runs : (body : Body) → Supported body → CorrectBody body → CorrectStatement (loop body)
+    unfolding compile_statement
+    loop_runs body ok correct exits position rest locals pc placed next h cpu ready =
+        let once = turn body in
+        let unroll : (statement_tree (loop body) locals >>= rest)
+            ≡ (body_tree body locals >>= λ flow. again once (after_iteration flow) >>= rest) =
+          ap (λ tree. tree >>= rest) (iterate_unfold once locals ∙ bind_assoc _ _ _)
+          ∙ bind_assoc _ _ rest
+          ∙ ap (λ follow. body_tree body locals >>= follow)
+              (fun_ext λ flow.
+                ap (λ tree. tree >>= rest) (pure-bind (after_iteration flow) (again once))) in
+        rw unroll (
+          correct ((position + jump_size) ∷ exits) (position + jump_size) _ locals pc
+            (first_arm64 placed) (in_loop body ok placed next) h cpu ready)
+
+    does_nothing : (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (locals : Locals)
+        → Runs exits position rest locals nothing (pure (normally locals))
+    does_nothing exits position rest locals pc placed next h cpu ready =
+        let same : past nothing pc ≡ pc = omega only size_of-nothing in
+        rw (pure-bind (normally locals) rest)
+          ((rw same at next.falls) placed.aligned locals h cpu ready)
+
+    block_runs : (body : Body) → CorrectBody body → CorrectStatement (block body)
+    unfolding compile_statement
+    block_runs body correct exits position rest locals pc placed next h cpu ready =
+        rw (bind_assoc (body_tree body locals) (λ flow. pure (after_block flow)) rest)
+          (correct (position ∷ exits) position _ locals pc placed (in_block next) h cpu ready)
+
+    by_simple : (i : Local) (rhs : Rvalue) (command : Command)
+        → by_command this.links rhs ≡ true
+        → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs)
+          ≡ some command
+        → (late_method (assign i rhs) ≡ none) × IsDoneBy this scope (assign i rhs) command
+    by_simple i (address_of name) command _ compiled =
+        (refl, address_runs this scope i name command compiled)
+    by_simple i (load name) command _ compiled =
+        (refl, load_runs this scope i name command compiled)
+    by_simple i (static_pointer id) command ok compiled =
+        (refl, static_runs this scope i id command ok compiled)
+    by_simple i (thread_local_pointer id) command ok compiled =
+        (refl, thread_local_runs this scope i id command ok compiled)
+    by_simple i rhs command ok compiled =
+        (no_late_method i rhs ok, assignment_done this scope i rhs command ok compiled)
+
+    simple_statement : (stmt : Statement) (command : Command)
+        → simple this.prepared.context this.prepared.plan this.host.places stmt ≡ some command
+        → IsDoneBy this scope stmt command
+        → CorrectStatement stmt
+    simple_statement stmt command compiled run exits position rest locals pc placed next h cpu
+          ready =
+        let aligned : size_of (statement_at scope exits stmt position) % 4 ≡ 0 =
+          rw (simple_code this stmt command scope.top exits position compiled)
+            (size_of_command_code_mod4 this.host.places command) in
+        statement_runs this {scope = scope} {statement = stmt} {command = command} {Goal = Stop}
+          {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest compiled run placed
+          ready (next.falls (omega only (aligned, placed.aligned)))
+
+    assignment : (i : Local) (rv : Rvalue)
+        → allowed_assignment this.links rv
+            (simple this.prepared.context this.prepared.plan this.host.places (assign i rv))
+          ≡ true
+        → (late_method (assign i rv) ≡ none) × CorrectStatement (assign i rv)
+    assignment i rv = selected rv _ refl
+      where
+        selected : (rhs : Rvalue) (found : Option Command)
+            → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs)
+              ≡ found
+            → allowed_assignment this.links rhs found ≡ true
+            → (late_method (assign i rhs) ≡ none) × CorrectStatement (assign i rhs)
+        selected rhs (some command) compiled direct =
+            let (early, run) = by_simple i rhs command direct compiled in
+            (early, simple_statement (assign i rhs) command compiled run)
+        selected (intrinsic name operands) none missing allowed =
+            let (links, _) = some_found this.links.routines (grind_qf only allowed) in
+            (refl,
+              λ exits position rest locals pc placed next h cpu ready.
+                routine_runs this scope i name operands exits position rest Stop locals pc h cpu
+                  links (grind_qf only allowed) missing placed ready next.falls)
+        selected _ none _ never = absurd (cc only never)
+
+  finish_body : (pc : ℕ) → Continues (initial_scope this) [] 0 pc (finish this)
+  finish_body pc = record {
+    tail = end_of_body pc;
+    falls = λ _ _ h cpu _. faulted this (initial_scope this) Stop h pc cpu;
+    returns = λ _ _ h _ _ ready run. run h ready;
+    leaves = λ _ _ _ _ _ _ _ h cpu _. faulted this (initial_scope this) Stop h _ cpu;
+  }
+
+  leaving_storage :
+      (scope : Scope this) {ty : Ty} {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
+      (it : Inside this.prepared.context scope ty)
+      → Continues scope exits position pc rest
+      → Continues it.inner exits position pc (ending this.prepared.context it rest)
+  leaving_storage scope {pc = pc} it next = record {
+    tail = end_storage it next.tail;
+    falls = λ aligned locals h cpu ready.
+        release this scope Stop locals h pc cpu it _ (normally locals) ready
+          λ later now. next.falls aligned locals later cpu now;
+    returns = λ v locals h at cpu ready finish.
+        release this scope (Exits this) locals h at cpu it _ (returning v) ready
+          λ later now. next.returns v locals later at cpu now finish;
+    leaves = λ depth target to at lands aligned locals h cpu ready.
+        release this scope Stop locals h to cpu it _ (exiting depth locals) ready
+          λ later now. next.leaves depth target to at lands aligned locals later cpu now;
+  }
+
+  storage_runs : (scope : Scope this) (target : Local) (ty : Ty) (body : Body)
+      → ((nested : Scope this) → CorrectBody nested body)
+      → CorrectStatement scope (with_storage target ty body)
   unfolding compile_statement
-  condition a left right first second exits position rest locals =
-      let later = code_for exits right position in
-      let offset = offset_before later position in
-      select locals exits position
-        (Operands.read this.prepared.context this.prepared.plan this.host.places a)
-        (bind (Mir.read this.prepared.context locals a) as_bool)
-        (λ test. branch_code this.host.places test.low (code_for exits left offset) later)
-        (λ b. cond b (body_tree left locals) (body_tree right locals)) rest
-        λ test b compiled found.
-          branches locals exits position test.low b _ _ _ _ rest
-            (bool_test locals a test b compiled found) (first exits offset rest locals)
-            (second exits position rest locals)
-
-  abbrev arms_code : List ℕ → Arms → (Bool × Number) → ℕ → Code
-  arms_code exits arms bits =
-      compile_arms this.host.places this.prepared.context this.prepared.plan this.prepared.result
-        arms bits.0 bits.1 scope.top exits
-
-  abbrev arms_tree : Arms → ℕ → Locals → Tree (Op ⊕ Call) Flow
-  arms_tree = run_arms this.prepared.context (local_types this.prepared.f)
-
-  abbrev CorrectArms : Arms → Type 0
-  CorrectArms arms =
-      (a : Operand) (bits : Bool × Number) (exits : List ℕ) (position : ℕ)
-      → bits_of this.host.places this.prepared.context this.prepared.plan this.prepared.result a
-        ≡ some bits
-      → (rest : Flow → Computation) (locals : Locals) (n : ℕ)
-      → bind (Mir.read this.prepared.context locals a) as_bits ≡ some n
-      → Runs exits position rest locals (arms_code exits arms bits position)
-          (arms_tree arms n locals)
-
-  switch_runs : (a : Operand) (arms : Arms) → CorrectArms arms → CorrectStatement (switch a arms)
-  unfolding compile_statement
-  switch_runs a arms correct exits position rest locals =
-      select locals exits position
-        (bits_of this.host.places this.prepared.context this.prepared.plan this.prepared.result a)
-        (bind (Mir.read this.prepared.context locals a) as_bits)
-        (λ bits. arms_code exits arms bits position) (λ n. arms_tree arms n locals) rest
-        λ bits n compiled. correct a bits exits position compiled rest locals n
-
-  registers_after_jump : {locals : Locals} {h : Heap} {old new : Cpu Registers} (to : ℕ)
-      → Matches locals h old
-      → new.bytes ≡ old.bytes
-      → new.registers ≡ record old.registers { pc = to }
-      → Matches locals h new
-  registers_after_jump {locals} {h} {old} {new} to ready bytes registers =
-      let changed : Cpu Registers = record old { registers = record old.registers { pc = to } } in
-      let same : new ≡ changed =
-        ap (λ r. record new { registers = r }) registers
-        ∙ ap (λ b. record changed { bytes = b }) bytes in
-      subst⁻¹ (Matches locals h) same (record {
-        frame = ready.frame;
-        registers = record {
-          words = ready.registers.words;
-          sp = ready.registers.sp;
-          fp = ready.registers.fp;
-          saved_gpr = ready.registers.saved_gpr;
-          saved_simd = ready.registers.saved_simd;
-          tpidrro = ready.registers.tpidrro;
-        };
-      })
-
-  exit_runs : (depth : ℕ) (tail : Body) → CorrectBody (exit depth ⨾ tail)
-  unfolding compile_body compile_statement
-  exit_runs depth tail exits position rest locals pc placed next h cpu ready =
-      let front = statement_at exits (exit depth) offset in
-      let follow = and_then (body_tree tail) in
-      rw (pure-bind (exiting depth locals) follow, pure-bind (exiting depth locals) rest)
-        (at_target (get_elem? exits depth) refl (first_arm64 placed)
-          (rw (past-join front code pc) at next))
+  storage_runs scope target ty body correct exits position rest locals = choose _ refl
     where
-      code : Code
-      code = code_for exits tail position
+      start : Option (Code × ℕ)
+      start =
+          begin_storage (command_code this.host.places) this.prepared.context this.prepared.plan
+            target ty scope.top
 
-      offset : ℕ
-      offset = position + size_of code
+      after : ℕ → Code
+      after top =
+          compile_body this.host.places this.prepared.context this.prepared.plan
+            this.prepared.result body top exits position
 
-      at_target : (dest : Option ℕ)
-          → get_elem? exits depth ≡ dest
-          → let front : Code = elim dest [
-            | some target ↦ given (leb target offset) (jump (offset - target))
-            | none ↦ invalid
-          ] in
-            AtArm64 this.host.setting.image front pc
-            → Continues exits position (past code (past front pc)) rest
-            → AtBody (rest (exiting depth locals)) h pc cpu
-      at_target none _ never = absurd (not_invalid_arm64 never)
-      at_target (some target) listed addresses =
-          λ after cur thread mem frames touched current at_pc.
-            let distance = offset - target in
-            let (ok, eq) = was_given_arm64 _ _ addresses in
-            let own = given_arm64 _ _ addresses in
-            let (aligned, _, sized, _) = jump_at distance own in
-            let destination = pc + jump_size + distance in
-            let now = subst⁻¹ (Ready this scope locals h.memory) current ready in
-            jump_runs distance pc cur own (rw current at_pc) λ later meta bytes regs.
-              after.leaves depth target destination listed
-                (grind_qf only (ok, ap size_of eq, sized)) (omega only (addresses.aligned, aligned))
-                locals h later.cpu (registers_after_jump {h = h} destination now bytes regs) later
-                (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
-                (meta.touched ∙ touched) refl (ap (λ (r : Registers). r.pc) regs)
-
-  loop_runs : (body : Body) → Supported body → CorrectBody body → CorrectStatement (loop body)
-  unfolding compile_statement
-  loop_runs body ok correct exits position rest locals pc placed next h cpu ready =
-      let once = turn body in
-      let unroll : (statement_tree (loop body) locals >>= rest)
-          ≡ (body_tree body locals >>= λ flow. again once (after_iteration flow) >>= rest) =
-        ap (λ tree. tree >>= rest) (iterate_unfold once locals ∙ bind_assoc _ _ _)
-        ∙ bind_assoc _ _ rest
-        ∙ ap (λ follow. body_tree body locals >>= follow)
-            (fun_ext
-              λ flow. ap (λ tree. tree >>= rest) (pure-bind (after_iteration flow) (again once))) in
-      rw unroll (
-        correct ((position + jump_size) ∷ exits) (position + jump_size) _ locals pc
-          (first_arm64 placed) (in_loop body ok placed next) h cpu ready)
-
-  does_nothing : (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (locals : Locals)
-      → Runs exits position rest locals nothing (pure (normally locals))
-  does_nothing exits position rest locals pc placed next h cpu ready =
-      let same : past nothing pc ≡ pc = omega only size_of-nothing in
-      rw (pure-bind (normally locals) rest)
-        ((rw same at next.falls) placed.aligned locals h cpu ready)
-
-  block_runs : (body : Body) → CorrectBody body → CorrectStatement (block body)
-  unfolding compile_statement
-  block_runs body correct exits position rest locals pc placed next h cpu ready =
-      rw (bind_assoc (body_tree body locals) (λ flow. pure (after_block flow)) rest)
-        (correct (position ∷ exits) position _ locals pc placed (in_block next) h cpu ready)
-
-  by_simple : (i : Local) (rhs : Rvalue) (command : Command)
-      → by_command this.links rhs ≡ true
-      → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs)
-        ≡ some command
-      → (late_method (assign i rhs) ≡ none) × IsDoneBy this scope (assign i rhs) command
-  by_simple i (address_of name) command _ compiled =
-      (refl, address_runs this scope i name command compiled)
-  by_simple i (load name) command _ compiled = (refl, load_runs this scope i name command compiled)
-  by_simple i (static_pointer id) command ok compiled =
-      (refl, static_runs this scope i id command ok compiled)
-  by_simple i (thread_local_pointer id) command ok compiled =
-      (refl, thread_local_runs this scope i id command ok compiled)
-  by_simple i rhs command ok compiled =
-      (no_late_method i rhs ok, assignment_done this scope i rhs command ok compiled)
-
-  simple_statement : (stmt : Statement) (command : Command)
-      → simple this.prepared.context this.prepared.plan this.host.places stmt ≡ some command
-      → IsDoneBy this scope stmt command
-      → CorrectStatement stmt
-  simple_statement stmt command compiled run exits position rest locals pc placed next h cpu ready =
-      let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
-        rw (simple_code this stmt command scope.top exits position compiled)
-          (size_of_command_code_mod4 this.host.places command) in
-      statement_runs this {scope = scope} {statement = stmt} {command = command} {Goal = Stop}
-        {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest compiled run placed
-        ready (next.falls (omega only (aligned, placed.aligned)))
-
-  assignment : (i : Local) (rv : Rvalue)
-      → allowed_assignment this.links rv
-          (simple this.prepared.context this.prepared.plan this.host.places (assign i rv))
-        ≡ true
-      → (late_method (assign i rv) ≡ none) × CorrectStatement (assign i rv)
-  assignment i rv = selected rv _ refl
-    where
-      selected : (rhs : Rvalue) (found : Option Command)
-          → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs) ≡ found
-          → allowed_assignment this.links rhs found ≡ true
-          → (late_method (assign i rhs) ≡ none) × CorrectStatement (assign i rhs)
-      selected rhs (some command) compiled direct =
-          let (early, run) = by_simple i rhs command direct compiled in
-          (early, simple_statement (assign i rhs) command compiled run)
-      selected (intrinsic name operands) none missing allowed =
-          let (links, _) = some_found this.links.routines (grind_qf only allowed) in
-          (refl,
-            λ exits position rest locals pc placed next h cpu ready.
-              routine_runs this scope i name operands exits position rest Stop locals pc h cpu links
-                (grind_qf only allowed) missing placed ready next.falls)
-      selected _ none _ never = absurd (cc only never)
+      choose : (found : Option (Code × ℕ))
+          → start ≡ found
+          → Runs scope exits position rest locals
+              (elim found [ some it ↦ it.0 ++ after it.1 | none ↦ invalid ])
+              (statement_tree (with_storage target ty body) locals)
+      choose none _ = λ _ never. absurd (not_invalid_arm64 never)
+      choose (some (code, depth)) compiled = λ pc placed next h cpu ready.
+          begin this scope Stop locals h pc cpu target ty body code depth rest compiled
+            (first_arm64 placed) ready
+            λ it changed later t same aligned now.
+              let after_code = rw (past-join code (after depth) pc) at next in
+              let at : AtArm64 this.host.setting.image (after depth) (past code pc) = record {
+                placed = rest_of placed.placed;
+                aligned = aligned;
+              } in
+              correct it.inner exits position _ changed (past code pc) (rw same at)
+                (leaving_storage scope it (rw same after_code)) later t now
 
   mutual
     unfolding compile_body compile_arms compile_statement
 
-    body_correct : (body : Body) → Supported body → CorrectBody body
-    body_correct skip _ = does_nothing
-    body_correct (return a ⨾ tail) _ =
+    body_correct : (scope : Scope this) (body : Body) → Supported body → CorrectBody scope body
+    body_correct scope skip _ = does_nothing scope
+    body_correct scope (return a ⨾ tail) _ =
         λ exits position rest locals pc placed next h cpu ready cur thread mem frames touched
             current at_pc.
           reaches_then 0 0 (λ _ _ _ arrived. arrives (inl arrived))
-            (return_runs this scope refl (λ _. refl) exits position a tail rest next.returns pc
-              placed locals h cpu ready cur thread mem frames touched current at_pc)
+            (return_runs this scope exits position a tail rest next.returns pc placed locals h cpu
+              ready cur thread mem frames touched current at_pc)
             (omega only) (omega only)
-    body_correct (unreachable ⨾ tail) _ = λ _ _ rest _ pc _ _ h cpu _.
+    body_correct scope (unreachable ⨾ tail) _ = λ _ _ rest _ pc _ _ h cpu _.
         rw (fault-bind (and_then (body_tree tail)), fault-bind rest)
           (faulted this scope Stop h pc cpu)
-    body_correct (label id ⨾ tail) ok =
-        sequence (label id) tail refl does_nothing ok (body_correct tail)
-    body_correct (exit depth ⨾ tail) _ = exit_runs depth tail
-    body_correct (block body ⨾ tail) ok =
-        sequence (block body) tail refl (block_runs body (body_correct body (grind_qf only ok)))
-          (grind_qf only ok) (body_correct tail)
-    body_correct (loop body ⨾ tail) ok =
+    body_correct scope (label id ⨾ tail) ok =
+        sequence scope (label id) tail refl (does_nothing scope) ok (body_correct scope tail)
+    body_correct scope (exit depth ⨾ tail) _ = exit_runs scope depth tail
+    body_correct scope (block body ⨾ tail) ok =
+        sequence scope (block body) tail refl
+          (block_runs scope body (body_correct scope body (grind_qf only ok))) (grind_qf only ok)
+          (body_correct scope tail)
+    body_correct scope (with_storage target ty body ⨾ tail) ok =
+        sequence scope (with_storage target ty body) tail refl
+          (storage_runs scope target ty body λ nested. body_correct nested body (grind_qf only ok))
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (loop body ⨾ tail) ok =
         let inner_ok : Supported body = grind_qf only ok in
-        sequence (loop body) tail refl (loop_runs body inner_ok (body_correct body inner_ok))
-          (grind_qf only ok) (body_correct tail)
-    body_correct (assign i rv ⨾ tail) ok =
-        let (early, runs) = assignment i rv (grind_qf only ok) in
-        sequence (assign i rv) tail early runs (grind_qf only ok) (body_correct tail)
-    body_correct (store name a ⨾ tail) ok =
+        sequence scope (loop body) tail refl
+          (loop_runs scope body inner_ok (body_correct scope body inner_ok)) (grind_qf only ok)
+          (body_correct scope tail)
+    body_correct scope (assign i rv ⨾ tail) ok =
+        let (early, runs) = assignment scope i rv (grind_qf only ok) in
+        sequence scope (assign i rv) tail early runs (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (store name a ⨾ tail) ok =
         let stmt = store name a in
         let (command, compiled) =
           some_found (simple this.prepared.context this.prepared.plan this.host.places stmt)
             (grind_qf only ok) in
-        sequence stmt tail refl
-          (simple_statement stmt command compiled (store_runs this scope name a command compiled))
-          (grind_qf only ok) (body_correct tail)
-    body_correct (Statement.cond a left right ⨾ tail) ok =
-        sequence (Statement.cond a left right) tail refl
-          (condition a left right (body_correct left (grind_qf only ok))
-            (body_correct right (grind_qf only ok)))
-          (grind_qf only ok) (body_correct tail)
-    body_correct (call target (function id types) args ⨾ tail) ok =
+        sequence scope stmt tail refl
+          (simple_statement scope stmt command compiled
+            (store_runs this scope name a command compiled))
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (Statement.cond a left right ⨾ tail) ok =
+        sequence scope (Statement.cond a left right) tail refl
+          (condition scope a left right (body_correct scope left (grind_qf only ok))
+            (body_correct scope right (grind_qf only ok)))
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (call target (function id types) args ⨾ tail) ok =
         let (linked, _) = some_found this.links.functions (grind_qf only ok) in
-        sequence (call target (function id types) args) tail refl
+        sequence scope (call target (function id types) args) tail refl
           (λ exits position rest locals pc placed next h cpu ready cur thread mem frames touched
               current at.
             reaches_then 0 0
               (λ now _ _ pending. arrives (inr (inr (record {
+                scope = scope;
                 exits = exits;
                 position = position;
-                end = past (statement_at exits (call target (function id types) args) position) pc;
+                end =
+                    past (statement_at scope exits (call target (function id types) args) position)
+                      pc;
                 locals = locals;
                 target = target;
                 rest = rest;
@@ -776,49 +865,56 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               (direct_call this scope locals target rest h pc cpu ready id types args exits position
                 linked placed cur thread mem frames touched current at)
               (omega only) (omega only))
-          (grind_qf only ok) (body_correct tail)
-    body_correct (switch a arms ⨾ tail) ok =
-        sequence (switch a arms) tail refl
-          (switch_runs a arms (arms_correct arms (grind_qf only ok))) (grind_qf only ok)
-          (body_correct tail)
-    body_correct _ never = absurd (cc only never)
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (switch a arms ⨾ tail) ok =
+        sequence scope (switch a arms) tail refl
+          (switch_runs scope a arms (arms_correct scope arms (grind_qf only ok))) (grind_qf only ok)
+          (body_correct scope tail)
+    body_correct scope _ never = absurd (cc only never)
 
-    arms_correct : (arms : Arms)
+    arms_correct : (scope : Scope this) (arms : Arms)
         → supports_arms this.prepared.context this.prepared.plan this.links arms ≡ true
-        → CorrectArms arms
-    arms_correct (otherwise body) ok _ _ exits position _ rest locals _ _ =
-        body_correct body ok exits position rest locals
-    arms_correct (arm keys body others) ok a bits exits position compiled rest locals n found =
-        let later = arms_code exits others bits position in
+        → CorrectArms scope arms
+    arms_correct scope (otherwise body) ok _ _ exits position _ rest locals _ _ =
+        body_correct scope body ok exits position rest locals
+    arms_correct scope (arm keys body others) ok a bits exits position compiled rest locals n
+          found =
+        let later = arms_code scope exits others bits position in
         let offset = offset_before later position in
-        branches locals exits position (is_one_of bits.0 bits.1 keys) (is_some (find (eqb n) keys))
-          (code_for exits body offset) later (body_tree body locals) (arms_tree others n locals)
-          rest (keys_test locals a bits n keys compiled found)
-          (body_correct body (grind_qf only ok) exits offset rest locals)
-          (arms_correct others (grind_qf only ok) a bits exits position compiled rest locals n
+        branches scope locals exits position (is_one_of bits.0 bits.1 keys)
+          (is_some (find (eqb n) keys)) (code_for scope exits body offset) later
+          (body_tree body locals) (arms_tree scope others n locals) rest
+          (keys_test scope locals a bits n keys compiled found)
+          (body_correct scope body (grind_qf only ok) exits offset rest locals)
+          (arms_correct scope others (grind_qf only ok) a bits exits position compiled rest locals n
             found)
 
   -- Reconstruct the continuation from the surrounding code at a loop back edge.
-  continue_at : {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
-      → Tail exits position pc rest
-      → Continues exits position pc rest
+  continue_at : {scope : Scope this} {exits : List ℕ} {position pc : ℕ} {rest : Flow → Computation}
+      → Tail scope exits position pc rest
+      → Continues scope exits position pc rest
   continue_at (end_of_body pc) = finish_body pc
-  continue_at (more body ok placed tail) =
-      before_tail body ok (body_correct body ok) placed (continue_at tail)
-  continue_at (past_arm distance code tail) = before_jump distance code (continue_at tail)
-  continue_at (end_block tail) = in_block (continue_at tail)
-  continue_at (end_turn body ok placed tail) = in_loop body ok placed (continue_at tail)
+  continue_at {scope} (more body ok placed tail) =
+      before_tail scope body ok (body_correct scope body ok) placed (continue_at tail)
+  continue_at {scope} (past_arm distance code tail) =
+      before_jump scope distance code (continue_at tail)
+  continue_at {scope} (end_block tail) = in_block scope (continue_at tail)
+  continue_at {scope} (end_turn body ok placed tail) =
+      in_loop scope body ok placed (continue_at tail)
+  continue_at (end_storage {scope} it tail) = leaving_storage scope it (continue_at tail)
 
   abbrev pub RunsBody : Type 0
   RunsBody =
       (pc : ℕ)
-      → AtArm64 this.host.setting.image (code_for [] this.prepared.f.body 0) pc
-      → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Matches locals h cpu
-      → AtBody (body_tree this.prepared.f.body locals >>= finish this) h pc cpu
+      → AtArm64 this.host.setting.image (code_for (initial_scope this) [] this.prepared.f.body 0) pc
+      → (locals : Locals) (h : Heap) (cpu : Cpu Registers)
+      → Matches (initial_scope this) locals h cpu
+      → AtBody (initial_scope this) (body_tree this.prepared.f.body locals >>= finish this) h pc cpu
 
   pub body_runs : Supported this.prepared.f.body → RunsBody
   body_runs ok pc placed locals =
-      body_correct this.prepared.f.body ok [] 0 (finish this) locals pc placed (finish_body _)
+      body_correct (initial_scope this) this.prepared.f.body ok [] 0 (finish this) locals pc placed
+        (finish_body _)
 
   -- A repeat takes one silent MIR step and the actual backward branch. Both
   -- counters increase even when the loop body emits no instructions.
@@ -831,7 +927,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           now
   unfolding compile_statement
   resume_loop now pause =
-      let code = inner pause.exits pause.position pause.body in
+      let code = inner pause.scope pause.exits pause.position pause.body in
       let distance = size_of code + jump_size in
       let from = past code pause.pc in
       let back = loop_back code pause.placed in
@@ -849,16 +945,16 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       } in
       let next = after_instruction machine this.host.setting middle cpu in
       let h : Heap = record { memory = now.memory; touched = now.touched } in
-      let frames : next.frames ≡ scope.frames =
+      let frames : next.frames ≡ pause.scope.frames =
         ap (λ t. frames_after t now.frames) before ∙ pause.frames in
-      let ready : Matches pause.locals h cpu =
-        registers_after_jump {h = h} _ pause.ready refl refl in
+      let ready : Matches pause.scope pause.locals h cpu =
+        registers_after_jump pause.scope {h = h} _ pause.ready refl refl in
       by_step move (
         jump_back_step distance from middle (omega only) back pause.at_pc (
           arrives ((omega only, omega only),
-            loop_runs pause.body pause.ok (body_correct pause.body pause.ok) pause.exits
-              pause.position pause.rest pause.locals pause.pc pause.placed (continue_at pause.tail)
-              h cpu ready next refl refl frames refl refl (omega only))))
+            loop_runs pause.scope pause.body pause.ok (body_correct pause.scope pause.body pause.ok)
+              pause.exits pause.position pause.rest pause.locals pause.pc pause.placed
+              (continue_at pause.tail) h cpu ready next refl refl frames refl refl (omega only))))
 
   -- A call hands control to the callee proof. Only a matching IsExit
   -- resumes the saved continuation.

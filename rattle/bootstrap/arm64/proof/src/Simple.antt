@@ -141,8 +141,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
 
   -- A callee can grow MIR memory. The saved frame and untouched locals
   -- still describe the same values at the same addresses on return.
-  mod _ {scope : Scope this} {locals : Locals} {old new : Memory} {before after : ℕ → ℕ}
-      (frame : IsFrame this scope locals old before) (grows : Grows this.host.setting old new)
+  mod _ {prior scope : Scope this} {locals : Locals} {old new : Memory} {before after : ℕ → ℕ}
+      (frame : IsFrame this prior locals old before) (grows : Grows this.host.setting old new)
       (in_frame : InFrame (the_start this) (Described this) scope.blocks new after) where
     layout_kept :
         ((a : ℕ)
@@ -373,11 +373,12 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                 λ high. inl (same a (inr (grind_qf only high))) in
         record {
           is_laid_out =
-              layout_kept ready.frame grows_reflexive kept
+              layout_kept {scope = scope} ready.frame grows_reflexive kept
                 λ a lo _. same a (inr (omega only (lo, scope.has_top, order.has_plan)));
           has_values = λ index v found.
-              value_kept ready.frame grows_reflexive kept index v found λ home listed a lo _.
-                same a (inr (omega only (lo, scope.has_top, bounds index home listed)));
+              value_kept {scope = scope} ready.frame grows_reflexive kept index v found
+                λ home listed a lo _.
+                  same a (inr (omega only (lo, scope.has_top, bounds index home listed)));
         }
 
     mod _ (target : Local) (home : Home) (is_home : this.prepared.plan.home target ≡ some home)
@@ -430,7 +431,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             λ a within apart.
               same a (grind_qf only (within, order.has_frame, order.has_plan)) (omega only apart)
 
-      owed : (changed : Locals)
+      pub owed : (changed : Locals)
           → write this.prepared.context (local_types this.prepared.f) locals target value
             ≡ some changed
           → WritesLocal

@@ -491,7 +491,7 @@ mod _ {linked : Linked} (this : Activation linked)
   storage_correct pointer ty body correct here from position spans rest after continues locals h s
         ready =
       by_start
-        (begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
+        (begin_storage (command_code this.host.places) this.context this.plan pointer ty
           here.scope.top)
         refl spans
     where
@@ -501,8 +501,9 @@ mod _ {linked : Linked} (this : Activation linked)
             position
 
       by_start : (found : Option (Code × ℕ))
-          → begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
-              here.scope.top
+          → begin_storage
+              (command_code this.host.places)
+              this.context this.plan pointer ty here.scope.top
             ≡ found
           → Spans this here
               (elim found [ some it ↦ it.0 ++ inner_code it.1 | none ↦ invalid ])

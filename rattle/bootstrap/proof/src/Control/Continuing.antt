@@ -136,8 +136,11 @@ mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.
       leave (exiting count locals) h pc s leaves
   continues_in_block (returning value) h pc s leaves = leave (returning value) h pc s leaves
 
-  pub continues_in_storage : (ty : Ty) (it : Inside this here.scope ty)
-      → Continues this goal (record here { scope = it.inner }) position (ending this it rest)
+  pub continues_in_storage : (ty : Ty) (it : Inside this.context here.scope ty)
+      → Continues this goal
+          (record here { scope = it.inner })
+          position
+          (ending this.context it rest)
   continues_in_storage ty it (normally locals) h pc s (is_end, ready) =
       storage_is_freed this goal here.scope rest locals h pc s ty it (normally locals) ready
         λ later outside. continues (normally locals) later pc s (is_end, outside)

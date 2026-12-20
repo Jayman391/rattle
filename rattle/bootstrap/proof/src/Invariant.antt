@@ -63,6 +63,17 @@ pub record IsPlanFor (context : Context) (types : List Ty) (plan : Plan) : Type 
       × (plan.size < 2 ^ 30)
       × (plan.size % 16 ≡ 0)
 
+-- What the enclosing statements have taken: MIR's blocks, between the homes and `top`.
+pub record FrameScope {A : Type 1} (frame : A) (plan : Plan) (frame_pointer : ℕ) : Type 0 where
+  pub top : ℕ
+  pub blocks : Slots
+  pub frames : List Stack.Frame
+  pub has_top : (plan.homes_end ≤ top) × (top ≤ plan.limit)
+  pub has_blocks : (id : BlockId) (part : Block)
+      → blocks id ≡ some part
+      → (frame_pointer ≤ part.addresses.start + top)
+        × (end_of part.addresses + plan.homes_end ≤ frame_pointer)
+
 pub record Activation (linked : Linked) : Type 1 where
   pub host : Host linked
   pub f : Function
@@ -160,16 +171,8 @@ mod _ {linked : Linked} (this : Activation linked) where
         map s.register [ Rbx, R12, R13, R14, R15 ]
         ≡ map entry_core.register [ Rbx, R12, R13, R14, R15 ]
 
-  -- What the enclosing statements have taken: MIR's blocks, between the homes and `top`.
-  pub record Scope : Type 0 where
-    pub top : ℕ
-    pub blocks : Slots
-    pub frames : List Stack.Frame
-    pub has_top : (this.plan.homes_end ≤ top) × (top ≤ this.plan.limit)
-    pub has_blocks : (id : BlockId) (part : Block)
-        → blocks id ≡ some part
-        → (frame_pointer ≤ part.addresses.start + top)
-          × (end_of part.addresses + this.plan.homes_end ≤ frame_pointer)
+  abbrev pub Scope : Type 0
+  Scope = FrameScope this this.plan frame_pointer
 
   -- All but the values of the locals.
   pub record IsLaidOut (scope : Scope) (memory : Memory) (bytes : ℕ → ℕ) : Type 0 where

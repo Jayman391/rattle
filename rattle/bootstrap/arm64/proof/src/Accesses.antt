@@ -229,7 +229,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           let touched = touched_after (access_at pointer layout.size false false) h.touched in
           let cont = λ (loaded : Bytes). or_fault (layout.decode loaded) >>= caller in
           rw (node-bind _ caller) (
-            memory_step this {scope = scope} h op_load cont tt refl
+            memory_step this {scope = scope} h op_load cont tt
               (may_follow_shared this.host.setting h.memory pointer shared)
               (λ _. load_is_possible h.memory pointer layout.size align)
               λ _ answer memory gives.
@@ -585,7 +585,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         let shared = public_is_shared (Described this) h.memory pointer public in
         rw (node-bind _ afterwards) (
           memory_step this {scope = scope} h store_op (λ _. or_fault (some unit) >>= afterwards) tt
-            refl (may_follow_shared this.host.setting h.memory pointer shared)
+            (may_follow_shared this.host.setting h.memory pointer shared)
             (λ _. store_is_possible h.memory pointer layout.size align bytes)
             λ _ answer m gives.
               let (_, writes, same) =

@@ -17,14 +17,14 @@ from RattleFunction.Function use CallSite, IsOwnEntry, routine_of
 from RattleFunction.Operations use is_readable, is_writable, resumed
 from RattleFunction.Processor use Cpu, Encoding
 from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
-from RattleFunction.Proofs.Frame use InFrame, Slots, Start, frame_after_writes, is_spill, no_slots
+from RattleFunction.Proofs.Frame use InFrame, Start, frame_after_writes, is_spill, no_slots
 from RattleFunction.Simulation use IsValid, Reaches, State, assumes
 from RattleLanguage.Bytes use end_of, in_range, range
 from RattleLanguage.Options use all, any, is_some
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Function, Local, Statement, Ty, local_types
 from RattleLanguage.Types use Concrete, instantiate
-from RattleLanguage.Value use BlockId, Callee, Provenance, Value
+from RattleLanguage.Value use Callee, Provenance, Value
 use RattleMachine.History
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Block, Memory
@@ -48,7 +48,7 @@ from RattleMiniArm64Proof.Step use SameMeta, same_meta_refl
 from RattleMiniArm64Proof.Streams use KeptSaved
 from RattleMiniProof.Control.Plans use plan_is_right, planned_can_start
 from RattleMiniProof.Host use Describes
-from RattleMiniProof.Invariant use Heap, IsPlanFor
+from RattleMiniProof.Invariant use FrameScope, Heap, IsPlanFor
 from RattleMiniProof.Machine.Meaning use CanRun, Frame, Rights, after
 from RattleMiniProof.Machine.Placed use past
 from RattleMiniProof.Machine.Scene use Fits
@@ -209,15 +209,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         (i : ℕ) → 8 ≤ i → i ≤ 15 → cpu.registers.v i % 2 ^ 64 ≡ entry_cpu.registers.v i % 2 ^ 64
     pub tpidrro : cpu.registers.tpidrro ≡ entry_cpu.registers.tpidrro
 
-  pub record Scope : Type 0 where
-    pub top : ℕ
-    pub blocks : Slots
-    pub frames : List Stack.Frame
-    pub has_top : (this.prepared.plan.homes_end ≤ top) × (top ≤ this.prepared.plan.limit)
-    pub has_blocks : (id : BlockId) (part : Block)
-        → blocks id ≡ some part
-        → (frame_pointer ≤ part.addresses.start + top)
-          × (end_of part.addresses + this.prepared.plan.homes_end ≤ frame_pointer)
+  abbrev pub Scope : Type 0
+  Scope = FrameScope this this.prepared.plan frame_pointer
 
   abbrev pub initial_scope : Scope
   initial_scope = record {

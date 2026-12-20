@@ -67,12 +67,12 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   pub memory_step :
       {scope : Scope this} {goal : GoalArm64 this} {pc : ℕ} {cpu : Cpu Registers} (h : Heap)
       (o : MemoryOp) (next : MemoryAnswer o → Computation) (choice : MemoryChoice o)
-      → frames_after (at_builtin (on_memory o) next this.site.callers) scope.frames ≡ scope.frames
       → IsLocal this.host.setting h.memory o choice
       → ((skipped : ℕ) → ¬ (perform_local h.memory o choice skipped ≡ impossible))
       → ((skipped : ℕ) (answer : MemoryAnswer o) (memory : Memory)
           → perform_local h.memory o choice skipped ≡ done (answer, memory)
-          → At this goal scope.frames
+          → At this goal
+              (frames_after (at_builtin (on_memory o) next this.site.callers) scope.frames)
               (next answer)
               (record {
                 memory = memory;
@@ -80,13 +80,12 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               })
               pc cpu)
       → At this goal scope.frames (node (op (inl (on_memory o)) next)) h pc cpu
-  memory_step {scope} h o next choice stays local possible rest cur thread mem frames touched
-        current at =
+  memory_step {scope} h o next choice local possible rest cur thread mem frames touched current at =
       let now : cur.thread ≡ at_builtin (on_memory o) next this.site.callers =
         rw (root-node (op (inl (on_memory o)) next)) at thread in
       by_memory now choice (rw mem local) (rw mem possible) λ skipped answer memory went.
-        rest skipped answer memory (rw mem at went) _ refl refl (rw (now, frames) stays)
-          (rw touched) current at
+        rest skipped answer memory (rw mem at went) _ refl refl (rw (now, frames)) (rw touched)
+          current at
 
   mod _ {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {pc : ℕ}
       (cur : State machine) (ready : Ready this scope locals cur.memory cur.cpu)
@@ -174,7 +173,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         → At this goal scope.frames (node (op (inl (on_memory (find_static id))) caller)) h pc cpu
     unfolding CanCompute value_of
     statics id offset located linked compiled h cpu ready wf =
-        memory_step {scope = scope} h (find_static id) caller tt refl tt
+        memory_step {scope = scope} h (find_static id) caller tt tt
           (λ _. static_is_possible id h.memory)
           λ _ p later gives.
             let (address, public, same) =

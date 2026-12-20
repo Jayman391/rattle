@@ -37,7 +37,8 @@ from RattleMini.Statements.Calls use
     Passed, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
     routine_call, stub
 from RattleMini.Statements.Floats use float_code
-from RattleMini.Words use Word, below, binary, choose, is_equal, number, remainder, store, subtract
+from RattleMini.Words use
+    Command, Word, below, binary, choose, is_equal, number, remainder, store, subtract
 from RattleMini.X64 use jump_if_zero
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, take
@@ -124,6 +125,19 @@ mod _ (context : Context) where
   plan_for f = bind (homes_from first_home (local_types f)) λ homes.
       let needed = body_needs f.body homes.1 in
       plan_with homes.0 homes.1 needed.0 (round_up (needed.0 + 8 * (needed.1 - 6)) 16)
+
+-- The code that sets the pointer, and the depth that the storage reaches.
+unfoldable pub begin_storage :
+    (encode : Command → Code) (context : Context) (plan : Plan) (pointer : ℕ)
+    → Ty
+    → (top : ℕ) → Option (Code × ℕ)
+begin_storage encode context plan pointer ty top = do
+  home ← plan.home pointer
+  own ← concrete context ty
+  bytes ← size context.declarations own
+  align ← alignment context.declarations own
+  let at = storage_at context top bytes align
+  only_if (leb at.0 plan.limit && ltb 0 align) (encode (store Bits64 (below home.depth) at.1), at.0)
 
 abbrev pub trap_for : AbortKind → Item
 trap_for user_abort = routine_item Runtime.Panic
@@ -237,17 +251,6 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     target ← Operands.callee_code context plan places name
     function_call context plan places target arguments home top
 
-  -- The code that sets the pointer, and the depth that the storage reaches.
-  unfoldable pub begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Code × ℕ)
-  begin_storage pointer ty top = do
-    home ← plan.home pointer
-    own ← concrete context ty
-    bytes ← size context.declarations own
-    align ← alignment context.declarations own
-    let at = storage_at context top bytes align
-    only_if (leb at.0 plan.limit && ltb 0 align)
-        (command_code places (store Bits64 (below home.depth) at.1), at.0)
-
   -- Code is made from the end backward, and every `exit` jumps forward. So a position is the size
   -- of the code after it. `top` is the depth where the frame's free space starts.
   unfoldable mutual
@@ -257,7 +260,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     run_statement (call to name arguments) top _ _ =
         or_invalid (call_statement to name arguments top)
     run_statement (with_storage pointer ty body) top exits position =
-        elim (begin_storage pointer ty top) [
+        elim (begin_storage (command_code places) context plan pointer ty top) [
           | some it ↦ it.0 ++ run_body body it.1 exits position
           | none ↦ invalid
         ]

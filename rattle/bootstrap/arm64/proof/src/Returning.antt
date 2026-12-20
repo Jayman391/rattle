@@ -49,8 +49,8 @@ from RattleMiniArm64Proof.Host use
     HasReturnedArm64, IsInCallerArm64, mini_abi, result_bytes_arm64, result_place_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasRegisters, Ready, Scope, command_finishes, encoding_in,
-    entry_cpu, frame_after_command, frame_pointer, has_registers_kept, is_ordered, is_unreachable,
-    the_start
+    entry_cpu, frame_after_command, frame_pointer, has_registers_kept, initial_scope, is_ordered,
+    is_unreachable, the_start
 from RattleMiniArm64Proof.Passing use put_aligned, put_runs, word_found
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid, split_arm64,
@@ -451,13 +451,20 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             by_place a command (passing ∙ passes_address ty no) typed reads written
               (subst⁻¹ (λ c. AtArm64 this.host.setting.image c pc) (some-injective _ _ same) placed)
 
-  -- The rest of the enclosing body is skipped on return. There must be no live
-  -- stack blocks, and the frame stack must be back at its state on entry.
-  pub return_runs : (scope : Scope this)
-      → scope.frames ≡ this.start.frames
-      → ((id : BlockId) → scope.blocks id ≡ none)
-      → (exits : List ℕ) (position : ℕ) (a : Operand) (tail : Body) (rest : Flow → Computation)
-      → ((v : Value) → rest (returning v) ≡ finish (returning v))
+  -- Returning runs the enclosing storage cleanups before the epilogue.
+  abbrev pub Unwind : Scope this → (Flow → Computation) → Type 0
+  Unwind scope rest =
+      (value : Value) (locals : Locals) (h : Heap) (pc : ℕ) (cpu : Cpu Registers)
+      → Ready this scope locals h.memory cpu
+      → ((later : Heap)
+          → Ready this (initial_scope this) locals later.memory cpu
+          → At this Exits this.start.frames (finish (returning value)) later pc cpu)
+      → At this Exits scope.frames (rest (returning value)) h pc cpu
+
+  pub return_runs :
+      (scope : Scope this) (exits : List ℕ) (position : ℕ) (a : Operand) (tail : Body)
+      (rest : Flow → Computation)
+      → Unwind scope rest
       → (pc : ℕ)
       → AtArm64 this.host.setting.image
           (compile_body this.host.places this.prepared.context this.prepared.plan
@@ -471,8 +478,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             >>= rest)
           h pc cpu
   unfolding compile_body compile_statement
-  return_runs scope base_frames freed exits position a tail rest on_return pc placed locals h cpu
-        ready =
+  return_runs scope exits position a tail rest on_return pc placed locals h cpu ready =
       by_read (read this.prepared.context locals a) refl
     where
       follow : Flow → Tree (Op ⊕ Call) Flow
@@ -480,14 +486,16 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
 
       by_type : (value : Value)
           → read this.prepared.context locals a ≡ some value
-          → At this Exits scope.frames (finish (returning value)) h pc cpu
-      by_type value reads =
+          → (later : Heap) → Ready this (initial_scope this) locals later.memory cpu
+          → At this Exits this.start.frames (finish (returning value)) later pc cpu
+      by_type value reads later clean =
           by_test (has_type this.prepared.context value this.prepared.f.result)
-            (λ typed. rw typed (with_value typed)) λ bad. rw bad (faulted this scope Exits h pc cpu)
+            (λ typed. rw typed (with_value typed))
+            λ bad. rw bad (faulted this (initial_scope this) Exits later pc cpu)
         where
           with_value :
               has_type this.prepared.context value this.prepared.f.result ≡ true
-              → At this Exits scope.frames (pure value) h pc cpu
+              → At this Exits this.start.frames (pure value) later pc cpu
           with_value typed cur thread mem frames _ current at_pc = assumes λ valid.
               let (code, compiled, at) =
                 valid_code
@@ -495,9 +503,9 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                     this.prepared.result a)
                   (first_arm64 placed) in
               let now =
-                subst⁻¹ (Ready this scope locals cur.memory) current
-                  (subst⁻¹ (λ m. Ready this scope locals m cpu) mem ready) in
-              returns scope freed value cur thread (frames ∙ base_frames) valid locals now pc
+                subst⁻¹ (Ready this (initial_scope this) locals cur.memory) current
+                  (subst⁻¹ (λ m. Ready this (initial_scope this) locals m cpu) mem clean) in
+              returns (initial_scope this) (λ _. refl) value cur thread frames valid locals now pc
                 (rw current at_pc) a code reads typed compiled at
 
       by_read : (found : Option Value)
@@ -507,5 +515,5 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               h pc cpu
       by_read none _ = rw (fault-bind follow, fault-bind rest) (faulted this scope Exits h pc cpu)
       by_read (some value) reads =
-          rw (pure-bind (returning value) follow, pure-bind (returning value) rest, on_return value)
-            (by_type value reads)
+          rw (pure-bind (returning value) follow, pure-bind (returning value) rest)
+            (on_return value locals h pc cpu ready (by_type value reads))

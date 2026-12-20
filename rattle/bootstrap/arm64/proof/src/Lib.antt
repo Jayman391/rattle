@@ -14,6 +14,7 @@ pub mod Invariant
 pub mod Simple
 pub mod Addressing
 pub mod Accesses
+pub mod Storage
 pub mod Passing
 pub mod Calling
 pub mod Resuming

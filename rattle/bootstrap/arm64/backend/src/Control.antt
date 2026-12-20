@@ -4,29 +4,28 @@
 -- AArch64 control flow uses the common frame layout and switch tests.
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
-from Rattle.assembler.specs.Instructions use Bits64, LockedOp
+from Rattle.assembler.specs.Instructions use LockedOp
 from Rattle.object.types use symbol-Runtime as Runtime
 from RattleDenotation.Context use Context, concrete
 from RattleDenotation.Denotation use context_of
 from RattleDenotation.Tables use late_method
 from RattleLanguage.Options use all, bind, is_some, only_if, ◌>>=◌
 from RattleLanguage.Syntax use
-    Arms, Body, Function, FunctionId, FunctionRef, Intrinsic, Operand, Rvalue, Statement, Ty, abort,
+    Arms, Body, Function, FunctionId, FunctionRef, Intrinsic, Operand, Rvalue, Statement, abort,
     arm, assign, atomic_load, atomic_store, block, call, compare_exchange, exit, fence, fetch,
     intrinsic, label, loop, otherwise, return, skip, swap, switch, unreachable, with_storage,
     with_witness, ◌⨾◌
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Callee
 from RattleMini.Control use
-    bits_of, in_words, is_one_of, plan_for, runtime_code, storage_at, trap_for
+    begin_storage, bits_of, in_words, is_one_of, plan_for, runtime_code, trap_for
 from RattleMini.Frames use Home, Plan
 from RattleMini.Item use Places, routine_item
 from RattleMini.Numbers use Number
-from RattleMini.Objects use alignment, size
+from RattleMini.Objects use size
 use RattleMini.Operands
 use RattleMini.Simple
 from RattleMini.Statements.Calls use or_invalid
-from RattleMini.Words use below, store
 from RattleMiniArm64.Code use
     Code, given, invalid, is_valid, jump, jump_back, jump_size, nothing, size_of, ◌++◌
 from RattleMiniArm64.Commands use branch_code, command_code, jump_over
@@ -35,9 +34,9 @@ from RattleMiniArm64.Statements.Atomics use
 from RattleMiniArm64.Statements.Calls use
     function_call, go_to, keep_result, prologue, return_code, routine_call, stub
 from RattleMiniArm64.Statements.Floats use float_code
-from native.Bool use leb, ltb
+from native.Bool use leb
 from native.List use get_elem?, length
-from std.Bool use Bool, false, true, ◌&&◌
+from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
@@ -75,16 +74,6 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     target ← Operands.callee_code context plan places name
     function_call context plan places target arguments home top
 
-  unfoldable pub begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Code × ℕ)
-  begin_storage pointer ty top = do
-    home ← plan.home pointer
-    own ← concrete context ty
-    bytes ← size context.declarations own
-    align ← alignment context.declarations own
-    let at = storage_at context top bytes align
-    only_if (leb at.0 plan.limit && ltb 0 align)
-        (command_code places (store Bits64 (below home.depth) at.1), at.0)
-
   unfoldable mutual
     pub run_statement : Statement → (top : ℕ) (exits : List ℕ) (position : ℕ) → Code
     run_statement (assign to rvalue) top _ _ =
@@ -92,7 +81,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     run_statement (call to name arguments) top _ _ =
         or_invalid (call_statement to name arguments top)
     run_statement (with_storage pointer ty body) top exits position =
-        elim (begin_storage pointer ty top) [
+        elim (begin_storage (command_code places) context plan pointer ty top) [
           | some it ↦ it.0 ++ run_body body it.1 exits position
           | none ↦ invalid
         ]
