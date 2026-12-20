@@ -274,6 +274,15 @@ pub out_of_order_flush_same_addr_blocked :
     let m2 = plain_store m1 0 data_addr 4 99 in flush_unordered m2 0 1 ≡ none
 out_of_order_flush_same_addr_blocked = refl
 
+-- Forward the new middle bytes to the writer without publishing either store.
+pub partial_overlap :
+    let first = plain_store (empty_arm64_memory λ _. 0) 0 data_addr 4 0x11223344 in
+    let next = plain_store first 0 (data_addr + 1) 2 0xaabb in
+    (plain_load next 0 data_addr 4 ≡ 0x11aabb44)
+    × (plain_load next 1 data_addr 4 ≡ 0)
+    × (flush_unordered next 0 1 ≡ none)
+partial_overlap = (refl, refl, refl)
+
 -- On `apple_arm64` (16 KiB pages), `seq_cst` SB forbids `(0, 0)`.
 pub arm64_sb_seq_cst_forbids_00 :
     let sb_sc = [
