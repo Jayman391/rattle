@@ -32,6 +32,8 @@ For each smoke image, AnTT checks the file before and after signing. The check c
 
 These are individual executions. The [test driver](tests/src/Lib.antt) drains stores in order and supplies specific library replies. It checks each step against `DarwinStep`. Other schedules, replies and programs still require a compiler proof.
 
+The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers every stage-0 command, including overlapping moves. Given aligned code, a valid frame and the access rights in `CanRun`, the arm64 instructions produce the specified bytes outside temporary storage and preserve the saved registers. [`statement_runs`](../../../../bootstrap/arm64/proof/src/Invariant.antt) applies this result when `simple` selects a command. It still requires a proof that the command implements the MIR statement (`IsDoneBy`). Run `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/` to check these proofs.
+
 `fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
 
 `IsCompiledFrom` requires a defined `main` and a valid launch. On every permitted launch of a safe source, `RunsAs` requires each runnable thread to have a non-crashing step once its stores drain. A pending buffer can flush its oldest store. The [tests](tests/src/Lib.antt) prove the exit-zero example and rule out replacing its first instruction with a store to an unmapped page.

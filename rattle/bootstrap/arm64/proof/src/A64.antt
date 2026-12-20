@@ -51,7 +51,7 @@ from RattleMiniArm64Proof.A64.State use
     BytesWellFormed, Changed, IsAside, IsAt, Kept, SameStateRegs, Station, Suits, WordsWellFormed,
     all_read_of_in, changed_is_kept, changed_refl, changed_trans, changed_widen, changes,
     is_saved_gpr, may_read_at, reload_runs, spill_runs, station_same, still_at, suits_lt31,
-    suits_not_saved, suits_not_scratch, working_is_kept
+    suits_not_saved, suits_not_scratch, wf_after_set_gpr, working_is_kept
 from RattleMiniArm64Proof.Decode use rt_add_sub_imm, rt_add_sub_shift64
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, first_arm64, jump_at, jump_back_at, jump_if_at, not_invalid_arm64,
@@ -634,22 +634,10 @@ pub changed_set_gpr : {stack depth r val : ℕ} {chain : Bool} {a b : Cpu Regist
     → (a.registers.x scratch0 < 2 ^ 64 → b.registers.x scratch0 < 2 ^ 64)
     → SameStateRegs a.registers b.registers
     → Changed stack depth (changes chain r) a b
-changed_set_gpr {r} {b} r_lt v_lt wf bf b_eq xr xo tw st = record {
+changed_set_gpr {r} {val} {a} {b} _ v_lt wf bf b_eq xr xo tw st = record {
   words =
-      (λ i lt.
-          by_test (eqb i scratch0)
-            (λ e.
-              subst (λ k. b.registers.x k < 2 ^ 64) (sym (grind_qf only e))
-                (tw (wf.0 scratch0 omega)))
-            λ nes.
-              by_test (eqb i r)
-                (λ e.
-                  subst (λ k. b.registers.x k < 2 ^ 64) (sym (grind_qf only e))
-                    (subst (λ v. v < 2 ^ 64) (sym xr) v_lt))
-                λ ner.
-                  subst (λ v. v < 2 ^ 64) (sym (xo i (grind_qf only ner) (grind_qf only nes)))
-                    (wf.0 i lt),
-        subst (λ x. x < 2 ^ 64) (sym st.0) wf.1);
+      wf_after_set_gpr {r = r} {val = val} {s = a.registers} {t = b.registers} v_lt wf xr xo tw
+        st.0;
   cpu_bytes = subst BytesWellFormed (sym b_eq) bf;
   gpr = λ i _ ok. xo i (grind_qf only ok) (grind_qf only ok);
   state = st;
@@ -1654,7 +1642,8 @@ mod _ {abi : Abi} {setting : Setting} {Goal : SimState (arm64 abi) → Type 0} w
                           direct_runs op b code r _ st1 e_eq (suits_lt31 suits) ne0 ne1 ch1.words
                             ch1.cpu_bytes p_d in
                         run_d pc1 λ st2 m2 pc2 pg2.
-                          let b_eq : value station.frame bytes b ≡ (bv % 2 ^ 64) = rw is_b refl in
+                          let b_eq : value station.frame bytes b ≡ (bv % 2 ^ 64) =
+                            ap (value station.frame bytes) is_b in
                           next st2 (same_meta_trans m1 m2)
                             (subst (λ p. st2.cpu.registers.pc ≡ p)
                               (sym (

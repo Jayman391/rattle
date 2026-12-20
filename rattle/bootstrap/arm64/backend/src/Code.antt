@@ -6,6 +6,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
 from RattleArm64.Decode use encode
 from RattleArm64.Syntax use
     AtomicSize, Instr, a1, a2, a4, a8, add_sub_ext, add_sub_imm, branch_cond, branch_imm, load_s64,
@@ -31,12 +32,6 @@ width_size Bits8 = a1
 width_size Bits16 = a2
 width_size Bits32 = a4
 width_size Bits64 = a8
-
-abbrev pub width_bytes : Width → ℕ
-width_bytes Bits8 = 1
-width_bytes Bits16 = 2
-width_bytes Bits32 = 4
-width_bytes Bits64 = 8
 
 unfoldable pub emit : Instr → Code
 emit instr = elim (encode instr) [ some w ↦ piece 4 w | none ↦ invalid ]
@@ -115,7 +110,7 @@ lea_above base offset rd = add_imm rd base offset scratch0
 unfoldable pub load_at : Width → (signed : Bool) (base offset rd : ℕ) → Code
 load_at w signed base offset rd =
     let sz = width_size w in
-    let bytes = width_bytes w in
+    let bytes = byte_count w in
     let kind = cond signed load_s64 load_u in
     elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096) [
       | true ↦ emit (load_store sz kind (unsigned_off (offset / bytes)) base rd)
@@ -127,7 +122,7 @@ load_at w signed base offset rd =
 unfoldable pub store_at : Width → (base offset rs : ℕ) → Code
 store_at w base offset rs =
     let sz = width_size w in
-    let bytes = width_bytes w in
+    let bytes = byte_count w in
     elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096) [
       | true ↦ emit (load_store sz store_m (unsigned_off (offset / bytes)) base rs)
       | false ↦

@@ -5,6 +5,7 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Machine use byte_count
 from Rattle.object.specs.Code use little_endian
 from RattleArm64.Decode use encode
 from RattleArm64.Processor use code_bytes
@@ -20,8 +21,7 @@ from RattleMini.Code use
 from RattleMini.Item use Item
 from RattleMiniArm64.Code use
     add_imm, assemble, emit, invert_cond, jump, jump_back, jump_if, jump_if_size, jump_size,
-    load_at, load_below, mov64, mov64_fixed, scratch0, store_at, store_below, sub_imm, width_bytes,
-    width_size
+    load_at, load_below, mov64, mov64_fixed, scratch0, store_at, store_below, sub_imm, width_size
 from RattleMiniProof.Machine.Placed use
     At, ends_low, first_of, given_code, moved_to, not_invalid, past, rest_of, size_of-join,
     size_of-nothing, split, was_given
@@ -206,7 +206,7 @@ pub size_of_load_at_mod4 : (w : Width) (signed : Bool) (base offset rd : ℕ)
 unfolding load_at
 size_of_load_at_mod4 w signed base offset rd =
     let sz = width_size w in
-    let bytes = width_bytes w in
+    let bytes = byte_count w in
     let kind = cond signed load_s64 load_u in
     elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096)
       as (λ b.
@@ -228,7 +228,7 @@ pub size_of_store_at_mod4 :
 unfolding store_at
 size_of_store_at_mod4 w base offset rs =
     let sz = width_size w in
-    let bytes = width_bytes w in
+    let bytes = byte_count w in
     elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096)
       as (λ b.
         size_of (elim b [

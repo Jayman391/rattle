@@ -85,6 +85,38 @@ writable_is_readable {now} a can_write =
 abbrev pub WordsWellFormed : Registers → Type 0
 WordsWellFormed r = ((i : ℕ) → i < 31 → r.x i < 2 ^ 64) × (r.sp < 2 ^ 64)
 
+pub wf_after_set_gpr : {r val : ℕ} {s t : Registers}
+    → val < 2 ^ 64
+    → WordsWellFormed s
+    → t.x r ≡ val
+    → ((i : ℕ) → i ≢ r → i ≢ scratch0 → t.x i ≡ s.x i)
+    → (s.x scratch0 < 2 ^ 64 → t.x scratch0 < 2 ^ 64)
+    → t.sp ≡ s.sp
+    → WordsWellFormed t
+wf_after_set_gpr {r} {t} val_lt wf xr xo xs sp_eq =
+    (λ i lt.
+        by_test (eqb i scratch0)
+          (λ e. subst (λ k. t.x k < 2 ^ 64) (sym (grind_qf only e)) (xs (wf.0 scratch0 omega)))
+          λ nes.
+            by_test (eqb i r)
+              (λ e.
+                subst (λ k. t.x k < 2 ^ 64) (sym (grind_qf only e))
+                  (subst (λ v. v < 2 ^ 64) (sym xr) val_lt))
+              λ ner.
+                subst (λ v. v < 2 ^ 64) (sym (xo i (grind_qf only ner) (grind_qf only nes)))
+                  (wf.0 i lt),
+      subst (λ v. v < 2 ^ 64) (sym sp_eq) wf.1)
+
+pub wf_after_keep_gpr : {s t : Registers}
+    → WordsWellFormed s
+    → ((i : ℕ) → i ≢ scratch0 → t.x i ≡ s.x i)
+    → (s.x scratch0 < 2 ^ 64 → t.x scratch0 < 2 ^ 64)
+    → t.sp ≡ s.sp
+    → WordsWellFormed t
+wf_after_keep_gpr {s} {t} wf xo xs sp_eq =
+    wf_after_set_gpr {r = scratch0} {val = t.x scratch0} {s = s} {t = t} (xs (wf.0 scratch0 omega))
+      wf refl (λ i _. xo i) xs sp_eq
+
 abbrev pub BytesWellFormed : (ℕ → ℕ) → Type 0
 BytesWellFormed bytes = (addr : ℕ) → bytes addr < 256
 
@@ -372,14 +404,9 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
               ∙ (stored_writes 8 (station.stack + 8 * depth) (now.cpu.registers.x r_acc)
                     now.cpu.bytes).keeps
                   addr (omega only (aside, fits)) in
-          let wf_l : WordsWellFormed later.cpu.registers =
-            (λ i lt.
-                by_test (eqb i scratch0)
-                  (λ e.
-                    subst (λ k. later.cpu.registers.x k < 2 ^ 64) (sym (grind_qf only e))
-                      (s0_lt (at.words.0 scratch0 omega)))
-                  λ ne. subst (λ v. v < 2 ^ 64) (sym (x_l i (grind_qf only ne))) (at.words.0 i lt),
-              subst (λ x. x < 2 ^ 64) (sym sp_l) sp_fit) in
+          let wf_l =
+            wf_after_keep_gpr {s = now.cpu.registers} {t = later.cpu.registers} at.words x_l s0_lt
+              sp_l in
           next later m (subst (λ c. later.cpu.registers.pc ≡ past c from) (sym eq_spill) pc)
             (loaded, sp_l, x_l, same_state_of_gpr sp_l base_l, keeps_bytes, wf_l,
               subst BytesWellFormed (sym b_eq') (
@@ -432,21 +459,8 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
               → i ≢ scratch0
               → later.cpu.registers.x i ≡ now.cpu.registers.x i =
             λ i ner nes. rm.x i nes ∙ grind_qf only (r_lt, ner) in
-          let wf_l : WordsWellFormed later.cpu.registers =
-            (λ i lt.
-                by_test (eqb i scratch0)
-                  (λ e.
-                    subst (λ k. later.cpu.registers.x k < 2 ^ 64) (sym (grind_qf only e))
-                      (rm.tmp_word (at.words.0 scratch0 omega)))
-                  λ nes.
-                    by_test (eqb i r)
-                      (λ e.
-                        subst (λ k. later.cpu.registers.x k < 2 ^ 64) (sym (grind_qf only e))
-                          (subst (λ v. v < 2 ^ 64) (sym x_r) val_lt))
-                      λ ner.
-                        subst (λ v. v < 2 ^ 64)
-                          (sym (x_other i (grind_qf only ner) (grind_qf only nes)))
-                          (at.words.0 i lt),
-              subst (λ x. x < 2 ^ 64) (sym sp_l) sp_fit) in
+          let wf_l =
+            wf_after_set_gpr {r = r} {val = val} {s = now.cpu.registers} {t = later.cpu.registers}
+              val_lt at.words x_r x_other rm.tmp_word sp_l in
           next later m pc (x_r, sp_l, x_other, same_state_of_gpr sp_l rm.base, b_eq, wf_l,
             subst BytesWellFormed (sym b_eq) at.cpu_bytes)

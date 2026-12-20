@@ -4,9 +4,11 @@
 -- AArch64 code for `RattleMini.Words.Command`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
-from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.assembler.specs.Machine use byte_count
 from RattleArm64.Syntax use add_sub_shift, bitfield, mul_add_sub, ubfm
 from RattleArm64.Words use Condition, lsl
+from RattleMini.Commands use widest
 from RattleMini.Item use Places
 from RattleMini.Words use
     Command, Word, branch, copy, fill_bytes, move_bytes, number, skip, spread, store, store_long,
@@ -14,7 +16,7 @@ from RattleMini.Words use
 from RattleMiniArm64.A64 use into, is_chain, jump_if_zero, r_acc, r_sec, reload, spill
 from RattleMiniArm64.Code use
     Code, emit, jump, jump_if, jump_size, lea_above, load_at, mov64, mov_reg, nothing, size_of,
-    store_at, width_bytes, ◌++◌
+    store_at, ◌++◌
 from RattleMiniArm64.Streams use all_down, all_filled, all_up, bytes_up, r_dst, r_len, r_src
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, true
@@ -27,12 +29,6 @@ Wanted = List (ℕ × Word)
 unfoldable pub from_acc : (r : ℕ) → Code
 from_acc r = elim (eqb r r_acc) [ true ↦ nothing | false ↦ mov_reg r r_acc ]
 
-unfoldable pub widest : (left : ℕ) → Width
-widest left = elim (ltb left 4) [
-  | true ↦ elim (ltb left 2) [ true ↦ Bits8 | false ↦ Bits16 ]
-  | false ↦ elim (ltb left 8) [ true ↦ Bits32 | false ↦ Bits64 ]
-]
-
 unfoldable pub moves : (fuel done left : ℕ) → Code
 moves _ _ zero = nothing
 moves zero _ _ = nothing
@@ -40,7 +36,7 @@ moves (suc fuel) done (suc less) =
     let w = widest (suc less) in
     load_at w false r_src done r_acc
     ++ store_at w r_dst done r_acc
-    ++ moves fuel (done + width_bytes w) (suc less - width_bytes w)
+    ++ moves fuel (done + byte_count w) (suc less - byte_count w)
 
 unfoldable pub either_way : Code
 either_way =

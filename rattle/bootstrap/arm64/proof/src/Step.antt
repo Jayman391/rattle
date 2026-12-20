@@ -27,7 +27,7 @@ from RattleMiniArm64.Code use
     add_imm, alloc_temporaries, emit, free_temporaries, invert_cond, jump, jump_back, jump_if,
     jump_if_size, jump_size, lea_above, lea_below, load_above, load_at, load_below, mov64,
     mov64_fixed, mov_from_sp, mov_reg, mov_to_sp, scratch0, store_above, store_at, store_below,
-    sub_imm, width_bytes, width_size
+    sub_imm, width_size
 from RattleMiniArm64Proof.Decode use
     rt_add_sub_ext64, rt_add_sub_imm, rt_branch_cond, rt_branch_imm, rt_load_u_uoff,
     rt_logical_shift64, rt_movk, rt_movz, rt_store_uoff
@@ -68,12 +68,6 @@ write_le_eq_stored (suc n) val addr bytes = fun_ext λ a.
       subst (λ x. write_le n (val / 256) (suc addr) bytes a ≡ stored n x (val / 256) bytes a) sa
         (ap (λ (f : ℕ → ℕ). f a) (write_le_eq_stored n (val / 256) (suc addr) bytes)) in
     ap (cond (eqb a addr) (val % 256)) ih
-
-pub width_bytes_eq : (w : Width) → width_bytes w ≡ byte_count w
-width_bytes_eq Bits8 = refl
-width_bytes_eq Bits16 = refl
-width_bytes_eq Bits32 = refl
-width_bytes_eq Bits64 = refl
 
 pub atomic_size_bytes_eq : (w : Width) → atomic_size_bytes (width_size w) ≡ byte_count w
 atomic_size_bytes_eq Bits8 = refl
@@ -1074,13 +1068,13 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
             now.cpu.registers cpu.registers
   unfolding load_at
   load_at_runs w base offset rd from now base_lt rd_lt ne_s sp_ok r_ok placed at_pc next =
-      go (eqb (offset % width_bytes w) 0 && ltb (offset / width_bytes w) 4096) refl placed
+      go (eqb (offset % byte_count w) 0 && ltb (offset / byte_count w) 4096) refl placed
     where
       sz : RattleArm64.Syntax.AtomicSize
       sz = width_size w
 
       nb : ℕ
-      nb = width_bytes w
+      nb = byte_count w
 
       ea : ℕ
       ea = trunc 64 (read_sp now.cpu.registers base + offset)
@@ -1104,7 +1098,7 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
           let ea_eq : trunc 64
                 (read_sp now.cpu.registers base + (offset / nb) * atomic_size_bytes sz)
               ≡ ea =
-            grind_qf only (hb, atomic_size_bytes_eq w, width_bytes_eq w) in
+            grind_qf only (hb, atomic_size_bytes_eq w) in
           let next_cpu : Cpu Registers = record now.cpu {
             registers = record (write_xzr true rd val now.cpu.registers) { pc = from + 4 };
           } in
@@ -1192,13 +1186,13 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
         × SameGprBase now.cpu.registers cpu.registers
   unfolding store_at
   store_at_runs w base offset rs from now base_lt rs_lt ne_s ne_r sp_ok w_ok placed at_pc next =
-      go (eqb (offset % width_bytes w) 0 && ltb (offset / width_bytes w) 4096) refl placed
+      go (eqb (offset % byte_count w) 0 && ltb (offset / byte_count w) 4096) refl placed
     where
       sz : RattleArm64.Syntax.AtomicSize
       sz = width_size w
 
       nb : ℕ
-      nb = width_bytes w
+      nb = byte_count w
 
       ea : ℕ
       ea = trunc 64 (read_sp now.cpu.registers base + offset)
@@ -1223,7 +1217,7 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
           let ea_eq : trunc 64
                 (read_sp now.cpu.registers base + (offset / nb) * atomic_size_bytes sz)
               ≡ ea =
-            grind_qf only (hb, atomic_size_bytes_eq w, width_bytes_eq w) in
+            grind_qf only (hb, atomic_size_bytes_eq w) in
           let next_cpu : Cpu Registers = record {
             registers = record now.cpu.registers { pc = from + 4 };
             bytes = new_bytes;
