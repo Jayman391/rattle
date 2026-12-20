@@ -30,9 +30,6 @@ With `--signals` it drops a line for a signal that the program took and survived
 
     python3 -m unittest                  # in this folder; no Bazel
     bazel test //tools/port/...          # from the rattle/ folder, runs the same tests
-    sh example/must_not_build.sh         # a recording with one byte changed must be refused
-
-`must_not_build.sh` needs Bazel and the `cat_planted` crate, which does not exist yet.
 
 `x86-model/x86-run/calls_check.sh` checks that `x86-run --calls` and `strace` give the same converted module for `cat`. It needs native x86-64 Linux 6.7 or later, `strace` and `lake`; run it from `x86-model/x86-run`:
 

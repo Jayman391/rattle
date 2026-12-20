@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # Porting a binary to Rattle
 
-A port is an ordinary Rattle crate. The proof covers "the rewrite meets the spec". "The spec matches the old binary" is only evidence: each recorded run of the binary is checked against the draft spec by AnTT, through `rattle/tools/port/port.py`. For the tool, see `rattle/tools/port/README.md`. The worked example is `rattle/tools/port/example/cat`. For Rattle and AnTT, use the `rattle` and `antt` skills, which this page does not repeat.
+A port is an ordinary Rattle crate. The proof covers "the rewrite meets the spec". "The spec matches the old binary" is only evidence: each recorded run of the binary is checked against the draft spec by AnTT, through `rattle/tools/port/port.py`. For the tool, see `rattle/tools/port/README.md`. For Rattle and AnTT, use the `rattle` and `antt` skills, which this page does not repeat.
 
 Recordings are evidence about the runs recorded, and nothing more. A passing build does not show that the port equals the original binary.
 
