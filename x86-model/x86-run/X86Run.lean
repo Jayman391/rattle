@@ -17,6 +17,7 @@ def usage : String := "usage: x86-run [OPTIONS] PROGRAM ARGS
   --chip         give undefined results as measured on this kind of processor
   --amx          offer the AMX instructions, if this processor has them
   --count        print the number of steps of the first process at its end
+  --calls FILE   write the system calls of the program to FILE, one line each, as strace does
 " ++ X86.Boot.usage
 
 def main : List String → IO Unit

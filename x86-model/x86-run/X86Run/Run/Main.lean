@@ -20,6 +20,7 @@ structure Options where
   cpus : Nat := 4
   allocator : Allocator := .any
   (net chip amx count : Bool := false)
+  calls : String := ""
   command : List String := []
 
 /-- Reads up to the first word that is not an option. -/
@@ -33,6 +34,7 @@ def Options.parse (o : Options) : List String → Option Options
   | "--chip" :: rest => parse { o with chip := true } rest
   | "--amx" :: rest => parse { o with amx := true } rest
   | "--count" :: rest => parse { o with count := true } rest
+  | "--calls" :: calls :: rest => parse { o with calls } rest
   | command => some { o with command }
 
 def describe : Exception → String
@@ -68,6 +70,51 @@ def place : Thread interface κ → Thread interface κ → String
 
 def unknown (call : Sysno) : IO α := die s!"system call {call.name} cannot be passed to the host"
 
+/-- `bytes` as `strace -xx` shows them. -/
+def quoted (bytes : List Byte) : String :=
+  let pair := fun (b : Byte) =>
+    (if b.toNat < 16 then "\\x0" else "\\x") ++ String.ofList (Nat.toDigits 16 b.toNat)
+  "\"" ++ String.join (bytes.map pair) ++ "\""
+
+/-- The arguments, each `.output` shown by the next of the `outputs` of the reply. They come in the
+order of `strace` for `read` and `write`. -/
+def shownArgs (outputs : List (List Byte)) : List Arg → List String
+  | [] => []
+  | .output _ :: rest => quoted (outputs.headD []) :: shownArgs outputs.tail rest
+  | .value v :: rest => toString v.toNat :: shownArgs outputs rest
+  | .input bytes :: rest => quoted bytes :: shownArgs outputs rest
+  | .fault :: rest => "NULL" :: shownArgs outputs rest
+  | .fileOffset .. :: rest => "<file>" :: shownArgs outputs rest
+
+/-- A request and the reply that the guest was given, as a line like those of `strace`. -/
+def callLine (thread : Nat) (q : Request) (reply : Option SyscallReply) : String :=
+  let (name, args) : String × List Arg := match q with
+    | .syscall call args _ => (call.name, args)
+    | .execve path .. => ("execve", [.input path])
+    | .openMapping .. => ("model_openMapping", [])
+    | .openSegment .. => ("model_openSegment", [])
+    | .readMapping .. => ("model_readMapping", [])
+    | .releaseMappings _ => ("model_releaseMappings", [])
+    | .syncAtExit => ("model_syncAtExit", [])
+    | .abandon => ("model_abandon", [])
+    | .timeout .. => ("model_timeout", [])
+    | .threadId => ("model_threadId", [])
+    | .changed .. => ("model_changed", [])
+  let pid := if thread == 0 then "" else s!"[pid {thread}] "
+  let shown := shownArgs ((reply.map (·.outputs)).getD []) args
+  let start := s!"{pid}{name}({", ".intercalate shown}"
+  -- A signal that the call brings on its caller, in the form that `recordings.py` refuses or counts.
+  let taken := ((reply.bind (·.signal)).map fun s => s!"\n{pid}--- SIG{s} \{} ---").getD ""
+  match reply.filter fun _ => !q.cut with
+  | some a => s!"{start}) = {a.result.toInt}{taken}"
+  | none => s!"{start} <unfinished ...>{taken}"
+
+/-- The line at the end of a process, but none for `execve`. -/
+def exitLine : ExitStatus → Option String
+  | .exited code => some s!"+++ exited with {code.toNat} +++"
+  | .killed signal => some s!"+++ killed by SIG{signal} +++"
+  | .replaced _ => none
+
 /-- A request under way. -/
 structure Waiting where
   thread : Nat
@@ -75,8 +122,12 @@ structure Waiting where
   call : Outside.Pending
 
 variable (launch : Launch) (sealed : IO.Ref (List Nat)) (makers : IO.Ref (List (U64 × U64)))
-  (lines : IO.Ref (Array (Option Nat))) (image : List PageRange) {setup : Setup State}
+  (lines : IO.Ref (Array (Option Nat))) (calls : Option IO.FS.Handle) (image : List PageRange)
+  {setup : Setup State}
   {Start : UserMachine interface State → Prop}
+
+/-- Adds a line to the file of `--calls`, if there is one. -/
+def writeCall (line : String) : IO Unit := for h in calls do h.putStrLn line *> h.flush
 
 /-- `lines` has the thread of each line. A new thread takes the first line that is free. -/
 def lineOf (s : RunState State) (i : Nat) : IO Outside.Line := do
@@ -212,7 +263,10 @@ def writeBack (x : Reached setup Start) : IO (Reached setup Start) := do
       let offset := v.filePage ((a + size).toNat / pageBytes) * pageBytes
       Outside.growing (← line i) number (packWords [offset, gained.toNat])
   | some (.notice i (.sigaction _ action)) => Outside.setSigchldAction (← line i) action
-  | some (.notice i (.started j _)) => Outside.copyName (← line i) (← line j)
+  | some (.notice i (.started j _)) =>
+    Outside.copyName (← line i) (← line j)
+    -- The model makes the thread itself, so no request shows it; `recordings.py` refuses this line.
+    writeCall calls s!"[pid {j}] +++ started +++"
   | some (.notice _ (.forked _ (some j) _)) => Outside.attachVforkChild (← line j)
   | _ => pure ()
   return access x found (finds := true)
@@ -224,6 +278,14 @@ partial def listen (x : Reached setup Start) : IO (Reached setup Start) := do
   unless changes.isEmpty do return ← listen (access x changes (finds := false))
   let data := bytesOf (← Outside.newSignals)
   let made ← makers.get
+  -- Only writes lines. It reads the state before the signals are applied, so it does not see a
+  -- disposition that an earlier signal of the same batch has reset.
+  for k in List.range (data.length / 128) do
+    let (all, info) := (x.state.kernel, data.drop (128 * k))
+    for y in all.focus all.spaces (·.pid == u64At info 120) <|> rootOf all do
+      let g := toMaker made y (signalOf y info)
+      unless g.signo == 0 || y.disposition g.signo == .stop do
+        writeCall calls s!"--- SIG{g.signo} \{} ---"
   return (List.range (data.length / 128)).foldl (init := x) fun x k =>
     let (all, info) := (x.state.kernel, data.drop (128 * k))
     (all.focus all.spaces (·.pid == u64At info 120) <|> rootOf all).elim x fun y =>
@@ -274,14 +336,20 @@ def handOut (x : Reached setup Start) (micros : UInt32)
       | let (x, still) ← handOut x micros hear rest
         return (x, w :: still)
     if timed && isErrno reply.result && x.state.runnable setup w.thread then
+      writeCall calls (callLine w.thread w.request none)
       return ← handOut (x.release w.thread) 0 hear rest
     -- The host does not have the pages of the guest, and may refuse before it seeks a descriptor.
     let errors := if w.request.call == .msync then [ENOMEM, EINVAL]
       else [EBADF].filter fun _ => isErrno reply.result
     let replies := reply :: errors.map fun e => ⟨negErrno e, reply.outputs.map fun _ => [], none⟩
     let give := fun (x : Reached setup Start) => do
-      if let some y := replies.findSome? (x.receive w.thread w.request) then return y
-      if (switchTo w.thread x.state.kernel).inExec then return x
+      let accepted := replies.findSome? fun r => (x.receive w.thread w.request r).map (r, ·)
+      if let some (r, y) := accepted then
+        writeCall calls (callLine w.thread w.request r)
+        return y
+      if (switchTo w.thread x.state.kernel).inExec then
+        writeCall calls (callLine w.thread w.request none)
+        return x
       die "the host gave a reply that the kernel specification does not allow"
     if w.request.call == .close_range then
       let (x, still) ← handOut x 0 hear rest
@@ -313,18 +381,18 @@ partial def loop (x : Reached setup Start) (waiting : List Waiting) (exposed : B
       if last.isSome && !waiting.any sleeps then
         die "a child of vfork waits after the program of its parent has ended"
       if waiting.isEmpty then IO.sleep 1
-      let (x, waiting) ← handOut x 200 (listen makers) waiting
+      let (x, waiting) ← handOut calls x 200 (listen makers calls) waiting
       loop x waiting exposed seed last
   let length := uniform (if setup.fast then 20000 else 200) (seed + 1)
   let deadline := x.time + if parent.isSome then 2 ^ 20 else 1 + length
   let shares := exposed && x.state.kernel.writesFiles
   if shares then Outside.sharedMemoryTurn true
-  let x ← if shares && parent.isNone then listen makers x else pure x
+  let x ← if shares && parent.isNone then listen makers calls x else pure x
   -- Computed now, so that the turn can overwrite the state.
   let pending ← IO.lazyPure fun _ => rootPending x.state.kernel
   let x := x.forget.runSlice i (splitmix64 seed) deadline (overrule (← sealed.get))
   let sent := x.state.sent i
-  let x ← writeBack sealed lines x
+  let x ← writeBack sealed lines calls x
   if shares then Outside.sharedMemoryTurn false
   let now := x.state.threads.get i
   if let some o := x.state.stop setup i then
@@ -347,13 +415,16 @@ partial def loop (x : Reached setup Start) (waiting : List Waiting) (exposed : B
     return Waiting.mk i q (← earlier.elim call (pure ·.call))
   if let some w := asked.find? (·.request.call == .clone) then
     let reply ← w.call.wait 0
-    let (x, others) ← handOut x 0 pure others
+    let (x, others) ← handOut calls x 0 pure others
     for a in reply.filter (!isErrno ·.result) do makers.modify ((a.result, (seen.task i).tid) :: ·)
+    writeCall calls (callLine i w.request reply)
     let some x := reply.bind (x.receive i w.request) | die "a bad reply to clone"
+    -- The number of the new thread is not at hand; any but 0 makes a line that `recordings.py` refuses.
+    if reply.any (!isErrno ·.result) then writeCall calls s!"[pid {i + 1}] +++ started +++"
     return ← loop x others true (nextSeed seed) last (guardThen (reply.any (!isErrno ·.result)) i)
   -- Listening uses the last line, so a reply that waits there is taken first.
   let (first, later) := asked.partition (·.call.line + 1 == (← Outside.newChild))
-  let (x, still) ← handOut x 0 (listen makers) (first ++ others ++ later)
+  let (x, still) ← handOut calls x 0 (listen makers calls) (first ++ others ++ later)
   let sets := asked.any ([.alarm, .setitimer, .timer_settime].contains ·.request.call)
   loop x still (exposed || sets) (nextSeed seed) last
 
@@ -366,14 +437,17 @@ partial def runProcess (options : Options) {boot : Boot} {file : File}
   sealed.modify (·.filter held.contains)
   let seed := splitmix64 (options.seed + x.time).toUInt64
   let lines ← IO.mkRef ((Array.replicate setup.maxThreads none).set! 0 (some 0))
-  let (x, i, copied) ← loop launch sealed makers lines image x [] exposed seed none
+  let (x, i, copied) ← loop launch sealed makers lines calls image x [] exposed seed none
   let counts := counts && !copied
   if isForking (x.state.threads.get i) then
     let some y := x.child i | die "a child got the number of a thread"
+    -- The parent goes on writing to the same file, so `recordings.py` must refuse it.
+    writeCall calls "[pid 1] +++ started +++"
     return ← runProcess options y image false true
   let finish := fun code (signal : Nat) => do
     if counts then say s!"{x.time} steps"
     Outside.finish code signal.toUInt8
+  for line in exitLine ((x.state.ending setup i).getD (.killed SIGKILL)) do writeCall calls line
   match ends : x.state.ending setup i with
   | some (.replaced g) =>
     Outside.exec (← if copied then pure 0 else lineOf lines x.state i) g.descriptors
@@ -416,6 +490,11 @@ def startHost (options : Options) : IO Unit := do
     unless ← box.isDir do die s!"the box {box} is not a folder"
     if box.components.isPrefixOf (← IO.appDir).components then
       die s!"the box {box} contains x86-run; choose another folder"
+    unless options.calls.isEmpty do
+      let folder := ((System.FilePath.mk options.calls).parent.filter (·.toString != "")).getD "."
+      if let .ok folder ← (IO.FS.realPath folder).toBaseIO then
+        if box.components.isPrefixOf folder.components then
+          die s!"the box {box} contains the file of --calls, which the program could change"
   let program ← IO.FS.realPath path
   Outside.start options.box program.toString options.stack.toUInt64 options.net
     options.threads.toUInt64 options.cpus.toUInt64
@@ -477,11 +556,14 @@ def begin (adjust : Adjust) (options : Options) : IO Unit := do
   let extras : LoaderChoices := ⟨.ofNat _ random, ← query .getpid⟩
   let boot := Host.boot ⟨setup.host, Settings.usual (options.cpus - 1),
     vdsoOf (fileOf (← Outside.vdso))⟩
+  let calls ← if options.calls.isEmpty then pure none else
+    try some <$> IO.FS.Handle.mk options.calls .write
+    catch _ => die s!"cannot write the calls to {options.calls}"
   match loaded : Linux.load boot (fileOf file) launch extras with
   | none => die s!"{program} or its dynamic linker cannot be loaded; see x86-user/docs/COVERAGE.md"
   | some l =>
     Outside.releaseDescriptors
-    runProcess launch (← IO.mkRef []) (← IO.mkRef []) (setup := setup) options
+    runProcess launch (← IO.mkRef []) (← IO.mkRef []) calls (setup := setup) options
       (.loaded loaded) (imageOf l.kernel (fileOf file) launch.interpreter) options.count false
 
 /-- Runs the command of the options, or shows `usage` if there is none. -/
