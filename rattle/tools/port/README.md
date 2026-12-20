@@ -13,6 +13,7 @@ It refuses, with a message and status 1:
 - a run with more than one process or thread, unless `--threads` is given (below)
 - an unfinished or resumed call
 - a run killed by a signal
+- a signal that the program took and survived, unless `--signals` is given (below)
 - a buffer that `strace` cut short (`...`), or one whose length is not the call's size or result
 - a kept call that is not `read` or `write`
 - an error name that is not in `LINUX_ERRNO`

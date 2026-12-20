@@ -86,9 +86,9 @@ class PortTest(unittest.TestCase):
         run = port.Run([port.Call("write", 1, 2, b"hi", -28)], 1, {})
         self.assertIn("result = negsuc 27 }", port.emit("Runs", [("f", run)], []))
 
-    def refused(self, text, words, keep=KEEP):
+    def refused(self, text, words, keep=KEEP, **options):
         with self.assertRaises(port.Refusal) as cm:
-            port.parse_run(text, keep)
+            port.parse_run(text, keep, **options)
         for w in words:
             self.assertIn(w, str(cm.exception))
 
@@ -118,21 +118,15 @@ class PortTest(unittest.TestCase):
 
     def test_threads_refuses_two_writers(self):
         text = self.JAVA.replace('102 write(5, "\\x00", 1) = 1', '102 write(1, "\\x00", 1) = 1')
-        with self.assertRaises(port.Refusal) as cm:
-            port.parse_run(text, [("write", 1)], threads=True)
-        self.assertIn("more than one thread", str(cm.exception))
+        self.refused(text, ["more than one thread"], keep=[("write", 1)], threads=True)
 
     def test_threads_refuses_split_kept_call(self):
         text = self.JAVA.replace("futex(0x7f00, FUTEX_WAIT, 2, NULL", 'write(1, "\\x68"')
-        with self.assertRaises(port.Refusal) as cm:
-            port.parse_run(text, [("write", 1)], threads=True)
-        self.assertIn("unfinished or resumed call", str(cm.exception))
+        self.refused(text, ["unfinished or resumed call"], keep=[("write", 1)], threads=True)
 
     def test_threads_refuses_forked_child(self):
         text = self.JAVA.replace("CLONE_VM|CLONE_THREAD, stack=0x7f00", "CLONE_VM, stack=0x7f00")
-        with self.assertRaises(port.Refusal) as cm:
-            port.parse_run(text, [("write", 1)], threads=True)
-        self.assertIn("another process", str(cm.exception))
+        self.refused(text, ["another process"], keep=[("write", 1)], threads=True)
 
     def test_emit_no_calls(self):
         text = port.emit("Runs", [("none", port.Run([], 0, {}))], [])
@@ -144,8 +138,7 @@ class PortTest(unittest.TestCase):
         self.assertEqual(port.parse_run(text, [("write", 1)], threads=True).status, 0)
 
     def test_threads_refuses_signal(self):
-        with self.assertRaises(port.Refusal):
-            port.parse_run(self.JAVA + "100 +++ killed by SIGKILL +++\n", [("write", 1)], threads=True)
+        self.refused(self.JAVA + "100 +++ killed by SIGKILL +++\n", [], keep=[("write", 1)], threads=True)
 
     SEGV = "100 --- SIGSEGV {si_signo=SIGSEGV, si_code=SEGV_MAPERR, si_addr=NULL} ---\n"
 
@@ -155,14 +148,10 @@ class PortTest(unittest.TestCase):
         self.assertEqual(len(run.calls), 1)
 
     def test_signals_off_still_refuses(self):
-        with self.assertRaises(port.Refusal) as cm:
-            port.parse_run(self.JAVA + self.SEGV, [("write", 1)], threads=True)
-        self.assertIn("unrecognised line", str(cm.exception))
+        self.refused(self.JAVA + self.SEGV, ["unrecognised line"], keep=[("write", 1)], threads=True)
 
     def test_signals_still_refuses_killed(self):
-        with self.assertRaises(port.Refusal) as cm:
-            port.parse_run(self.JAVA + "100 +++ killed by SIGSEGV (core dumped) +++\n", [("write", 1)], threads=True, signals=True)
-        self.assertIn("did not exit normally", str(cm.exception))
+        self.refused(self.JAVA + "100 +++ killed by SIGSEGV (core dumped) +++\n", ["did not exit normally"], keep=[("write", 1)], threads=True, signals=True)
 
     def test_refuses_unfinished(self):
         self.refused("read(0,  <unfinished ...>\n+++ exited with 0 +++\n", ["unfinished or resumed call"])

@@ -8,7 +8,7 @@ import hashlib
 import os
 import re
 import sys
-from collections import namedtuple
+from collections import Counter, namedtuple
 
 # ponytail: only the errors read and write return; add a name when a recording needs it.
 LINUX_ERRNO = {"EINTR": 4, "EIO": 5, "EBADF": 9, "EAGAIN": 11, "EFAULT": 14, "EISDIR": 21,
@@ -22,11 +22,12 @@ class Refusal(Exception):
 Call = namedtuple("Call", "name fd size data result")
 Run = namedtuple("Run", "calls status dropped")
 
+NAME = re.compile(r"(\w+)\(")
 HEAD = re.compile(r"(\w+)\((\d+), ")
 CALL = re.compile(r'(\w+)\((\d+), "((?:\\x[0-9a-f]{2})*)"(\.\.\.)?, (\d+)\)\s*= (-?\d+)(?: (\w+) \(.*\))?')
 FAILED_READ = re.compile(r"read\(\d+, 0x[0-9a-f]+, \d+\)\s*= -\d+ .*")
 EXIT = re.compile(r"\+\+\+ exited with (\d+) \+\+\+")
-SIGNAL = re.compile(r"\+\+\+ killed by SIG\w+(?: \(core dumped\))? \+\+\+")
+KILLED = re.compile(r"\+\+\+ killed by SIG\w+(?: \(core dumped\))? \+\+\+")
 PID = re.compile(r"(?:(\d+) +|\[pid +(\d+)\] +)")
 CLONE = re.compile(r"(?:clone3?\(|<\.\.\. clone3? resumed>)")
 MADE = re.compile(r"= (\d+)$")
@@ -50,7 +51,7 @@ def parse_run(text, keep, threads=False, signals=False):
 
     With signals, a signal the program took and survived is dropped and counted as (signal)."""
     names = {k for k, _ in keep}
-    lines, calls, dropped, status, owner = [], [], {}, None, None
+    lines, calls, dropped, status, owner = [], [], Counter(), None, None
     made, pending = [], {}  # (maker, thread) for each clone with CLONE_THREAD
     for line in (l.strip() for l in text.splitlines() if l.strip()):  # run-level refusals first
         pid, m = None, PID.match(line)
@@ -58,7 +59,7 @@ def parse_run(text, keep, threads=False, signals=False):
             raise Refusal("more than one process (pid prefix) in: " + line)
         if m:
             pid, line = m.group(1) or m.group(2), line[m.end():]
-        if SIGNAL.fullmatch(line):
+        if KILLED.fullmatch(line):
             raise Refusal("run did not exit normally: " + line)
         if CLONE.match(line):  # the flags are on the call's first line, the new id on its last
             thread = pending.pop(pid, False) or "CLONE_THREAD" in line
@@ -68,7 +69,7 @@ def parse_run(text, keep, threads=False, signals=False):
             elif not m:
                 pending[pid] = thread
         if signals and DELIVERY.fullmatch(line):
-            dropped["(signal)"] = dropped.get("(signal)", 0) + 1
+            dropped["(signal)"] += 1
             continue
         if "<unfinished ...>" in line or line.startswith("<..."):
             s = SPLIT.fullmatch(line)
@@ -76,7 +77,7 @@ def parse_run(text, keep, threads=False, signals=False):
             if not threads or not s or (s.group(1) or s.group(2)) in names:
                 raise Refusal("unfinished or resumed call in: " + line)
             if s.group(1):
-                dropped[s.group(1)] = dropped.get(s.group(1), 0) + 1
+                dropped[s.group(1)] += 1
             continue
         lines.append((pid, line))
     first = lines[0][0] if lines else None  # strace starts with the process it was given
@@ -90,12 +91,12 @@ def parse_run(text, keep, threads=False, signals=False):
                 status = int(m.group(1))
             continue
         h = HEAD.match(line)
-        n = re.match(r"(\w+)\(", line)
+        n = NAME.match(line)
         if not n:
             raise Refusal("unrecognised line: " + line)
         name = n.group(1)
-        if name not in {k for k, _ in keep}:
-            dropped[name] = dropped.get(name, 0) + 1
+        if name not in names:
+            dropped[name] += 1
             continue
         if name not in ("read", "write"):
             raise Refusal("cannot convert kept call " + name + " (only read and write): " + line)
@@ -103,7 +104,7 @@ def parse_run(text, keep, threads=False, signals=False):
             raise Refusal("cannot parse " + name + " line: " + line)
         fd = int(h.group(2))
         if (name, fd) not in keep and (name, None) not in keep:
-            dropped[name] = dropped.get(name, 0) + 1
+            dropped[name] += 1
             continue
         m = CALL.fullmatch(line)
         if not m:
@@ -122,7 +123,7 @@ def parse_run(text, keep, threads=False, signals=False):
         data = bytes.fromhex(m.group(3).replace("\\x", ""))
         if name == "write" and len(data) != size:
             raise Refusal("write buffer has %d bytes but size is %d: %s" % (len(data), size, line))
-        if name == "read" and result >= 0 and len(data) != result:
+        if name == "read" and len(data) != result:
             raise Refusal("read buffer has %d bytes but result is %d: %s" % (len(data), result, line))
         if pid not in group:
             raise Refusal("kept call from another process: " + line)
