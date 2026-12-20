@@ -1,6 +1,6 @@
 # recordings
 
-`recordings.py` turns recordings of a small Linux tool into AnTT evidence that a Rattle crate's IO spec admits them. A recording is a file of system calls, written by `strace -xx` or by `x86-run --calls`. The skill `skills/implement/SKILL.md` says how to use it in a session. Python 3, standard library only.
+`recordings.py` turns recordings of a small Linux tool into AnTT evidence that a Rattle crate's IO spec admits them. A recording is a file of system calls, written by `strace -xx` or by `x86-run --calls`. The skill `skills/implement-from-profile/SKILL.md` says how to use it in a session. Python 3, standard library only.
 
     python3 recordings.py convert RUN.strace... --keep read:0,write:1 --module Runs --output proofs/Runs.antt
 

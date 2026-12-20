@@ -1,5 +1,5 @@
 ---
-name: implement
+name: implement-from-profile
 description: Implement an existing Linux binary in Rattle, with a spec checked against recorded runs of the original. Use when asked to rewrite a small command-line tool (one process, standard input and output) in Rattle and prove it.
 license: Apache-2.0
 ---
