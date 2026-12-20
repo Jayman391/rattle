@@ -378,6 +378,16 @@ mod _ {image : Image} {from : ℕ} where
         ap size_of eq ∙ size_of-join _ _ ∙ omega only (br_sz, (jump_at distance j_moved).2), br_at,
         j_moved)
 
+  -- A placed backward jump constrains the size of the code before it.
+  pub loop_back : (body : Code)
+      → AtArm64 image (body ++ jump_back (size_of body + jump_size)) from
+      → AtArm64 image (jump_back (size_of body + jump_size)) (past body from)
+  unfolding jump_back
+  loop_back body at =
+      let back = rest_of at.placed in
+      let ok = (was_given _ _ back).0 in
+      record { placed = back; aligned = grind_qf only (at.aligned, ok) }
+
   pub jump_back_at : (distance : ℕ)
       → AtArm64 image (jump_back distance) from
       → (4 ≤ distance)

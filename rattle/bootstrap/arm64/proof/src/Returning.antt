@@ -13,7 +13,7 @@ from RattleArm64.Processor use arm64
 from RattleArm64.Step use Registers, exec_instr, read_sp, write_xzr
 from RattleArm64.Syntax use add_sub_imm, branch_reg, load_store_pair, pair_offset, ret as return_reg
 from RattleArm64.Words use trunc
-from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Context use concrete, has_type
 from RattleDenotation.Denotation use Flow, and_then, or_fault, returned_value, returning, run_body
 from RattleDenotation.Expressions use Locals, read
 from RattleDenotation.Operations use Call, Op
@@ -27,17 +27,15 @@ from RattleFunction.Proofs.Frame use InFrame, frame_at_exit, private_above_frame
 from RattleFunction.Simulation use
     IsValid, Reaches, State, after_instruction, arrives, assumes, plain_rights
 from RattleLanguage.Bytes use in_range, range
-from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use Body, Operand, assign, constant, copy, local_types, return, ◌⨾◌
+from RattleLanguage.Syntax use Body, Operand, constant, copy, local_types, return, ◌⨾◌
 from RattleLanguage.Value use BlockId, Value
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, ◌++◌
-from RattleMini.Frames use Plan, first_home, result_depth
-from RattleMini.Item use Places
+from RattleMini.Frames use first_home, result_depth
 from RattleMini.Objects use object
 from RattleMini.Operands use write
-from RattleMini.Simple use simple
 from RattleMini.Statements.Calls use Passed, a_number, as_word, is_word, word_at, word_in
 from RattleMini.Words use Command, below, load as read_word
 from RattleMiniArm64.A64 use r_acc, r_fp, r_sp
@@ -52,14 +50,12 @@ from RattleMiniArm64Proof.Host use
     HasReturnedArm64, IsInCallerArm64, mini_abi, result_bytes_arm64, result_place_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasRegisters, Ready, Scope, command_finishes, encoding_in,
-    entry_cpu, frame_after_command, frame_pointer, has_registers_kept, initial_scope, is_ordered,
-    is_unreachable, the_start
+    entry_cpu, frame_after_command, frame_pointer, has_registers_kept, is_ordered, is_unreachable,
+    the_start
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid,
     size_of_load_below_mod4, size_of_mov64_mod4, split_arm64, valid_code
-from RattleMiniArm64Proof.Simple use
-    RunsBody, before_assignment, bounds, faulted, from_operands, on_arm64, scene, storage,
-    write_agrees
+from RattleMiniArm64Proof.Simple use bounds, faulted, on_arm64, scene, storage, write_agrees
 from RattleMiniArm64Proof.Step use
     SameMeta, load_below_runs, load_lt_2_64, mov64_runs, read_le_eq_load, step_det
 from RattleMiniArm64Proof.Streams use KeptSaved
@@ -67,7 +63,6 @@ from RattleMiniArm64Proof.TargetBridge use
     as_x86, concrete_as_x86, ctx_as_x86, holds_as_x86, layout_of_as_x86, read_as_x86,
     scalar_value_as_x86, size_as_x86
 from RattleMiniProof.Activation.Changes use same_load
-from RattleMiniProof.Control.Atomics.Spelling use some_found
 from RattleMiniProof.Control.Passing use constant_holds, word_is_small
 from RattleMiniProof.Control.Returning use passes_address, passes_word
 from RattleMiniProof.Host use signature_for
@@ -82,19 +77,11 @@ from RattleTrees.Node use ret, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
 from RattleTrees.Tree use Tree, pure, ◌>>=◌
 from native.Bool use eqb
-from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, []
+from std.Bool use false, true
+from std.List use List
 from std.Logic use inr
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
-
--- A return skips the remaining statements, so only the assignments before it matter.
-abbrev pub assigns_then_returns : Context → Plan → Places → Body → Bool
-assigns_then_returns _ _ _ (return _ ⨾ _) = true
-assigns_then_returns ctx plan places (assign i rv ⨾ tail) =
-    from_operands rv
-    && (is_some (simple ctx plan places (assign i rv)) && assigns_then_returns ctx plan places tail)
-assigns_then_returns _ _ _ _ = false
 
 mod _ {image_base : ℕ} (this : Activation image_base) where
   abbrev processor : RattleFunction.Processor.Processor
@@ -564,10 +551,23 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   pub return_runs : (scope : Scope this)
       → scope.frames ≡ this.start.frames
       → ((id : BlockId) → scope.blocks id ≡ none)
-      → (exits : List ℕ) (position : ℕ) (a : Operand) (tail : Body)
-      → RunsBody this scope exits position Exits finish (return a ⨾ tail)
+      → (exits : List ℕ) (position : ℕ) (a : Operand) (tail : Body) (rest : Flow → Computation)
+      → ((v : Value) → rest (returning v) ≡ finish (returning v))
+      → (pc : ℕ)
+      → AtArm64 this.host.setting.image
+          (compile_body this.host.places this.prepared.context this.prepared.plan
+            this.prepared.result
+            (return a ⨾ tail)
+            scope.top exits position)
+          pc
+      → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Ready this scope locals h.memory cpu
+      → At this Exits scope.frames
+          (run_body this.prepared.context (local_types this.prepared.f) (return a ⨾ tail) locals
+            >>= rest)
+          h pc cpu
   unfolding compile_body compile_statement
-  return_runs scope base_frames freed exits position a tail pc placed locals h cpu ready =
+  return_runs scope base_frames freed exits position a tail rest on_return pc placed locals h cpu
+        ready =
       by_read (read this.prepared.context locals a) refl
     where
       follow : Flow → Tree (Op ⊕ Call) Flow
@@ -598,32 +598,9 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       by_read : (found : Option Value)
           → read this.prepared.context locals a ≡ found
           → At this Exits scope.frames
-              (or_fault (bind found λ v. some (returning v)) >>= follow >>= finish)
+              (or_fault (bind found λ v. some (returning v)) >>= follow >>= rest)
               h pc cpu
-      by_read none _ = rw (fault-bind follow, fault-bind finish) (faulted this scope Exits h pc cpu)
+      by_read none _ = rw (fault-bind follow, fault-bind rest) (faulted this scope Exits h pc cpu)
       by_read (some value) reads =
-          rw (pure-bind (returning value) follow, pure-bind (returning value) finish)
+          rw (pure-bind (returning value) follow, pure-bind (returning value) rest, on_return value)
             (by_type value reads)
-
-  pub assignments_return : (scope : Scope this)
-      → scope.frames ≡ this.start.frames
-      → ((id : BlockId) → scope.blocks id ≡ none)
-      → (exits : List ℕ) (position : ℕ) (body : Body)
-      → assigns_then_returns this.prepared.context this.prepared.plan this.host.places body ≡ true
-      → RunsBody this scope exits position Exits finish body
-  assignments_return scope frames freed exits position (return a ⨾ tail) _ =
-      return_runs scope frames freed exits position a tail
-  assignments_return scope frames freed exits position (assign i rv ⨾ tail) ok =
-      let (command, compiled) =
-        some_found (simple this.prepared.context this.prepared.plan this.host.places (assign i rv))
-          (grind_qf only ok) in
-      before_assignment this scope exits position Exits finish i rv tail command (grind_qf only ok)
-        compiled (assignments_return scope frames freed exits position tail (grind_qf only ok))
-  assignments_return _ _ _ _ _ _ never = absurd (cc only never)
-
-  pub body_exits :
-      assigns_then_returns this.prepared.context this.prepared.plan this.host.places
-          this.prepared.f.body
-        ≡ true
-      → RunsBody this (initial_scope this) [] 0 Exits finish this.prepared.f.body
-  body_exits = assignments_return (initial_scope this) refl (λ _. refl) [] 0 this.prepared.f.body

@@ -1544,17 +1544,16 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
           ]
         refl
 
-  pub jump_back_runs : (distance from : ℕ) (now : State (arm64 abi))
+  pub jump_back_step : (distance from : ℕ) (now : State (arm64 abi))
       → distance ≤ from + jump_size
       → AtArm64 setting.image (jump_back distance) from
       → now.cpu.registers.pc ≡ from
-      → ((later : State (arm64 abi))
-          → SameMeta now later
-          → later.cpu.bytes ≡ now.cpu.bytes
-          → later.cpu.registers ≡ record now.cpu.registers { pc = from + jump_size - distance }
-          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal (
+          after_instruction (arm64 abi) setting now (record now.cpu {
+            registers = record now.cpu.registers { pc = from + jump_size - distance };
+          }))
       → Reaches (arm64 abi) setting Goal now
-  jump_back_runs distance from now inside placed at_pc next =
+  jump_back_step distance from now inside placed at_pc next =
       let (ge4, aligned, near, _, em) = jump_back_at distance placed in
       let imm = (2 ^ 64 - (distance - 4) / 4) % 2 ^ 64 in
       let target =
@@ -1567,5 +1566,17 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
           ≡ some after_cpu =
         grind_qf only (at_pc, target) in
       step_det (branch_imm false imm) (branch_imm false (sign_extend 26 64 imm)) from now after_cpu
-        em (rt_branch_imm false imm) (λ _ f. f) ok at_pc
-        (next (after_instruction (arm64 abi) setting now after_cpu) same_meta_after refl refl)
+        em (rt_branch_imm false imm) (λ _ f. f) ok at_pc next
+
+  pub jump_back_runs : (distance from : ℕ) (now : State (arm64 abi))
+      → distance ≤ from + jump_size
+      → AtArm64 setting.image (jump_back distance) from
+      → now.cpu.registers.pc ≡ from
+      → ((later : State (arm64 abi))
+          → SameMeta now later
+          → later.cpu.bytes ≡ now.cpu.bytes
+          → later.cpu.registers ≡ record now.cpu.registers { pc = from + jump_size - distance }
+          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal now
+  jump_back_runs distance from now inside placed at_pc next =
+      jump_back_step distance from now inside placed at_pc (next _ same_meta_after refl refl)

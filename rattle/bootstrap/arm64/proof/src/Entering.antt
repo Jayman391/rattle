@@ -24,7 +24,8 @@ use RattleDenotation.Program as Mir
 from RattleDenotation.Tables use builds_tables
 from RattleFunction.Agreement use IsWellFormed, is_private
 from RattleFunction.Frames use frames_after
-from RattleFunction.Function use CallSite, Implements, IsExit, IsOwnEntry, Simulation, routine_of
+from RattleFunction.Function use
+    BothMoved, CallSite, Implements, IsExit, IsOwnEntry, Simulation, routine_of
 from RattleFunction.Operations use at_builtin, resumed
 from RattleFunction.Processor use Cpu, function, program_in
 from RattleFunction.Proofs.Blocks use by_test
@@ -56,6 +57,7 @@ from RattleMiniArm64.Statements.Calls use
     link_frame, open_frame, prologue, r_lr, r_xr, spill_registers, stack_guard, stub
 from RattleMiniArm64Proof.A64.State use WordsWellFormed, all_write_of_in, wf_after_keep_gpr
 from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
+from RattleMiniArm64Proof.Control use RunsBody, Stop, body_runs, resume, supports_body
 from RattleMiniArm64Proof.Decode use rt_add_sub_imm
 from RattleMiniArm64Proof.Host use
     HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, arguments_end_arm64, mini_abi,
@@ -67,9 +69,9 @@ from RattleMiniArm64Proof.Invariant use
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
     size_of_store_below_mod4, split_arm64, valid_code
-from RattleMiniArm64Proof.Returning use Exits, assigns_then_returns, body_exits, finish
+from RattleMiniArm64Proof.Returning use finish
 from RattleMiniArm64Proof.Simple use
-    RunsBody, access, after_assignment, bounds, faulted, home_is, home_size, on_arm64, scene
+    access, after_assignment, bounds, faulted, home_is, home_size, on_arm64, scene
 from RattleMiniArm64Proof.Stack use
     Guarded, OverflowLinked, guard_aligned, guard_runs, image_aligned, relative_address, stub_runs
 from RattleMiniArm64Proof.Step use
@@ -941,18 +943,18 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
 
   executes : (offset : ℕ)
       → function_at offset
-      → RunsBody this (initial_scope this) [] 0 (Exits this) (finish this) this.prepared.f.body
+      → RunsBody this
       → have_types this.prepared.context this.site.arguments this.prepared.f.parameters ≡ true
-      → At this (Exits this) this.start.frames body heap (image_base + offset) (entry_cpu this)
+      → At this (Stop this) this.start.frames body heap (image_base + offset) (entry_cpu this)
   executes offset placed correct typed =
       let (first, rest) = split_arm64 _ _ (prologue_aligned offset) placed in
-      prologue_runs typed (Exits this) body offset first
+      prologue_runs typed (Stop this) body offset first
         λ s. correct _ rest (get_elem? this.site.arguments) heap s
 
   -- MIR must take the same reservation steps even when the arguments are ill-typed.
   mod _ (pc : ℕ) where
     abbrev Here : Computation → Type 0
-    Here tree = At this (Exits this) this.start.frames tree heap pc (entry_cpu this)
+    Here tree = At this (Stop this) this.start.frames tree heap pc (entry_cpu this)
 
     check_arguments :
         (have_types this.prepared.context this.site.arguments this.prepared.f.parameters ≡ true
@@ -968,7 +970,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         by_test check (λ typed. rw (typed, pure-bind locals run) (rest typed))
           λ bad.
             rw (bad, fault-bind run)
-              (faulted this (initial_scope this) (Exits this) heap pc (entry_cpu this))
+              (faulted this (initial_scope this) (Stop this) heap pc (entry_cpu this))
 
 -- At entry MIR still offers a frame reservation, even when the callee has no
 -- compiled body. Only at that reservation may this path report stack overflow.
@@ -980,76 +982,82 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
   abbrev done : State machine → Type 0
   done = IsExit machine host.setting site start
 
-  -- The function result is checked by MIR before the callee receives arguments.
-  abbrev Before : Computation → Type 0
-  Before tree =
-      (steps : ℕ)
-      → Reaches machine host.setting done
-          (record start { thread = resumed tree site.callers; steps = steps })
+  mod _ {goal : State machine → Type 0} where
+    -- The function result is checked by MIR before the callee receives arguments.
+    abbrev Before : Computation → Type 0
+    Before tree =
+        (steps : ℕ)
+        → Reaches machine host.setting goal
+            (record start { thread = resumed tree site.callers; steps = steps })
 
-  reserve_next : (room : Room) (next : Computation)
-      → frames_after (at_builtin (reserve room) (λ _. next) site.callers) start.frames
-        ≡ start.frames
-      → Before next
-      → Before (reserving true room next)
-  reserve_next room next same rest steps =
-      let thread = resumed (reserving true room next) site.callers in
-      let from : thread ≡ at_builtin (reserve room) (λ _. next) site.callers =
-        ap (λ n. at_node n site.callers) (root-node (op (inl (reserve room)) λ _. next)) in
-      let step : ThreadStep (program_in host.setting) thread (resumed next site.callers) =
-        subst⁻¹ (λ t. ThreadStep (program_in host.setting) t (resumed next site.callers)) from
-          (reserves room (λ _. next) site.callers) in
-      by_step step (
-        subst⁻¹
-          (λ fs.
-            Reaches machine host.setting done
-              (record start { thread = resumed next site.callers; frames = fs; steps = suc steps }))
-          (ap (λ t. frames_after t start.frames) from ∙ same) (rest (suc steps)))
+    reserve_next : (room : Room) (next : Computation)
+        → frames_after (at_builtin (reserve room) (λ _. next) site.callers) start.frames
+          ≡ start.frames
+        → Before next
+        → Before (reserving true room next)
+    reserve_next room next same rest steps =
+        let thread = resumed (reserving true room next) site.callers in
+        let from : thread ≡ at_builtin (reserve room) (λ _. next) site.callers =
+          ap (λ n. at_node n site.callers) (root-node (op (inl (reserve room)) λ _. next)) in
+        let step : ThreadStep (program_in host.setting) thread (resumed next site.callers) =
+          subst⁻¹ (λ t. ThreadStep (program_in host.setting) t (resumed next site.callers)) from
+            (reserves room (λ _. next) site.callers) in
+        by_step step (
+          subst⁻¹
+            (λ fs.
+              Reaches machine host.setting goal (record start {
+                thread = resumed next site.callers;
+                frames = fs;
+                steps = suc steps;
+              }))
+            (ap (λ t. frames_after t start.frames) from ∙ same) (rest (suc steps)))
 
-  reserve_tables :
-      (needed : Bool) (next : Computation) → Before next → Before (reserving needed for_tables next)
-  reserve_tables true next rest = reserve_next for_tables next refl rest
-  reserve_tables false _ rest = rest
+    reserve_tables : (needed : Bool) (next : Computation)
+        → Before next
+        → Before (reserving needed for_tables next)
+    reserve_tables true next rest = reserve_next for_tables next refl rest
+    reserve_tables false _ rest = rest
 
-  starts : (prepared : PreparedFunction host site.callee)
-      → IsOwnEntry machine host.setting site start
-      → (prepared.result ≡ site.result_type
-          → Before (run_function prepared.context prepared.f site.arguments))
-      → Reaches machine host.setting done start
-  starts prepared entry rest =
-      let ctx = prepared.context in
-      let f = prepared.f in
-      let args = site.arguments in
-      let expected = site.result_type in
-      let entered =
-        ap (λ found. Mir.tree_for host.setting.program found (call site.callee args expected))
-          prepared.has_function in
-      let ready : goes_on ctx f args expected ≡ true = grind_qf only prepared.has_started in
-      let run = λ (_ : Unit {0}). run_function ctx f args in
-      let checked = or_fault (check_result ctx f expected) >>= run in
-      let begin = λ (c : Context).
-        cond (goes_on c f args expected)
-          (or_fault (check_result c f expected) >>= λ _. run_function c f args)
-          (aborting type_overflow) in
-      let inner =
-        or_fault (context_of host.setting.program.declarations f site.callee.generic_args)
-        >>= begin in
-      let checked_at : inner ≡ checked =
-        ap (λ opt. or_fault opt >>= begin) prepared.has_context
-        ∙ pure-bind ctx begin
-        ∙ ap (λ ok. cond ok checked (aborting type_overflow)) ready in
-      let passed : Before checked =
-        by_test (same_type prepared.result expected)
-          (λ matches.
-            rw (prepared.has_result, matches, pure-bind tt run)
-              (rest ((same_type_iff _ _).0 matches)))
-          λ wrong.
-            rw (prepared.has_result, wrong, fault-bind run) λ _. faults (rw (root-node fault) tt) in
-      let entered_ok =
-        reserve_next for_frame (reserving (builds_tables f) for_tables inner) refl
-          (reserve_tables (builds_tables f) inner (subst⁻¹ Before checked_at passed)) in
-      subst⁻¹ (λ thread. Reaches machine host.setting done (record start { thread = thread }))
-        (entry.has_entered ∙ ap (λ t. resumed t site.callers) entered) (entered_ok start.steps)
+    starts : (prepared : PreparedFunction host site.callee)
+        → IsOwnEntry machine host.setting site start
+        → (prepared.result ≡ site.result_type
+            → Before (run_function prepared.context prepared.f site.arguments))
+        → Reaches machine host.setting goal start
+    starts prepared entry rest =
+        let ctx = prepared.context in
+        let f = prepared.f in
+        let args = site.arguments in
+        let expected = site.result_type in
+        let entered =
+          ap (λ found. Mir.tree_for host.setting.program found (call site.callee args expected))
+            prepared.has_function in
+        let ready : goes_on ctx f args expected ≡ true = grind_qf only prepared.has_started in
+        let run = λ (_ : Unit {0}). run_function ctx f args in
+        let checked = or_fault (check_result ctx f expected) >>= run in
+        let begin = λ (c : Context).
+          cond (goes_on c f args expected)
+            (or_fault (check_result c f expected) >>= λ _. run_function c f args)
+            (aborting type_overflow) in
+        let inner =
+          or_fault (context_of host.setting.program.declarations f site.callee.generic_args)
+          >>= begin in
+        let checked_at : inner ≡ checked =
+          ap (λ opt. or_fault opt >>= begin) prepared.has_context
+          ∙ pure-bind ctx begin
+          ∙ ap (λ ok. cond ok checked (aborting type_overflow)) ready in
+        let passed : Before checked =
+          by_test (same_type prepared.result expected)
+            (λ matches.
+              rw (prepared.has_result, matches, pure-bind tt run)
+                (rest ((same_type_iff _ _).0 matches)))
+            λ wrong.
+              rw (prepared.has_result, wrong, fault-bind run)
+                λ _. faults (rw (root-node fault) tt) in
+        let entered_ok =
+          reserve_next for_frame (reserving (builds_tables f) for_tables inner) refl
+            (reserve_tables (builds_tables f) inner (subst⁻¹ Before checked_at passed)) in
+        subst⁻¹ (λ thread. Reaches machine host.setting goal (record start { thread = thread }))
+          (entry.has_entered ∙ ap (λ t. resumed t site.callers) entered) (entered_ok start.steps)
 
   waiting : IsOwnEntry machine host.setting site start → runs_out start.thread ≡ some stack_overflow
   waiting entered =
@@ -1066,25 +1074,44 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
       offers (some _) = (_, refl)
       offers none = (_, refl)
 
-  end_at_overflow :
-      IsOwnEntry machine host.setting site start
+  end_at_overflow : {goal : State machine → Type 0}
+      → IsOwnEntry machine host.setting site start
       → OverflowLinked host
       → (offset : ℕ) (cur : State machine) → cur.thread ≡ start.thread
       → cur.cpu.registers.pc ≡ image_base + offset
       → AtArm64 host.setting.image (stub host.places offset) (image_base + offset)
-      → Reaches machine host.setting done cur
+      → Reaches machine host.setting goal cur
   end_at_overflow entry linked offset cur thread pc placed =
       stub_runs host offset _ cur refl linked placed pc
         λ last same at. aborts at (inr (inl (ap runs_out (same ∙ thread) ∙ waiting entry)))
 
-  finite_simulation :
-      Reaches machine host.setting done start → Simulation machine host.setting start done
-  finite_simulation reaches = record {
-    Invariant = λ now. now ≡ start;
-    at_start = refl;
-    is_kept = λ now same. rw same (
-        reaches_then 0 0 (λ _ _ _ arrived. arrives (inl arrived)) reaches (omega only)
-          (omega only));
+  -- A stretch of execution either finishes or stops just before a back edge.
+  -- The latter case has a move on both sides before another stretch begins.
+  simulation : (stop : State machine → Type 0)
+      → ((now : State machine)
+          → stop now
+          → done now
+            ⊎ Reaches machine host.setting
+                (λ next.
+                  BothMoved machine host.setting now next × Reaches machine host.setting stop next)
+                now)
+      → Reaches machine host.setting stop start
+      → Simulation machine host.setting start done
+  simulation stop proceed reaches = record {
+    Invariant = Reaches machine host.setting stop;
+    at_start = reaches;
+    is_kept = λ now run.
+        reaches_then now.steps now.instructions
+          (λ at steps instructions stopped. elim (proceed at stopped) [
+            | inl returned ↦ arrives (inl returned)
+            | inr again ↦
+                reaches_then 0 0
+                  (λ next _ _ moved. arrives (
+                    inr ((omega only (steps, moved.0.0), omega only (instructions, moved.0.1)),
+                      inl moved.1)))
+                  again (omega only) (omega only)
+          ])
+          run (omega only) (omega only);
   }
 
   pub stub_simulates : (offset : ℕ)
@@ -1094,7 +1121,8 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
       → AtArm64 host.setting.image (stub host.places offset) (image_base + offset)
       → Simulation machine host.setting start done
   stub_simulates offset entry linked pc placed =
-      finite_simulation (end_at_overflow entry linked offset start refl pc placed)
+      simulation done (λ _ arrived. inl arrived)
+        (end_at_overflow entry linked offset start refl pc placed)
 
 -- Recover the layout from the function at the entry address.
 pub compiled_simulates :
@@ -1110,17 +1138,17 @@ pub compiled_simulates :
       → start.cpu.registers.pc ≡ image_base + offset
       → site.way ≡ 1
       → OverflowLinked host
-      → assigns_then_returns prepared.context prepared.plan host.places prepared.f.body ≡ true
+      → supports_body prepared.context prepared.plan host.places prepared.f.body ≡ true
       → Simulation
           (arm64 (mini_abi image_base host.places))
           host.setting start
           (IsExit (arm64 (mini_abi image_base host.places)) host.setting site start)
 unfolding prologue open_frame
-compiled_simulates {image_base} host site offset start placed entered pc way linked straight =
-    let (prepared, _, code) = compiled_body host site.callee offset placed in
+compiled_simulates {image_base} host site offset start placed entered pc way linked supported =
+    let code = (compiled_body host site.callee offset placed).2 in
     let regs = start.cpu.registers in
     let limit = regs.x r_limit + 16 + prepared.plan.size + temporary_bytes in
-    finite_simulation host site start (
+    simulation host site start stopped proceed (
       by_test (ltb regs.sp limit)
         (λ short.
           guard_runs host prepared.plan offset start start.cpu refl entered.is_call.passes.words
@@ -1128,19 +1156,60 @@ compiled_simulates {image_base} host site offset start placed entered pc way lin
             (λ _. end_at_overflow host site start entered linked)
             λ fits. absurd (grind_qf only (short, fits)))
         λ fits. assumes λ valid. starts host site start prepared entered λ result steps.
-          let this : Activation image_base = record {
-            host = host;
-            site = site;
-            prepared = prepared;
-            start = start;
-            is_entry = entered;
-            is_valid = valid.0;
-            by_words = way;
-            returns_expected_type = result;
-            has_room = grind_qf only fits;
-          } in
-          check_arguments this (image_base + offset)
-            (executes this offset code (body_exits this straight)) _ refl refl refl refl refl pc)
+          let facts : Facts = (valid.0, result, grind_qf only fits) in
+          let this = active facts in
+          lift facts _ (
+            check_arguments this (image_base + offset)
+              (executes this offset code (body_runs this supported)) _ refl refl refl refl refl pc))
+  where
+    prepared : PreparedFunction host site.callee
+    prepared = (compiled_body host site.callee offset placed).0
+
+    -- Keep the entry checks with the loop state so the same frame and result
+    -- type are available each time execution resumes.
+    Facts : Type 0
+    Facts =
+        IsWellFormed host.setting start.memory start.cpu.bytes
+        × (prepared.result ≡ site.result_type)
+        × (start.cpu.registers.x r_limit + 16 + prepared.plan.size + temporary_bytes
+            ≤ start.cpu.registers.sp)
+
+    active : Facts → Activation image_base
+    active facts = record {
+      host = host;
+      site = site;
+      prepared = prepared;
+      start = start;
+      is_entry = entered;
+      is_valid = facts.0;
+      by_words = way;
+      returns_expected_type = facts.1;
+      has_room = facts.2;
+    }
+
+    stopped : State (machine host site start) → Type 0
+    stopped now = (facts : Facts) × Stop (active facts) now
+
+    lift : (facts : Facts) (now : State (machine host site start))
+        → Reaches (machine host site start) host.setting (Stop (active facts)) now
+        → Reaches (machine host site start) host.setting stopped now
+    lift facts now run =
+        reaches_then 0 0 (λ _ _ _ stop. arrives (facts, stop)) run (omega only) (omega only)
+
+    proceed : (now : State (machine host site start))
+        → stopped now
+        → done host site start now
+          ⊎ Reaches
+              (machine host site start)
+              host.setting
+              (λ next.
+                BothMoved (machine host site start) host.setting now next
+                × Reaches (machine host site start) host.setting stopped next)
+              now
+    proceed _ (_, inl returned) = inl returned
+    proceed now (facts, inr pause) = inr (
+        reaches_then 0 0 (λ next _ _ progress. arrives (progress.0, lift facts next progress.1))
+          (resume (active facts) now pause) (omega only) (omega only))
 
 -- The linker supplies the entry address and bytes. The statement restriction only
 -- applies to bodies that passed the compiler’s validity check.
@@ -1163,7 +1232,7 @@ pub record LinkedEntry {image_base : ℕ} (host : Host image_base) (site : CallS
         ≡ true
       → (prepared : PreparedFunction host site.callee)
       → plan_for prepared.context prepared.f ≡ some prepared.plan
-      → assigns_then_returns prepared.context prepared.plan host.places prepared.f.body ≡ true
+      → supports_body prepared.context prepared.plan host.places prepared.f.body ≡ true
 
 pub implements : {image_base : ℕ} (host : Host image_base) (id : FunctionId)
     → OverflowLinked host

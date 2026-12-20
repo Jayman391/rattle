@@ -4,15 +4,14 @@
 -- Assignments in the arm64 bootstrap. The scalar proofs use the common 64-bit layout.
 -- The memory, registers and MIR continuation belong to this arm64 call throughout.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load
 from Rattle.x64_refinement.specs.Convention use bytes_from, padded
 from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves
 from RattleArm64.Step use Registers
 from RattleDenotation.Context use Action, gives, has_type
 from RattleDenotation.Denotation use
-    Flow, and_then, finish_with, normally, or_fault, run_action, run_body, run_rvalue,
-    run_statement, write
+    Flow, finish_with, normally, or_fault, run_action, run_rvalue, write
 use RattleDenotation.Expressions as Mir
 from RattleDenotation.Expressions use Locals, update
 from RattleDenotation.Tables use late_method
@@ -24,12 +23,11 @@ from RattleFunction.Simulation use assumes, faults
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use
-    Body, Intrinsic, Local, Operand, Rvalue, assign, constant, copy, local_types, operand, ◌⨾◌
+    Intrinsic, Local, Operand, Rvalue, assign, constant, copy, local_types, operand
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Value
 from RattleMachine.Thread use Computation
-from RattleMini.Code use Code, size_of
 from RattleMini.Frames use Home, first_home, result_depth, temporary_bytes
 from RattleMini.Objects use Object, move, set, size
 use RattleMini.Operands
@@ -37,13 +35,10 @@ from RattleMini.Operands use local, reader
 from RattleMini.Simple use evaluate, run_intrinsic, simple
 from RattleMini.Statements.Scalars use computed
 from RattleMini.Words use Command
-from RattleMiniArm64.Control use run_body as compile_body, run_statement as compile_statement
-from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Invariant use
-    Activation, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsOwed, Ready, Scope,
-    encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered, is_temporary,
-    is_unreachable, rights_in, simple_code, stack_pointer, statement_runs, the_frame
-from RattleMiniArm64Proof.Placed use AtArm64, split_arm64
+    Activation, AgreeOutside, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsLaidOut,
+    IsOwed, Ready, Scope, encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered,
+    is_temporary, is_unreachable, rights_in, stack_pointer, the_frame
 from RattleMiniArm64Proof.TargetBridge use
     as_x86, concrete_as_x86, ctx_as_arm64_eq, ctx_as_x86, evaluate_as_x86, has_type_as_x86,
     holds_as_x86, holds_to_x86, layout_of_as_x86, read_as_x86, size_as_x86
@@ -57,15 +52,14 @@ from RattleMiniProof.Objects.Claims use IsOf, Writes
 from RattleMiniProof.Objects.Layouts use has_size
 from RattleMiniProof.Objects.Scalars use scalar_has_size, set_writes
 from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
-from RattleMiniProof.Operands.Reading use LocalStorage, read_operands, write_operand
+from RattleMiniProof.Operands.Reading use LocalStorage, Reads, read_operands, write_operand
 from RattleMiniProof.Simple.Computed use computed_gives
 from RattleTrees.Node use fault, ret
-from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind, root-node
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
 from RattleTrees.Tree use node, ◌>>=◌
 from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
-from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -87,7 +81,7 @@ from_operands (Rvalue.intrinsic Intrinsic.funnel_shl _) = true
 from_operands (Rvalue.intrinsic Intrinsic.funnel_shr _) = true
 from_operands _ = false
 
-no_late_method :
+pub no_late_method :
     (target : Local) (rv : Rvalue) → from_operands rv ≡ true → late_method (assign target rv) ≡ none
 no_late_method _ (Rvalue.function_pointer _) never = absurd (cc only never)
 no_late_method _ _ _ = refl
@@ -225,7 +219,90 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           holds = holds_to_x86 on_arm64 old.holds;
         }
 
-    -- During a command only the destination and the expression temporaries may change.
+    pub reads :
+        Reads
+          (ctx_as_x86 this.prepared.context)
+          locals
+          (IsPublic (Described this) h.memory)
+          scene
+          (reader (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places)
+    reads =
+        read_operands (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
+          h.memory locals scene refl storage
+
+    -- Between statements a test can use scratch space. An assignment may also
+    -- overwrite one local. Both preserve the saved registers and all other locals.
+    mod _ (bytes : ℕ → ℕ) (start count : ℕ)
+        (same : (a : ℕ)
+          → is_temporary this a ≡ false
+          → (a < start) ⊎ (start + count ≤ a)
+          → bytes a ≡ cpu.bytes a) where
+      layout_after :
+          frame_pointer this ≤ start + this.prepared.plan.homes_end
+          → start + count + first_home ≤ frame_pointer this
+          → IsLaidOut this scope h.memory bytes
+      layout_after lo hi =
+          let order = is_ordered this in
+          let old = ready.frame.is_laid_out in
+          let saved : (address : ℕ)
+              → frame_pointer this ≤ address + result_depth
+              → load 8 address bytes ≡ load 8 address cpu.bytes =
+            λ address above. same_load 8 address bytes cpu.bytes λ a from _.
+              same a (grind_qf only (above, from, order.has_frame, order.has_plan))
+                (omega only (hi, above, from)) in
+          record {
+            in_frame = frame_after_command this {new = bytes} old wf start count same λ a begin end.
+                (is_unreachable this {scope = scope} old.in_frame wf a
+                    (inr (omega only (lo, hi, begin, end))),
+                  inl (omega only (hi, order.has_return, end)));
+            saves_fp = saved _ (omega only) ∙ old.saves_fp;
+            saves_lr = saved _ (omega only) ∙ old.saves_lr;
+            has_image = saved _ (omega only hi) ∙ old.has_image;
+            has_result_address = saved _ (omega only hi) ∙ old.has_result_address;
+          }
+
+      value_after : (index : Local) (v : Value)
+          → locals index ≡ some v
+          → ((home : Home)
+              → this.prepared.plan.home index ≡ some home
+              → (address home + home.size ≤ start) ⊎ (start + count ≤ address home))
+          → HasValue this h.memory bytes index v
+      unfolding storage
+      value_after index v found apart =
+          let prior = ready.frame.has_values index v found in
+          let facts = storage index v found in
+          let sized =
+            size_of_value (as_x86 this.prepared.context.declarations) v facts.home.type
+              facts.home.size facts.is_of facts.has_size in
+          let place = bounds index facts.home facts.is_home in
+          let separate = apart facts.home facts.is_home in
+          record {
+            type = prior.type;
+            home = prior.home;
+            has_type_listed = prior.has_type_listed;
+            is_home = prior.is_home;
+            is_typed = prior.is_typed;
+            holds = holds_as_x86 on_arm64 (
+                holds_moves (bytes_from (address facts.home) bytes) facts.holds
+                  λ i inside. same _ (grind_qf only place) (omega only (separate, inside, sized)));
+          }
+
+    pub after_test : (bytes : ℕ → ℕ)
+        → AgreeOutside this bytes cpu.bytes
+        → IsFrame this scope locals h.memory bytes
+    after_test bytes same =
+        let order = is_ordered this in
+        let start = frame_pointer this - first_home in
+        record {
+          is_laid_out =
+              layout_after bytes start 0 (λ a outside _. same a outside)
+                (omega only (order.has_plan, order.has_frame))
+                (omega only (order.has_plan, order.has_frame));
+          has_values = λ index v found.
+              value_after bytes start 0 (λ a outside _. same a outside) index v found
+                λ home listed. inl (omega only (bounds index home listed));
+        }
+
     mod _ (target : Local) (home : Home) (is_home : this.prepared.plan.home target ≡ some home)
         (command : Command) (value : Value) where
       abbrev WritesLocal : Type 0
@@ -241,31 +318,11 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               → (a < address home) ⊎ (address home + home.size ≤ a)
               → bytes a ≡ cpu.bytes a)
           → IsFrame this scope (update locals target value) h.memory bytes
-      unfolding storage
       after_assignment bytes current same =
           let position = bounds target home is_home in
-          let order = is_ordered this in
-          let old = ready.frame.is_laid_out in
-          let same_above : (a : ℕ) → frame_pointer this ≤ a + result_depth → bytes a ≡ cpu.bytes a =
-            λ a above. same a (grind_qf only (above, position)) (omega only (above, position)) in
-          let saved : (start : ℕ)
-              → frame_pointer this ≤ start + result_depth
-              → load 8 start bytes ≡ load 8 start cpu.bytes =
-            λ start above.
-              same_load 8 start bytes cpu.bytes λ a lo _. same_above a (omega only (lo, above)) in
           record {
-            is_laid_out = record {
-              in_frame =
-                  frame_after_command this {new = bytes} old wf (address home) home.size same
-                    λ a lo hi.
-                      (is_unreachable this {scope = scope} old.in_frame wf a
-                          (inr (omega only (position, lo, hi))),
-                        inl (omega only (position, order.has_return, hi)));
-              saves_fp = saved _ (omega only) ∙ old.saves_fp;
-              saves_lr = saved _ (omega only) ∙ old.saves_lr;
-              has_image = saved _ (omega only position) ∙ old.has_image;
-              has_result_address = saved _ (omega only position) ∙ old.has_result_address;
-            };
+            is_laid_out =
+                layout_after bytes (address home) home.size same position.3 (omega only position);
             has_values = λ index v set.
                 by_equality index target
                   (λ eq.
@@ -277,25 +334,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                   λ differs.
                     let test : eqb index target ≡ false = grind_qf only differs in
                     let found = sym (ap (λ b. cond b (some value) (locals index)) test) ∙ set in
-                    let prior = ready.frame.has_values index v found in
-                    let facts = storage index v found in
-                    let sized =
-                      size_of_value (as_x86 this.prepared.context.declarations) v facts.home.type
-                        facts.home.size facts.is_of facts.has_size in
-                    let place = bounds index facts.home facts.is_home in
-                    let apart =
-                      disjoint index target facts.home home differs facts.is_home is_home in
-                    record {
-                      type = prior.type;
-                      home = prior.home;
-                      has_type_listed = prior.has_type_listed;
-                      is_home = prior.is_home;
-                      is_typed = prior.is_typed;
-                      holds = holds_as_x86 on_arm64 (
-                          holds_moves (bytes_from (address facts.home) bytes) facts.holds
-                            λ i inside.
-                              same _ (grind_qf only place) (omega only (apart, inside, sized)));
-                    };
+                    value_after bytes (address home) home.size same index v found
+                      λ other listed. disjoint index target other home differs listed is_home;
           }
 
       owed : (changed : Locals)
@@ -386,9 +426,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           let d = as_x86 this.prepared.context.declarations in
           let it =
             computed_gives (ctx_as_x86 this.prepared.context) locals
-              (IsPublic (Described this) h.memory) scene _ rv result act refl
-              (read_operands (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
-                h.memory locals scene refl storage)
+              (IsPublic (Described this) h.memory) scene _ rv result act refl reads
               (computed_agrees rv ∙ computed_it)
               (evaluate_as_x86 this.prepared.context on_arm64 locals rv ∙ acts) in
           (it.value, it.is_value,
@@ -530,53 +568,3 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
           by_action scope goal h pc cpu locals target home found command rest ready wf
             (λ changed. next changed h cpu) rv direct (rw is_home at code) action refl in
         run cur (rw (single_action rv direct action) at thread) memory frames touched current at_pc
-
-  -- A sequence can be checked from the tail back to the first assignment, with the
-  -- position of each statement determined by the actual size of the remaining code.
-  mod _ (scope : Scope this) (exits : List ℕ) (position : ℕ) (goal : GoalArm64 this)
-      (rest : Flow → Computation) where
-    abbrev code_for : Body → Code
-    code_for body =
-        compile_body this.host.places this.prepared.context this.prepared.plan this.prepared.result
-          body scope.top exits position
-
-    abbrev pub RunsBody : Body → Type 0
-    RunsBody body =
-        (from : ℕ)
-        → AtArm64 this.host.setting.image (code_for body) from
-        → (locals : Locals) (h : Heap) (cpu : Cpu Registers) → Ready this scope locals h.memory cpu
-        → At this goal scope.frames
-            (run_body this.prepared.context (local_types this.prepared.f) body locals >>= rest) h
-            from cpu
-
-    pub before_assignment : (target : Local) (rv : Rvalue) (tail : Body) (command : Command)
-        → from_operands rv ≡ true
-        → simple this.prepared.context this.prepared.plan this.host.places (assign target rv)
-          ≡ some command
-        → RunsBody tail
-        → RunsBody (assign target rv ⨾ tail)
-    unfolding compile_body
-    before_assignment target rv tail command direct compiled later from placed locals h cpu ready =
-        let offset = position + size_of (code_for tail) in
-        let own =
-          compile_statement this.host.places this.prepared.context this.prepared.plan
-            this.prepared.result (assign target rv) scope.top exits offset in
-        let first_code =
-          simple_code this (assign target rv) command scope.top exits offset compiled in
-        let aligned : size_of own % 4 ≡ 0 =
-          rw first_code (size_of_command_code_mod4 this.host.places command) in
-        let early = no_late_method target rv direct in
-        let (first, after) = split_arm64 own (code_for tail) aligned (rw early at placed) in
-        let follow = and_then (run_body this.prepared.context (local_types this.prepared.f) tail) in
-        let run =
-          statement_runs this {scope = scope} {statement = assign target rv} {command = command}
-            {Goal = goal} {locals = locals} {h = h} {pc = from} {cpu = cpu} exits offset
-            (λ flow. follow flow >>= rest) compiled
-            (assignment_done scope target rv command direct compiled) first ready
-            λ changed heap current. later (past own from) after changed heap current in
-        rw (early,
-            bind_assoc
-              (run_statement this.prepared.context (local_types this.prepared.f) (assign target rv)
-                locals)
-              follow rest)
-          run

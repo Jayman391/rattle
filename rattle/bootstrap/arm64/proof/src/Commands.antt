@@ -13,7 +13,7 @@ from RattleArm64.Processor use Abi, arm64
 from RattleArm64.Step use Registers, all_read, all_write, exec_instr, read_sp, write_xzr
 from RattleArm64.Syntax use add_sub_shift, bitfield, mul_add_sub, ubfm
 from RattleArm64.Words use Condition, cond_holds, lsl, sub_with_borrow, trunc
-from RattleFunction.Processor use Cpu, Setting
+from RattleFunction.Processor use Cpu, Image, Setting
 from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Simulation use Reaches, State, plain_rights
 from RattleLanguage.Bytes use in_range, range
@@ -25,13 +25,14 @@ from RattleMini.Streams use down, fill, up
 from RattleMini.Words use
     Command, Word, branch, copy, fill_bytes, move_bytes, number, skip, spread, store, store_long,
     ◌⨾◌
-from RattleMiniArm64.A64 use is_chain, jump_if_zero, r_acc, r_fp, r_sec, r_tp, reload, spill
+from RattleMiniArm64.A64 use
+    compared, into, is_chain, jump_if_zero, r_acc, r_fp, r_sec, r_tp, reload, skipping, spill
 from RattleMiniArm64.Code use
     emit, jump, jump_if_size, jump_size, lea_above, load_at, mov64, mov_reg, nothing, scratch0,
     scratch1, store_at
 from RattleMiniArm64.Commands use
-    Wanted, command_code, copying, either_way, filling, from_acc, in_order, in_registers, jump_over,
-    moves, spreading
+    Wanted, branch_code, command_code, copying, either_way, filling, from_acc, in_order,
+    in_registers, jump_over, moves, spreading
 from RattleMiniArm64.Streams use all_down, all_filled, all_up, bytes_up, r_dst, r_len, r_src
 from RattleMiniArm64Proof.A64 use
     into_runs, jump_if_zero_runs, size_of_compared_mod4, size_of_into_mod4, size_of_jump_if_mod4,
@@ -44,9 +45,9 @@ from RattleMiniArm64Proof.A64.State use
     working_is_kept
 from RattleMiniArm64Proof.Decode use rt_add_sub_shift64, rt_mul_add_sub64, rt_ubfm64
 from RattleMiniArm64Proof.Placed use
-    AtArm64, ends_low_arm64, first_arm64, jump_at, jump_if_at, moved_arm64, size_of_add_imm_mod4,
-    size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4, size_of_load_at_mod4,
-    size_of_mov64_mod4, size_of_store_at_mod4, split_arm64, was_given_arm64
+    AtArm64, ends_low_arm64, first_arm64, jump_at, jump_if_at, moved_arm64, rest_arm64,
+    size_of_add_imm_mod4, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
+    size_of_load_at_mod4, size_of_mov64_mod4, size_of_store_at_mod4, split_arm64, was_given_arm64
 from RattleMiniArm64Proof.Step use
     Runs, SameMeta, emit_runs, jump_if_runs, jump_runs, lea_above_runs, load_at_runs, load_lt_2_64,
     mov64_runs, mov_reg_runs, runs_nothing, same_meta_refl, same_meta_trans, store_at_runs
@@ -60,7 +61,7 @@ from RattleMiniProof.Machine.Commands.Moves use widest_fits
 from RattleMiniProof.Machine.Commands.Steps use byte_count-range
 from RattleMiniProof.Machine.Commands.Written use Written, is_written, nothing_written, written_more
 from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, joined, value, written
-from RattleMiniProof.Machine.Placed use past, past-join, size_of-nothing
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-join, size_of-nothing
 from RattleMiniProof.Machine.Words use value_is_word
 from native.Bool use eqb, leb, ltb
 from native.Nat use mod-eq-sub-mod, mod-eq_of_lt, mod-lt, mul-suc, one-mul
@@ -184,6 +185,47 @@ size_of_jump_if_zero_mod4 places word depth distance =
     size_of_skipping_mod4 _ _ depth distance (size_of_compared_mod4 places word depth)
       (size_of_into_mod4 places word)
 
+-- The encoded jump certifies the size of the skipped arm, even if that arm
+-- returns before ever reaching its end.
+skip_aligned : {image : Image} {from : ℕ} (places : Places) (test : Word) (distance : ℕ)
+    → AtArm64 image (jump_if_zero places test 0 distance) from
+    → distance % 4 ≡ 0
+unfolding skipping
+skip_aligned {image} {from} places test distance = check (compared places test 0) refl
+  where
+    check : (found : Option (Code × Condition))
+        → compared places test 0 ≡ found
+        → AtArm64 image (skipping found (into places test) 0 distance) from
+        → distance % 4 ≡ 0
+    check (some it) has code =
+        (jump_if_at it.1 distance (rest_arm64 (size_of_compared_mod4 places test 0 it has) code)).0
+    check none _ code =
+        (jump_if_at Condition.eq distance (
+          rest_arm64 (size_of_emit_mod4 _)
+            (rest_arm64 (size_of_into_mod4 places test r_acc 0) code))).0
+
+pub split_branch : {image : Image} {from : ℕ} (places : Places) (test : Word) (first second : Code)
+    → AtArm64 image (branch_code places test first second) from
+    → let over = jump_over (size_of second) in
+      let skips = first ++ over in
+      let check = jump_if_zero places test 0 (size_of skips) in
+      let start = past check from in
+      AtArm64 image check from
+      × AtArm64 image first start
+      × AtArm64 image over (past first start)
+      × AtArm64 image second (past skips start)
+split_branch places test first second placed =
+    let over = jump_over (size_of second) in
+    let skips = first ++ over in
+    let (check, rest) = split_arm64 _ _ (size_of_jump_if_zero_mod4 places test 0 _) placed in
+    let aligned = skip_aligned places test (size_of skips) check in
+    let (early, late) = split_arm64 skips second aligned rest in
+    let (body, placed_over) =
+      split_arm64 first over
+        (omega only (aligned, size_of-join first over, size_of_jump_over_mod4 (size_of second)))
+        early in
+    (check, body, placed_over, late)
+
 pub size_of_command_code_mod4 :
     (places : Places) (cmd : Command) → size_of (command_code places cmd) % 4 ≡ 0
 unfolding command_code RattleMini.Code.nothing
@@ -214,7 +256,7 @@ size_of_command_code_mod4 places (fill_bytes _ _ _) =
 size_of_command_code_mod4 places (spread _ size count) =
     size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) (size_of_spreading_mod4 size count)
 
-kept_is_saved : {stack depth : ℕ} {s t : Cpu Registers} → Kept stack depth s t → KeptSaved s t
+pub kept_is_saved : {stack depth : ℕ} {s t : Cpu Registers} → Kept stack depth s t → KeptSaved s t
 kept_is_saved k = record { words = k.words; cpu_bytes = k.cpu_bytes; gpr = k.gpr; state = k.state }
 
 kept_of_parts : {stack depth : ℕ} {s t : Cpu Registers}
@@ -1339,30 +1381,36 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
       ∙ at.has_bytes (source + i)
           (station.reads (source + i) (all _ (omega only) (omega only inside))).2
 
-  passes : (distance from : ℕ) (cur : State (arm64 abi))
+  pub passes : (distance from : ℕ) (cur : State (arm64 abi))
       → AtArm64 setting.image (jump_over distance) from
       → cur.cpu.registers.pc ≡ from
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
       → ((later : State (arm64 abi))
           → SameMeta cur later
           → later.cpu.bytes ≡ cur.cpu.bytes
           → later.cpu.registers.pc ≡ past (jump_over distance) from + distance
-          → ((i : ℕ) → later.cpu.registers.x i ≡ cur.cpu.registers.x i)
-          → SameStateRegs cur.cpu.registers later.cpu.registers
+          → (past (jump_over distance) from + distance) % 4 ≡ 0
+          → KeptSaved cur.cpu later.cpu
           → Reaches (arm64 abi) setting Goal later)
       → Reaches (arm64 abi) setting Goal cur
   unfolding jump_over RattleMini.Code.nothing
-  passes zero from cur _ at_pc next = runs_nothing from cur at_pc λ later m pc eq.
-      next later m (ap (λ (c : Cpu Registers). c.bytes) eq)
-        (subst (λ p. later.cpu.registers.pc ≡ p) (omega only size_of-nothing) pc)
-        (λ i. ap (λ (c : Cpu Registers). c.registers.x i) eq)
-        (same_state_of_reg_eq (ap (λ (c : Cpu Registers). c.registers) eq))
-  passes (suc less) from cur placed at_pc next =
-      let (_, _, sz_j, _) = jump_at (suc less) placed in
+  passes zero from cur placed at_pc words bytes next =
+      next cur same_meta_refl refl (omega only (at_pc, size_of-nothing))
+        (omega only (placed.aligned, size_of-nothing)) (kept_saved_refl words bytes)
+  passes (suc less) from cur placed at_pc words bytes next =
+      let (aligned, _, sz_j, _) = jump_at (suc less) placed in
       jump_runs (suc less) from cur placed at_pc λ later m b r.
         next later m b
           (subst (λ p. later.cpu.registers.pc ≡ p) (omega only sz_j)
             (ap (λ (rg : Registers). rg.pc) r))
-          (λ i. ap (λ (rg : Registers). rg.x i) r) (same_state_of_reg_eq r)
+          (omega only (placed.aligned, aligned, sz_j))
+          (record {
+            words = subst⁻¹ WordsWellFormed r words;
+            cpu_bytes = subst⁻¹ BytesWellFormed b bytes;
+            gpr = λ i _. ap (λ (rg : Registers). rg.x i) r;
+            state = same_state_of_reg_eq r;
+          })
 
   pub command_runs :
       {base_now : State (arm64 abi)} (station : Station setting base_now) (command : Command)
@@ -1395,14 +1443,8 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
       let done =
         past-join (jump_if_zero station.frame.places test 0 (size_of ca)) (ca ++ cb) from
         ∙ past-join ca cb _ in
-      let (p_jif, r1) =
-        split_arm64 _ _ (size_of_jump_if_zero_mod4 station.frame.places test 0 _) placed in
-      let (p_ca, p_cb) =
-        split_arm64 ca cb
-          (size_of_join_mod4 _ _ (size_of_command_code_mod4 station.frame.places a)
-            (size_of_jump_over_mod4 (size_of cb)))
-          r1 in
-      let (p_a, p_over) = split_arm64 _ _ (size_of_command_code_mod4 station.frame.places a) p_ca in
+      let (p_jif, p_a, p_over, p_cb) =
+        split_branch station.frame.places test (command_code station.frame.places a) cb placed in
       let stn = station_same {setting = setting} meta station in
       jump_if_zero_runs stn bytes test 0 (size_of ca) from can.0 p_jif at at_pc
         (λ is_zero st1 m1 pc1 ch1.
@@ -1422,33 +1464,27 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
           let k1 = kept_is_saved (working_is_kept ch1) in
           let at1 = still_at at (working_is_kept ch1) in
           command_runs station a bytes _ st1 (same_meta_trans meta m1) (can.1 not_zero) p_a at1 pc1
-            λ st2 m2 pc2 (at2, k2). passes (size_of cb) _ st2 p_over pc2 λ st3 m3 b3 pc3 x3 st3_eq.
-              let k3 : KeptSaved st2.cpu st3.cpu = record {
-                words = (λ i lt. subst (λ v. v < 2 ^ 64) (sym (x3 i)) (k2.words.0 i lt),
-                    subst (λ v. v < 2 ^ 64) (sym st3_eq.0) k2.words.1);
-                cpu_bytes = subst BytesWellFormed (sym b3) k2.cpu_bytes;
-                gpr = λ i _. x3 i;
-                state = st3_eq;
-              } in
-              let at3 : IsAt station.frame station.stack (after station.frame a bytes) st3.cpu =
-                record {
-                  words = k3.words;
-                  cpu_bytes = k3.cpu_bytes;
-                  pointer = k3.gpr r_fp refl ∙ at2.pointer;
-                  thread = k3.gpr r_tp refl ∙ at2.thread;
-                  stack_pointer = k3.state.0 ∙ at2.stack_pointer;
-                  image = at2.image;
-                  has_bytes = λ addr aside. ap (λ f. f addr) b3 ∙ at2.has_bytes addr aside;
-                } in
-              next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
-                (pc3 ∙ sym (done ∙ ap (past cb) (past-join _ _ _)))
-                (subst⁻¹
-                    (λ it.
-                      IsAt station.frame station.stack
-                        (cond it (after station.frame b bytes) (after station.frame a bytes))
-                        st3.cpu)
-                    {y = false} (grind_qf only not_zero) at3,
-                  kept_saved_trans k1 (kept_saved_trans k2 k3))
+            λ st2 m2 pc2 (at2, k2).
+              passes (size_of cb) _ st2 p_over pc2 k2.words k2.cpu_bytes λ st3 m3 b3 pc3 _ k3.
+                let at3 : IsAt station.frame station.stack (after station.frame a bytes) st3.cpu =
+                  record {
+                    words = k3.words;
+                    cpu_bytes = k3.cpu_bytes;
+                    pointer = k3.gpr r_fp refl ∙ at2.pointer;
+                    thread = k3.gpr r_tp refl ∙ at2.thread;
+                    stack_pointer = k3.state.0 ∙ at2.stack_pointer;
+                    image = at2.image;
+                    has_bytes = λ addr aside. ap (λ f. f addr) b3 ∙ at2.has_bytes addr aside;
+                  } in
+                next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                  (pc3 ∙ sym (done ∙ ap (past cb) (past-join _ _ _)))
+                  (subst⁻¹
+                      (λ it.
+                        IsAt station.frame station.stack
+                          (cond it (after station.frame b bytes) (after station.frame a bytes))
+                          st3.cpu)
+                      {y = false} (grind_qf only not_zero) at3,
+                    kept_saved_trans k1 (kept_saved_trans k2 k3))
   command_runs station (store w to a) bytes from cur meta (can_to, can_a, all) placed at at_pc
         next =
       let target = value station.frame bytes to in

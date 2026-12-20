@@ -25,11 +25,10 @@ from RattleMini.Objects use alignment, size
 use RattleMini.Operands
 use RattleMini.Simple
 from RattleMini.Statements.Calls use Passed, a_number, as_word, or_invalid
-from RattleMini.Words use Word, below, store
-from RattleMiniArm64.A64 use jump_if_zero
+from RattleMini.Words use below, store
 from RattleMiniArm64.Code use
     Code, given, invalid, is_valid, jump, jump_back, jump_size, nothing, size_of, ◌++◌
-from RattleMiniArm64.Commands use command_code, jump_over
+from RattleMiniArm64.Commands use branch_code, command_code, jump_over
 from RattleMiniArm64.Statements.Atomics use
     exchange_code, fence_code, fetch_code, load_code, update_code
 from RattleMiniArm64.Statements.Calls use
@@ -41,15 +40,10 @@ from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], ◌++◌ as append, ◌∷◌
 from std.Option use Option, none, some
 
+abbrev pub before : (second : Code) (position : ℕ) → ℕ
+before second position = position + size_of second + size_of (jump_over (size_of second))
+
 mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
-  unfoldable pub branch : (test : Word) (if_nonzero if_zero : Code) → Code
-  branch test first second =
-      let skips = first ++ jump_over (size_of second) in
-      jump_if_zero places test 0 (size_of skips) ++ skips ++ second
-
-  abbrev pub before : (second : Code) (position : ℕ) → ℕ
-  before second position = position + size_of second + size_of (jump_over (size_of second))
-
   unfoldable pub in_words : Runtime → List Operand → (more : List Passed) → Home → Option Code
   in_words routine operands more home =
       bind (traverse (as_word context plan) operands)
@@ -120,7 +114,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
         elim (Operands.read context plan places condition) [
           | some test ↦
               let later = run_body on_false top exits position in
-              branch test.low (run_body on_true top exits (before later position)) later
+              branch_code places test.low (run_body on_true top exits (before later position)) later
           | none ↦ invalid
         ]
     run_statement (switch a arms) top exits position = elim (bits_of places context plan result a) [
@@ -155,7 +149,8 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     run_arms (otherwise body) _ _ top exits position = run_body body top exits position
     run_arms (arm keys body rest) is_long bits top exits position =
         let later = run_arms rest is_long bits top exits position in
-        branch (is_one_of is_long bits keys) (run_body body top exits (before later position)) later
+        branch_code places (is_one_of is_long bits keys)
+          (run_body body top exits (before later position)) later
 
 mod _ (declarations : Declarations) (places : Places) where
   unfoldable pub compiled_in : Context → Function → (start : ℕ) → Option Code

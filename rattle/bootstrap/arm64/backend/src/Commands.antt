@@ -92,13 +92,15 @@ mod _ (places : Places) where
   copying false size to from =
       in_registers [ (r_len, number size), (r_dst, to), (r_src, from) ] 0 ++ all_up
 
+  abbrev pub branch_code : Word → Code → Code → Code
+  branch_code test first second =
+      let skips = first ++ jump_over (size_of second) in
+      jump_if_zero places test 0 (size_of skips) ++ skips ++ second
+
   unfoldable pub command_code : Command → Code
   command_code skip = nothing
   command_code (first ⨾ rest) = command_code first ++ command_code rest
-  command_code (branch test a b) =
-      let second = command_code b in
-      let first = command_code a ++ jump_over (size_of second) in
-      jump_if_zero places test 0 (size_of first) ++ first ++ second
+  command_code (branch test a b) = branch_code test (command_code a) (command_code b)
   command_code (store w to a) =
       in_registers [ (r_dst, to), (r_acc, a) ] 0 ++ store_at w r_dst 0 r_acc
   command_code (store_long to a b) =

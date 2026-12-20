@@ -409,14 +409,15 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → a < 2 ^ 47
   writable_low a wf ok = omega only (wf.is_mapped a (grind_qf only ok))
 
-  is_aside_of : (address : ℕ) → is_temporary address ≡ false → IsAside stack_pointer 0 address
+  pub is_aside_of : (address : ℕ) → is_temporary address ≡ false → IsAside stack_pointer 0 address
   is_aside_of _ is_not = grind_qf only (is_not, is_ordered.has_reserve)
 
-  station_of :
+  unfoldable pub station_of :
       {scope : Scope} {bytes : ℕ → ℕ} (cur : State (arm64 (mini_abi image_base this.host.places)))
       → IsLaidOut scope cur.memory bytes
       → IsValid (arm64 (mini_abi image_base this.host.places)) this.host.setting cur
       → Station this.host.setting cur
+  unfolding readable_low writable_low
   station_of {scope} cur frame valid =
       let wf = valid.0 in
       let h : Heap = record { memory = cur.memory; touched = cur.touched } in
@@ -448,7 +449,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             grind_qf only (may, is_ordered.has_frame, is_ordered.has_plan));
       }
 
-  is_at_of : {cpu : Cpu Registers}
+  pub is_at_of : {cpu : Cpu Registers}
       → HasRegisters cpu
       → BytesWellFormed cpu.bytes
       → load 8 (frame_pointer - image_depth) cpu.bytes ≡ image_base
