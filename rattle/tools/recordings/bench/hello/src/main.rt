@@ -1,0 +1,36 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writes "hello" and a newline to its output, once. As in `hello.c`, a write that takes fewer than
+//! all six bytes is not tried again: the status is then 1.
+
+#![never_panics]
+
+use std::io;
+
+const OUTPUT: u32 = 1;
+
+fn say() -> u8
+    requires io { [] ≡ io.old }
+    always io { specs.Own specs.Saying io.log }
+    ensures io { specs.Exits result io.new }
+{
+    match io::write(OUTPUT, b"hello\n") {
+        Ok(written) => {
+            if written == 6 {
+                0
+            } else {
+                1
+            }
+        }
+        Err(_) => 1,
+    }
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own specs.Saying io.log }
+    ensures io { specs.Exits result (specs.all_calls io.log) }
+{
+    say()
+}

@@ -1,0 +1,18 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+# The crate above with proofs/Runs.antt planted, so it must not build: the checker has to refuse
+# Evidence.antt. runs/hello.strace is ../runs/hello.strace with one byte of the write changed
+# ("hellp"), and proofs/Runs.antt is converted from it with the same --keep write:1.
+# Named `hello` so the modules keep the names (Rattle.hello...) that the crate's proofs use.
+rattle_binary(
+    name = "hello",
+    proofs = ["proofs/Runs.antt"] + ["//tools/recordings/bench/hello:proofs/%s.antt" % it for it in ["Evidence", "Lib"]],
+    root = "//tools/recordings/bench/hello:src/main.rt",
+    specs = ["//tools/recordings/bench/hello:specs/Lib.antt"],
+    srcs = ["//tools/recordings/bench/hello:src/main.rt"],
+    tags = ["manual"],
+    deps = ["//library/std"],
+)

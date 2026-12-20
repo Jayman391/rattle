@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each recording in `Runs` meets the spec: its calls meet `Counting` after each call, as `main`'s
+-- `always io` claims, and its status and calls meet `Exits`, as `main`'s `ensures io` claims.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+use Rattle.wc_l.crate.proofs.Runs as Runs
+from Rattle.wc_l.crate.proofs.Steps use newlines_append
+use Rattle.wc_l.specs as specs
+from Rattle.wc_l.specs use lines_in
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, input_of
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use all
+from native.List use drop, get_or, length, take
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- `Claim` holds of the first `count` calls, of the first `count - 1`, and so on down to the first.
+abbrev pub UpTo : (List Exchange → Type 0) → List Exchange → ℕ → Type 0
+UpTo _ _ zero = Unit {0}
+UpTo Claim calls (suc count) = Claim (take (suc count) calls) × UpTo Claim calls count
+
+-- `Claim` holds of every prefix of `calls` that is not empty, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall Claim calls = UpTo Claim calls (length calls)
+
+-- The newlines read, counted one call at a time, so that a check never walks all of a long input at once.
+abbrev pub tally : List Exchange → ℕ
+tally [] = 0
+tally (call ∷ rest) = specs.newlines (input_of 0 call) + tally rest
+
+pub lines_tally : (calls : List Exchange) → lines_in calls ≡ tally calls
+unfolding lines_in
+lines_tally [] = refl
+lines_tally (call ∷ rest) =
+    newlines_append (input_of 0 call) (bytes_in 0 rest)
+    ∙ ap (λ n. specs.newlines (input_of 0 call) + n) (lines_tally rest)
+
+-- While it only reads: pass `refl` twice.
+pub reading_at : (calls : List Exchange)
+    → all specs.is_counting calls ≡ true
+    → bytes_out 1 calls ≡ []
+    → specs.Counting calls
+reading_at calls counts quiet =
+    (counts, specs.line (lines_in calls), ap (λ front. front ++ specs.line (lines_in calls)) quiet)
+
+-- Once it writes: the count is computed, and the output so far and `waiting` make its line.
+pub writing_at : (calls : List Exchange) (count : ℕ) (waiting : List ℕ)
+    → all specs.is_counting calls ≡ true
+    → tally calls ≡ count
+    → bytes_out 1 calls ++ waiting ≡ specs.line count
+    → specs.Counting calls
+writing_at calls count waiting counts tallied written =
+    (counts, waiting, written ∙ ap specs.line (sym (lines_tally calls ∙ tallied)))
+
+pub done_at : (calls : List Exchange) (count : ℕ)
+    → specs.Ended calls
+    → all specs.is_counting calls ≡ true
+    → all specs.has_succeeded calls ≡ true
+    → tally calls ≡ count
+    → bytes_out 1 calls ++ [] ≡ specs.line count
+    → specs.Done calls
+done_at calls count ended counts succeeded tallied written =
+    (ended, counts, succeeded, written ∙ ap specs.line (sym (lines_tally calls ∙ tallied)))
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+-- empty: a read of 0 bytes, and a write of "0\n".
+pub empty-ends : specs.Exits Runs.empty-status Runs.empty-calls
+empty-ends = inl (refl, done_at Runs.empty-calls 0
+  (take 0 Runs.empty-calls, get_or Runs.empty-calls 0 nothing, drop 1 Runs.empty-calls, refl, refl, refl, refl)
+  refl refl refl refl)
+
+pub empty-always : AtEachCall specs.Counting Runs.empty-calls
+empty-always = (writing_at (take 2 Runs.empty-calls) 0 [] refl refl refl,
+  (reading_at (take 1 Runs.empty-calls) refl refl, tt))
+
+-- small: a read of "hello\n", a read of 0 bytes, and a write of "1\n".
+pub small-ends : specs.Exits Runs.small-status Runs.small-calls
+small-ends = inl (refl, done_at Runs.small-calls 1
+  (take 1 Runs.small-calls, get_or Runs.small-calls 1 nothing, drop 2 Runs.small-calls, refl, refl, refl, refl)
+  refl refl refl refl)
+
+pub small-always : AtEachCall specs.Counting Runs.small-calls
+small-always = (writing_at (take 3 Runs.small-calls) 1 [] refl refl refl,
+  (reading_at (take 2 Runs.small-calls) refl refl,
+    (reading_at (take 1 Runs.small-calls) refl refl, tt)))
+
+-- big: 18 reads of 16384 bytes, a read of 5088, a read of 0 bytes, and a write of "1163\n".
+pub big-newlines : tally Runs.big-calls ≡ 1163
+big-newlines = refl
+
+pub big-ends : specs.Exits Runs.big-status Runs.big-calls
+big-ends = inl (refl, done_at Runs.big-calls 1163
+  (take 19 Runs.big-calls, get_or Runs.big-calls 19 nothing, drop 20 Runs.big-calls, refl, refl, refl, refl)
+  refl refl big-newlines refl)
+
+pub big-at-21 : specs.Counting (take 21 Runs.big-calls)
+big-at-21 = writing_at (take 21 Runs.big-calls) 1163 [] refl big-newlines refl
+
+pub big-at-20 : specs.Counting (take 20 Runs.big-calls)
+big-at-20 = reading_at (take 20 Runs.big-calls) refl refl
+
+pub big-at-19 : specs.Counting (take 19 Runs.big-calls)
+big-at-19 = reading_at (take 19 Runs.big-calls) refl refl
+
+pub big-at-18 : specs.Counting (take 18 Runs.big-calls)
+big-at-18 = reading_at (take 18 Runs.big-calls) refl refl
+
+pub big-at-17 : specs.Counting (take 17 Runs.big-calls)
+big-at-17 = reading_at (take 17 Runs.big-calls) refl refl
+
+pub big-at-16 : specs.Counting (take 16 Runs.big-calls)
+big-at-16 = reading_at (take 16 Runs.big-calls) refl refl
+
+pub big-at-15 : specs.Counting (take 15 Runs.big-calls)
+big-at-15 = reading_at (take 15 Runs.big-calls) refl refl
+
+pub big-at-14 : specs.Counting (take 14 Runs.big-calls)
+big-at-14 = reading_at (take 14 Runs.big-calls) refl refl
+
+pub big-at-13 : specs.Counting (take 13 Runs.big-calls)
+big-at-13 = reading_at (take 13 Runs.big-calls) refl refl
+
+pub big-at-12 : specs.Counting (take 12 Runs.big-calls)
+big-at-12 = reading_at (take 12 Runs.big-calls) refl refl
+
+pub big-at-11 : specs.Counting (take 11 Runs.big-calls)
+big-at-11 = reading_at (take 11 Runs.big-calls) refl refl
+
+pub big-at-10 : specs.Counting (take 10 Runs.big-calls)
+big-at-10 = reading_at (take 10 Runs.big-calls) refl refl
+
+pub big-at-9 : specs.Counting (take 9 Runs.big-calls)
+big-at-9 = reading_at (take 9 Runs.big-calls) refl refl
+
+pub big-at-8 : specs.Counting (take 8 Runs.big-calls)
+big-at-8 = reading_at (take 8 Runs.big-calls) refl refl
+
+pub big-at-7 : specs.Counting (take 7 Runs.big-calls)
+big-at-7 = reading_at (take 7 Runs.big-calls) refl refl
+
+pub big-at-6 : specs.Counting (take 6 Runs.big-calls)
+big-at-6 = reading_at (take 6 Runs.big-calls) refl refl
+
+pub big-at-5 : specs.Counting (take 5 Runs.big-calls)
+big-at-5 = reading_at (take 5 Runs.big-calls) refl refl
+
+pub big-at-4 : specs.Counting (take 4 Runs.big-calls)
+big-at-4 = reading_at (take 4 Runs.big-calls) refl refl
+
+pub big-at-3 : specs.Counting (take 3 Runs.big-calls)
+big-at-3 = reading_at (take 3 Runs.big-calls) refl refl
+
+pub big-at-2 : specs.Counting (take 2 Runs.big-calls)
+big-at-2 = reading_at (take 2 Runs.big-calls) refl refl
+
+pub big-at-1 : specs.Counting (take 1 Runs.big-calls)
+big-at-1 = reading_at (take 1 Runs.big-calls) refl refl
+
+pub big-always : AtEachCall specs.Counting Runs.big-calls
+big-always =
+    (big-at-21, (big-at-20, (big-at-19, (big-at-18, (big-at-17, (big-at-16, (big-at-15, (big-at-14, (big-at-13, (big-at-12, (big-at-11, (big-at-10, (big-at-9, (big-at-8, (big-at-7, (big-at-6, (big-at-5, (big-at-4, (big-at-3, (big-at-2, (big-at-1, (tt))))))))))))))))))))))

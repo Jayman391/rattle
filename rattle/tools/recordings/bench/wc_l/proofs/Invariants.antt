@@ -1,0 +1,24 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ◌≤◌
+from Rattle.wc_l.crate.given use count-given, newlines_in-given, write_all-given
+from Rattle.wc_l.specs use Reading, Writing, newlines
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record { loop-bytes = λ now. Writing now.io.now now.bytes.now }
+
+abbrev pub newlines_in {𝓁} : newlines_in-given {𝓁, _}
+newlines_in = record {
+  loop-byte = λ now.
+      (now.found + newlines now.byte-iterator ≡ newlines now.bytes.now)
+      × (now.found + length now.byte-iterator ≤ length now.bytes.now);
+}
+
+abbrev pub count {𝓁} : count-given {𝓁, _}
+count = record { loop-size = λ now. Reading now.io.now now.total × (length now.buffer ≡ 16384) }

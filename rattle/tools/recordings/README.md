@@ -39,3 +39,20 @@ With `--threads` it takes a `strace -f` recording, in which each line starts wit
 It needs x86-64 Linux 5.11 or later, and no `strace`. Like `x86-run --calls` it shows a failed call as a bare negative result. It shows the flags of an `openat` as one number, which the converter takes. It has none of the loader's calls, which start before the program does, and none of a program that the recorded one starts. [The tracer's page](../tracer/README.md#recording-a-programs-calls) has the rest of what it leaves out.
 
 With `--signals` it drops a line for a signal that the program took and survived, such as `--- SIGSEGV {...} ---` (a Java runtime takes one as it starts), and counts it in the header as `(signal)`. A run that a signal killed is still refused. A signal's effect on the program is then no part of the evidence.
+
+## Tests
+
+    python3 -m unittest                  # in this folder; no Bazel
+    bazel test //tools/recordings:all    # from the rattle/ folder, runs the same tests
+    sh bench/must_not_build.sh           # a recording with one byte changed must be refused
+    bash bench/bench_test.sh             # the benchmark's scripts; or bazel test //tools/recordings/bench:all
+
+The worked example is `bench/cat`, which is also rung 2 of the benchmark. Its crate was built, and its theorem checked, on x86-64 Linux. `must_not_build.sh` needs Bazel. It builds `bench/cat/planted`, which is `cat` with one byte of the `small` run's write changed, and passes only if the build fails with status 1 and its output names `Evidence.antt` and then `Runs.small-calls`, the planted run.
+
+`x86-model/x86-run/calls_check.sh` checks that `x86-run --calls` and `strace` give the same converted module for `cat`. It needs native x86-64 Linux 6.7 or later, `strace` and `lake`; run it from `x86-model/x86-run`:
+
+    sh calls_check.sh
+
+It changes to its own folder and builds the runner first. It records `cat` with both, and prints `ok` on success; on a mismatch it prints `differs: NAME` and the diff. It also checks that a threaded program is refused by the converter and that an unwritable `--calls` file gives the message "cannot write the calls to".
+
+`tools/tracer/tests/record_check.sh TRACER recordings.py` checks the same for `tracer record` and `strace`, that a shell's signal handler, child processes and threads write what `strace` sees, and that the converter takes the threads' recording with `--threads`. It needs native x86-64 Linux 5.11 or later, `strace` and `gcc`, and prints a `RESULT:` line for each of its four cases.

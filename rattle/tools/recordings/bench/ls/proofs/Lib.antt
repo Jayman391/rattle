@@ -1,0 +1,260 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+mod Lemmas
+mod Runs
+mod Evidence
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.ls.crate.needs use
+    lines-loop-name-preserved-goal, lines-returns-goal, list-close-2-always-goal,
+    list-close-3-always-goal, list-close-always-goal, list-openat-answer-always-goal,
+    list-print-requires-goal, list-read_all-requires-goal, list-returns-goal, main-returns-goal,
+    print-loop-bytes-preserved-goal, print-write-always-goal,
+    read_all-getdents64-answer-always-goal, read_all-loop-answer-preserved-goal,
+    read_all-returns-then-answer-lt0-goal, read_all-returns-then-count-eq0-goal,
+    terminated-returns-goal
+from Rattle.ls.crate.proofs.Lemmas use is_a_string, no_zero_step
+use Rattle.ls.specs as specs
+from Rattle.ls.specs use
+    Listing, Steps, closed, closed_errors, closed_output, closing, failed, finished, listed, opened,
+    printing, reading, refused, wrote
+use Rattle.std.contracts as std_contracts
+from Rattle.std.specs.Lemmas.Claims use only_own
+from Rattle.std.specs.System.Env use Takes, bytes_of
+from Rattle.std.specs.System.Io use Exchange, count_of, decode
+from Rattle.std.specs.System.Linux use Appends, is_string, request
+from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleStatements.Proofs.OwnCalls use own_steps
+from native.List use drop, drop_of_length-le, length
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, drop_next, drop_of_length-le, no_zero_step)
+
+-- ---- The path
+
+pub terminated-returns {𝓁} : terminated-returns-goal {𝓁}
+terminated-returns known string is =
+    let path = known.args.path.now in
+    let copied = equal_clones _ _ known.extend_from_slice.ensures.value.1 in
+    let filled : known.borrow-extend_from_slice.new ≡ path =
+      known.extend_from_slice.ensures.value.2 ∙ λ i. known.new-string.ensures.value i ++ copied i in
+    let whole : string ≡ path ++ [ 0 ] = cc (is, known.push.ensures.value, filled) in
+    let all : specs.no_zero path ≡ true = grind auto in
+    let short : length path < 4096 = omega in
+    (whole, subst (λ it. is_string it ≡ true) (sym whole) (is_a_string path all short))
+
+-- ---- The text
+
+pub lines-loop-name-preserved {𝓁} : lines-loop-name-preserved-goal {𝓁}
+lines-loop-name-preserved known =
+    let copied = equal_clones _ _ known.extend_from_slice.ensures.value.1 in
+    let grew : known.borrow-push.new ≡ (known.loop-name.text ++ known.as_slice.result.now) ++ [ 10 ] =
+      cc (copied, known.extend_from_slice.ensures.value.2, known.push.ensures.value) in
+    grind (auto, append_assoc, grew)
+
+pub lines-returns {𝓁} : lines-returns-goal {𝓁}
+lines-returns known = grind (auto, append-nil)
+
+-- ---- The calls
+
+after_open : {path string : List ℕ} {before after : List Exchange}
+    → [] ≡ before
+    → string ≡ path ++ [ 0 ]
+    → (it : Appends (request "openat" [ 0xffffff9c, 0x90900, 0 ] [ string ]) before after)
+    → (answer : ℤ)
+    → it.call.result ≡ answer
+    → Listing path after
+after_open empty is_whole it (pos file) is =
+    (reading file,
+      opened _ _ it.call file empty it.is_next
+        (0x90900, inr refl,
+          it.is_call.0 ∙ ap (λ sent. request "openat" [ 0xffffff9c, 0x90900, 0 ] [ sent ]) is_whole)
+        is)
+after_open empty is_whole it (negsuc error) is =
+    (failed,
+      refused _ _ it.call error empty it.is_next
+        (0x90900, inr refl,
+          it.is_call.0 ∙ ap (λ sent. request "openat" [ 0xffffff9c, 0x90900, 0 ] [ sent ]) is_whole)
+        is)
+
+after_listing : {path : List ℕ} {file : ℕ} {before after : List Exchange}
+    → Steps path before (reading file)
+    → (it : Appends (request "getdents64" [ file, 32768 ] []) before after)
+    → Steps path after (reading file)
+after_listing so_far it = listed _ _ it.call _ 32768 so_far it.is_next it.is_call.0
+
+after_close : {path : List ℕ} {file : ℕ} {before after : List Exchange} (names : List (List ℕ))
+    → Steps path before (reading file)
+    → specs.ascends [] names ≡ true
+    → (it : Appends (request "close" [ file ] []) before after)
+    → Steps path after (printing (specs.lines names))
+after_close names so_far sorted it = closed _ _ it.call _ names so_far it.is_next it.is_call.0 sorted
+
+after_output : {path : List ℕ} {before after : List Exchange}
+    → Steps path before (printing [])
+    → (it : Appends (request "close" [ 1 ] []) before after)
+    → Steps path after closing
+after_output so_far it = closed_output _ _ it.call so_far it.is_next it.is_call.0
+
+after_errors : {path : List ℕ} {before after : List Exchange}
+    → Steps path before closing
+    → (it : Appends (request "close" [ 2 ] []) before after)
+    → Steps path after finished
+after_errors so_far it = closed_errors _ _ it.call so_far it.is_next it.is_call.0
+
+-- ---- read_all
+
+pub read_all-getdents64-answer-always {𝓁} : read_all-getdents64-answer-always-goal {𝓁}
+read_all-getdents64-answer-always known =
+    own_steps λ _ it. (_, after_listing known.loop-answer.invariant it)
+
+pub read_all-returns-then-answer-lt0 {𝓁} : read_all-returns-then-answer-lt0-goal {𝓁}
+read_all-returns-then-answer-lt0 known = record {
+  plain = tt;
+  io = after_listing known.loop-answer.invariant known.getdents64-answer.ensures.io.0;
+}
+
+pub read_all-returns-then-count-eq0 {𝓁} : read_all-returns-then-count-eq0-goal {𝓁}
+read_all-returns-then-count-eq0 known = record {
+  plain = tt;
+  io = after_listing known.loop-answer.invariant known.getdents64-answer.ensures.io.0;
+}
+
+pub read_all-loop-answer-preserved {𝓁} : read_all-loop-answer-preserved-goal {𝓁}
+read_all-loop-answer-preserved known =
+    after_listing known.loop-answer.invariant known.getdents64-answer.ensures.io.0
+
+-- ---- print
+
+abbrev Errno : Type 0
+Errno = std_contracts.io-Errno-Value
+
+abbrev as_result : ℤ → Result ℕ Errno
+as_result = decode Ok λ code. Err (record { field-0 = code })
+
+was_count : (answer : ℤ) (count : ℕ) → as_result answer ≡ Ok count → answer ≡ pos count
+was_count (pos own) count is = let same : own ≡ count = cc only is in ap pos same
+was_count (negsuc _) _ is = absurd (cc only is)
+
+pub print-write-always {𝓁} : print-write-always-goal {𝓁}
+print-write-always known = own_steps λ _ it. (_, wrote _ _ _ known.loop-bytes.invariant it)
+
+pub print-loop-bytes-preserved {𝓁} : print-loop-bytes-preserved-goal {𝓁}
+print-loop-bytes-preserved known =
+    let (it, is_result) = known.write.ensures.io in
+    let counts = was_count it.call.result _ (sym is_result ∙ known.in-Ok.is) in
+    let waiting = known.loop-bytes.bytes.now in
+    subst (λ left. Steps known.args.path.now known.write.io (printing left))
+      (ap (λ answer. drop (count_of (record it.call { result = answer })) waiting) counts
+        ∙ sym known.split_at-bytes.ensures.rest)
+      (wrote _ _ waiting known.loop-bytes.invariant it)
+
+-- ---- list
+
+pub list-openat-answer-always {𝓁} : list-openat-answer-always-goal {𝓁}
+list-openat-answer-always known =
+    let is_whole =
+      known.as_slice.ensures.value
+      ∙ (known.terminated-string.ensures.value known.in-Some.field-0 known.in-Some.is).0 in
+    own_steps λ _ it. after_open known.requires.io is_whole it it.call.result refl
+
+pub list-read_all-requires {𝓁} : list-read_all-requires-goal {𝓁}
+list-read_all-requires known =
+    let is_whole =
+      known.as_slice.ensures.value
+      ∙ (known.terminated-string.ensures.value known.in-Some.field-0 known.in-Some.is).0 in
+    let (it, gave) = known.openat-answer.ensures.io in
+    let is_file =
+      known.descriptor-file.ensures.value known.in-Some-descriptor.field-0
+        known.in-Some-descriptor.is in
+    record {
+      plain = tt;
+      io =
+          opened _ _ it.call _ known.requires.io it.is_next
+            (0x90900, inr refl,
+              it.is_call.0
+              ∙ ap (λ sent. request "openat" [ 0xffffff9c, 0x90900, 0 ] [ sent ]) is_whole)
+            (sym gave.0 ∙ is_file);
+    }
+
+pub list-close-always {𝓁} : list-close-always-goal {𝓁}
+list-close-always known =
+    let sorted = known.check.ensures.value known.if-not-check.is in
+    own_steps λ _ it.
+      (_, after_close known.as_slice-2.result.now known.read_all.ensures.io sorted it)
+
+pub list-print-requires {𝓁} : list-print-requires-goal {𝓁}
+list-print-requires known =
+    let names = known.as_slice-2.result.now in
+    let sorted = known.check.ensures.value known.if-not-check.is in
+    let is_text : specs.lines names ≡ known.as_slice-4.result.now =
+      sym
+        (known.as_slice-4.ensures.value
+          ∙ known.lines-text.ensures.value
+          ∙ ap specs.lines (known.as_slice-3.ensures.value ∙ sym known.as_slice-2.ensures.value)) in
+    record {
+      plain = tt;
+      io =
+          subst (λ left. Steps known.args.path.now known.close.io (printing left)) is_text
+            (after_close names known.read_all.ensures.io sorted known.close.ensures.io.0);
+    }
+
+pub list-close-2-always {𝓁} : list-close-2-always-goal {𝓁}
+list-close-2-always known =
+    own_steps λ _ it. (_, after_output (known.print.ensures.io known.if-not-print.is) it)
+
+pub list-close-3-always {𝓁} : list-close-3-always-goal {𝓁}
+list-close-3-always known =
+    let output =
+      after_output (known.print.ensures.io known.if-not-print.is) known.close-2.ensures.io.0 in
+    own_steps λ _ it. (_, after_errors output it)
+
+pub list-returns {𝓁} : list-returns-goal {𝓁}
+list-returns known =
+    let output =
+      after_output (known.print.ensures.io known.if-not-print.is) known.close-2.ensures.io.0 in
+    record { plain = tt; io = inl (refl, after_errors output known.close-3.ensures.io.0) }
+
+-- ---- main
+
+less_one :
+    (old new : List (List ℕ)) (taken : Option (List ℕ)) → Takes old taken new → drop 1 old ≡ new
+less_one _ _ (Some _) it = ap (drop 1) it
+less_one _ _ None it = ap (drop 1) it.0 ∙ sym it.1
+
+is_given :
+    {given first : List (List ℕ)} (program : Option (List ℕ)) (rest later : List (List ℕ))
+    (path : List ℕ)
+    → first ≡ given
+    → Takes first program rest
+    → rest ≡ path ∷ later
+    → path ≡ specs.path_of given
+is_given program rest later path are_given took_program took =
+    sym
+      (ap specs.first_or_none
+        (ap (drop 1) (sym are_given) ∙ less_one _ rest program took_program ∙ took))
+
+pub main-returns {𝓁} : main-returns-goal {𝓁}
+main-returns known _ ends =
+    let took =
+      subst
+        (λ it. Takes known.borrow-next_bytes.new (bytes_of it) known.borrow-next_bytes-2.new)
+        known.in-Some.is known.next_bytes-path.ensures.value in
+    let is_path =
+      is_given (bytes_of known.next_bytes-_program.result) known.borrow-next_bytes.new
+        known.borrow-next_bytes-2.new known.in-Some.field-0.now known.args-arguments.ensures.value
+        known.next_bytes-_program.ensures.value took in
+    rw (only_own ends) (record {
+      plain = tt;
+      io =
+          subst (λ path. specs.Exits path known.list.result known.list.io) is_path
+            known.list.ensures.io;
+    })

@@ -1,0 +1,27 @@
+-- Facts about the spec that the proofs of the program use.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.ls.specs use no_zero
+from Rattle.std.specs.Lemmas.Io use length_joined
+from Rattle.std.specs.System.Linux use ends_at_first_zero, is_string
+from native.Bool use leb
+from native.List use length
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub no_zero_step : (byte : ℕ) (rest : List ℕ) → 0 < byte → no_zero (byte ∷ rest) ≡ no_zero rest
+no_zero_step zero _ positive = absurd (omega only positive)
+no_zero_step (suc _) _ _ = refl
+
+ends_after : (path : List ℕ) → no_zero path ≡ true → ends_at_first_zero (path ++ [ 0 ]) ≡ true
+ends_after [] _ = refl
+ends_after (zero ∷ _) never = absurd (cc only never)
+ends_after (suc _ ∷ rest) all = ends_after rest all
+
+-- A path with no zero, and a zero after it, is a string as `openat` takes it.
+pub is_a_string :
+    (path : List ℕ) → no_zero path ≡ true → length path < 4096 → is_string (path ++ [ 0 ]) ≡ true
+is_a_string path all short =
+    let fits : leb (length (path ++ [ 0 ])) 4096 ≡ true = grind (length_joined path [ 0 ]) in
+    λ i. ends_after path all i && fits i

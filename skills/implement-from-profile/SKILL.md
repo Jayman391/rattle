@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # Implementing a binary in Rattle
 
-The implementation is an ordinary Rattle crate. The proof covers "the rewrite meets the spec". "The spec matches the old binary" is only evidence: each recorded run of the binary is checked against the draft spec by AnTT, through `rattle/tools/recordings/recordings.py`. For the tool, see `rattle/tools/recordings/README.md`. For Rattle and AnTT, use the `rattle` and `antt` skills, which this page does not repeat.
+The implementation is an ordinary Rattle crate. The proof covers "the rewrite meets the spec". "The spec matches the old binary" is only evidence: each recorded run of the binary is checked against the draft spec by AnTT, through `rattle/tools/recordings/recordings.py`. For the tool, see `rattle/tools/recordings/README.md`. The worked example is `rattle/tools/recordings/bench/cat`. For Rattle and AnTT, use the `rattle` and `antt` skills, which this page does not repeat.
 
 Recordings are evidence about the runs recorded, and nothing more. A passing build does not show that the implementation equals the original binary.
 
@@ -22,12 +22,13 @@ Never end a session with a passing proof of a spec that no recorded run was chec
 3. Read the calls together and agree on `--keep`, such as `read:0,write:1`. Convert with `recordings.py convert`. A descriptor number alone can keep calls that are not the program's: when output is closed, the loader's own `read(1, ...)` matches `read:1`. Read the dropped counts in the header of the output, and look at each kept call. Never narrow `--keep` just to get past a refusal: narrow it only with the person's agreement, and list it in the final report. A refused error name on a `write` can be added to `LINUX_ERRNO` by hand. A failed `read` on a kept descriptor is refused, and no `LINUX_ERRNO` entry fixes that.
 4. Draft `specs/Lib.antt` with the person, starting from what the claim must not allow ("Settle the claim" in `skills/rattle/references/large.md`).
 5. Write `proofs/Evidence.antt`, one statement per run for `always` and one for `ensures`, and build. Declare `Runs` and `Evidence` with `mod` lines in `proofs/Lib.antt`. If the build refuses a run, the spec or the evidence is wrong, or the program differs from the recording; find which with the person, fix it and build again.
-6. Plant a wrong run (edit a copy of a recording, such as one output byte) and confirm that the build refuses it. Check it in as a variant that must not build: a second package, `planted/` in the crate's folder, with its own `proofs/Runs.antt`, taking the rest of the crate by label (`exports_files` in the crate's `BUILD.bazel`).
-7. Write the Rattle program and prove it, following the `rattle` skill. The evidence is checked in the same crate, when the crate builds: it holds `Runs` and `Evidence` beside the program's proofs, and one build checks both.
+6. Plant a wrong run (edit a copy of a recording, such as one output byte) and confirm that the build refuses it. Check it in as a variant that must not build: a second package, `planted/` in the crate's folder, with its own `proofs/Runs.antt`, taking the rest of the crate by label (`exports_files` in the crate's `BUILD.bazel`), as `bench/cat/planted` does for `bench/cat`. `bench/must_not_build.sh` checks that its build fails for that reason.
+7. Write the Rattle program and prove it, following the `rattle` skill. The evidence is checked in the same crate, when the crate builds: `bench/cat` holds `Runs` and `Evidence` beside the program's proofs, and one build checks both.
 8. Report what was checked: the runs, the filter, what the spec leaves free, and the ways of running the binary that no recording covers. Say that the recordings are evidence about those runs only, and list any `--keep` narrowing that was agreed.
 
 ## What the recordings taught
 
+- The six crates of `rattle/tools/recordings/bench` were recorded before step 2 asked for a profile, with two or three runs each, and their READMEs list what that left out. `cp` has no run that fails and none whose target exists, so its spec had to settle both without evidence, and the program refuses a target that the original overwrites.
 - `strace` outside the model is evidence from the host. A second recording from `x86-run --calls` answers that only for the program as the model runs it.
 - `tracer record` is evidence from the host too, about a changed copy of the binary, and no theorem covers the copy.
 - `LINUX_ERRNO` in `recordings.py` has only the errors that the kept calls have returned in recordings so far. It grows by hand when a recording shows another.

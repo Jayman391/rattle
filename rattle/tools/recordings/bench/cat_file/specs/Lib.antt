@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `cat FILE` claims of its system calls.
+
+from Prim.Native.Nat use ℕ, ◌≤◌
+pub from Rattle.std.specs.System.Env use bytes_of
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, is_transfer
+from Rattle.std.specs.System.Linux use request
+from RattleDenotation.Platform use SystemRequest
+from RattleGenerated.Prelude use None, Option, Some
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all
+from native.Bool use eqb, ltb
+from native.List use length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- ---- The argument
+
+abbrev pub lacks_zero : List ℕ → Bool
+lacks_zero [] = true
+lacks_zero (byte ∷ rest) = cond (eqb byte 0) false (lacks_zero rest)
+
+-- Linux takes a path of at most 4096 bytes, of which the last is its only zero.
+abbrev pub is_path : List ℕ → Bool
+is_path text = lacks_zero text && ltb (length text) 4096
+
+-- The first argument is the program's own name. The second names the file, and there is no third.
+abbrev pub path_in : (arguments : List (List ℕ)) → Option (List ℕ)
+path_in [ _, path ] = cond (is_path path) (Some path) None
+path_in _ = None
+
+-- What `path_argument` gives.
+abbrev pub Chosen : (arguments : List (List ℕ)) → Option (List ℕ) → Type 0
+Chosen arguments (Some path) = (path_in arguments ≡ Some path) × (is_path path ≡ true)
+Chosen arguments None = path_in arguments ≡ None
+
+-- ---- The calls
+
+-- It opens the path for reading only, from the working directory. GNU cat sets no flag. Rattle's `openat`
+-- opens nothing without `O_NOCTTY` (0x100), which only stops a terminal from becoming the controlling one.
+abbrev pub Opens : (path : List ℕ) → Exchange → Type 0
+Opens path call =
+    (call.request ≡ request "openat" [ 0xffffff9c, 0, 0 ] [ path ++ [ 0 ] ])
+    ⊎ (call.request ≡ request "openat" [ 0xffffff9c, 0x100, 0 ] [ path ++ [ 0 ] ])
+
+abbrev pub is_copying : (file : ℕ) → Exchange → Bool
+is_copying file call = is_transfer "read" file call || is_transfer "write" 1 call
+
+-- The calls only read the file and write the output, and have written all that they have read but `waiting`.
+abbrev pub Lags : (file : ℕ) → List Exchange → (waiting : List ℕ) → Type 0
+Lags file calls waiting =
+    (all (is_copying file) calls ≡ true) × (bytes_out 1 calls ++ waiting ≡ bytes_in file calls)
+
+-- The size GNU cat asks for in each read, taken from the recordings.
+abbrev pub buffer : ℕ
+buffer = 131072
+
+-- At the end it closes the file, then its output, then standard error.
+abbrev pub closing : (file : ℕ) → List SystemRequest
+closing file = [ request "close" [ file ] [], request "close" [ 1 ] [], request "close" [ 2 ] [] ]
+
+abbrev pub requests : List Exchange → List SystemRequest
+requests [] = []
+requests (call ∷ rest) = call.request ∷ requests rest
+
+-- The calls are the first of those, in order.
+abbrev pub Closes : (file : ℕ) → List Exchange → Type 0
+Closes file calls = requests calls ≡ take (length calls) (closing file)
+
+-- After a failed open there is no call. After any other, the calls copy from the file that it gave, with at
+-- most one buffer read and not yet written, and then they close.
+abbrev pub Follows : (opening : Exchange) → List Exchange → Type 0
+Follows opening later =
+    ((error : ℕ) × (opening.result ≡ negsuc error) × (later ≡ []))
+    ⊎ ((file : ℕ) × (opening.result ≡ pos file) × (copies : List Exchange) × (closes : List Exchange)
+        × (waiting : List ℕ) × (copies ++ closes ≡ later) × Lags file copies waiting
+        × (length waiting ≤ buffer) × Closes file closes)
+
+-- What holds after each call: the first call opened the path, and the output is a prefix of what was read
+-- from that file.
+abbrev pub Copying : (path : List ℕ) → List Exchange → Type 0
+Copying path calls =
+    (opening : Exchange) × (later : List Exchange) × (opening ∷ later ≡ calls) × Opens path opening
+    × Follows opening later
+
+abbrev pub has_succeeded : Exchange → Bool
+has_succeeded call = elim call.result [ pos _ ↦ true | negsuc _ ↦ false ]
+
+-- The open gave `file`, and no call since has failed or closed anything. After a failure, a read can give 0
+-- before the file's end.
+abbrev pub Behind : (path : List ℕ) (file : ℕ) → List Exchange → (waiting : List ℕ) → Type 0
+Behind path file calls waiting =
+    (opening : Exchange) × (copies : List Exchange) × (opening ∷ copies ≡ calls) × Opens path opening
+    × (opening.result ≡ pos file) × Lags file copies waiting × (all has_succeeded copies ≡ true)
+
+abbrev pub EndsWith : List Exchange → (Exchange → Type 0) → Type 0
+EndsWith calls Holds =
+    (earlier : List Exchange) × (last : Exchange) × (earlier ++ [ last ] ≡ calls) × Holds last
+
+abbrev pub HasFailed : List Exchange → Type 0
+HasFailed calls = EndsWith calls λ last. (error : ℕ) × (last.result ≡ negsuc error)
+
+-- The file has ended, and the output is all of it.
+abbrev pub AtEnd : (path : List ℕ) (file : ℕ) → List Exchange → Type 0
+AtEnd path file calls =
+    Behind path file calls []
+    × EndsWith calls (λ last. (is_transfer "read" file last ≡ true) × (last.result ≡ pos 0))
+
+-- All of the file was copied, and then the three closes succeeded.
+abbrev pub IsDone : (path : List ℕ) → List Exchange → Type 0
+IsDone path calls =
+    (file : ℕ) × (copied : List Exchange) × (closes : List Exchange) × (copied ++ closes ≡ calls)
+    × AtEnd path file copied × (requests closes ≡ closing file)
+    × (all has_succeeded closes ≡ true)
+
+-- With status 1, the last call failed.
+abbrev pub Exits : (path : List ℕ) (status : ℕ) → List Exchange → Type 0
+Exits path status calls = ((status ≡ 0) × IsDone path calls) ⊎ ((status ≡ 1) × HasFailed calls)
+
+-- ---- The program
+
+-- `main`'s `always`: it makes a call only if its arguments name a path.
+abbrev pub Serving : (arguments : List (List ℕ)) → List Exchange → Type 0
+Serving arguments calls = (path : List ℕ) × (path_in arguments ≡ Some path) × Copying path calls
+
+-- `main`'s `ensures`. With other arguments it makes no call, and its status is 2.
+abbrev pub Ends : (arguments : List (List ℕ)) (status : ℕ) → List Exchange → Type 0
+Ends arguments status calls =
+    ((path : List ℕ) × (path_in arguments ≡ Some path) × Exits path status calls)
+    ⊎ ((path_in arguments ≡ None) × (status ≡ 2) × (calls ≡ []))

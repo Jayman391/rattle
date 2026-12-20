@@ -1,0 +1,174 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `cp A B`: copies the file that its first argument names to a new file that its second names.
+
+#![never_panics]
+
+use std::env;
+use std::io::{self, Errno};
+use std::os::linux;
+
+/// AT_FDCWD: a path that isn't absolute starts at the working directory.
+const HERE: u32 = 0xffffff9c;
+/// O_RDONLY, with the O_NOCTTY that `linux::openat` needs.
+const READ: u32 = 0x100;
+/// O_WRONLY, O_CREAT and O_EXCL, with O_NOCTTY.
+const CREATE: u32 = 0x1c1;
+/// 0644.
+const MODE: u32 = 0x1a4;
+
+/// Linux takes a path with no zero byte, up to a limit.
+fn is_path(text: &[u8]) -> bool
+    ensures { result ≡ true → specs.IsPath text.now }
+{
+    let mut rest = text;
+    while let [first, others @ ..] = rest {
+        if *first == 0 {
+            return false;
+        }
+        rest = others;
+    }
+    text.len() < 4096
+}
+
+/// The path as Linux takes it, with a zero at its end.
+fn terminated(text: &[u8]) -> Vec<u8>
+    ensures { result ≡ text.now ++ [ 0 ] }
+{
+    let mut path = Vec::new();
+    path.extend_from_slice(text);
+    path.push(0);
+    path
+}
+
+/// A write may take only some of the bytes.
+fn write_all(source: &[u8], target: &[u8], from: u32, to: u32, mut bytes: &[u8]) -> Result<(), Errno>
+    requires io { specs.Reaches source.now target.now io.old (specs.copying from to bytes.now) }
+    always io { specs.Own (specs.Copying source.now target.now) io.log }
+    ensures io {
+        elim result [
+          | Ok _ ↦ specs.Reaches source.now target.now io.new (specs.copying from to [])
+          | Err _ ↦ specs.Reaches source.now target.now io.new (specs.done from to false)
+        ]
+    }
+{
+    while bytes.len() > 0 {
+        let written = io::write(to, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+/// Reads until the end of the source, and writes all that each read gave.
+fn transfer(source: &[u8], target: &[u8], from: u32, to: u32) -> Result<(), Errno>
+    requires io { specs.Reaches source.now target.now io.old (specs.copying from to []) }
+    always io { specs.Own (specs.Copying source.now target.now) io.log }
+    ensures io {
+        elim result [
+          | Ok _ ↦ specs.Reaches source.now target.now io.new (specs.done from to true)
+          | Err _ ↦ specs.Reaches source.now target.now io.new (specs.done from to false)
+        ]
+    }
+{
+    let mut buffer = [0; 131072];
+    loop {
+        let count = io::read(from, &mut buffer)?;
+        if count == 0 {
+            return Ok(());
+        }
+        write_all(source, target, from, to, buffer.split_at(count).0)?;
+    }
+}
+
+/// Whether the whole source was copied.
+fn transferred(source: &[u8], target: &[u8], from: u32, to: u32) -> bool
+    requires io { specs.Reaches source.now target.now io.old (specs.copying from to []) }
+    always io { specs.Own (specs.Copying source.now target.now) io.log }
+    ensures io { specs.Reaches source.now target.now io.new (specs.done from to result) }
+{
+    match transfer(source, target, from, to) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+/// Closes the source when the target could not be made.
+fn give_up(source: &[u8], target: &[u8], from: u32) -> u8
+    requires io { specs.Reaches source.now target.now io.old (specs.closing from false) }
+    always io { specs.Own (specs.Copying source.now target.now) io.log }
+    ensures io { specs.Exits source.now target.now result io.new }
+{
+    unsafe { linux::close(from) };
+    1
+}
+
+/// Closes both files. A close that fails is a failure of the copy, as in GNU cp.
+fn finish(source: &[u8], target: &[u8], from: u32, to: u32, complete: bool) -> u8
+    requires io { specs.Reaches source.now target.now io.old (specs.done from to complete) }
+    always io { specs.Own (specs.Copying source.now target.now) io.log }
+    ensures io { specs.Exits source.now target.now result io.new }
+{
+    let first = unsafe { linux::close(to) };
+    let second = unsafe { linux::close(from) };
+    if !complete {
+        return 1;
+    }
+    if first < 0 {
+        return 1;
+    }
+    if second < 0 {
+        return 1;
+    }
+    0
+}
+
+/// Each path ends with its zero.
+fn copy(source: &[u8], target: &[u8]) -> u8
+    requires { (specs.is_string source.now ≡ true) × (specs.is_string target.now ≡ true) }
+    requires io { [] ≡ io.old }
+    always io { specs.Own (specs.Copying source.now target.now) io.log }
+    ensures io { specs.Exits source.now target.now result io.new }
+{
+    let first = linux::openat(HERE, source, READ, 0);
+    if first < 0 {
+        return 1;
+    }
+    let from = first as u32;
+    let second = linux::openat(HERE, target, CREATE, MODE);
+    if second < 0 {
+        return give_up(source, target, from);
+    }
+    let to = second as u32;
+    let complete = transferred(source, target, from, to);
+    finish(source, target, from, to, complete)
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own (specs.Copies (specs.operands this-call.inputs.arguments)) io.log }
+    ensures io { specs.Ends (specs.operands this-call.inputs.arguments) result (specs.all_calls io.log) }
+{
+    let mut arguments = env::args();
+    let Some(_program) = arguments.next_bytes() else {
+        return 1;
+    };
+    let Some(source) = arguments.next_bytes() else {
+        return 1;
+    };
+    let Some(target) = arguments.next_bytes() else {
+        return 1;
+    };
+    let None = arguments.next_bytes() else {
+        return 1;
+    };
+    if !is_path(source) {
+        return 1;
+    }
+    if !is_path(target) {
+        return 1;
+    }
+    let source_path = terminated(source);
+    let target_path = terminated(target);
+    copy(source_path.as_slice(), target_path.as_slice())
+}

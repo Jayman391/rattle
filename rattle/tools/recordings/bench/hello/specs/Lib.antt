@@ -1,0 +1,39 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `hello` claims of its system calls.
+
+from Prim.Native.Nat use ℕ
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- "hello" and a newline.
+abbrev pub text : List ℕ
+text = [ 104, 101, 108, 108, 111, 10 ]
+
+-- The call is `write(1, text, 6)`: all of the text, to descriptor 1.
+abbrev pub IsAttempt : Exchange → Type 0
+IsAttempt call =
+    (call.request.name ≡ "write")
+    × (call.request.arguments ≡ [ 1, 6 ])
+    × (call.request.sent ≡ [ text ])
+
+-- For `always io`, so it holds after each call: there has been one call, and it is that write.
+-- So the program never makes a second call, and writes nothing but a start of the text.
+abbrev pub Saying : List Exchange → Type 0
+Saying calls = (call : Exchange) × (calls ≡ [ call ]) × IsAttempt call
+
+-- 0 only if the write took all six bytes. A failed write, or one that took fewer, gives 1.
+abbrev pub status_for : ℤ → ℕ
+status_for (pos count) = cond (eqb count 6) 0 1
+status_for (negsuc _) = 1
+
+-- The program made just that one call, and its status says whether all of the text was written.
+abbrev pub Exits : (status : ℕ) → List Exchange → Type 0
+Exits status calls =
+    (call : Exchange) × (calls ≡ [ call ]) × IsAttempt call × (status ≡ status_for call.result)
