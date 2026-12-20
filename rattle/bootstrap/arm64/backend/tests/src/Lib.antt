@@ -40,8 +40,8 @@ from RattleLanguage.Syntax use
     assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, deref, eq, exit,
     function, int, intrinsic, load, loop, map_pages, ne, next_constant, no_constants, operand,
     otherwise, raw_pointer, return, scalar_constant, skip, static_constant, static_pointer, store,
-    switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u64, u8, unary,
-    unmap_pages, wrapping, ◌⨾◌
+    switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u128, u64, u8,
+    unary, unmap_pages, wrapping, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Value use Value
 from RattleLemmas.Digits use to_le_bytes
@@ -190,13 +190,23 @@ msg_ptr_static = record {
 abbrev tls_counter : ThreadLocal
 tls_counter = record { terms = []; type = int u64 }
 
--- `fn add8(a..h: u64) -> u64 { a + b + c + d + e + f + g + h }`
+abbrev fn_wide_add : Function
+fn_wide_add = record {
+  generics = no_generics;
+  parameters = [ int u128, int u128 ];
+  result = int u128;
+  variables = [ int u128 ];
+  body = assign 2 (binary (add wrapping) (int u128) (copy 0) (copy 1)) ⨾ return (copy 2) ⨾ skip;
+}
+
+-- Keep the eight-word sum live across a call that reuses one argument's
+-- storage for its indirect result. The carry checks both words.
 abbrev fn_add8 : Function
 fn_add8 = record {
   generics = no_generics;
   parameters = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64, int u64 ];
   result = int u64;
-  variables = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64 ];
+  variables = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64, int u128, Ty.bool ];
   body =
       assign 8 (binary (add wrapping) (int u64) (copy 0) (copy 1))
       ⨾ assign 9 (binary (add wrapping) (int u64) (copy 8) (copy 2))
@@ -205,6 +215,10 @@ fn_add8 = record {
       ⨾ assign 12 (binary (add wrapping) (int u64) (copy 11) (copy 5))
       ⨾ assign 13 (binary (add wrapping) (int u64) (copy 12) (copy 6))
       ⨾ assign 14 (binary (add wrapping) (int u64) (copy 13) (copy 7))
+      ⨾ assign 15 (operand (constant (int u128) 0xffffffffffffffff))
+      ⨾ call 15 (function 3 []) [ copy 15, constant (int u128) 1 ]
+      ⨾ assign 16 (binary eq (int u128) (copy 15) (constant (int u128) 0x10000000000000000))
+      ⨾ mir_cond (copy 16) skip (return (constant (int u64) 0) ⨾ skip)
       ⨾ return (copy 14)
       ⨾ skip;
 }
@@ -296,7 +310,7 @@ abbrev smoke_code : CrateCode
 smoke_code = record {
   types = [];
   impls = [];
-  functions = [ (0, fn_main), (1, fn_add8), (2, fn_math_test) ];
+  functions = [ (0, fn_main), (1, fn_add8), (2, fn_math_test), (3, fn_wide_add) ];
   statics = [ msg_static, msg_ptr_static ];
   thread_locals = [ (20, tls_counter) ];
 }
@@ -398,6 +412,7 @@ smoke_text_items = sort_items (
       (function_item (record { id = 0; generic_args = [] }), fn_size 0),
       (function_item (record { id = 1; generic_args = [] }), fn_size 1),
       (function_item (record { id = 2; generic_args = [] }), fn_size 2),
+      (function_item (record { id = 3; generic_args = [] }), fn_size 3),
       (routine_item Start, rt_size (routine_item Start)),
       (routine_item Panic, rt_size (routine_item Panic)),
       (routine_item Overflow, rt_size (routine_item Overflow)),

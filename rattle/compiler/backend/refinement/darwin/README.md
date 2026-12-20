@@ -44,6 +44,10 @@ Two additional image checks start at `main` with deliberately constrained regist
 
 [`body_runs`](../../../../bootstrap/arm64/proof/src/Control.antt) covers supported assignments, labels, Boolean branches, integer switches, blocks, loops, exits and returns. A switch tests keys in order, including both words of a 128-bit key. Each loop back edge pairs one silent MIR step with an arm64 branch, so both sides make progress even in an empty loop. Reaching `unreachable` or falling off the end of a function faults in MIR.
 
+For [direct calls](../../../../bootstrap/arm64/proof/src/Calling.antt), the linker must also map each function item to the corresponding way 1 entry. The [argument proof](../../../../bootstrap/arm64/proof/src/Passing.antt) tracks the target in X9, the arguments, the result address in X8 and the return address in X30. The simulation pairs `BLR X9` with a MIR call. A matching callee exit lets the [caller resume](../../../../bootstrap/arm64/proof/src/Resuming.antt) with its other locals intact.
+
+The smoke program keeps an eight-argument sum live across a nested call. That call adds one to a 128-bit value, reusing the input slot for its result. The program checks the carry into the high word before returning the sum.
+
 On a defined return, [`return_runs`](../../../../bootstrap/arm64/proof/src/Returning.antt) puts the value in X0 or the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
 `fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
@@ -56,6 +60,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for calls within function bodies, scoped storage and other statements outside `supports_body`. The linker and runtime must establish the function hypotheses and a fair simulation with progress at every related state.
+- Stage 0 still needs proofs for indirect calls, runtime calls, scoped storage and other statements outside `supports_body`. The linker and runtime must establish the function hypotheses and a fair simulation with progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

@@ -79,7 +79,7 @@ pub record InRegister (r word : ℕ) (before after : Cpu Registers) : Type 0 whe
   pub bytes : after.bytes ≡ before.bytes
   pub kept : KeptSaved before after
   pub has : after.registers.x r ≡ word
-  pub other : (i : ℕ) → i ≢ r → i ≢ scratch0 → after.registers.x i ≡ before.registers.x i
+  other : (i : ℕ) → i ≢ r → i ≢ scratch0 → after.registers.x i ≡ before.registers.x i
 
 -- An address calculation and a load use the same scratch register for a large offset.
 from_frame : {before after : Cpu Registers} {r word : ℕ}
@@ -411,7 +411,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     pub continues : past reclaim back ≡ end
 
   -- Changing the stack pointer and writing X8 and X30 leaves every argument in place.
-  pub filled_stays : {bytes : ℕ → ℕ} {before after : Cpu Registers} (args : List Passed) (index : ℕ)
+  filled_stays : {bytes : ℕ → ℕ} {before after : Cpu Registers} (args : List Passed) (index : ℕ)
       → Filled bytes before index args
       → after.bytes ≡ before.bytes
       → ((i : ℕ) → i < 6 → after.registers.x i ≡ before.registers.x i)

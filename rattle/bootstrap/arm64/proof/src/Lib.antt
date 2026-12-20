@@ -13,6 +13,7 @@ pub mod Invariant
 pub mod Simple
 pub mod Passing
 pub mod Calling
+pub mod Resuming
 pub mod Returning
 pub mod Control
 pub mod Stack

@@ -7,7 +7,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.assembler.specs.Machine use load
 from Rattle.x64_refinement.specs.Convention use bytes_from, padded
-from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, holds_weaken
 from RattleArm64.Step use Registers
 from RattleDenotation.Context use Action, gives, has_type
 from RattleDenotation.Denotation use
@@ -18,7 +18,9 @@ from RattleDenotation.Tables use late_method
 from RattleFunction.Agreement use IsPublic, IsWellFormed
 from RattleFunction.Operations use HasFaulted
 from RattleFunction.Processor use Cpu
-from RattleFunction.Proofs.Blocks use by_equality
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, frame_after_writes, grows_reflexive, stays_encoded
 from RattleFunction.Simulation use assumes, faults
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
@@ -28,6 +30,7 @@ from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use Value
 from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Memory
 from RattleMini.Frames use Home, first_home, result_depth, temporary_bytes
 from RattleMini.Objects use Object, move, set, size
 use RattleMini.Operands
@@ -38,7 +41,7 @@ from RattleMini.Words use Command
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsLaidOut, IsOwed, Ready,
     Scope, encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered, is_temporary,
-    is_unreachable, rights_in, stack_pointer, the_frame
+    is_unreachable, rights_in, stack_pointer, the_frame, the_start
 from RattleMiniArm64Proof.TargetBridge use
     as_x86, concrete_as_x86, ctx_as_arm64_eq, ctx_as_x86, evaluate_as_x86, has_type_as_x86,
     holds_as_x86, holds_to_x86, layout_of_as_x86, read_as_x86, size_as_x86
@@ -57,7 +60,7 @@ from RattleMiniProof.Simple.Computed use computed_gives
 from RattleTrees.Node use fault, ret
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
 from RattleTrees.Tree use node, ◌>>=◌
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
 from std.Logic use inl, inr, ◌⊎◌
@@ -114,8 +117,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       → ¬ (a ≡ b)
       → this.prepared.plan.home a ≡ some first
       → this.prepared.plan.home b ≡ some second
-      → (address first + first.size ≤ address second)
-        ⊎ (address second + second.size ≤ address first)
+      → (address first + padded first.size ≤ address second)
+        ⊎ (address second + padded second.size ≤ address first)
   disjoint a b first second differs one two =
       let order : (a < b) ⊎ (b < a) = omega only differs in
       let here = bounds a first one in
@@ -128,6 +131,104 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             omega only
               (here, there, this.prepared.is_planned.are_apart b a second first past two one))
       ]
+
+  abbrev pub InHomes : ℕ → Type 0
+  InHomes a =
+      (frame_pointer this ≤ a + this.prepared.plan.homes_end) × (a < frame_pointer this + 16)
+
+  -- A callee can grow MIR memory. The saved frame and untouched locals
+  -- still describe the same values at the same addresses on return.
+  mod _ {scope : Scope this} {locals : Locals} {old new : Memory} {before after : ℕ → ℕ}
+      (frame : IsFrame this scope locals old before) (grows : Grows this.host.setting old new)
+      (in_frame : InFrame (the_start this) (Described this) scope.blocks new after) where
+    layout_kept :
+        ((a : ℕ)
+          → frame_pointer this ≤ a + result_depth
+          → a < frame_pointer this + 16
+          → after a ≡ before a)
+        → IsLaidOut this scope new after
+    layout_kept same =
+        let order = is_ordered this in
+        let saved : (start : ℕ)
+            → frame_pointer this ≤ start + result_depth
+            → start + 8 ≤ frame_pointer this + 16
+            → load 8 start after ≡ load 8 start before =
+          λ start lo hi.
+            same_load 8 start after before
+              λ a begin end. same a (omega only (lo, begin)) (omega only (hi, end)) in
+        let original = frame.is_laid_out in
+        record {
+          in_frame = in_frame;
+          saves_fp = saved _ (omega only) (omega only) ∙ original.saves_fp;
+          saves_lr = saved _ (omega only) (omega only) ∙ original.saves_lr;
+          has_image =
+              saved _ (omega only (order.has_plan, order.has_frame)) (omega only)
+              ∙ original.has_image;
+          has_result_address = saved _ (omega only) (omega only) ∙ original.has_result_address;
+        }
+
+    value_kept : (index : Local) (v : Value)
+        → locals index ≡ some v
+        → ((home : Home)
+            → this.prepared.plan.home index ≡ some home
+            → (a : ℕ) → address home ≤ a
+            → a < address home + home.size
+            → after a ≡ before a)
+        → HasValue this new after index v
+    value_kept index v found same =
+        let prior = frame.has_values index v found in
+        let (ty, _, listed, concrete, _, _, _, _) =
+          this.prepared.is_planned.is_home index prior.home prior.is_home in
+        let typed =
+          is_of_type this.prepared.context v prior.type prior.home.type
+            (rw (← some-injective _ _ (sym listed ∙ prior.has_type_listed)) concrete)
+            prior.is_typed in
+        let sized =
+          size_of_value this.prepared.context.declarations v prior.home.type prior.home.size typed
+            (home_size index prior.home prior.is_home) in
+        record {
+          type = prior.type;
+          home = prior.home;
+          has_type_listed = prior.has_type_listed;
+          is_home = prior.is_home;
+          is_typed = prior.is_typed;
+          holds =
+              holds_moves (bytes_from (address prior.home) after)
+                (holds_weaken (stays_encoded (Described this) grows) prior.holds)
+                λ i inside.
+                  same prior.home prior.is_home _ (omega only) (omega only (inside, sized));
+        }
+
+    pub with_result : (target : Local) (home : Home) (v : Value)
+        → this.prepared.plan.home target ≡ some home
+        → HasValue this new after target v
+        → ((a : ℕ)
+            → InHomes a
+            → (a < address home) ⊎ (address home + padded home.size ≤ a)
+            → after a ≡ before a)
+        → IsFrame this scope (update locals target v) new after
+    with_result target home v listed current same =
+        let room = bounds target home listed in
+        let order = is_ordered this in
+        record {
+          is_laid_out =
+              layout_kept λ a lo hi.
+                same a (omega only (lo, hi, order.has_plan)) (inr (omega only (lo, room)));
+          has_values = λ index value set.
+              by_equality index target
+                (λ eq.
+                  let test : eqb index target ≡ true = grind_qf only eq in
+                  let is_value =
+                    some-injective _ _
+                      (sym (ap (λ b. cond b (some v) (locals index)) test) ∙ set) in
+                  rw (eq, ← is_value) current)
+                λ differs.
+                  let test : eqb index target ≡ false = grind_qf only differs in
+                  let found = sym (ap (λ b. cond b (some v) (locals index)) test) ∙ set in
+                  value_kept index value found λ other has a lo hi.
+                    same a (omega only (lo, hi, bounds index other has))
+                      (omega only (lo, hi, disjoint index target other home differs has listed));
+        }
 
   -- Neither code path consults the system page size. Copying an operand does depend
   -- on the size of the destination type, so use the layout proof for that case.
@@ -230,65 +331,6 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         read_operands (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
           h.memory locals scene refl storage
 
-    -- In addition to temporaries, an assignment writes one local and a call
-    -- writes below the current scope. Both preserve the rest of the frame.
-    mod _ (bytes : ℕ → ℕ) (start count : ℕ)
-        (same : (a : ℕ)
-          → is_temporary this a ≡ false
-          → (a < start) ⊎ (start + count ≤ a)
-          → bytes a ≡ cpu.bytes a) where
-      layout_after :
-          ((frame_pointer this ≤ start + this.prepared.plan.homes_end)
-            ⊎ ((this.host.setting.stack.start ≤ start)
-                × (start + count + scope.top ≤ frame_pointer this)))
-          → start + count + first_home ≤ frame_pointer this
-          → IsLaidOut this scope h.memory bytes
-      layout_after lo hi =
-          let order = is_ordered this in
-          let old = ready.frame.is_laid_out in
-          let saved : (address : ℕ)
-              → frame_pointer this ≤ address + result_depth
-              → load 8 address bytes ≡ load 8 address cpu.bytes =
-            λ address above. same_load 8 address bytes cpu.bytes λ a from _.
-              same a (grind_qf only (above, from, order.has_frame, order.has_plan))
-                (omega only (hi, above, from)) in
-          record {
-            in_frame = frame_after_command this {new = bytes} old wf start count same λ a begin end.
-                (is_unreachable this {scope = scope} old.in_frame wf a
-                    (omega only (lo, hi, begin, end)),
-                  inl (omega only (hi, order.has_return, end)));
-            saves_fp = saved _ (omega only) ∙ old.saves_fp;
-            saves_lr = saved _ (omega only) ∙ old.saves_lr;
-            has_image = saved _ (omega only hi) ∙ old.has_image;
-            has_result_address = saved _ (omega only hi) ∙ old.has_result_address;
-          }
-
-      value_after : (index : Local) (v : Value)
-          → locals index ≡ some v
-          → ((home : Home)
-              → this.prepared.plan.home index ≡ some home
-              → (address home + home.size ≤ start) ⊎ (start + count ≤ address home))
-          → HasValue this h.memory bytes index v
-      unfolding storage
-      value_after index v found apart =
-          let prior = ready.frame.has_values index v found in
-          let facts = storage index v found in
-          let sized =
-            size_of_value (as_x86 this.prepared.context.declarations) v facts.home.type
-              facts.home.size facts.is_of facts.has_size in
-          let place = bounds index facts.home facts.is_home in
-          let separate = apart facts.home facts.is_home in
-          record {
-            type = prior.type;
-            home = prior.home;
-            has_type_listed = prior.has_type_listed;
-            is_home = prior.is_home;
-            is_typed = prior.is_typed;
-            holds = holds_as_x86 on_arm64 (
-                holds_moves (bytes_from (address facts.home) bytes) facts.holds
-                  λ i inside. same _ (grind_qf only place) (omega only (separate, inside, sized)));
-          }
-
     pub after_scratch : (bytes : ℕ → ℕ)
         → ((a : ℕ)
             → (a < stack_pointer this) ⊎ (frame_pointer this ≤ a + scope.top)
@@ -296,25 +338,24 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         → IsFrame this scope locals h.memory bytes
     after_scratch bytes same =
         let order = is_ordered this in
-        let start = stack_pointer this + temporary_bytes in
-        let count = this.prepared.plan.size - scope.top in
-        let unchanged : (a : ℕ)
-            → is_temporary this a ≡ false
-            → (a < start) ⊎ (start + count ≤ a)
-            → bytes a ≡ cpu.bytes a =
-          λ a outside apart.
-            same a
-              (grind_qf only (outside, apart, order.has_frame, scope.has_top, order.has_plan)) in
+        let old = ready.frame.is_laid_out in
+        let kept = frame_after_writes old.in_frame bytes λ a.
+          by_test (ltb a (stack_pointer this)) (λ below. inl (same a (inl (grind_qf only below))))
+            λ above.
+              by_test (ltb (a + scope.top) (frame_pointer this))
+                (λ low.
+                  inr
+                    (is_unreachable this {scope = scope} old.in_frame wf a
+                        (inl (grind_qf only (above, low, order.has_reserve))),
+                      inl (grind_qf only (low, order.has_return))))
+                λ high. inl (same a (inr (grind_qf only high))) in
         record {
           is_laid_out =
-              layout_after bytes start count unchanged
-                (inr
-                  (omega only (order.has_reserve, order.has_frame, scope.has_top, order.has_plan)))
-                (omega only (order.has_plan, order.has_frame, scope.has_top));
+              layout_kept ready.frame grows_reflexive kept
+                λ a lo _. same a (inr (omega only (lo, scope.has_top, order.has_plan)));
           has_values = λ index v found.
-              value_after bytes start count unchanged index v found λ home listed. inr (
-                omega only
-                  (bounds index home listed, scope.has_top, order.has_frame, order.has_plan));
+              value_kept ready.frame grows_reflexive kept index v found λ home listed a lo _.
+                same a (inr (omega only (lo, scope.has_top, bounds index home listed)));
         }
 
     mod _ (target : Local) (home : Home) (is_home : this.prepared.plan.home target ≡ some home)
@@ -333,25 +374,18 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               → bytes a ≡ cpu.bytes a)
           → IsFrame this scope (update locals target value) h.memory bytes
       after_assignment bytes current same =
-          let position = bounds target home is_home in
-          record {
-            is_laid_out =
-                layout_after bytes (address home) home.size same (inl position.3)
-                  (omega only position);
-            has_values = λ index v set.
-                by_equality index target
-                  (λ eq.
-                    let test : eqb index target ≡ true = grind_qf only eq in
-                    let is_value =
-                      some-injective _ _
-                        (sym (ap (λ b. cond b (some value) (locals index)) test) ∙ set) in
-                    rw (eq, ← is_value) current)
-                  λ differs.
-                    let test : eqb index target ≡ false = grind_qf only differs in
-                    let found = sym (ap (λ b. cond b (some value) (locals index)) test) ∙ set in
-                    value_after bytes (address home) home.size same index v found
-                      λ other listed. disjoint index target other home differs listed is_home;
-          }
+          let room = bounds target home is_home in
+          let order = is_ordered this in
+          let old = ready.frame.is_laid_out in
+          let kept =
+            frame_after_command this {new = bytes} old wf (address home) home.size same
+              λ a begin end.
+                (is_unreachable this {scope = scope} old.in_frame wf a
+                    (inr (omega only (room, begin, end))),
+                  inl (omega only (room, order.has_return, end))) in
+          with_result ready.frame grows_reflexive kept target home value is_home current
+            λ a within apart.
+              same a (grind_qf only (within, order.has_frame, order.has_plan)) (omega only apart)
 
       owed : (changed : Locals)
           → write this.prepared.context (local_types this.prepared.f) locals target value
@@ -425,7 +459,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                     (λ eq. inl (
                       ap address (
                         some-injective _ _ (sym is_home ∙ ap this.prepared.plan.home eq ∙ listed))))
-                    λ differs. inr (disjoint target i home other differs is_home listed))
+                    λ differs.
+                      inr (omega only (disjoint target i home other differs is_home listed)))
 
       by_computing : (rv : Rvalue)
           → bind

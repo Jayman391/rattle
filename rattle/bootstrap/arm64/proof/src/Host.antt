@@ -12,12 +12,12 @@ from Rattle.x64_refinement.specs.Convention use
 from Rattle.x64_refinement.specs.Interface use result_of
 from RattleArm64.Processor use Abi
 from RattleArm64.Step use Registers
-from RattleFunction.Processor use Cpu, Encoding, Setting
+from RattleFunction.Processor use Cpu, Encoding, Setting, function
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use Concrete
-from RattleLanguage.Value use Value
-from RattleMini.Item use Item, Places
+from RattleLanguage.Value use Callee, Value
+from RattleMini.Item use Item, Places, function_item
 from RattleMiniArm64.A64 use r_limit, r_tp
 from RattleMiniArm64.Runtime use reserve
 from RattleMiniArm64.Statements.Calls use r_lr, r_xr
@@ -129,3 +129,11 @@ pub record Host (image_base : ℕ) : Type 1 where
   pub places_fit : (item : Item) (offset : ℕ)
       → places item ≡ some offset
       → offset < 2 ^ 31 × image_base + offset + 8 < 2 ^ 47
+
+-- A direct call jumps to the linked way 1 entry for the selected function.
+abbrev pub DirectCallsLinked : {image_base : ℕ} → Host image_base → Type 0
+DirectCallsLinked {image_base} host =
+    (callee : Callee) (offset : ℕ)
+    → host.places (function_item callee) ≡ some offset
+    → (result : Concrete)
+    → host.setting.image.entry (function callee result 1) ≡ some (image_base + offset)

@@ -25,7 +25,7 @@ from RattleDenotation.Tables use builds_tables
 from RattleFunction.Agreement use IsWellFormed, is_private
 from RattleFunction.Frames use frames_after
 from RattleFunction.Function use
-    BothMoved, CallSite, Implements, IsExit, IsOwnEntry, Simulation, routine_of
+    BothMoved, CallSite, CallsThen, Implements, IsExit, IsOwnEntry, Simulation, routine_of
 from RattleFunction.Operations use at_builtin, resumed
 from RattleFunction.Processor use Cpu, function, program_in
 from RattleFunction.Proofs.Blocks use by_test
@@ -35,12 +35,12 @@ from RattleFunction.Simulation use
     Reaches, State, aborts, after_instruction, arrives, assumes, by_step, faults, plain_rights
 from RattleInstances.Program use or_instance
 from RattleInstances.Thread use ThreadStep, reserves
-from RattleLanguage.Options use bind
+from RattleLanguage.Options use bind, is_some
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
 from RattleLanguage.Syntax use Function, FunctionId, local_types, stack_overflow, type_overflow
 from RattleLanguage.Types use same_type
-from RattleLanguage.Value use Value
+from RattleLanguage.Value use Callee, Value
 from RattleMachine.Machine use runs_out
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use is_valid, nothing, size_of, ◌++◌
@@ -60,8 +60,8 @@ from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Control use RunsBody, Stop, body_runs, resume, supports_body
 from RattleMiniArm64Proof.Decode use rt_add_sub_imm
 from RattleMiniArm64Proof.Host use
-    HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, arguments_end_arm64, mini_abi,
-    slot_word_arm64
+    DirectCallsLinked, HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, arguments_end_arm64,
+    mini_abi, slot_word_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasRegisters, HasValue, HoldsAt, IsFrame, IsLaidOut,
     PreparedFunction, Ready, command_finishes, compiled_body, encoding_in, entry_cpu, frame_pointer,
@@ -1086,15 +1086,16 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
       stub_runs host offset _ cur refl linked placed pc
         λ last same at. aborts at (inr (inl (ap runs_out (same ∙ thread) ∙ waiting entry)))
 
-  -- A stretch of execution either finishes or stops just before a back edge.
-  -- The latter case has a move on both sides before another stretch begins.
+  -- A stretch of execution ends on return, at a loop back edge or before a call.
   simulation : (stop : State machine → Type 0)
       → ((now : State machine)
           → stop now
           → done now
             ⊎ Reaches machine host.setting
                 (λ next.
-                  BothMoved machine host.setting now next × Reaches machine host.setting stop next)
+                  BothMoved machine host.setting now next
+                  × (Reaches machine host.setting stop next
+                      ⊎ CallsThen machine host.setting (Reaches machine host.setting stop) next))
                 now)
       → Reaches machine host.setting stop start
       → Simulation machine host.setting start done
@@ -1109,7 +1110,7 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
                 reaches_then 0 0
                   (λ next _ _ moved. arrives (
                     inr ((omega only (steps, moved.0.0), omega only (instructions, moved.0.1)),
-                      inl moved.1)))
+                      moved.1)))
                   again (omega only) (omega only)
           ])
           run (omega only) (omega only);
@@ -1125,6 +1126,15 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
       simulation done (λ _ arrived. inl arrived)
         (end_at_overflow entry linked offset start refl pc placed)
 
+-- A function with no direct calls needs no evidence about other function entries.
+abbrev pub SupportedFunction : {image_base : ℕ} {host : Host image_base} {callee : Callee}
+    → PreparedFunction host callee
+    → Type 0
+SupportedFunction {host} prepared =
+    (links : Option (DirectCallsLinked host)) × (supports_body prepared.context prepared.plan
+        host.places (is_some links) prepared.f.body
+      ≡ true)
+
 -- Recover the layout from the function at the entry address.
 pub compiled_simulates :
     {image_base : ℕ} (host : Host image_base) (site : CallSite) (offset : ℕ)
@@ -1139,13 +1149,14 @@ pub compiled_simulates :
       → start.cpu.registers.pc ≡ image_base + offset
       → site.way ≡ 1
       → OverflowLinked host
-      → supports_body prepared.context prepared.plan host.places prepared.f.body ≡ true
+      → SupportedFunction prepared
       → Simulation
           (arm64 (mini_abi image_base host.places))
           host.setting start
           (IsExit (arm64 (mini_abi image_base host.places)) host.setting site start)
 unfolding prologue open_frame
-compiled_simulates {image_base} host site offset start placed entered pc way linked supported =
+compiled_simulates {image_base} host site offset start placed entered pc way linked
+      (links, supported) =
     let code = (compiled_body host site.callee offset placed).2 in
     let regs = start.cpu.registers in
     let limit = regs.x r_limit + 16 + prepared.plan.size + temporary_bytes in
@@ -1178,6 +1189,7 @@ compiled_simulates {image_base} host site offset start placed entered pc way lin
     active : Facts → Activation image_base
     active facts = record {
       host = host;
+      direct_calls = links;
       site = site;
       prepared = prepared;
       start = start;
@@ -1205,11 +1217,22 @@ compiled_simulates {image_base} host site offset start placed entered pc way lin
               host.setting
               (λ next.
                 BothMoved (machine host site start) host.setting now next
-                × Reaches (machine host site start) host.setting stopped next)
+                × (Reaches (machine host site start) host.setting stopped next
+                    ⊎ CallsThen
+                        (machine host site start)
+                        host.setting
+                        (Reaches (machine host site start) host.setting stopped)
+                        next))
               now
     proceed _ (_, inl returned) = inl returned
     proceed now (facts, inr pause) = inr (
-        reaches_then 0 0 (λ next _ _ progress. arrives (progress.0, lift facts next progress.1))
+        reaches_then 0 0
+          (λ next _ _ progress. arrives (progress.0,
+            elim progress.1 [
+              | inl more ↦ inl (lift facts next more)
+              | inr (called, entry, returns) ↦
+                  inr (called, entry, λ later exit. lift facts later (returns later exit))
+            ]))
           (resume (active facts) now pause) (omega only) (omega only))
 
 -- The linker supplies the entry address and bytes. The statement restriction only
@@ -1233,7 +1256,7 @@ pub record LinkedEntry {image_base : ℕ} (host : Host image_base) (site : CallS
         ≡ true
       → (prepared : PreparedFunction host site.callee)
       → plan_for prepared.context prepared.f ≡ some prepared.plan
-      → supports_body prepared.context prepared.plan host.places prepared.f.body ≡ true
+      → SupportedFunction prepared
 
 pub implements : {image_base : ℕ} (host : Host image_base) (id : FunctionId)
     → OverflowLinked host

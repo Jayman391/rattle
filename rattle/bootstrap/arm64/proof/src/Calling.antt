@@ -49,8 +49,8 @@ from RattleMiniArm64.Control use call_statement, run_statement as compile_statem
 from RattleMiniArm64.Statements.Calls use after_return, call_code, function_call
 from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Host use
-    HasArgumentArm64, HasArgumentsArm64, IsStartArm64, arguments_end_arm64, mini_abi,
-    slot_word_arm64
+    DirectCallsLinked, HasArgumentArm64, HasArgumentsArm64, IsStartArm64, arguments_end_arm64,
+    mini_abi, slot_word_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, Ready, Scope, command_finishes, encoding_in,
     frame_pointer, is_ordered, is_unreachable, stack_pointer, the_start
@@ -116,7 +116,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         × Arguments vs args
     Arguments _ _ = ⊥
 
-    pub arguments_fit : (values : List Value) (args : List Passed)
+    arguments_fit : (values : List Value) (args : List Passed)
         → Arguments values args
         → ArgsInPlan this args × length values ≡ length args
     arguments_fit [] [] _ = (tt, refl)
@@ -138,7 +138,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     abbrev stack_end : ℕ
     stack_end = arguments_end_arm64 this.host.setting signature entry
 
-    call_space :
+    pub call_space :
         (this.host.setting.stack.start ≤ stack_end)
         × (stack_end + this.prepared.plan.limit ≤ frame_pointer this)
     call_space =
@@ -255,11 +255,11 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   -- Laying out later operands may write more constants below the current top.
   -- Earlier copies and all locals have to survive those writes.
   mod _ {goal : GoalArm64 this} {scope : Scope this} {locals : Locals} (h : Heap) where
-    pub record LaidOut (top : ℕ) (values : List Value) (laid : Laid) (old : ℕ → ℕ)
-        (cpu : Cpu Registers) : Type 0 where
-      pub ready : Ready this scope locals h.memory cpu
-      pub above : (a : ℕ) → frame_pointer this ≤ a + top → cpu.bytes a ≡ old a
-      pub arguments : Arguments h.memory cpu.bytes values laid.passed
+    record LaidOut (top : ℕ) (values : List Value) (laid : Laid) (old : ℕ → ℕ) (cpu : Cpu Registers)
+        : Type 0 where
+      ready : Ready this scope locals h.memory cpu
+      above : (a : ℕ) → frame_pointer this ≤ a + top → cpu.bytes a ≡ old a
+      arguments : Arguments h.memory cpu.bytes values laid.passed
 
     abbrev Lays : ℕ → List Value → Laid → Type 0
     Lays top values laid =
@@ -433,7 +433,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                         done.arguments);
                   })
 
-    pub lay_runs : (operands : List Operand) (top : ℕ) (laid : Laid) (values : List Value)
+    lay_runs : (operands : List Operand) (top : ℕ) (laid : Laid) (values : List Value)
         → lay this.prepared.context this.prepared.plan this.host.places operands top ≡ some laid
         → scope.top ≤ top
         → traverse (read this.prepared.context locals) operands ≡ some values
@@ -505,13 +505,6 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                 typed sized at_depth (grind_qf only (at_depth, fits)) compiled
                 (again depth later vs built (omega only (deep, at_depth)) others))
 
-  abbrev pub DirectCallsLinked : Type 0
-  DirectCallsLinked =
-      (callee : Callee) (offset : ℕ)
-      → this.host.places (function_item callee) ≡ some offset
-      → (result : Concrete)
-      → this.host.setting.image.entry (function callee result 1) ≡ some (image_base + offset)
-
   abbrev pub caller_for : Locals → Local → (Flow → Computation) → Caller
   caller_for locals target rest v =
       finish_with this.prepared.context (local_types this.prepared.f) locals target v >>= rest
@@ -529,8 +522,8 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     pub back : ℕ
     pub store : ℕ
     pub listed : this.prepared.plan.home target ≡ some home
-    pub linked : this.host.setting.image.entry (function callee home.type 1) ≡ some address
-    pub thread :
+    linked : this.host.setting.image.entry (function callee home.type 1) ≡ some address
+    thread :
         cur.thread ≡ at_node
           (op (inr (call callee values home.type)) (caller_for locals target rest))
           this.site.callers
@@ -540,56 +533,65 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     pub result_code : AtArm64 this.host.setting.image (after_return home) store
     pub finishes : past (after_return home) store ≡ end
 
-  -- Pair the native BLR with the MIR invocation. Both machines have made
-  -- progress when the callee's entry contract takes over.
-  pub enters :
-      {scope : Scope this} {locals : Locals} {target : Local} {rest : Flow → Computation} {end : ℕ}
-      (cur : State machine) (pending : Pending scope locals target rest end cur)
-      → let site : CallSite = record {
-        callee = pending.callee;
-        arguments = pending.values;
-        result_type = pending.home.type;
-        way = 1;
-        callers = caller_for locals target rest ∷ this.site.callers;
-      } in
+  mod _ {scope : Scope this} {locals : Locals} {target : Local} {rest : Flow → Computation}
+      {end : ℕ} (cur : State machine) (pending : Pending scope locals target rest end cur) where
+    abbrev pub site_of : CallSite
+    site_of = record {
+      callee = pending.callee;
+      arguments = pending.values;
+      result_type = pending.home.type;
+      way = 1;
+      callers = caller_for locals target rest ∷ this.site.callers;
+    }
+
+    abbrev called : State machine
+    called =
+        after_instruction machine this.host.setting cur
+          (called_cpu this cur.cpu pending.address pending.back)
+
+    abbrev invocation : RattleDenotation.Operations.Invocation
+    invocation = call pending.callee pending.values pending.home.type
+
+    abbrev run : RattleMachine.Thread.Thread
+    run = resumed (enter (program_in this.host.setting) invocation) site_of.callers
+
+    abbrev pub entry_state : State machine
+    entry_state = after_step machine this.host.setting called run called.memory
+
+    pub entry_frames : entry_state.frames ≡ call_frame ∷ scope.frames
+    entry_frames =
+        ap (λ t. frames_after t cur.frames) pending.thread ∙ ap (call_frame ∷◌) pending.frames
+
+    -- Pair the native BLR with the MIR invocation.
+    pub enters :
         Reaches machine this.host.setting
           (λ next.
             BothMoved machine this.host.setting cur next
-            × IsEntry machine this.host.setting site next
-            × (next.frames ≡ call_frame ∷ scope.frames)
-            × (next.memory ≡ cur.memory)
-            × (next.cpu ≡ called_cpu this cur.cpu pending.address pending.back))
+            × IsEntry machine this.host.setting site_of next
+            × (next ≡ entry_state)
+            × IsWellFormed this.host.setting cur.memory cur.cpu.bytes)
           cur
-  enters {locals} {target} {rest} cur pending = assumes λ valid.
-      let caller = caller_for locals target rest in
-      let invocation = call pending.callee pending.values pending.home.type in
-      let called =
-        after_instruction machine this.host.setting cur
-          (called_cpu this cur.cpu pending.address pending.back) in
-      let run =
-        resumed (enter (program_in this.host.setting) invocation) (caller ∷ this.site.callers) in
-      let move : ThreadStep (program_in this.host.setting) called.thread run =
-        subst⁻¹ (λ t. ThreadStep (program_in this.host.setting) t run) pending.thread
-          (calls invocation caller this.site.callers) in
-      let next = after_step machine this.host.setting called run called.memory in
-      let frames : next.frames ≡ call_frame ∷ cur.frames =
-        ap (λ t. frames_after t cur.frames) pending.thread in
-      let prepared = pending.prepared in
-      branch_step this prepared cur refl (
-        by_step move (
-          arrives ((omega only, omega only),
-            record {
-              has_entered = refl;
-              is_call = record {
-                is_at = pending.linked;
-                in_sync = prepared.frame.is_laid_out.in_frame.agree;
-                passes =
-                    starts prepared pending.values pending.arguments target pending.listed valid.0;
-                stack_is_free = blocks_above prepared pending.values pending.arguments;
-              };
-              has_frame = rw frames refl;
-            },
-            frames ∙ ap (call_frame ∷◌) pending.frames, refl, refl)))
+    enters = assumes λ valid.
+        let move : ThreadStep (program_in this.host.setting) called.thread run =
+          subst⁻¹ (λ t. ThreadStep (program_in this.host.setting) t run) pending.thread
+            (calls invocation (caller_for locals target rest) this.site.callers) in
+        let prepared = pending.prepared in
+        branch_step this prepared cur refl (
+          by_step move (
+            arrives ((omega only, omega only),
+              record {
+                has_entered = refl;
+                is_call = record {
+                  is_at = pending.linked;
+                  in_sync = prepared.frame.is_laid_out.in_frame.agree;
+                  passes =
+                      starts prepared pending.values pending.arguments target pending.listed
+                        valid.0;
+                  stack_is_free = blocks_above prepared pending.values pending.arguments;
+                };
+                has_frame = rw entry_frames refl;
+              },
+              refl, valid.0)))
 
   mod _ (scope : Scope this) (locals : Locals) (target : Local) (rest : Flow → Computation)
       (h : Heap) (pc : ℕ) (cpu : Cpu Registers) (ready : Ready this scope locals h.memory cpu) where
@@ -666,7 +668,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
 
     pub direct_call :
         (id : ℕ) (types : List GenericArg) (operands : List Operand) (exits : List ℕ) (position : ℕ)
-        → DirectCallsLinked
+        → DirectCallsLinked this.host
         → let statement = Syntax.call target (Syntax.function id types) operands in
           let code =
             compile_statement this.host.places this.prepared.context this.prepared.plan
@@ -706,7 +708,9 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             run_statement c (local_types this.prepared.f) (Syntax.call target name operands) locals
             >>= rest))
           (ap or_invalid compiled ∙ sym actual)
-          (rw (callee_ok, pure-bind callee after_callee)
+          (subst⁻¹ (λ tree. ToCall body (tree >>= rest))
+            (ap (λ found. or_fault found >>= after_callee) callee_ok
+              ∙ pure-bind callee after_callee)
             (when_read callee offset home laid listed located built result_ok
               (rw (← actual) at code_at) (traverse (read c locals) operands) refl))
       where
