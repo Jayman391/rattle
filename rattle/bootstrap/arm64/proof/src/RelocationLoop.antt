@@ -44,6 +44,28 @@ state p r memory = record p { tasks = set_task 0 (ready r) λ _. absent; mem = m
 abbrev pub at_regs : DarwinProcess → Registers → (ℕ → ℕ) → DarwinProcess
 at_regs p r bytes = state p r (empty_arm64_memory bytes)
 
+pub user_step :
+    (p : DarwinProcess) (r : Registers) (bytes : ℕ → ℕ) (w : ℕ) (instr : Instr) (s : Registers)
+    (after : ℕ → ℕ) (memory : Arm64Memory)
+    → p.ended ≡ none
+    → p.loaded.table.resolve r.pc ≡ none
+    → fetch_exec_word (at_regs p r bytes) r.pc ≡ some w
+    → decode w ≡ some instr
+    → exec_instr
+        (instruction_rights p.perms r instr)
+        instr
+        (record { registers = r; bytes = bytes })
+      ≡ some (record { registers = s; bytes = after })
+    → MemStep (empty_arm64_memory bytes) 0 instr r s memory
+    → DarwinStep (at_regs p r bytes) (advancing 0) (state p s memory)
+user_step p r bytes w instr s after memory live user fetched decoded ok effect =
+    let now = at_regs p r bytes in
+    let tasks : set_task 0 (ready s) now.tasks ≡ (state p s memory).tasks =
+      fun_ext λ tid. grind_qf in
+    subst (λ tasks. DarwinStep now (advancing 0) (record now { tasks = tasks; mem = memory })) tasks
+      (DarwinStep.exec_user 0 r w instr (record { registers = s; bytes = after }) memory live refl
+        user fetched decoded (Step.retires w instr (grind_qf only fetched) decoded ok) effect)
+
 abbrev pub Kept : Registers → Registers → Type 0
 Kept before after =
     (after.sp ≡ before.sp)
@@ -91,13 +113,8 @@ mod _ (p : DarwinProcess) (pc base end : ℕ) (live : p.ended ≡ none)
         let here : fetch_word (image_of_process now) r.pc ≡ some (opcode i) =
           rw at
             (fetch_same_code (image_of_process p) (image_of_process now) (pc + i) kept ∙ code) in
-        let tasks : set_task 0 (ready s) now.tasks ≡ (state p s memory).tasks =
-          fun_ext λ tid. grind_qf in
-        subst (λ tasks. DarwinStep now (advancing 0) (record now { tasks = tasks; mem = memory }))
-          tasks
-          (DarwinStep.exec_user 0 r (opcode i) instr (record { registers = s; bytes = after })
-            memory live refl (rw at free) (grind_qf only (at, fetched, here)) decoded
-            (Step.retires _ instr here decoded ok) effect)
+        user_step p r bytes (opcode i) instr s after memory live (rw at free)
+          (grind_qf only (at, fetched, here)) decoded ok effect
 
     next : (r : Registers) (i : ℕ) (instr : Instr) (s : Registers)
         → r.pc ≡ pc + i

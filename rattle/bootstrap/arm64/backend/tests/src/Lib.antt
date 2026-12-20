@@ -3,7 +3,7 @@
 
 -- Formal and executable smoke tests for `RattleMiniArm64`.
 
-from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Prim.Native.String use String
 from Rattle.base.specs.Item use item_id
 from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
@@ -12,21 +12,19 @@ from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     MapPages, Overflow, Panic, RemapPages, Spawn, Start, UnmapPages, Wait, Wake,
     symbol-Runtime as Runtime, symbol-Symbol as Symbol
-from RattleArm64.Decode use decode
-from RattleArm64.Step use Registers, Step as A64Step, advance, read_xzr, write_xzr
-from RattleArm64.Syntax use logical_shift, op_orr
-from RattleArm64.Words use lsl, read_le
+from RattleArm64.Step use write_xzr
+from RattleArm64.Words use read_le
 from RattleBehavior.Behavior use exited, overflowed
 from RattleBehavior.Budget use mapped_bytes, unmappings
 from RattleDarwin.Rows use DarwinRow, darwin_rows, pointer_r, wide_r, zero_r
 from RattleDarwin.SystemCalls use darwin_calls, same_name
-from RattleDarwinProcess.Dyld use imports_resolve, main_registers
+from RattleDarwinProcess.Dyld use imports_resolve
 from RattleDarwinProcess.MachO use
     Destination, HasNoWritableCode, MachOFile, darwin_page_size, device, is_valid_executable, mac,
-    matches_executable_bytes, simulator, word
+    matches_executable_bytes, simulator
 from RattleDarwinProcess.Process use
-    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, fetch_exec_word,
-    fetch_text_word, init_process, is_valid_launch, ready, set_task, stays, step_then
+    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, init_process, ready,
+    set_task
 from RattleDarwinProcessTests use
     Reached, answer_call, run_main, runtime_call, test_launch, test_page
 from RattleDenotation.Program use Program
@@ -75,7 +73,7 @@ from native.List use length, replicate, set, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use fun_ext, refl, subst, sym, ◌≡◌
+from std.Path use refl, ◌≡◌
 
 -- ---- Imports
 
@@ -548,70 +546,6 @@ abbrev pub smoke_image : Destination → (layout : ℕ × ℕ × ℕ × ℕ) →
 smoke_image dest layout chunks =
     macho_file_from dest (record smoke_sizes { text = layout.0 }) smoke_wanted layout.1
       (bytes_from_pieces chunks)
-
--- The first three instructions of Runtime.start_code save argc, argv and
--- envp in X19..X21 before the relocation loop clobbers the argument registers.
-abbrev save_arg : (index : ℕ) → Registers → Registers
-save_arg index r = advance (write_xzr true (19 + index) (read_xzr r index) r)
-
-mod _ (file : MachOFile) (launch : DarwinLaunch) where
-  abbrev initial : Registers
-  initial =
-      main_registers (init_process file launch).loaded (length launch.args) launch.argv_addr
-        launch.envp_addr launch.sp_init
-
-  abbrev at_regs : Registers → DarwinProcess
-  at_regs r = record (init_process file launch) { tasks = set_task 0 (ready r) λ _. absent }
-
-  abbrev pub after_args : DarwinProcess
-  after_args = at_regs (save_arg 2 (save_arg 1 (save_arg 0 initial)))
-
-  mod _ (dest : Destination) (valid : is_valid_launch dest file launch ≡ true) where
-    save_step : (r : Registers) (index offset opcode : ℕ)
-        → r.pc ≡ launch.slide + file.text.vmaddr + offset
-        → offset % 4 ≡ 0
-        → offset + 4 ≤ file.text.filesize
-        → word file.bytes offset ≡ opcode
-        → decode opcode ≡ some (logical_shift true op_orr false lsl index 0 31 (19 + index))
-        → DarwinStep (at_regs r) (advancing 0) (at_regs (save_arg index r))
-    save_step r index offset opcode pc aligned fits bytes decoded =
-        let start = at_regs r in
-        let (outside, fetched) = fetch_text_word dest file launch valid offset aligned fits in
-        let fetch : fetch_exec_word start r.pc ≡ some opcode = rw (pc, sym bytes) fetched in
-        let instr = logical_shift true op_orr false lsl index 0 31 (19 + index) in
-        let after = save_arg index r in
-        let same : set_task 0 (ready after) start.tasks ≡ (at_regs after).tasks =
-          fun_ext λ tid. grind_qf in
-        subst (λ tasks. DarwinStep start (advancing 0) (record start { tasks = tasks })) same
-          (DarwinStep.exec_user 0 r opcode instr
-            (record { registers = after; bytes = start.mem.ram }) start.mem refl refl
-            (rw pc outside) fetch decoded
-            (A64Step.retires opcode instr (grind_qf only fetch) decoded
-              (grind_qf only (bit_or-bitwise 0 (read_xzr r index))))
-            refl)
-
-pub save_arguments : (dest : Destination) (file : MachOFile)
-    → file.entryoff + 12 ≤ file.text.filesize
-    → word file.bytes file.entryoff ≡ 0xaa0003f3
-    → word file.bytes (file.entryoff + 4) ≡ 0xaa0103f4
-    → word file.bytes (file.entryoff + 8) ≡ 0xaa0203f5
-    → (launch : DarwinLaunch) → is_valid_launch dest file launch ≡ true
-    → Reachable (init_process file launch) (after_args file launch)
-save_arguments dest file fits first second third launch valid =
-    let r = initial file launch in
-    let r1 = save_arg 0 r in
-    let r2 = save_arg 1 r1 in
-    let entry = file.entryoff in
-    let step0 =
-      save_step file launch dest valid r 0 entry _ refl (grind_qf only valid) (omega only fits)
-        first refl in
-    let step1 =
-      save_step file launch dest valid r1 1 (entry + 4) _ (grind_qf only (valid, fits))
-        (grind_qf only valid) (omega only fits) second refl in
-    let step2 =
-      save_step file launch dest valid r2 2 (entry + 8) _ (grind_qf only (valid, fits))
-        (grind_qf only valid) (omega only fits) third refl in
-    step_then step0 (step_then step1 (step_then step2 stays))
 
 -- Compare runs at the same relocated addresses, including the pointer
 -- passed to write. MIR chooses its own internal heap and TLS addresses.

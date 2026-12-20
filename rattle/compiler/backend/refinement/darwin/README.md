@@ -28,13 +28,15 @@ The first command runs the program on macOS. It checks the exact output `ARM64_S
 
 ## What is proved
 
-For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. For every valid launch, the first three instructions save `argc`, `argv` and `envp` in X19–X21.
+For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. The smoke test also checks the first three instructions against their expected encodings.
 
 The script gives AnTT the file words, layout and compiler output from `antt nf`. It checks the same byte range as the driver, including the runtime, import slots, relocation table, constants and initialized variables. [`loaded_functions`](../../../../bootstrap/arm64/proof/src/Placed.antt) also checks each function at its relocated address. This trusts the script to supply the intended program and the right file.
 
 The [linker proof](../../../../bootstrap/arm64/proof/src/Linker.antt) starts with a successful result for each piece. It recovers the sections, pointer list and code slots, including startup, the fixed runtime routines and the requested Darwin wrappers. The BSS and thread-local jobs check their entries even though they emit no bytes. For each linked thread-local variable, the proof checks the slot against the MIR layout and shows that its bytes start writable and zero-filled.
 
 The [loader proof](../../../../bootstrap/arm64/proof/src/Relocations.antt) shows that dyld binds imports inside the GOT page. The relocation table and constants retain their bytes and are read-only. Initialized variables start writable. Each 24-byte relocation record has two readable offsets and names a writable eight-byte destination above the table.
+
+For every valid launch that meets the build conditions, AnTT proves that [startup](../../../../bootstrap/arm64/proof/src/Startup.antt) can run from the entry point through [pointer relocation](../../../../bootstrap/arm64/proof/src/RelocationLoop.antt). The code saves `argc`, `argv` and `envp` in X19–X21, computes the image base and fills in the pointers. At the end, the stack pointer is unchanged and memory agrees with `filled_in` for the entire relocation list. This execution flushes each store immediately. The proof stops before the runtime records the input bounds and calls `main`.
 
 Changing `A` to `@` in the smoke program’s string and re-signing it left the exit status at 42. The code check alone accepted it. The data check rejected it, along with edits to the relocation record and the variable it initializes.
 
@@ -82,6 +84,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for indirect calls and other statements outside `supports_body`. A full process proof still has to establish startup and runtime behavior, including data relocation, and show fair progress at every related state.
+- Stage 0 still needs proofs for indirect calls and other statements outside `supports_body`. A full process proof must cover other store schedules, the rest of startup, runtime calls and fair progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

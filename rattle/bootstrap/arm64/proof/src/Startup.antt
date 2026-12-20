@@ -1,0 +1,260 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From the loader's initial registers to the start of the pointer table.
+
+from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.types use PointersEnd, PointersStart
+from RattleArm64.Decode use decode, encode
+from RattleArm64.Step use Registers, advance, exec_instr, read_xzr, write_xzr
+from RattleArm64.Syntax use Instr, add_sub_shift, adr, logical_shift, mov_wide, op_orr
+from RattleArm64.Words use lsl
+from RattleDarwinProcess.Dyld use main_registers
+from RattleDarwinProcess.MachO use Destination, MachOFile, word
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, DarwinStep, MemStep, Reachable, advancing, fetch_exec_word,
+    fetch_text_word, image_of_process, init_process, instruction_rights, is_valid_launch, stays,
+    step_then
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniArm64.Code use emit, mov64_fixed, mov_reg
+from RattleMiniArm64.Directory use Sizes, marker_offset
+from RattleMiniArm64.Runtime use before_relocation
+from RattleMiniArm64.Statements.Calls use image_base_at
+from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.Decode use rt_add_sub_shift64
+from RattleMiniArm64Proof.Placed use
+    AtArm64, emit_at, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
+from RattleMiniArm64Proof.RelocationLoop use at_regs, user_step
+from RattleMiniArm64Proof.Step use constant_steps
+from RattleMiniProof.Machine.Placed use past
+from native.List use length
+from std.Bool use false, true
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The first three instructions of Runtime.start_code save argc, argv and
+-- envp in X19..X21 before the relocation loop clobbers the argument registers.
+abbrev save_arg : (index : ℕ) → Registers → Registers
+save_arg index r = advance (write_xzr true (19 + index) (read_xzr r index) r)
+
+mod _ (file : MachOFile) (launch : DarwinLaunch) where
+  abbrev initial : Registers
+  initial =
+      main_registers (init_process file launch).loaded (length launch.args) launch.argv_addr
+        launch.envp_addr launch.sp_init
+
+  abbrev initial_state : Registers → DarwinProcess
+  initial_state r = at_regs (init_process file launch) r (init_process file launch).mem.ram
+
+  abbrev pub after_args : DarwinProcess
+  after_args = initial_state (save_arg 2 (save_arg 1 (save_arg 0 initial)))
+
+  mod _ (dest : Destination) (valid : is_valid_launch dest file launch ≡ true) where
+    save_step : (r : Registers) (index offset opcode : ℕ)
+        → r.pc ≡ launch.slide + file.text.vmaddr + offset
+        → offset % 4 ≡ 0
+        → offset + 4 ≤ file.text.filesize
+        → word file.bytes offset ≡ opcode
+        → decode opcode ≡ some (logical_shift true op_orr false lsl index 0 31 (19 + index))
+        → DarwinStep (initial_state r) (advancing 0) (initial_state (save_arg index r))
+    save_step r index offset opcode pc aligned fits bytes decoded =
+        let start = initial_state r in
+        let (outside, fetched) = fetch_text_word dest file launch valid offset aligned fits in
+        let fetch : fetch_exec_word start r.pc ≡ some opcode = rw (pc, sym bytes) fetched in
+        let instr = logical_shift true op_orr false lsl index 0 31 (19 + index) in
+        let after = save_arg index r in
+        let p = init_process file launch in
+        user_step p r p.mem.ram opcode instr after p.mem.ram p.mem refl (rw pc outside) fetch
+          decoded (grind_qf only (bit_or-bitwise 0 (read_xzr r index))) refl
+
+pub continue_from : {a b c : DarwinProcess} → Reachable a b → Reachable b c → Reachable a c
+continue_from stays after = after
+continue_from (step_then step more) after = step_then step (continue_from more after)
+
+pub save_arguments : (dest : Destination) (file : MachOFile)
+    → file.entryoff + 12 ≤ file.text.filesize
+    → word file.bytes file.entryoff ≡ 0xaa0003f3
+    → word file.bytes (file.entryoff + 4) ≡ 0xaa0103f4
+    → word file.bytes (file.entryoff + 8) ≡ 0xaa0203f5
+    → (launch : DarwinLaunch) → is_valid_launch dest file launch ≡ true
+    → Reachable (init_process file launch) (after_args file launch)
+save_arguments dest file fits first second third launch valid =
+    let r = initial file launch in
+    let r1 = save_arg 0 r in
+    let r2 = save_arg 1 r1 in
+    let entry = file.entryoff in
+    let step0 =
+      save_step file launch dest valid r 0 entry _ refl (grind_qf only valid) (omega only fits)
+        first refl in
+    let step1 =
+      save_step file launch dest valid r1 1 (entry + 4) _ (grind_qf only (valid, fits))
+        (grind_qf only valid) (omega only fits) second refl in
+    let step2 =
+      save_step file launch dest valid r2 2 (entry + 8) _ (grind_qf only (valid, fits))
+        (grind_qf only valid) (omega only fits) third refl in
+    step_then step0 (step_then step1 (step_then step2 stays))
+
+mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
+    (valid : is_valid_launch dest file launch ≡ true)
+    (backed : file.text.vmsize ≡ file.text.filesize) where
+  abbrev p : DarwinProcess
+  p = init_process file launch
+
+  abbrev base : ℕ
+  base = launch.slide + file.text.vmaddr
+
+  abbrev pc : ℕ
+  pc = base + file.entryoff
+
+  abbrev placed : Code → ℕ → Type 0
+  placed = AtArm64 (image_of_process p)
+
+  fetched : (instr : Instr) (addr : ℕ)
+      → placed (emit instr) addr
+      → (opcode : ℕ) × (encode instr ≡ some opcode)
+        × (opcode < 2 ^ 32 → fetch_exec_word p addr ≡ some opcode)
+        × (p.loaded.table.resolve addr ≡ std.Option.none)
+  fetched instr addr code =
+      let (opcode, enc, at) = emit_at instr code in
+      let off = addr - base in
+      let range : (base + off ≡ addr) × (off % 4 ≡ 0) × (off + 4 ≤ file.text.filesize) =
+        grind_qf only (valid, at, backed) in
+      let (free, got) = fetch_text_word dest file launch valid off range.1 range.2 in
+      (opcode, enc, λ small. grind_qf only (at, got, small, range.0), rw range.0 at free)
+
+  mod _ (goal : DarwinProcess) where
+    abbrev From : Registers → Type 0
+    From r = Reachable (initial_state file launch r) goal
+
+    single : (instr : Instr) (addr : ℕ) (r s : Registers)
+        → placed (emit instr) addr
+        → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some instr))
+        → r.pc ≡ addr
+        → exec_instr
+            (instruction_rights p.perms r instr)
+            instr
+            (record { registers = r; bytes = p.mem.ram })
+          ≡ some (record { registers = s; bytes = p.mem.ram })
+        → MemStep p.mem 0 instr r s p.mem
+        → From s
+        → From r
+    single instr addr r s code round here ok no_store later =
+        let (opcode, enc, got, free) = fetched instr addr code in
+        let (low, dec) = round opcode enc in
+        step_then
+          (user_step p r p.mem.ram opcode instr s p.mem.ram p.mem refl (rw here free)
+            (rw here (got low)) dec ok no_store)
+          later
+
+    constant : (rd val addr : ℕ) (r : Registers)
+        → rd < 31
+        → placed (mov64_fixed rd val) addr
+        → r.pc ≡ addr
+        → From (record (write_xzr true rd (val % 2 ^ 64) r) { pc = addr + 16 })
+        → From r
+    constant rd val addr r inside code at =
+        constant_steps (image_of_process p) rd val addr r inside code at From
+          λ op hw h location before after has round does here.
+            let instr = mov_wide true op hw h rd in
+            single instr location before after has round here
+              (does (instruction_rights p.perms before instr) p.mem.ram) refl
+
+  save_word : (idx addr opcode : ℕ)
+      → placed (mov_reg (19 + idx) idx) (base + addr)
+      → encode (logical_shift true op_orr false lsl idx 0 31 (19 + idx)) ≡ some opcode
+      → addr % 4 ≡ 0
+      → addr + 4 ≤ file.text.filesize
+      → opcode < 2 ^ 32
+      → word file.bytes addr ≡ opcode
+  save_word idx addr opcode code enc aligned fits low =
+      let (w, has, got, _) =
+        fetched (logical_shift true op_orr false lsl idx 0 31 (19 + idx)) (base + addr) code in
+      let eq = some-injective w opcode (sym has ∙ enc) in
+      let reads = (fetch_text_word dest file launch valid addr aligned fits).1 in
+      some-injective _ _ (sym reads ∙ got (rw eq low) ∙ ap some eq)
+
+  abbrev saved : Registers
+  saved = save_arg 2 (save_arg 1 (save_arg 0 (initial file launch)))
+
+  pub setup : (sizes : Sizes)
+      → placed (before_relocation sizes file.entryoff) pc
+      → file.entryoff + 12 ≤ file.text.filesize
+      → base + marker_offset sizes PointersEnd < 2 ^ 47
+      → (size_of (before_relocation sizes file.entryoff) ≡ 76)
+        × (s : Registers) × (s.pc ≡ past (before_relocation sizes file.entryoff) pc)
+        × (s.x 22 ≡ base)
+        × (s.x 23 ≡ base + marker_offset sizes PointersStart)
+        × (s.x 24 ≡ base + marker_offset sizes PointersEnd)
+        × (s.sp ≡ saved.sp)
+        × (s.x 19 ≡ saved.x 19)
+        × (s.x 20 ≡ saved.x 20)
+        × (s.x 21 ≡ saved.x 21)
+        × Reachable p (initial_state file launch s)
+  unfolding image_base_at emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+  setup sizes code fits high =
+      let args = mov_reg 19 0 ++ mov_reg 20 1 ++ mov_reg 21 2 in
+      let delta = file.entryoff + size_of args in
+      let start = marker_offset sizes PointersStart in
+      let end = marker_offset sizes PointersEnd in
+      let from = image_base_at 22 17 delta in
+      let i23 = add_sub_shift true false false lsl 22 0 23 23 in
+      let i24 = add_sub_shift true false false lsl 22 0 24 24 in
+      let arguments : size_of args ≡ 12 = refl in
+      let (push, more) = split_arm64 args _ (omega only arguments) code in
+      let (p0, p12) = split_arm64 (mov_reg 19 0) (mov_reg 20 1 ++ mov_reg 21 2) refl push in
+      let (p1, p2) = split_arm64 (mov_reg 20 1) (mov_reg 21 2) refl p12 in
+      let aligned : file.entryoff % 4 ≡ 0 = grind_qf only valid in
+      let begins =
+        save_arguments dest file fits
+          (save_word 0 file.entryoff 0xaa0003f3 p0 refl aligned (omega only fits) omega)
+          (save_word 1 (file.entryoff + 4) 0xaa0103f4 (moved_arm64 (omega only) p1) refl
+            (omega only aligned) (omega only fits) omega)
+          (save_word 2 (file.entryoff + 8) 0xaa0203f5 (moved_arm64 (omega only) p2) refl
+            (omega only aligned) (omega only fits) omega)
+          launch valid in
+      let sub_op = add_sub_shift true true false lsl 17 0 22 22 in
+      let loads = mov64_fixed 23 start ++ emit i23 ++ mov64_fixed 24 end ++ emit i24 in
+      let (address, table) =
+        split_arm64 from loads (omega only (size_of_mov64_fixed_mod4 17 delta)) more in
+      let (a, tail) =
+        split_arm64 (emit (adr false 0 22)) (mov64_fixed 17 delta ++ emit sub_op) refl address in
+      let (m, sub) =
+        split_arm64 (mov64_fixed 17 delta) (emit sub_op) (size_of_mov64_fixed_mod4 17 delta) tail in
+      let (pos, rem) =
+        split_arm64 (mov64_fixed 23 start) (emit i23 ++ mov64_fixed 24 end ++ emit i24)
+          (size_of_mov64_fixed_mod4 23 start) table in
+      let (add1, last) = split_arm64 (emit i23) (mov64_fixed 24 end ++ emit i24) refl rem in
+      let (limit, add2) =
+        split_arm64 (mov64_fixed 24 end) (emit i24) (size_of_mov64_fixed_mod4 24 end) last in
+      let sm = size_of_mov64_fixed 17 delta m.placed.is_valid in
+      let ss = size_of_mov64_fixed 23 start pos.placed.is_valid in
+      let se = size_of_mov64_fixed 24 end limit.placed.is_valid in
+      let total : size_of (before_relocation sizes file.entryoff) ≡ 76 = omega only (sm, ss, se) in
+      let low : pc + 76 < 2 ^ 47 = omega only (total, ends_low_arm64 code) in
+      let r1 = advance (write_xzr true 22 (pc + 12) saved) in
+      let r2 = record (write_xzr true 17 (delta % 2 ^ 64) r1) { pc = pc + 16 + 16 } in
+      let r3 = advance (write_xzr true 22 base r2) in
+      let r4 = record (write_xzr true 23 (start % 2 ^ 64) r3) { pc = pc + 36 + 16 } in
+      let r5 = advance (write_xzr true 23 (base + start) r4) in
+      let r6 = record (write_xzr true 24 (end % 2 ^ 64) r5) { pc = pc + 56 + 16 } in
+      let r7 = advance (write_xzr true 24 (base + end) r6) in
+      let goal = initial_state file launch r7 in
+      (total, r7, omega only (low, total), grind_qf only low, grind_qf only high,
+        grind_qf only high, refl, refl, refl, refl,
+        continue_from begins (
+          single goal (adr false 0 22) (pc + 12) saved r1 (moved_arm64 (omega only) a)
+            (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only low)
+            (grind_qf only low) refl
+            (constant goal 17 delta (pc + 16) r1 omega (moved_arm64 (omega only) m) (omega only low)
+              (single goal sub_op (pc + 32) r2 r3 (moved_arm64 (omega only sm) sub)
+                (rt_add_sub_shift64 true false 17 22 22) (omega only) (grind_qf only low) refl
+                (constant goal 23 start (pc + 36) r3 omega (moved_arm64 (omega only sm) pos)
+                  (omega only low)
+                  (single goal i23 (pc + 52) r4 r5 (moved_arm64 (omega only (sm, ss)) add1)
+                    (rt_add_sub_shift64 false false 22 23 23) (omega only)
+                    (grind_qf only (high, low)) refl
+                    (constant goal 24 end (pc + 56) r5 omega
+                      (moved_arm64 (omega only (sm, ss)) limit) (omega only low)
+                      (single goal i24 (pc + 72) r6 r7 (moved_arm64 (omega only (sm, ss, se)) add2)
+                        (rt_add_sub_shift64 false false 22 24 24) (omega only)
+                        (grind_qf only (high, low)) refl stays))))))))

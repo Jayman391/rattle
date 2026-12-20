@@ -14,12 +14,12 @@ from RattleArm64.Step use
     MayRun, Registers, Step, all_read, all_write, exec_instr, fetch_word, is_stxr_fail, read_sp,
     read_xzr, write_sp, write_xzr
 from RattleArm64.Syntax use
-    Instr, add_sub_ext, add_sub_imm, atomic_size_bytes, branch_cond, branch_imm, load_store, load_u,
-    logical_shift, mov_wide, movk, movz, op_orr, store_m, unsigned_off
+    Instr, MovWideKind, add_sub_ext, add_sub_imm, atomic_size_bytes, branch_cond, branch_imm,
+    load_store, load_u, logical_shift, mov_wide, movk, movz, op_orr, store_m, unsigned_off
 from RattleArm64.Words use
     Condition, Flags, add_with_carry, bit_not, cond_holds, lsl, read_le, sign_extend,
     sub_with_borrow, trunc, uxtx, write_le
-from RattleFunction.Processor use Cpu, Setting
+from RattleFunction.Processor use Cpu, Image, Rights, Setting
 from RattleFunction.Simulation use Reaches, State, after_instruction, by_instruction, plain_rights
 from RattleMini.Code use Code, mention, nothing, size_of, ◌++◌
 from RattleMini.Item use Item
@@ -34,8 +34,8 @@ from RattleMiniArm64Proof.Decode use
 from RattleMiniArm64Proof.Placed use
     AtArm64, emit_at, ends_low_arm64, jump_at, jump_back_at, jump_if_at, moved_arm64,
     size_of_add_imm_mod4, size_of_emit_mod4, size_of_emit_some, size_of_emit_valid, size_of_mention,
-    size_of_mov64_mod4, size_of_sub_imm_mod4, split_arm64
-from RattleMiniProof.Machine.Placed use past, past-join, size_of-join, size_of-nothing
+    size_of_mov64_fixed, size_of_mov64_mod4, size_of_sub_imm_mod4, split_arm64
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-nothing
 from native.Bits use
     digit_laws, eq_of_test_bit-eq, mul-two-pow-bit_or, test_bit, test_bit-two-pow-sub-one,
     test_bit_of_lt-two-pow
@@ -279,6 +279,63 @@ pub record SetsSpAllowing (rd tmp val : ℕ) (s t : Registers) : Type 0 where
   pub rd_val : rd < 31 → t.x rd ≡ val
   pub tmp_word : s.x tmp < 2 ^ 64 → t.x tmp < 2 ^ 64
   pub base : SameGprBase s t
+
+-- The function simulation and Darwin startup use the same four register writes.
+pub constant_steps : (image : Image) (rd val from : ℕ) (regs : Registers)
+    → rd < 31
+    → AtArm64 image (mov64_fixed rd val) from
+    → regs.pc ≡ from
+    → (P : Registers → Type 0)
+    → ((op : MovWideKind) (hw value address : ℕ) (r s : Registers)
+        → let instr = mov_wide true op hw value rd in
+          AtArm64 image (emit instr) address
+          → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some instr))
+          → ((rights : Rights) (bytes : ℕ → ℕ)
+              → exec_instr rights instr (record { registers = r; bytes = bytes })
+                ≡ some (record { registers = s; bytes = bytes }))
+          → r.pc ≡ address
+          → P s
+          → P r)
+    → P (record (write_xzr true rd (val % 2 ^ 64) regs) { pc = from + 16 })
+    → P regs
+unfolding mov64_fixed
+constant_steps image rd val from regs rd_lt placed at_pc P step last =
+    let v = val % 2 ^ 64 in
+    let h0 = v % 65536 in
+    let h1 = v / 65536 % 65536 in
+    let h2 = v / 2 ^ 32 % 65536 in
+    let h3 = v / 2 ^ 48 % 65536 in
+    let i0 = mov_wide true movz 0 h0 rd in
+    let i1 = mov_wide true movk 1 h1 rd in
+    let i2 = mov_wide true movk 2 h2 rd in
+    let i3 = mov_wide true movk 3 h3 rd in
+    let (p0, p123) =
+      split_arm64 (emit i0) (emit i1 ++ emit i2 ++ emit i3) (size_of_emit_mod4 i0) placed in
+    let (p1, p23) = split_arm64 (emit i1) (emit i2 ++ emit i3) (size_of_emit_mod4 i1) p123 in
+    let (p2, p3) = split_arm64 (emit i2) (emit i3) (size_of_emit_mod4 i2) p23 in
+    let s0 = size_of_emit_valid i0 p0.placed.is_valid in
+    let s1 = size_of_emit_valid i1 p1.placed.is_valid in
+    let s2 = size_of_emit_valid i2 p2.placed.is_valid in
+    let sz16 = size_of_mov64_fixed rd val placed.placed.is_valid in
+    let low : from + 16 < 2 ^ 47 = omega only (ends_low_arm64 placed, sz16) in
+    let c1_eq = movk_step h0 h1 16 omega omega (inl refl) in
+    let c2_eq = movk_step (h0 + h1 * 2 ^ 16) h2 32 omega omega (inr (inl refl)) in
+    let c3_eq = movk_step (h0 + h1 * 2 ^ 16 + h2 * 2 ^ 32) h3 48 omega omega (inr (inr refl)) in
+    let r0 = record (write_xzr true rd h0 regs) { pc = from + 4 } in
+    let r1 = record (write_xzr true rd (h0 + h1 * 2 ^ 16) regs) { pc = from + 8 } in
+    let r2 = record (write_xzr true rd (h0 + h1 * 2 ^ 16 + h2 * 2 ^ 32) regs) { pc = from + 12 } in
+    let r3 = record (write_xzr true rd v regs) { pc = from + 16 } in
+    let m1 = moved_arm64 {other = from + 4} (omega only s0) p1 in
+    let m2 = moved_arm64 {other = from + 8} (omega only (s0, s1)) p2 in
+    let m3 = moved_arm64 {other = from + 12} (omega only (s0, s1, s2)) p3 in
+    step movz 0 h0 from regs r0 p0 (rt_movz 0 h0 rd) (λ _ _. grind_qf only (at_pc, low, rd_lt))
+      at_pc
+      (step movk 1 h1 (from + 4) r0 r1 m1 (rt_movk 1 h1 rd)
+        (λ _ _. grind_qf only (low, rd_lt, c1_eq)) refl
+        (step movk 2 h2 (from + 8) r1 r2 m2 (rt_movk 2 h2 rd)
+          (λ _ _. grind_qf only (low, rd_lt, c2_eq)) refl
+          (step movk 3 h3 (from + 12) r2 r3 m3 (rt_movk 3 h3 rd)
+            (λ _ _. grind_qf only (low, rd_lt, c3_eq)) refl last)))
 
 mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
   same_meta_after : {now : State (arm64 abi)} {after : Cpu Registers}
@@ -557,68 +614,28 @@ mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} wher
         × (cpu.registers ≡ record (write_xzr true rd (val % 2 ^ 64) now.cpu.registers) {
           pc = from + 16;
         })
-  unfolding mov64_fixed
   mov64_fixed_runs rd val from now rd_lt placed at_pc next =
-      let v = val % 2 ^ 64 in
-      let h0 = v % 65536 in
-      let h1 = v / 65536 % 65536 in
-      let h2 = v / 2 ^ 32 % 65536 in
-      let h3 = v / 2 ^ 48 % 65536 in
-      let i0 = mov_wide true movz 0 h0 rd in
-      let i1 = mov_wide true movk 1 h1 rd in
-      let i2 = mov_wide true movk 2 h2 rd in
-      let i3 = mov_wide true movk 3 h3 rd in
-      let (p0, p123) =
-        split_arm64 (emit i0) (emit i1 ++ emit i2 ++ emit i3) (size_of_emit_mod4 i0) placed in
-      let (p1, p23) = split_arm64 (emit i1) (emit i2 ++ emit i3) (size_of_emit_mod4 i1) p123 in
-      let (p2, p3) = split_arm64 (emit i2) (emit i3) (size_of_emit_mod4 i2) p23 in
-      let s0 = size_of_emit_valid i0 p0.placed.is_valid in
-      let s1 = size_of_emit_valid i1 p1.placed.is_valid in
-      let s2 = size_of_emit_valid i2 p2.placed.is_valid in
-      let s3 = size_of_emit_valid i3 p3.placed.is_valid in
-      let sz16 : size_of (emit i0 ++ emit i1 ++ emit i2 ++ emit i3) ≡ 16 =
-        size_of-join (emit i0) (emit i1 ++ emit i2 ++ emit i3)
-        ∙ ap (size_of (emit i0) +◌) (
-            size_of-join (emit i1) (emit i2 ++ emit i3)
-            ∙ ap (size_of (emit i1) +◌) (size_of-join (emit i2) (emit i3)))
-        ∙ omega only (s0, s1, s2, s3) in
-      let low : from + 16 < 2 ^ 47 = omega only (ends_low_arm64 placed, sz16) in
-      let c1_eq = movk_step h0 h1 16 omega omega (inl refl) in
-      let c2_eq = movk_step (h0 + h1 * 2 ^ 16) h2 32 omega omega (inr (inl refl)) in
-      let c3_eq = movk_step (h0 + h1 * 2 ^ 16 + h2 * 2 ^ 32) h3 48 omega omega (inr (inr refl)) in
-      let r0 : Cpu Registers = record now.cpu {
-        registers = record (write_xzr true rd h0 now.cpu.registers) { pc = from + 4 };
-      } in
-      let r1 : Cpu Registers = record now.cpu {
-        registers = record (write_xzr true rd (h0 + h1 * 2 ^ 16) now.cpu.registers) {
-          pc = from + 8;
-        };
-      } in
-      let r2 : Cpu Registers = record now.cpu {
-        registers = record (write_xzr true rd (h0 + h1 * 2 ^ 16 + h2 * 2 ^ 32) now.cpu.registers) {
-          pc = from + 12;
-        };
-      } in
-      let r3 : Cpu Registers = record now.cpu {
-        registers = record (write_xzr true rd v now.cpu.registers) { pc = from + 16 };
-      } in
-      step_det i0 i0 from now r0 p0 (rt_movz 0 h0 rd) (λ _ f. f) (grind_qf only (at_pc, low, rd_lt))
-        at_pc
-        let m1 = moved_arm64 {other = from + 4} (omega only s0) p1 in
-          step_det i1 i1 (from + 4) _ r1 m1 (rt_movk 1 h1 rd) (λ _ f. f)
-            (grind_qf only (low, rd_lt, c1_eq)) refl
-            let m2 = moved_arm64 {other = from + 8} (omega only (s0, s1)) p2 in
-              step_det i2 i2 (from + 8) _ r2 m2 (rt_movk 2 h2 rd) (λ _ f. f)
-                (grind_qf only (low, rd_lt, c2_eq)) refl
-                let m3 = moved_arm64 {other = from + 12} (omega only (s0, s1, s2)) p3 in
-                  step_det i3 i3 (from + 12) _ r3 m3 (rt_movk 3 h3 rd) (λ _ f. f)
-                    (grind_qf only (low, rd_lt, c3_eq)) refl
-                    (next _
-                      (same_meta_trans (same_meta_after {after = r0}) (
-                        same_meta_trans (same_meta_after {after = r1}) (
-                          same_meta_trans (same_meta_after {after = r2})
-                            (same_meta_after {after = r3}))))
-                      (omega only sz16) (refl, refl))
+      let cpu = λ (r : Registers). record now.cpu { registers = r } in
+      let at = λ (r : Registers) (count : ℕ). record now { cpu = cpu r; instructions = count } in
+      constant_steps setting.image rd val from now.cpu.registers rd_lt placed at_pc
+        (λ r. (count : ℕ) → Reaches (arm64 abi) setting Goal (at r count))
+        (λ op hw value address r s code decoded does here then count.
+          let instr = mov_wide true op hw value rd in
+          step_det instr instr address (at r count) (cpu s) code decoded (λ _ never. never)
+            (does (plain_rights (arm64 abi) setting (at r count)) now.cpu.bytes) here
+            (then (suc count)))
+        (λ count.
+          next _
+            (record {
+              thread = refl;
+              memory = refl;
+              frames = refl;
+              touched = refl;
+              steps = refl;
+              tables = refl;
+            })
+            (omega only (size_of_mov64_fixed rd val placed.placed.is_valid)) (refl, refl))
+        now.instructions
 
   pub mov64_runs : (rd val from : ℕ) (now : State (arm64 abi))
       → rd < 31

@@ -73,8 +73,9 @@ from RattleMini.Code use Code, bytes_before, is_valid
 from RattleMiniArm64.Linker use bytes_from_pieces, bytes_from_words
 from RattleMiniArm64.MachO use linkedit_layout, payload
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_functions
+from RattleMiniArm64Proof.Startup use after_args, save_arguments
 from RattleMiniArm64Tests use
-    MatchesMIR, Overflowed, constrained_stack, run_guard, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
+    MatchesMIR, Overflowed, constrained_stack, run_guard, actions, startup, interrupted_dup, match_run, other_fd,
     short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
 from native.List use drop, replicate, take
 from std.Bool use false, true

@@ -733,15 +733,16 @@ mod _ (link : Loaded) where
       loaded_at offset _ (core.system_call row offset listed found)
 
   pub start_placed :
-      AtArm64 image
-        (start_code link.hints.sizes core.start.0 core.main core.bounds
+      AtArm64 initial
+        (start_code link.hints.sizes file.entryoff core.main core.bounds
           Program.usual_config.stack_size)
         (base + file.entryoff)
   start_placed =
       let offset =
         (fits link.source link.ids link.hints link.dest checked (routine_item Start) core.start.0
           core.start.1).0 in
-      rw offset (loaded_at core.start.0 _ core.start.2)
+      let code = loaded_at core.start.0 _ core.start.2 in
+      rw offset (record { placed = rw same_code at code.placed; aligned = code.aligned })
 
   pub main_address :
       image.entry (function (Program.main_callee link.source) (scalar (int u8)) 1)
