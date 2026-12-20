@@ -4,11 +4,11 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 sh_test(
-    name = "port_test",
+    name = "recordings_test",
     size = "small",
-    srcs = ["port_test.sh"],
+    srcs = ["recordings_test.sh"],
     data = [
-        "port.py",
-        "test_port.py",
+        "recordings.py",
+        "test_recordings.py",
     ],
 )

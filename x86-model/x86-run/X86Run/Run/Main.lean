@@ -103,7 +103,7 @@ def callLine (thread : Nat) (q : Request) (reply : Option SyscallReply) : String
   let pid := if thread == 0 then "" else s!"[pid {thread}] "
   let shown := shownArgs ((reply.map (·.outputs)).getD []) args
   let start := s!"{pid}{name}({", ".intercalate shown}"
-  -- A signal that the call brings on its caller, in the form that `port.py` refuses or counts.
+  -- A signal that the call brings on its caller, in the form that `recordings.py` refuses or counts.
   let taken := ((reply.bind (·.signal)).map fun s => s!"\n{pid}--- SIG{s} \{} ---").getD ""
   match reply.filter fun _ => !q.cut with
   | some a => s!"{start}) = {a.result.toInt}{taken}"
@@ -265,7 +265,7 @@ def writeBack (x : Reached setup Start) : IO (Reached setup Start) := do
   | some (.notice i (.sigaction _ action)) => Outside.setSigchldAction (← line i) action
   | some (.notice i (.started j _)) =>
     Outside.copyName (← line i) (← line j)
-    -- The model makes the thread itself, so no request shows it; `port.py` refuses this line.
+    -- The model makes the thread itself, so no request shows it; `recordings.py` refuses this line.
     writeCall calls s!"[pid {j}] +++ started +++"
   | some (.notice _ (.forked _ (some j) _)) => Outside.attachVforkChild (← line j)
   | _ => pure ()
@@ -419,7 +419,7 @@ partial def loop (x : Reached setup Start) (waiting : List Waiting) (exposed : B
     for a in reply.filter (!isErrno ·.result) do makers.modify ((a.result, (seen.task i).tid) :: ·)
     writeCall calls (callLine i w.request reply)
     let some x := reply.bind (x.receive i w.request) | die "a bad reply to clone"
-    -- The number of the new thread is not at hand; any but 0 makes a line that `port.py` refuses.
+    -- The number of the new thread is not at hand; any but 0 makes a line that `recordings.py` refuses.
     if reply.any (!isErrno ·.result) then writeCall calls s!"[pid {i + 1}] +++ started +++"
     return ← loop x others true (nextSeed seed) last (guardThen (reply.any (!isErrno ·.result)) i)
   -- Listening uses the last line, so a reply that waits there is taken first.
@@ -441,7 +441,7 @@ partial def runProcess (options : Options) {boot : Boot} {file : File}
   let counts := counts && !copied
   if isForking (x.state.threads.get i) then
     let some y := x.child i | die "a child got the number of a thread"
-    -- The parent goes on writing to the same file, so `port.py` must refuse it.
+    -- The parent goes on writing to the same file, so `recordings.py` must refuse it.
     writeCall calls "[pid 1] +++ started +++"
     return ← runProcess options y image false true
   let finish := fun code (signal : Nat) => do

@@ -1,8 +1,8 @@
-# port
+# recordings
 
-`port.py` turns recordings of a small Linux tool into AnTT evidence that a Rattle crate's IO spec admits them. A recording is a file of system calls, written by `strace -xx` or by `x86-run --calls`. The skill `skills/port/SKILL.md` says how to use it in a session. Python 3, standard library only.
+`recordings.py` turns recordings of a small Linux tool into AnTT evidence that a Rattle crate's IO spec admits them. A recording is a file of system calls, written by `strace -xx` or by `x86-run --calls`. The skill `skills/implement/SKILL.md` says how to use it in a session. Python 3, standard library only.
 
-    python3 port.py convert RUN.strace... --keep read:0,write:1 --module Runs --output proofs/Runs.antt
+    python3 recordings.py convert RUN.strace... --keep read:0,write:1 --module Runs --output proofs/Runs.antt
 
 `--keep` lists the calls that count as behaviour, each as `name` or `name:descriptor`. Every other call is dropped. The output is one AnTT module: for each input file, with stem `NAME`, `NAME-calls : List Exchange` and `NAME-status : ℕ`. It starts with a comment that names each source file and its SHA-256, the `--keep` list and the number of dropped calls by name, so that a reviewer sees what was left out. Stems must match `[a-z][a-z0-9-]*`.
 
@@ -29,7 +29,7 @@ With `--signals` it drops a line for a signal that the program took and survived
 ## Tests
 
     python3 -m unittest                  # in this folder; no Bazel
-    bazel test //tools/port/...          # from the rattle/ folder, runs the same tests
+    bazel test //tools/recordings/...          # from the rattle/ folder, runs the same tests
 
 `x86-model/x86-run/calls_check.sh` checks that `x86-run --calls` and `strace` give the same converted module for `cat`. It needs native x86-64 Linux 6.7 or later, `strace` and `lake`; run it from `x86-model/x86-run`:
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
-# Records the system calls of cat with strace and with x86-run --calls, converts both with port.py and requires the same result.
+# Records the system calls of cat with strace and with x86-run --calls, converts both with recordings.py and requires the same result.
 # Also checks that a run with threads and an unwritable --calls file are refused.
 set -e
 [ "$(uname -sm)" = "Linux x86_64" ] || { echo "The runner needs x86-64 Linux."; exit 1; }
@@ -10,7 +10,7 @@ cd "$(dirname "$0")"
 lake build --wfail
 if grep -nwE "sorry|axiom|native_decide|unsafe|_unsafe_rec|implemented_by" -r X86Run X86Run.lean; then exit 1; fi
 if grep -nwE "extern|csimp" -r X86Run/Boot X86Run/Fast; then exit 1; fi
-runner=$PWD/.lake/build/bin/x86-run examples=$PWD/../x86-user/examples port=$PWD/../../rattle/tools/port/port.py
+runner=$PWD/.lake/build/bin/x86-run examples=$PWD/../x86-user/examples converter=$PWD/../../rattle/tools/recordings/recordings.py
 cat=$(command -v cat)
 command -v strace > /dev/null || { echo "strace is needed."; exit 1; }
 "$runner" "$examples/hello" > /dev/null  # says why, if this computer cannot run processes
@@ -18,7 +18,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/native" "$tmp/model"
 
-convert() { python3 "$port" convert "$1" --keep read:0,write:1 --module Runs --output "$2"; }
+convert() { python3 "$converter" convert "$1" --keep read:0,write:1 --module Runs --output "$2"; }
 
 # Records $1 with input $2 (for printf %b) and output to a pipe, or to the file $3.
 same() {
