@@ -57,7 +57,7 @@ SOURCE
 # Feed back the file itself as bounded rows of little-endian words. Signing
 # changes the header, so each image must pass its own check.
 check_image() {
-  local rows scenario module=$1 image=$2
+  local rows scenario wrap module=$1 image=$2
   if (( $(wc -c < "$image") % 8 )); then
     echo "incomplete Mach-O word" >&2
     exit 1
@@ -75,19 +75,19 @@ check_image() {
   cat > "$work/src/$module.antt" <<SOURCE
 from Prim.Native.Nat use ℕ
 from RattleDarwinProcess.MachO use $dest, MachOFile, matches_executable_bytes
-from RattleDarwinProcess.Process use DarwinLaunch, Reachable, init_process, is_valid_launch
+from RattleDarwinProcess.Process use DarwinLaunch, DarwinProcess, DarwinStep, Reachable, init_process, is_valid_launch
 from RattleDarwinProcessTests use Reached, run_calls, test_table
 from RattleMiniArm64.MachO use linkedit_layout
 from RattleMiniArm64Tests use
-    MatchesMIR, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
+    MatchesMIR, Overflowed, constrained_stack, run_guard, actions, after_args, startup, interrupted_dup, match_run, other_fd, save_arguments,
     short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
 from native.List use replicate
-from std.Bool use true
+from std.Bool use false, true
 from std.List use [], ◌∷◌
 from std.Option use get
 from std.Path use refl, ◌≡◌
 
-abbrev layout : ℕ × ℕ × ℕ
+abbrev layout : ℕ × ℕ × ℕ × ℕ
 layout = get ($layout) tt
 
 abbrev file : MachOFile
@@ -119,10 +119,29 @@ unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
 run_$scenario = match_run file layout.2 $scenario entry_$scenario path_$scenario refl refl refl refl
 SOURCE
   done
+  for wrap in false true; do
+    cat >> "$work/src/$module.antt" <<SOURCE
+
+abbrev stack_$wrap : DarwinProcess
+stack_$wrap = constrained_stack $wrap entry_success.0
+
+abbrev guard_$wrap : Reached stack_$wrap
+unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+guard_$wrap = get (run_guard layout.3 stack_$wrap) tt
+
+overflow_$wrap : Overflowed stack_$wrap guard_$wrap
+unfolding test_table linkedit_layout replicate Rattle.base.specs.Item.child_id
+overflow_$wrap = record {
+  no_writes = refl;
+  no_calls = refl;
+  trapped = DarwinStep.trap_overflow 0 _ 0xd4200020 1 refl refl refl refl refl;
+}
+SOURCE
+  done
   "$antt" check --no-cache "$work/src/$module.antt"
 }
 
-layout=$(evaluate Layout 'Option (ℕ × ℕ × ℕ)' smoke_layout)
+layout=$(evaluate Layout 'Option (ℕ × ℕ × ℕ × ℕ)' smoke_layout)
 if "$check_only"; then
   check_image Image "$2"
   exit 0

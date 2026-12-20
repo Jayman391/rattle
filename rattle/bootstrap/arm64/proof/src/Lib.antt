@@ -12,4 +12,5 @@ pub mod Host
 pub mod Invariant
 pub mod Simple
 pub mod Returning
+pub mod Stack
 pub mod Entering

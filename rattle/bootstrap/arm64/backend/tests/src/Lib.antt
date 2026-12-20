@@ -16,7 +16,7 @@ from RattleArm64.Decode use decode
 from RattleArm64.Step use Registers, Step as A64Step, advance, read_xzr, write_xzr
 from RattleArm64.Syntax use logical_shift, op_orr
 from RattleArm64.Words use lsl, read_le
-from RattleBehavior.Behavior use exited
+from RattleBehavior.Behavior use exited, overflowed
 from RattleBehavior.Budget use mapped_bytes, unmappings
 from RattleDarwin.Rows use DarwinRow, darwin_rows, pointer_r, wide_r, zero_r
 from RattleDarwin.SystemCalls use darwin_calls, same_name
@@ -474,12 +474,12 @@ smoke_piece_count = piece_count smoke_hints
 pub smoke_piece : Destination → (index : ℕ) → Option (List ℕ)
 smoke_piece = program_piece smoke_source smoke_ids smoke_hints
 
-pub smoke_layout : Option (ℕ × ℕ × ℕ)
-smoke_layout =
-    bind (places smoke_hints (function_item (main_callee smoke_source)))
-      λ main. some (smoke_sizes.text, offset_of smoke_hints (Symbol.Runtime Start), main)
+pub smoke_layout : Option (ℕ × ℕ × ℕ × ℕ)
+smoke_layout = bind (places smoke_hints (function_item (main_callee smoke_source))) λ main.
+    some (smoke_sizes.text, offset_of smoke_hints (Symbol.Runtime Start), main,
+      offset_of smoke_hints (Symbol.Runtime Overflow))
 
-abbrev pub smoke_image : Destination → (layout : ℕ × ℕ × ℕ) → List (List ℕ) → MachOFile
+abbrev pub smoke_image : Destination → (layout : ℕ × ℕ × ℕ × ℕ) → List (List ℕ) → MachOFile
 smoke_image dest layout chunks =
     macho_file_from dest (record smoke_sizes { text = layout.0 }) smoke_wanted layout.1
       (bytes_from_pieces chunks)
@@ -571,6 +571,28 @@ smoke_places file =
 
 abbrev at_main : (address : ℕ) → DarwinProcess → Bool
 at_main address p = elim (p.tasks 0) [ ready r ↦ eqb r.pc address | _ ↦ false ]
+
+-- Start just before the first prologue. One case underflows SP. The other has
+-- enough address space for subtraction, but no stack left above the limit.
+abbrev pub constrained_stack : Bool → DarwinProcess → DarwinProcess
+constrained_stack wrap p = record p {
+  tasks =
+      set_task 0
+        (elim (p.tasks 0) [
+          | ready r ↦
+              ready (record (write_xzr true 27 (cond wrap 0 r.sp) r) { sp = cond wrap 16 r.sp })
+          | _ ↦ absent
+        ])
+        p.tasks;
+}
+
+abbrev pub run_guard : (handler : ℕ) (p : DarwinProcess) → Option (Reached p)
+run_guard handler p = run_main (at_main (p.loaded.slide + p.loaded.file.text.vmaddr + handler)) 24 p
+
+pub record Overflowed (start : DarwinProcess) (path : Reached start) : Type 0 where
+  pub no_writes : path.0.mem ≡ start.mem
+  pub no_calls : path.0.trace ≡ start.trace
+  pub trapped : DarwinStep path.0 (advancing 0) (record path.0 { ended = some overflowed })
 
 abbrev prepared : (file : MachOFile) (address : ℕ) → DarwinProcess → Bool
 prepared file address p =

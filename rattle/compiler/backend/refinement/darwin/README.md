@@ -36,7 +36,11 @@ The [command proof](../../../../bootstrap/arm64/proof/src/Commands.antt) covers 
 
 [`compiled_body`](../../../../bootstrap/arm64/proof/src/Invariant.antt) recovers the frame plan from a placed function. For assignments that `simple` lowers to a command, [`assignment_done`](../../../../bootstrap/arm64/proof/src/Simple.antt) proves the MIR effect for operand copies, unary and binary operations, casts, pointer arithmetic and funnel shifts.
 
-[`compiled_simulates`](../../../../bootstrap/arm64/proof/src/Entering.antt) proves a function simulation for a sequence of those assignments followed by a return. It requires a valid descriptor call (way 1), the compiled instructions at the entry address, the expected result type and enough stack space above X27. It checks both stack comparisons, saves X29 and X30, recovers the image base and copies the arguments to their local slots. The first six arguments arrive in X0–X5 and the rest on the stack.
+[`implements`](../../../../bootstrap/arm64/proof/src/Entering.antt) proves Rattle’s function contract for descriptor calls (way 1) with no specialized instances. The linker must place the generated code at each entry point and resolve the overflow routine. Compiled bodies must consist of supported assignments followed by a return. MIR checks the argument and result types. The first six arguments arrive in X0–X5 and the rest on the stack.
+
+The [stack guard](../../../../bootstrap/arm64/proof/src/Stack.antt) checks for subtraction wraparound and a stack pointer below X27. Either failure jumps to the runtime overflow routine while MIR can still decline the frame reservation. Compiler stubs use the same jump. The fixed-width jump adds 24 bytes per function. On success, execution skips it, saves X29 and X30, recovers the image base and copies the arguments into their local slots.
+
+Two additional image checks start at `main` with deliberately constrained registers. Each reaches the linked `BRK #1` and takes a Darwin overflow step with unchanged memory and trace. These checks exercise the guard in isolation.
 
 For a defined MIR execution, [`body_exits`](../../../../bootstrap/arm64/proof/src/Returning.antt) returns the value in X0 or through the caller’s buffer, restores the saved registers and stack pointer, and resumes at the caller’s return address. Check these results with `antt check --no-cache bootstrap/arm64/proof/src` from `rattle/`.
 
@@ -50,6 +54,6 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 
 ## Open obligations
 
-- Stage 0 still needs proofs for stack overflow, calls, control flow and other statements, and a fair simulation with progress at every related state.
+- Stage 0 still needs proofs for calls within function bodies, control flow and other statements. The linker and runtime must establish the function hypotheses and a fair simulation with progress at every related state.
 - The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.
