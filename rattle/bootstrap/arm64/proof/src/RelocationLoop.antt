@@ -79,6 +79,11 @@ Kept before after =
     × (after.x 20 ≡ before.x 20)
     × (after.x 21 ≡ before.x 21)
     × (after.x 22 ≡ before.x 22)
+    × ((i : ℕ) → before.x i < 2 ^ 64 → after.x i < 2 ^ 64)
+
+pub kept_then : (r s t : Registers) → Kept r s → Kept s t → Kept r t
+kept_then _ _ _ a b =
+    (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, b.3 ∙ a.3, b.4 ∙ a.4, λ i ok. b.5 i (a.5 i ok))
 
 pub record Located (p : DarwinProcess) (pc : ℕ) (body : Code) (width : ℕ) : Type 0 where
   pub live : p.ended ≡ none
@@ -176,7 +181,7 @@ mod _ (p : DarwinProcess) (pc base end : ℕ) (sealed : end_of (image_of_process
       let test = record r { pc = pc + 4; nzcv = nzcv } in
       let skip = record test { pc = pc + 8 } in
       let out = record test { pc = pc + 40 } in
-      (out, refl, (refl, refl, refl, refl, refl),
+      (out, refl, (refl, refl, refl, refl, refl, λ _ ok. ok),
         step_then
           (next sealed placed bytes same r 0 (add_sub_shift true true true lsl 24 0 23 31) test
             (omega only here) refl omega refl
@@ -257,7 +262,7 @@ mod _ (p : DarwinProcess) (pc base end : ℕ) (sealed : end_of (image_of_process
       let back =
         next sealed placed changed kept increment 36 (branch_imm false (2 ^ 64 - 9)) again
           (omega only low) refl omega refl (grind_qf only low) refl in
-      (s, last, regs,
+      (s, last, kept_then r again s (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
         step_then test_step (
           step_then enter (
             step_then load_place (

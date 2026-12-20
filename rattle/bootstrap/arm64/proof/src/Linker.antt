@@ -14,7 +14,7 @@ from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     Start, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from Rattle.runtime.specs.Inputs use bounds_symbol
-from RattleArm64.Processor use code_bytes
+from RattleArm64.Processor use arm64, code_bytes
 from RattleArm64.Syntax use brk, trap, udf
 from RattleBehavior.Locals use layout_of_local
 from RattleDarwin.Rows use DarwinRow, darwin_rows
@@ -22,7 +22,8 @@ from RattleDarwinProcess.Dyld use prot_rw, slid_range
 from RattleDarwinProcess.MachO use Destination, MachOFile, darwin_page_size
 from RattleDarwinProcess.Process use
     DarwinLaunch, fetch_text_word, image_of_process, init_process, is_valid_launch, zero_filled
-from RattleFunction.Processor use Image, function
+from RattleFunction.Function use CallSite
+from RattleFunction.Processor use Image, Processor, function
 from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range
 from RattleLanguage.Layout use Layout
@@ -62,7 +63,7 @@ from RattleMiniArm64.Program use
 from RattleMiniArm64.Runtime use
     as_def, calls_among, map_pages_code, remap_pages_code, row_code, row_definition,
     runtime_definitions, spawn_code, start_code, unmap_pages_code, wait_code, wake_code
-from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked
+from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked, mini_abi
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_code
 from RattleMiniProof.Control.Atomics.Spelling use some_found
 from RattleMiniProof.Data.Statics use local_found
@@ -661,6 +662,18 @@ mod _ (link : Loaded) where
     };
     is_for_arm64 = link.arm;
     places_fit = places_fit;
+  }
+
+  abbrev pub cpu : Processor
+  cpu = arm64 (mini_abi base (places link.hints))
+
+  abbrev pub main_site : CallSite
+  main_site = record {
+    callee = Program.main_callee link.source;
+    result_type = scalar (int u8);
+    way = 1;
+    arguments = [];
+    callers = [];
   }
 
   pub runtime_linked : RuntimeLinked host

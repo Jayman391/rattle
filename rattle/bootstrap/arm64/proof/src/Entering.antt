@@ -71,7 +71,7 @@ from RattleMiniArm64Proof.Invariant use
     PreparedFunction, Ready, command_finishes, compiled_body, encoding_in, entry_cpu, frame_pointer,
     initial_scope, is_ordered, is_temporary, stack_pointer, the_start
 from RattleMiniArm64Proof.Linker use
-    Loaded, base, function_entry, function_placed, host, links, runtime_linked
+    Loaded, cpu, function_entry, function_placed, host, links, runtime_linked
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
     size_of_store_below_mod4, split_arm64, valid_code
@@ -1326,9 +1326,7 @@ mod _ (link : Loaded) where
   supported = all accepts (all_entries link.hints)
 
   pub linked_implements :
-      supported ≡ true
-      → (id : FunctionId)
-      → Implements (arm64 (mini_abi (base link) (places link.hints))) (host link).setting id
+      supported ≡ true → (id : FunctionId) → Implements (cpu link) (host link).setting id
   linked_implements ok id =
       let all_ok = All_of_all accepts (all_entries link.hints) ok in
       implements (host link) id

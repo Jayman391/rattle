@@ -7,16 +7,14 @@ from Build.Layout use value as hints
 from Build.Statics use value as ids
 from Build.Whole use value as source
 from Prim.Native.Nat use ℕ, ◌^◌, ◌≤◌
-from RattleArm64.Processor use arm64
 from RattleDarwinProcess.MachO use Destination
 from RattleDarwinProcess.Process use DarwinLaunch, is_valid_launch
 from RattleFunction.Function use Implements
-from RattleMiniArm64.Directory use end_of_image, file_end, places
+from RattleMiniArm64.Directory use end_of_image, file_end
 from RattleMiniArm64.Linker use bytes_from_pieces
 from RattleMiniArm64.MachO use payload
 from RattleMiniArm64Proof.Entering use linked_implements, supported
-from RattleMiniArm64Proof.Host use mini_abi
-from RattleMiniArm64Proof.Linker use Built, Loaded, base, executable, host
+from RattleMiniArm64Proof.Linker use Built, Loaded, cpu, executable, host
 from RattleMiniArm64Proof.Relocations use
     EntersMain, LoadedData, Relocates, Table, data_loaded, enters_main, relocates, same_byte,
     table_loaded
@@ -71,8 +69,7 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       × Table program
       × Relocates program
       × EntersMain program
-      × ((id : ℕ)
-          → Implements (arm64 (mini_abi (base program) (places hints))) (host program).setting id)
+      × ((id : ℕ) → Implements (cpu program) (host program).setting id)
 
   pub compiled : Contract
   compiled =

@@ -73,7 +73,7 @@ from RattleMini.Code use Code, bytes_before, is_valid
 from RattleMiniArm64.Linker use bytes_from_pieces, bytes_from_words
 from RattleMiniArm64.MachO use linkedit_layout, payload
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_functions
-from RattleMiniArm64Proof.Startup use after_args, save_arguments
+from RattleMiniArm64Proof.Startup use StackRoom, after_args, save_arguments
 from RattleMiniArm64Tests use
     MatchesMIR, Overflowed, constrained_stack, run_guard, actions, startup, interrupted_dup, match_run, other_fd,
     short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
@@ -115,9 +115,10 @@ SOURCE
   for scenario in success short_write closed_stdout other_fd interrupted_dup valid_dup; do
     cat >> "$work/src/$module.antt" <<SOURCE
 
-pub launch_$scenario : is_valid_launch $dest file (smoke_launch $scenario) ≡ true
+pub launch_$scenario : (is_valid_launch $dest file (smoke_launch $scenario) ≡ true)
+    × StackRoom file (smoke_launch $scenario)
 unfolding test_table matches_executable_bytes linkedit_layout replicate Rattle.base.specs.Item.child_id
-launch_$scenario = refl
+launch_$scenario = (refl, omega)
 
 abbrev entry_$scenario : Reached (init_process file (smoke_launch $scenario))
 unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id

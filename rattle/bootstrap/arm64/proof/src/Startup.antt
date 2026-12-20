@@ -11,7 +11,7 @@ from RattleArm64.Step use Registers, advance, exec_instr, read_xzr, write_xzr
 from RattleArm64.Syntax use
     Instr, add_sub_imm, add_sub_shift, adr, blr, branch_reg, logical_shift, mov_wide, movz, op_orr
 from RattleArm64.Words use lsl
-from RattleDarwinProcess.Dyld use main_registers
+from RattleDarwinProcess.Dyld use main_registers, sym_main_return_exit
 from RattleDarwinProcess.MachO use Destination, MachOFile, word
 from RattleDarwinProcess.Process use
     DarwinLaunch, DarwinProcess, DarwinStep, MemStep, Reachable, advancing, fetch_exec_word,
@@ -22,9 +22,10 @@ from RattleMini.Code use Code, size_of, ◌++◌
 from RattleMiniArm64.Code use emit, mov64_fixed, mov_reg, sub_imm
 from RattleMiniArm64.Directory use Sizes, marker_offset
 from RattleMiniArm64.MachO use stack_size
-from RattleMiniArm64.Runtime use before_relocation, enter_main, return_from_main
+from RattleMiniArm64.Runtime use before_relocation, enter_main, reserve, return_from_main
 from RattleMiniArm64.Statements.Calls use image_base_at
 from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.A64.State use WordsWellFormed
 from RattleMiniArm64Proof.Decode use rt_add_sub_shift64
 from RattleMiniArm64Proof.Placed use
     AtArm64, emit_at, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
@@ -35,6 +36,11 @@ from native.List use length
 from std.Bool use false, true
 from std.Option use some, some-injective
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The size of the stack mapping alone does not bound the space below SP.
+abbrev pub StackRoom : MachOFile → DarwinLaunch → Type 0
+StackRoom file launch =
+    (init_process file launch).loaded.stack.start + reserve + stack_size ≤ launch.sp_init
 
 -- The first three instructions of Runtime.start_code save argc, argv and
 -- envp in X19..X21 before the relocation loop clobbers the argument registers.
@@ -213,6 +219,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
         × (s.x 19 ≡ saved.x 19)
         × (s.x 20 ≡ saved.x 20)
         × (s.x 21 ≡ saved.x 21)
+        × WordsWellFormed s
         × Reachable p (initial_state file launch s)
   unfolding image_base_at emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
   setup sizes code fits high =
@@ -262,12 +269,21 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       let r5 = advance (write_xzr true 23 (base + start) r4) in
       let r6 = record (write_xzr true 24 (end % 2 ^ 64) r5) { pc = pc + 56 + 16 } in
       let r7 = advance (write_xzr true 24 (base + end) r6) in
+      let valid_inputs : (length launch.args < 2 ^ 64)
+          × (launch.argv_addr < 2 ^ 64)
+          × (launch.envp_addr < 2 ^ 64)
+          × (launch.sp_init < 2 ^ 64) =
+        grind_qf only valid in
+      let initial_words : (i : ℕ) → (initial file launch).x i < 2 ^ 64 = λ _.
+        grind_qf only (valid_inputs, launch.table.in_island sym_main_return_exit refl,
+          launch.table.aligned_island) in
       let goal = initial_state file launch r7 in
       let active = starting p p.mem.ram refl λ _ _. refl in
       let one = single (boot p p.mem.ram) active goal in
       let move = constant (boot p p.mem.ram) active goal in
       (total, r7, omega only (low, total), grind_qf only low, grind_qf only high,
         grind_qf only high, refl, refl, refl, refl,
+        (λ i _. grind_qf only (initial_words i), valid_inputs.3),
         continue_from begins (
           one (adr false 0 22) (pc + 12) saved r1 (moved_arm64 (omega only) a)
             (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only low)
@@ -292,6 +308,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       → r.pc ≡ addr
       → r.sp ≡ launch.sp_init
       → r.x 22 ≡ base
+      → WordsWellFormed r
       → base + main < 2 ^ 47
       → (s : Registers) × (s.pc ≡ base + main)
         × (s.sp ≡ launch.sp_init)
@@ -299,10 +316,11 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
         × (s.x 27 ≡ launch.sp_init - stack_size)
         × (s.x 28 ≡ 0)
         × (s.x 30 ≡ addr + 36)
+        × WordsWellFormed s
         × placed (return_from_main sizes) (addr + 36)
         × Reachable (at_regs p r bytes) (at_regs p s bytes)
   unfolding emit sub_imm RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
-  invoke sizes main addr r bytes same at here sp has_base small =
+  invoke sizes main addr r bytes same at here sp has_base words small =
       let copy = add_sub_imm 1 0 0 0 0 31 27 in
       let sub = add_sub_imm 1 1 0 1 (stack_size / 4096) 27 27 in
       let zero_tls = mov_wide true movz 0 0 28 in
@@ -331,6 +349,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
       let active = starting p bytes refl same in
       let one = single (boot p bytes) active goal in
       (r6, refl, sp, has_base, grind_qf only room, refl, grind_qf only low,
+        (λ i inside. grind_qf only (words.0 i inside), words.1),
         moved_arm64 (omega only used) exit_at,
         one copy addr r r1 copy_at (λ w enc. rw (← some-injective _ w enc) (omega, refl)) here
           (grind_qf only (sp, room)) refl

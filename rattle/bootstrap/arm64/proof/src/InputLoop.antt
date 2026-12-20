@@ -25,7 +25,7 @@ from RattleMiniArm64Proof.InputBounds use
     FinalString, Inputs, Vector, arg_last, env_start, last, last_argument, last_start, middle, past,
     strings, vectors_end
 from RattleMiniArm64Proof.RelocationLoop use
-    Kept, Located, Same, at_regs, execute, flush, next, opcode
+    Kept, Located, Same, at_regs, execute, flush, kept_then, next, opcode
 from RattleMiniArm64Proof.Startup use continue_from
 from native.Bool use all_below, all_below_of_forall, eqb, ltb
 from native.List use length, length-append, length-eq-zero_iff
@@ -143,8 +143,9 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
         let skip =
           next (omega only) code bytes kept.0 branch 60 (branch_imm false 2) s refl refl omega refl
             (grind_qf only code.low) refl in
-        (s, refl, (refl, refl, refl, refl, refl), refl, grind_qf only (inputs.high, at, hi),
-          grind_qf only (last, small), continue_from read (step_then exit (step_then skip stays)))
+        (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+          grind_qf only (inputs.high, at, hi), grind_qf only (last, small),
+          continue_from read (step_then exit (step_then skip stays)))
     scan_env (x ∷ xs) start cursor prev r vector lo hi pos stops small here at last =
         let t = tested r start in
         let branch = record t { pc = pc + 64 } in
@@ -164,8 +165,8 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
             (omega only (stops, length-append x (0 ∷ terminated xs)))
             (omega only (stops, inputs.high)) refl (grind_qf only (at, hi, inputs.high))
             (grind_qf only (pos, stops, inputs.high)) in
-        (out, done, regs, bound, omega only ends, value,
-          continue_from read (step_then taken (step_then back more)))
+        (out, done, kept_then r s out (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+          bound, omega only ends, value, continue_from read (step_then taken (step_then back more)))
 
     abbrev byte_test : Registers → ℕ → Registers
     byte_test r value =
@@ -237,8 +238,9 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
             let (s, pc_s, regs, slot, end, rest) =
               scan_string n again valid lo refl (omega only (at, first)) (grind_qf only (at, more))
                 (omega only (at, len)) in
-            (s, pc_s, regs, slot, end,
-              continue_from read (step_then through (step_then back rest))))
+            (s, pc_s,
+              kept_then r again s (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+              slot, end, continue_from read (step_then through (step_then back rest))))
           λ stop.
             let t = byte_test r 0 in
             let branch = record t { pc = pc + 104 } in
@@ -252,7 +254,7 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
             let exit =
               next (omega only) code bytes kept.0 branch 104 (branch_imm false 2) s refl refl omega
                 refl (grind_qf only code.low) refl in
-            (s, refl, (refl, refl, refl, refl, refl), refl,
+            (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
               grind_qf only (inside, inputs.high, stop),
               continue_from read (step_then fall (step_then exit stays)))
 
@@ -290,7 +292,7 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
               let jump =
                 next (omega only) code bytes kept.0 branch 84 (branch_imm false 7) s refl refl omega
                   refl (grind_qf only code.low) refl in
-              (s, refl, (refl, refl, refl, refl, refl), refl,
+              (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
                 grind_qf only (empty, ends, inputs.high),
                 step_then cmp (step_then pick (step_then fall (step_then jump stays))))
           | inr (lo, valid) ↦
@@ -304,7 +306,9 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
                 scan_string (past l - last l) branch valid
                   (omega only (lo, inputs.low, inputs.pointers)) refl (omega only at)
                   (omega only (at, valid.1)) (omega only (at, valid.1)) in
-              (s, done, regs, bound, end, step_then cmp (step_then pick (step_then taken more)))
+              (s, done,
+                kept_then r branch s (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+                bound, end, step_then cmp (step_then pick (step_then taken more)))
         ]
 
     -- envp[-2] is the last argument only when argc is nonzero.
@@ -342,7 +346,8 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
             let jump =
               next (omega only) code bytes kept.0 fall 24 (branch_imm false 3) s refl refl omega
                 refl (grind_qf only code.low) refl in
-            (s, refl, (refl, refl, refl, refl, refl), refl, rw no_args refl,
+            (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+              rw no_args refl,
               step_then clear (step_then test (step_then passed (step_then jump stays)))))
           λ present.
             let has : 0 < length l.args = grind_qf only present in
@@ -366,7 +371,7 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
               next (omega only) code bytes kept.0 addr 32
                 (load_store a8 load_u (unsigned_off 0) 25 25) s (omega only code.low) refl omega
                 refl (grind_qf only (inputs.high, inputs.pointers, read, pointer, may)) refl in
-            (s, omega only code.low, (refl, refl, refl, refl, refl), refl,
+            (s, omega only code.low, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
               grind_qf only inputs.arg_fits,
               step_then clear
                 (step_then test (step_then taken (step_then sub (step_then load stays)))))
@@ -397,7 +402,8 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
             (omega only (at, code.low))
             (grind_qf only (kept_a, address, inputs.high, inputs.pointers)) ptr in
         (s, done, (kept_s.0 ∙ kept_a.0, kept_s.1 ∙ kept_a.1, kept_s.2 ∙ kept_a.2,
-            kept_s.3 ∙ kept_a.3, kept_s.4 ∙ kept_a.4),
+            kept_s.3 ∙ kept_a.3, kept_s.4 ∙ kept_a.4,
+            λ i ok. kept_s.5 i (grind_qf only (kept_a.5 i ok))),
           slot ∙ table, limit, last, continue_from first (step_then move more))
 
   mod _ (address : ℕ) (slot : Slot l p address) where
@@ -497,7 +503,7 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
         let (kept, write_arg) =
           put changed r7 144 0 17 (strings l) protected (omega only lo) refl omega omega omega table
             (grind_qf only inputs.high) (omega only inputs.high) refl in
-        (advance r7, omega only lo, (refl, refl, refl, refl, refl), kept,
+        (advance r7, omega only lo, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), kept,
           step_then load_env (
             step_then cmp_env (
               step_then pick_env (
@@ -550,7 +556,7 @@ mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
           strings_at fourth (advance t) holds4 (omega only (at, low)) (tr.2 ∙ vr.2 ∙ argv)
             (tr.3 ∙ vr.3 ∙ envp) (location ∙ addr ∙ table) text_end in
         (s, latest, (sr.0 ∙ tr.0 ∙ vr.0, sr.1 ∙ tr.1 ∙ vr.1, sr.2 ∙ tr.2 ∙ vr.2, sr.3 ∙ tr.3 ∙ vr.3,
-            sr.4 ∙ tr.4 ∙ vr.4),
+            sr.4 ∙ tr.4 ∙ vr.4, λ i ok. sr.5 i (tr.5 i (vr.5 i (grind_qf only ok)))),
           intact,
           step_then add (
             continue_from store1 (

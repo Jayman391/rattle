@@ -7,7 +7,6 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
 from RattleArm64.Memory use seen_by
-from RattleArm64.Processor use arm64
 from RattleArm64.Step use Registers, advance, write_xzr
 from RattleArm64.Syntax use
     a8, add_sub_shift, bitfield, blr, branch_reg, load_store, load_u, trap, ubfm, udf, unsigned_off
@@ -18,24 +17,20 @@ from RattleDarwinProcess.MachO use Destination, MachOFile
 from RattleDarwinProcess.Process use
     DarwinLaunch, DarwinProcess, DarwinStep, Reachable, image_of_process, init_process,
     is_valid_launch, ready, stays, step_then
-from RattleFunction.Function use CallSite, IsExit
-from RattleFunction.Processor use Processor
+from RattleFunction.Function use IsExit
 from RattleFunction.Simulation use State
 from RattleIntegers.Integer use pos
-from RattleLanguage.Syntax use Ty, u8
-from RattleLanguage.Types use scalar
+from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use Value
 from RattleMini.Code use ◌++◌
 from RattleMiniArm64.Code use emit, mov64_fixed
 from RattleMiniArm64.Directory use Sizes, places, text_end
 from RattleMiniArm64.MachO use bound_imports, got_slot_offset, got_slots_of, import_names
-from RattleMiniArm64.Program use main_callee
 from RattleMiniArm64.Runtime use call_got_x22, return_from_main
 from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
 from RattleMiniArm64Proof.Bindings use loaded_binding
 from RattleMiniArm64Proof.Decode use rt_add_sub_shift64, rt_ubfm64
-from RattleMiniArm64Proof.Host use mini_abi
-from RattleMiniArm64Proof.Linker use Loaded, base, file, host
+from RattleMiniArm64Proof.Linker use Loaded, base, cpu, file, host, main_site
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
 from RattleMiniArm64Proof.RelocationLoop use resume
@@ -155,23 +150,11 @@ mod _ (f : MachOFile) (l : DarwinLaunch) where
 
 -- The ABI constrains only the low byte of a returned u8.
 mod _ (link : Loaded) where
-  abbrev cpu : Processor
-  cpu = arm64 (mini_abi (base link) (places link.hints))
-
-  abbrev site : CallSite
-  site = record {
-    callee = main_callee link.source;
-    result_type = scalar (Ty.int u8);
-    way = 1;
-    arguments = [];
-    callers = [];
-  }
-
   abbrev pub Completes : Registers → Type 0
   Completes entry =
-      (before after : State cpu)
+      (before after : State (cpu link))
       → before.cpu.registers ≡ entry
-      → (out : IsExit cpu (host link).setting site before after) (code : ℕ)
+      → (out : IsExit (cpu link) (host link).setting (main_site link) before after) (code : ℕ)
       → out.result ≡ Value.int u8 (pos code)
       → (p : DarwinProcess) → Returned (file link) link.launch p after.cpu.registers
       → (s : Registers) × (code < 256)
