@@ -14,7 +14,7 @@ from RattleArm64.Syntax use
     a8, atomic_cas, atomic_rmw, branch_reg, hint, ldadd, load_store, load_store_pair,
     load_store_simd, mov_wide, movz, nop, pair_pre, ret, store_exclusive, store_m, unsigned_off
 from RattleArm64.Words use read_le, trunc, write_le
-from RattleArm64Tests use copy_code, copy_implemented, test_abi, test_setting
+from RattleArm64Tests use copy_code, copy_implemented, exec_of_non_stxr, test_abi, test_setting
 from RattleBehavior.Behavior use
     HangingCalls, Shows, crashed, exited, has_returned, is_running, running as proc_running
 from RattleDarwin.Rows use DarwinRow, darwin_rows
@@ -586,27 +586,6 @@ zero_is_verified =
 
 -- ## 4. Lockstep `IsCompiledFrom`, concrete run, `MeetsClaim`, and `codesign` transport
 
-zero_step_non_stxr :
-    (image : RattleFunction.Processor.Image) (rights : RattleFunction.Processor.Rights)
-    (before after expected : RattleFunction.Processor.Cpu Registers) (w : ℕ)
-    (it : RattleArm64.Syntax.Instr)
-    → RattleArm64.Step.fetch_word image before.registers.pc ≡ some w
-    → decode w ≡ some it
-    → (RattleArm64.Step.is_stxr_fail it before after → ⊥)
-    → exec_instr rights it before ≡ some expected
-    → A64Step image rights before after
-    → after ≡ expected
-zero_step_non_stxr _ _ _ _ expected _ _ fetched decoded _ runs
-      (A64Step.retires _ _ fetched' decoded' runs') =
-    let eq_w = some-injective _ _ (sym fetched' ∙ fetched) in
-    let eq_it = some-injective _ _ (sym decoded' ∙ ap decode eq_w ∙ decoded) in
-    some-injective _ _ (sym runs' ∙ ap (λ i. exec_instr _ i _) eq_it ∙ runs)
-zero_step_non_stxr _ _ _ _ _ _ _ fetched decoded not_stxr _
-      (A64Step.stxr_fails _ _ fetched' decoded' _ fail) =
-    let eq_w = some-injective _ _ (sym fetched' ∙ fetched) in
-    let eq_it = some-injective _ _ (sym decoded' ∙ ap decode eq_w ∙ decoded) in
-    absurd (not_stxr (subst (λ i. RattleArm64.Step.is_stxr_fail i _ _) eq_it fail))
-
 abbrev lpk : DarwinProcess → DarwinProcess
 lpk p = record p { ended = some (exited 137); was_killed = true }
 
@@ -620,6 +599,185 @@ single_thread_progress _ _ others _ (suc k) active _ = absurd (grind_qf only (ac
 
 ended_progress : {p : DarwinProcess} → (p.ended ≡ none → ⊥) → DefinedAt p
 ended_progress ended live = absurd (ended live)
+
+mod _ (p : DarwinProcess) (r : Registers) (task0 : p.tasks 0 ≡ ready r)
+    (others : (k : ℕ) → p.tasks (suc k) ≡ absent) where
+  main_task : {tid : ℕ} {task : RattleDarwinProcess.Process.DarwinTask}
+      → p.tasks tid ≡ task
+      → (task ≡ absent → ⊥)
+      → (tid ≡ 0) × (task ≡ ready r)
+  main_task {tid = zero} eq _ = (refl, sym eq ∙ task0)
+  main_task {tid = suc k} eq present = absurd (present (sym eq ∙ others k))
+
+  main_regs : {tid : ℕ} {regs : Registers} → p.tasks tid ≡ ready regs → (tid ≡ 0) × (regs ≡ r)
+  main_regs task = let (id, same) = main_task task λ h. cc only h in (id, cc only same)
+
+  mod _ (res : p.loaded.table.resolve r.pc ≡ none) where
+    cannot_call : {tid : ℕ} {regs : Registers} {s : LibSysSym}
+        → p.tasks tid ≡ ready regs
+        → p.loaded.table.resolve regs.pc ≡ some s
+        → ⊥
+    cannot_call {tid} {regs} {s} task resolved =
+        none-ne-some s
+          (sym res ∙ sym (ap (λ x. p.loaded.table.resolve x.pc) (main_regs task).1) ∙ resolved)
+
+    mod _ (w : ℕ) (it : RattleArm64.Syntax.Instr) (live : p.ended ≡ none)
+        (pend : (t : ℕ) → p.mem.pending_stores t ≡ []) (fc : fetch_exec_word p r.pc ≡ some w)
+        (dc : decode w ≡ some it)
+        (no_trap : (kind : RattleArm64.Syntax.TrapKind) (imm : ℕ)
+          → RattleArm64.Syntax.trap kind imm ≡ it
+          → ⊥)
+        (not_stxr : (before after : RattleFunction.Processor.Cpu Registers)
+          → RattleArm64.Step.is_stxr_fail it before after
+          → ⊥) where
+      fetched_word : {tid : ℕ} {regs : Registers} {found : Option ℕ}
+          → p.tasks tid ≡ ready regs
+          → fetch_exec_word p regs.pc ≡ found
+          → found ≡ some w
+      fetched_word task fetch =
+          sym fetch ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) (main_regs task).1) ∙ fc
+
+      instruction : {tid : ℕ} {regs : Registers} {word : ℕ} {i : RattleArm64.Syntax.Instr}
+          → p.tasks tid ≡ ready regs
+          → fetch_exec_word p regs.pc ≡ some word
+          → decode word ≡ some i
+          → i ≡ it
+      instruction task fetch decoded =
+          let word_eq = some-injective _ _ (fetched_word task fetch) in
+          some-injective _ _ (sym decoded ∙ ap decode word_eq ∙ dc)
+
+      only_from_ready : {label : DarwinLabel} {b : DarwinProcess}
+          → DarwinStep p label b
+          → ((cpu : RattleFunction.Processor.Cpu Registers) × (mem : Arm64Memory) × (exec_instr
+                  (instruction_rights p.perms r it)
+                  it
+                  (record { registers = r; bytes = p.mem.ram })
+                ≡ some cpu)
+              × MemStep p.mem 0 it r cpu.registers mem
+              × (b ≡ record p { tasks = set_task 0 (ready cpu.registers) p.tasks; mem = mem }))
+            ⊎ ((label ≡ RattleDarwinProcess.Process.external_step) × (b ≡ lpk p))
+      only_from_ready
+            (DarwinStep.exec_user tid regs _ _ cpu mem _ task _ fetch decoded step update) =
+          let (tid0, same) = main_regs task in
+          let instr = instruction task fetch decoded in
+          let seen : seen_by p.mem tid ≡ p.mem.ram = grind_qf only (pend tid) in
+          let executed =
+            exec_of_non_stxr (RattleDarwinProcess.Process.image_of_process p)
+              (instruction_rights p.perms r it) (record { registers = r; bytes = p.mem.ram }) cpu w
+              it (grind_qf only fc) dc (not_stxr _ _)
+              (subst
+                (λ (c : RattleFunction.Processor.Cpu Registers).
+                  A64Step (RattleDarwinProcess.Process.image_of_process p)
+                    (instruction_rights p.perms c.registers it) c cpu)
+                (λ i. record { registers = same i; bytes = seen i }) (rw instr at step)) in
+          inl (cpu, mem, executed, rw (tid0, instr, same) at update,
+            λ i. record p { tasks = set_task (tid0 i) (ready cpu.registers) p.tasks; mem = mem })
+      only_from_ready (DarwinStep.flush_store tid _ _ _ fl) = absurd (cc only (pend tid, fl))
+      only_from_ready (DarwinStep.trap_panic _ _ _ _ _ task _ fetch decoded) =
+          absurd (no_trap _ _ (instruction task fetch decoded))
+      only_from_ready (DarwinStep.trap_overflow _ _ _ _ _ task _ fetch decoded) =
+          absurd (no_trap _ _ (instruction task fetch decoded))
+      only_from_ready (DarwinStep.trap_fault _ _ _ task reason) = absurd (elim reason [
+        | inl (_, nf) ↦ none-ne-some _ (fetched_word task nf)
+        | inr (inl (_, _, fw, dw)) ↦
+            let eq_w = some-injective _ _ (fetched_word task fw) in
+            none-ne-some _ (sym dw ∙ ap decode eq_w ∙ dc)
+        | inr (inr (_, rs, _)) ↦ cannot_call task rs
+      ])
+      only_from_ready (DarwinStep.call_error _ _ _ _ eq_t rs _ _) = absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_tlv _ _ _ _ _ eq_t rs _ _) = absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_mmap _ _ _ _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_munmap _ _ _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_mprotect _ _ _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ eq_t rs _ _ _ _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_pthread_create_refused _ _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_pthread_detach _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_pthread_self _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_pthread_exit _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_sched_yield _ _ _ _ eq_t rs _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ _ eq_t rs _ _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ _ eq_t rs _ _ _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ _ eq_t _) =
+          absurd (cc only (main_task eq_t λ h. cc only h).1)
+      only_from_ready (DarwinStep.call_ulock_wake _ _ _ _ _ _ eq_t rs _ _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_posix_request _ _ _ _ _ _ _ eq_t rs _ _ _ _) =
+          absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ eq_t _ _ _) =
+          absurd (cc only (main_task eq_t λ h. cc only h).1)
+      only_from_ready (DarwinStep.call_exit _ _ _ _ _ eq_t rs _ _ _) = absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.call_abort _ _ _ eq_t rs _ _) = absurd (cannot_call eq_t rs)
+      only_from_ready (DarwinStep.external_kill _) = inr (refl, refl)
+      only_from_ready (DarwinStep.ended_stays _ e') = absurd (cc only (sym e' ∙ live))
+
+      register_step : (expected : Registers)
+          → ((after : Registers) (next : Arm64Memory)
+              → MemStep p.mem 0 it r after next
+              → next ≡ p.mem)
+          → exec_instr
+              (instruction_rights p.perms r it)
+              it
+              (record { registers = r; bytes = p.mem.ram })
+            ≡ some (record { registers = expected; bytes = p.mem.ram })
+          → (label : DarwinLabel) (b : DarwinProcess) → DarwinStep p label b
+          → (b ≡ record p { tasks = set_task 0 (ready expected) p.tasks }) ⊎ (b ≡ lpk p)
+      register_step expected nonstore result _ _ step = elim (only_from_ready step) [
+        | inl (cpu, mem, executed, update, next) ↦
+            let cpu_eq = some-injective _ _ (sym executed ∙ result) in
+            let mem_eq = nonstore cpu.registers mem update in
+            inl (
+              next ∙ λ i. record p {
+                tasks = set_task 0 (ready (cpu_eq i).registers) p.tasks;
+                mem = mem_eq i;
+              })
+        | inr (_, killed) ↦ inr killed
+      ]
+
+only_from_ended : {p b : DarwinProcess} {label : DarwinLabel}
+    → (p.ended ≡ none → ⊥)
+    → DarwinStep p label b
+    → b ≡ p
+only_from_ended ended (DarwinStep.exec_user _ _ _ _ _ _ e' _ _ _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.flush_store _ _ _ e' _) = absurd (ended e')
+only_from_ended ended (DarwinStep.trap_panic _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.trap_overflow _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.trap_fault _ _ e' _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_error _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_tlv _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_mmap _ _ _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_munmap _ _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_mprotect _ _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ e' _ _ _ _ _ _ _) =
+    absurd (ended e')
+only_from_ended ended (DarwinStep.call_pthread_create_refused _ _ _ _ e' _ _ _ _) =
+    absurd (ended e')
+only_from_ended ended (DarwinStep.call_pthread_detach _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_pthread_self _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_pthread_exit _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_sched_yield _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ e' _ _ _ _ _) =
+    absurd (ended e')
+only_from_ended ended (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ e' _ _ _ _ _ _) =
+    absurd (ended e')
+only_from_ended ended (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ e' _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_ulock_wake _ _ _ _ _ e' _ _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_posix_request _ _ _ _ _ _ e' _ _ _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_exit _ _ _ _ e' _ _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_abort _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.external_kill e') = absurd (ended e')
+only_from_ended _ (DarwinStep.ended_stays _ _) = refl
 
 mod _ (launch : DarwinLaunch)
     (valid : is_valid_launch Destination.device test_exec_macho launch ≡ true) where
@@ -809,465 +967,101 @@ mod _ (launch : DarwinLaunch)
   reaches_exited_0 =
       step_then step_lp0 (step_then step_lp1 (step_then step_lp2 (step_then step_lp3 stays)))
 
-  tid_is_zero :
-      (tasks : ℕ → RattleDarwinProcess.Process.DarwinTask) (tid : ℕ)
-      (task : RattleDarwinProcess.Process.DarwinTask)
-      → ((k : ℕ) → tasks (suc k) ≡ RattleDarwinProcess.Process.absent)
-      → tasks tid ≡ task
-      → (task ≡ RattleDarwinProcess.Process.absent → ⊥)
-      → tid ≡ 0
-  tid_is_zero _ zero _ _ _ _ = refl
-  tid_is_zero _ (suc k) _ task_s eq_t not_abs = absurd (not_abs (sym eq_t ∙ task_s k))
-
-  only_from_ready :
-      (p : DarwinProcess) (r : Registers) (w : ℕ) (it : RattleArm64.Syntax.Instr)
-      (exp_r : Registers)
-      → p.ended ≡ none
-      → p.tasks 0 ≡ ready r
-      → ((k : ℕ) → p.tasks (suc k) ≡ RattleDarwinProcess.Process.absent)
-      → ((t : ℕ) → p.mem.pending_stores t ≡ [])
-      → p.loaded.table.resolve r.pc ≡ none
-      → fetch_exec_word p r.pc ≡ some w
-      → decode w ≡ some it
-      → ((tid : ℕ) (regs after : Registers) (next : Arm64Memory)
-          → MemStep p.mem tid it regs after next
-          → next ≡ p.mem)
-      → ((c1 c2 : RattleFunction.Processor.Cpu Registers)
-          → RattleArm64.Step.is_stxr_fail it c1 c2
-          → ⊥)
-      → exec_instr
-          (instruction_rights p.perms r it)
-          it
-          (record { registers = r; bytes = p.mem.ram })
-        ≡ some (record { registers = exp_r; bytes = p.mem.ram })
-      → (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep p lbl' b
-      → (b ≡ record p { tasks = set_task 0 (ready exp_r) p.tasks }) ⊎ (b ≡ lpk p)
-  only_from_ready p r w it exp_r e task0 task_s pend res fc dc nonst not_stxr ex _ _
-        (DarwinStep.exec_user tid regs w' it' after_cpu next_mem _ eq_t _ fc' dc' astep mstep) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      let eq_w : w' ≡ w =
-        some-injective _ _ (sym fc' ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc) in
-      let eq_it : it' ≡ it = some-injective _ _ (sym dc' ∙ ap decode eq_w ∙ dc) in
-      let seen_eq : seen_by p.mem tid ≡ p.mem.ram = grind_qf only (pend tid) in
-      let cpu_eq : after_cpu ≡ record { registers = exp_r; bytes = p.mem.ram } =
-        zero_step_non_stxr (RattleDarwinProcess.Process.image_of_process p)
-          (instruction_rights p.perms r it) (record { registers = r; bytes = p.mem.ram }) after_cpu
-          (record { registers = exp_r; bytes = p.mem.ram }) w it (grind_qf only fc) dc
-          (not_stxr _ _) ex
-          (subst
-            (λ (c : RattleFunction.Processor.Cpu Registers).
-              A64Step (RattleDarwinProcess.Process.image_of_process p)
-                (instruction_rights p.perms c.registers it) c after_cpu)
-            (λ i. record { registers = eq_r i; bytes = seen_eq i }) (rw eq_it at astep)) in
-      let mem_eq : next_mem ≡ p.mem =
-        nonst tid regs after_cpu.registers next_mem
-          (subst (λ i. MemStep p.mem tid i regs after_cpu.registers next_mem) eq_it mstep) in
-      inl λ i. record p {
-        tasks = set_task (tid0 i) (ready (cpu_eq i).registers) p.tasks;
-        mem = mem_eq i;
-      }
-  only_from_ready p _ _ _ _ _ _ _ pend _ _ _ _ _ _ _ _ (DarwinStep.flush_store tid idx nm _ fl) =
-      absurd (cc only (pend tid, fl))
-  only_from_ready p r w it _ _ task0 task_s _ _ fc dc _ _ ex _ _
-        (DarwinStep.trap_panic tid regs w' imm _ eq_t _ fc' dc') =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      let eq_w : w' ≡ w =
-        some-injective _ _ (sym fc' ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc) in
-      let eq_it : RattleArm64.Syntax.trap RattleArm64.Syntax.udf imm ≡ it =
-        some-injective _ _ (sym dc' ∙ ap decode eq_w ∙ dc) in
-      absurd (
-        none-ne-some _ (
-          ap
-            (λ i.
-              exec_instr (instruction_rights p.perms r i) i
-                (record { registers = r; bytes = p.mem.ram }))
-            eq_it
-          ∙ ex))
-  only_from_ready p r w it _ _ task0 task_s _ _ fc dc _ _ ex _ _
-        (DarwinStep.trap_overflow tid regs w' imm _ eq_t _ fc' dc') =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      let eq_w : w' ≡ w =
-        some-injective _ _ (sym fc' ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc) in
-      let eq_it : RattleArm64.Syntax.trap RattleArm64.Syntax.brk imm ≡ it =
-        some-injective _ _ (sym dc' ∙ ap decode eq_w ∙ dc) in
-      absurd (
-        none-ne-some _ (
-          ap
-            (λ i.
-              exec_instr (instruction_rights p.perms r i) i
-                (record { registers = r; bytes = p.mem.ram }))
-            eq_it
-          ∙ ex))
-  only_from_ready p r w _ _ _ task0 task_s _ res fc dc _ _ _ _ _
-        (DarwinStep.trap_fault tid regs _ eq_t reason) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      let bad : ⊥ = elim reason [
-        | inl (_, nf) ↦ cc only (sym nf ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc)
-        | inr (inl (_, w', fw, dw)) ↦
-            let eq_w =
-              some-injective _ _ (sym fw ∙ ap (fetch_exec_word p) (ap (λ x. x.pc) eq_r) ∙ fc) in
-            cc only (sym dw ∙ ap decode eq_w ∙ dc)
-        | inr (inr (_, rs, _)) ↦ cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res)
-      ] in
-      absurd bad
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_error tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_tlv tid regs _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_mmap tid regs _ _ _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_munmap tid regs _ _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_mprotect tid regs _ _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_pthread_create_ok tid regs _ _ _ _ _ _ _ _ eq_t rs _ _ _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_pthread_create_refused tid regs _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_pthread_detach tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_pthread_self tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_pthread_exit tid regs _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_sched_yield tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_ulock_wait_mismatch tid _ regs _ _ _ _ _ eq_t rs _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_ulock_wait_sleep tid _ regs _ _ _ eq_t rs _ _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p _ _ _ _ _ task0 task_s _ _ _ _ _ _ _ _ _
-        (DarwinStep.wake_ulock_woken tid _ _ _ _ _ _ _ eq_t _) =
-      let tid0 = tid_is_zero p.tasks tid _ task_s eq_t λ h. cc only h in
-      absurd (cc only (subst (λ t. p.tasks t ≡ _) tid0 eq_t, task0))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_ulock_wake tid _ regs _ _ _ eq_t rs _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_posix_request tid _ _ _ regs _ _ eq_t rs _ _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p _ _ _ _ _ task0 task_s _ _ _ _ _ _ _ _ _
-        (DarwinStep.call_posix_reply tid _ _ _ _ _ _ _ _ eq_t _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid _ task_s eq_t λ h. cc only h in
-      absurd (cc only (subst (λ t. p.tasks t ≡ _) tid0 eq_t, task0))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_exit tid _ regs _ _ eq_t rs _ _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready p r _ _ _ _ task0 task_s _ res _ _ _ _ _ _ _
-        (DarwinStep.call_abort tid regs _ eq_t rs _ _) =
-      let tid0 = tid_is_zero p.tasks tid (ready regs) task_s eq_t λ h. cc only h in
-      let eq_r : regs ≡ r = cc only (subst (λ t. p.tasks t ≡ ready regs) tid0 eq_t, task0) in
-      absurd (cc only (sym rs ∙ ap (λ x. p.loaded.table.resolve x.pc) eq_r ∙ res))
-  only_from_ready _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ (DarwinStep.external_kill _) = inr refl
-  only_from_ready _ _ _ _ _ e _ _ _ _ _ _ _ _ _ _ _ (DarwinStep.ended_stays _ e') =
-      absurd (cc only (sym e' ∙ e))
+  exit_symbol : {tid : ℕ} {regs : Registers} {s : Option LibSysSym}
+      → lp3.tasks tid ≡ ready regs
+      → lp3.loaded.table.resolve regs.pc ≡ s
+      → s ≡ some sym_main_return_exit
+  exit_symbol task resolved =
+      let (_, same) = main_regs lp3 lr3 refl (λ _. grind_qf) task in
+      sym resolved
+      ∙ ap (λ x. launch.table.resolve x.pc) same
+      ∙ launch.table.round_trip sym_main_return_exit refl
 
   only_from_exit :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp3 lbl' b → (b ≡ lp4) ⊎ (b ≡ lpk lp3)
-  only_from_exit _ _ (DarwinStep.exec_user tid regs _ _ _ _ _ eq_t res _ _ _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym res
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
+  only_from_exit _ _ (DarwinStep.exec_user _ _ _ _ _ _ _ eq_t res _ _ _ _) =
+      absurd (cc only (exit_symbol eq_t res))
   only_from_exit _ _ (DarwinStep.flush_store tid _ _ _ fl) = absurd (cc only fl)
-  only_from_exit _ _ (DarwinStep.trap_panic tid regs _ _ _ eq_t res _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym res
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.trap_overflow tid regs _ _ _ eq_t res _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym res
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
+  only_from_exit _ _ (DarwinStep.trap_panic _ _ _ _ _ eq_t res _ _) =
+      absurd (cc only (exit_symbol eq_t res))
+  only_from_exit _ _ (DarwinStep.trap_overflow _ _ _ _ _ eq_t res _ _) =
+      absurd (cc only (exit_symbol eq_t res))
   only_from_exit _ _ (DarwinStep.trap_fault tid regs _ eq_t reason) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
+      let (tid0, eq_r) = main_regs lp3 lr3 refl (λ _. grind_qf) eq_t in
       let bad : ⊥ = elim reason [
-        | inl (res, _) ↦ cc only (
-            sym res
-            ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-            ∙ launch.table.round_trip sym_main_return_exit refl)
-        | inr (inl (res, _, _, _)) ↦ cc only (
-            sym res
-            ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-            ∙ launch.table.round_trip sym_main_return_exit refl)
+        | inl (res, _) ↦ cc only (exit_symbol eq_t res)
+        | inr (inl (res, _, _, _)) ↦ cc only (exit_symbol eq_t res)
         | inr (inr (_, _, nc)) ↦ grind_qf only (can_exit_lp3, nc, tid0, eq_r)
       ] in
       absurd bad
-  only_from_exit _ _ (DarwinStep.call_error tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_tlv tid regs _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_mmap tid regs _ _ _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_munmap tid regs _ _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_mprotect tid regs _ _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _
-        (DarwinStep.call_pthread_create_ok tid regs _ _ _ _ _ _ _ _ eq_t rs _ _ _ _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_pthread_create_refused tid regs _ _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_pthread_detach tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_pthread_self tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_pthread_exit tid regs _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_sched_yield tid regs _ _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
-  only_from_exit _ _ (DarwinStep.call_ulock_wait_mismatch tid s_u regs _ _ _ _ _ eq_t rs iw _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      let eq_s : s_u ≡ sym_main_return_exit = some-injective _ _ (
-        sym rs
-        ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-        ∙ launch.table.round_trip sym_main_return_exit refl) in
+  only_from_exit _ _ (DarwinStep.call_error _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_tlv _ _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_mmap _ _ _ _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_munmap _ _ _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_mprotect _ _ _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ eq_t rs _ _ _ _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_pthread_create_refused _ _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_pthread_detach _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_pthread_self _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_pthread_exit _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_sched_yield _ _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
+  only_from_exit _ _ (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ _ eq_t rs iw _ _) =
+      let eq_s = some-injective _ _ (exit_symbol eq_t rs) in
       absurd (false≢true
         (subst (λ x. RattleDarwinProcess.Process.is_ulock_wait_sym x ≡ true) eq_s iw))
-  only_from_exit _ _ (DarwinStep.call_ulock_wait_sleep tid s_u regs _ _ _ eq_t rs iw _ _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      let eq_s : s_u ≡ sym_main_return_exit = some-injective _ _ (
-        sym rs
-        ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-        ∙ launch.table.round_trip sym_main_return_exit refl) in
+  only_from_exit _ _ (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ _ eq_t rs iw _ _ _) =
+      let eq_s = some-injective _ _ (exit_symbol eq_t rs) in
       absurd (false≢true
         (subst (λ x. RattleDarwinProcess.Process.is_ulock_wait_sym x ≡ true) eq_s iw))
   only_from_exit _ _ (DarwinStep.wake_ulock_woken tid _ _ _ _ _ _ _ eq_t _) =
-      let tid0 = tid_is_zero lp3.tasks tid _ (λ _. grind_qf) eq_t λ h. cc only h in
-      absurd (cc only (subst (λ t. lp3.tasks t ≡ _) tid0 eq_t))
-  only_from_exit _ _ (DarwinStep.call_ulock_wake tid s_u regs _ _ _ eq_t rs iw _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      let eq_s : s_u ≡ sym_main_return_exit = some-injective _ _ (
-        sym rs
-        ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-        ∙ launch.table.round_trip sym_main_return_exit refl) in
+      absurd (cc only (main_task lp3 lr3 refl (λ _. grind_qf) eq_t λ h. cc only h).1)
+  only_from_exit _ _ (DarwinStep.call_ulock_wake _ _ _ _ _ _ eq_t rs iw _ _) =
+      let eq_s = some-injective _ _ (exit_symbol eq_t rs) in
       absurd (false≢true
         (subst (λ x. RattleDarwinProcess.Process.is_ulock_wake_sym x ≡ true) eq_s iw))
-  only_from_exit _ _ (DarwinStep.call_posix_request tid s_p _ _ regs _ _ eq_t rs pk _ _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      let eq_s : s_p ≡ sym_main_return_exit = some-injective _ _ (
-        sym rs
-        ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-        ∙ launch.table.round_trip sym_main_return_exit refl) in
+  only_from_exit _ _ (DarwinStep.call_posix_request _ _ _ _ _ _ _ eq_t rs pk _ _ _) =
+      let eq_s = some-injective _ _ (exit_symbol eq_t rs) in
       absurd (cc only (subst (λ x. RattleDarwinProcess.LibSystem.posix_key_of x ≡ some _) eq_s pk))
   only_from_exit _ _ (DarwinStep.call_posix_reply tid _ _ _ _ _ _ _ _ eq_t _ _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid _ (λ _. grind_qf) eq_t λ h. cc only h in
-      absurd (cc only (subst (λ t. lp3.tasks t ≡ _) tid0 eq_t))
+      absurd (cc only (main_task lp3 lr3 refl (λ _. grind_qf) eq_t λ h. cc only h).1)
   only_from_exit _ _ (DarwinStep.call_exit tid _ regs code _ eq_t _ _ _ eff) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
+      let (_, eq_r) = main_regs lp3 lr3 refl (λ _. grind_qf) eq_t in
       let eq_code : code ≡ 0 = eff.exit_code ∙ ap (λ x. x.x 0 % 256) eq_r in
       inl (ap (λ c. record lp3 { ended = some (exited c) }) eq_code)
-  only_from_exit _ _ (DarwinStep.call_abort tid regs _ eq_t rs _ _) =
-      let tid0 = tid_is_zero lp3.tasks tid (ready regs) (λ _. grind_qf) eq_t λ h. cc only h in
-      let eq_r : regs ≡ lr3 = cc only (subst (λ t. lp3.tasks t ≡ ready regs) tid0 eq_t) in
-      absurd (
-        cc only (
-          sym rs
-          ∙ ap (λ x. launch.table.resolve x.pc) eq_r
-          ∙ launch.table.round_trip sym_main_return_exit refl))
+  only_from_exit _ _ (DarwinStep.call_abort _ _ _ eq_t rs _ _) =
+      absurd (cc only (exit_symbol eq_t rs))
   only_from_exit _ _ (DarwinStep.external_kill _) = inr refl
   only_from_exit _ _ (DarwinStep.ended_stays _ e') = absurd (cc only e')
-
-  only_from_ended :
-      (p : DarwinProcess) (st : RattleBehavior.Behavior.Status) (lbl' : DarwinLabel)
-      (b : DarwinProcess)
-      → p.ended ≡ some st
-      → DarwinStep p lbl' b
-      → b ≡ p
-  only_from_ended _ _ _ _ e (DarwinStep.exec_user _ _ _ _ _ _ e' _ _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.flush_store _ _ _ e' _) = absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.trap_panic _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.trap_overflow _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.trap_fault _ _ e' _ _) = absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_error _ _ _ e' _ _ _ _) = absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_tlv _ _ _ _ e' _ _ _ _) = absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_mmap _ _ _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_munmap _ _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_mprotect _ _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ e' _ _ _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_pthread_create_refused _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_pthread_detach _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_pthread_self _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_pthread_exit _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_sched_yield _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ e' _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ e' _ _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ e' _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_ulock_wake _ _ _ _ _ e' _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_posix_request _ _ _ _ _ _ e' _ _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ e' _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_exit _ _ _ _ e' _ _ _ _ _) =
-      absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.call_abort _ _ e' _ _ _ _) = absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ e (DarwinStep.external_kill e') = absurd (cc only (sym e ∙ e'))
-  only_from_ended _ _ _ _ _ (DarwinStep.ended_stays _ _) = refl
 
   pub step_from_lp0 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp0 lbl' b → (b ≡ lp1) ⊎ (b ≡ lpk lp0)
   step_from_lp0 =
-      only_from_ready lp0 lr0 0xd503201f (hint nop) lr1 refl refl (λ _. grind_qf) (λ _. refl)
-        not_island_0 fetch_w0 refl (λ _ _ _ _ same. same) (λ _ _ h. h) refl
+      register_step lp0 lr0 refl (λ _. grind_qf) not_island_0 0xd503201f (hint nop) refl (λ _. refl)
+        fetch_w0 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr1 (λ _ _ same. same) refl
 
   pub step_from_lp1 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp1 lbl' b → (b ≡ lp2) ⊎ (b ≡ lpk lp1)
   step_from_lp1 =
-      only_from_ready lp1 lr1 0x52800000 (mov_wide false movz 0 0 0) lr2 refl refl (λ _. grind_qf)
-        (λ _. refl) not_island_1 fetch_w1 refl (λ _ _ _ _ same. same) (λ _ _ h. h) refl
+      register_step lp1 lr1 refl (λ _. grind_qf) not_island_1 0x52800000 (mov_wide false movz 0 0 0)
+        refl (λ _. refl) fetch_w1 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr2 (λ _ _ same. same)
+        refl
 
   pub step_from_lp2 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp2 lbl' b → (b ≡ lp3) ⊎ (b ≡ lpk lp2)
   step_from_lp2 =
-      only_from_ready lp2 lr2 0xd65f03c0 (branch_reg ret 30) lr3 refl refl (λ _. grind_qf)
-        (λ _. refl) not_island_2 fetch_w2 refl (λ _ _ _ _ same. same) (λ _ _ h. h)
+      register_step lp2 lr2 refl (λ _. grind_qf) not_island_2 0xd65f03c0 (branch_reg ret 30) refl
+        (λ _. refl) fetch_w2 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr3 (λ _ _ same. same)
         (grind_qf only exit_addr_fits)
 
   pub run_stays_p4 : (run : DarwinRun lp0)
@@ -1275,8 +1069,7 @@ mod _ (launch : DarwinLaunch)
       → (k : ℕ) → run.state (suc (suc (suc (suc k)))) ≡ lp4
   run_stays_p4 _ e4 zero = e4
   run_stays_p4 run e4 (suc j) =
-      only_from_ended lp4 (exited 0) (run.label (suc (suc (suc (suc j)))))
-        (run.state (suc (suc (suc (suc (suc j)))))) refl
+      only_from_ended (λ h. cc only h)
         (subst
           (λ x.
             DarwinStep x (run.label (suc (suc (suc (suc j)))))
@@ -1547,36 +1340,9 @@ zero_is_compiled = record {
                   | inr ek ↦ (s3, subst (λ x. Step zero_program x s3) (sym es) (pauses s3),
                       inr (inr (inr (inr (inr (inr (inr (inr (ek, refl)))))))))
                 ]
-            | inr (inr (inr (inr (inl (ea, es))))) ↦
-                let eb =
-                  only_from_ended launch valid p4 (exited 0) lbl b refl
-                    (subst (λ x. DarwinStep x lbl b) ea st) in
-                (s4, subst (λ x. Step zero_program x s4) (sym es) (pauses s4),
-                  inr (inr (inr (inr (inl (eb, refl))))))
-            | inr (inr (inr (inr (inr (inl (ea, es)))))) ↦
-                let eb =
-                  only_from_ended launch valid (lpk p0) (exited 137) lbl b refl
-                    (subst (λ x. DarwinStep x lbl b) ea st) in
-                (s0, subst (λ x. Step zero_program x s0) (sym es) (pauses s0),
-                  inr (inr (inr (inr (inr (inl (eb, refl)))))))
-            | inr (inr (inr (inr (inr (inr (inl (ea, es))))))) ↦
-                let eb =
-                  only_from_ended launch valid (lpk p1) (exited 137) lbl b refl
-                    (subst (λ x. DarwinStep x lbl b) ea st) in
-                (s1, subst (λ x. Step zero_program x s1) (sym es) (pauses s1),
-                  inr (inr (inr (inr (inr (inr (inl (eb, refl))))))))
-            | inr (inr (inr (inr (inr (inr (inr (inl (ea, es)))))))) ↦
-                let eb =
-                  only_from_ended launch valid (lpk p2) (exited 137) lbl b refl
-                    (subst (λ x. DarwinStep x lbl b) ea st) in
-                (s2, subst (λ x. Step zero_program x s2) (sym es) (pauses s2),
-                  inr (inr (inr (inr (inr (inr (inr (inl (eb, refl)))))))))
-            | inr (inr (inr (inr (inr (inr (inr (inr (ea, es)))))))) ↦
-                let eb =
-                  only_from_ended launch valid (lpk p3) (exited 137) lbl b refl
-                    (subst (λ x. DarwinStep x lbl b) ea st) in
-                (s3, subst (λ x. Step zero_program x s3) (sym es) (pauses s3),
-                  inr (inr (inr (inr (inr (inr (inr (inr (eb, refl)))))))))
+            | inr (inr (inr (inr ended))) ↦
+                let eb : b ≡ a = only_from_ended (λ live. grind_qf only (ended, live)) st in
+                (s, pauses s, subst (λ x. Inv x s) (sym eb) (inr (inr (inr (inr ended)))))
           ];
           explains_at = λ {p} {s} {run = r} {t} inv eq_r. elim inv [
             | inl (ep, es) ↦
@@ -1696,75 +1462,8 @@ bad_start = init_process bad_file test_launch
 abbrev bad_regs : Registers
 bad_regs = main_registers bad_start.loaded 0 0 0 test_launch.sp_init
 
-abbrev bad_store : RattleArm64.Syntax.Instr
-bad_store = load_store a8 store_m (unsigned_off 1) 0 1
-
-bad_cannot_retire : {after : RattleFunction.Processor.Cpu Registers}
-    → A64Step
-        (RattleDarwinProcess.Process.image_of_process bad_start)
-        (instruction_rights bad_start.perms bad_regs bad_store)
-        (record { registers = bad_regs; bytes = bad_start.mem.ram })
-        after
-    → ⊥
-unfolding test_table
-bad_cannot_retire (A64Step.retires w i fetch decode_it result) =
-    let word : w ≡ 0xf9000401 = some-injective _ _ (sym fetch) in
-    let instr : i ≡ bad_store = some-injective _ _ (sym (rw word at decode_it)) in
-    none-ne-some _ (rw instr at result)
-bad_cannot_retire (A64Step.stxr_fails w i fetch decode_it _ fail) =
-    let word : w ≡ 0xf9000401 = some-injective _ _ (sym fetch) in
-    let instr : i ≡ bad_store = some-injective _ _ (sym (rw word at decode_it)) in rw instr at fail
-
-bad_not_symbol : {r : Registers} {s : LibSysSym}
-    → bad_start.tasks 0 ≡ ready r
-    → bad_start.loaded.table.resolve r.pc ≡ some s
-    → ⊥
-unfolding test_table
-bad_not_symbol {r} {s} task sym =
-    let eq : r ≡ bad_regs = cc only task in none-ne-some s (rw eq at sym)
-
-bad_no_step :
-    {after : DarwinProcess} → DarwinStep bad_start (advancing 0) after → after.ended ≡ some crashed
-unfolding test_table
-bad_no_step (DarwinStep.exec_user _ r w i cpu _ _ task _ fetch decode_it step _) =
-    let eq : r ≡ bad_regs = cc only task in
-    let word : w ≡ 0xf9000401 = some-injective _ _ (sym (rw eq at fetch)) in
-    let instr : i ≡ bad_store = some-injective _ _ (sym (rw word at decode_it)) in
-    absurd (bad_cannot_retire {after = cpu} (rw (eq, instr) at step))
-bad_no_step (DarwinStep.trap_fault _ _ _ _ _) = refl
-bad_no_step (DarwinStep.trap_panic _ r w _ _ task _ fetch decode_it) =
-    let eq : r ≡ bad_regs = cc only task in
-    let word : w ≡ 0xf9000401 = some-injective _ _ (sym (rw eq at fetch)) in
-    absurd (cc only (rw word at decode_it))
-bad_no_step (DarwinStep.trap_overflow _ r w _ _ task _ fetch decode_it) =
-    let eq : r ≡ bad_regs = cc only task in
-    let word : w ≡ 0xf9000401 = some-injective _ _ (sym (rw eq at fetch)) in
-    absurd (cc only (rw word at decode_it))
-bad_no_step (DarwinStep.call_error _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_tlv _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_mmap _ _ _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_munmap _ _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_mprotect _ _ _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ task sym _ _ _ _ _) =
-    absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_pthread_create_refused _ _ _ _ _ task sym _ _) =
-    absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_pthread_detach _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_pthread_self _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_pthread_exit _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_sched_yield _ _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ _ task sym _ _ _) =
-    absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_ulock_wait_sleep _ _ _ _ _ _ task sym _ _ _ _) =
-    absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.wake_ulock_woken _ _ _ _ _ _ _ _ task _) = absurd (cc only task)
-bad_no_step (DarwinStep.call_ulock_wake _ _ _ _ _ _ task sym _ _ _) =
-    absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_posix_request _ _ _ _ _ _ _ task sym _ _ _ _) =
-    absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_posix_reply _ _ _ _ _ _ _ _ _ task _ _ _) = absurd (cc only task)
-bad_no_step (DarwinStep.call_exit _ _ _ _ _ task sym _ _ _) = absurd (bad_not_symbol task sym)
-bad_no_step (DarwinStep.call_abort _ _ _ task sym _ _) = absurd (bad_not_symbol task sym)
+abbrev str_x1 : RattleArm64.Syntax.Instr
+str_x1 = load_store a8 store_m (unsigned_off 1) 0 1
 
 pub cannot_compile_stuck_store :
     IsCompiledFrom zero_defaults zero_program 0 Destination.device bad_file → ⊥
@@ -1772,7 +1471,12 @@ unfolding test_table
 cannot_compile_stuck_store compiled =
     let meets = executable_meets_claim zero_is_verified bad_file compiled in
     let run = meets.runs test_launch (λ _ _. false) bad_start (refl, refl) in
-    let (_, step, safe) = run.is_defined bad_start stays refl 0 refl refl in safe (bad_no_step step)
+    let (_, step, _) = run.is_defined bad_start stays refl 0 refl refl in
+    elim (only_from_ready bad_start bad_regs refl (λ _. grind_qf) refl 0xf9000401 str_x1 refl
+      (λ _. refl) refl refl (λ _ _ eq. cc only eq) (λ _ _ h. h) step) [
+        | inl (_, _, executed, _, _) ↦ none-ne-some _ executed
+        | inr (label, _) ↦ cc only label
+      ]
 
 -- Concrete arm64 encodings for stores and atomic operations. The memory
 -- transition uses the same register operands as the instruction step.
@@ -1787,9 +1491,6 @@ operands = record (lr0 test_launch test_launch_is_valid) {
 
 abbrev initial_mem : Arm64Memory
 initial_mem = empty_arm64_memory λ _. 0
-
-abbrev str_x1 : RattleArm64.Syntax.Instr
-str_x1 = load_store a8 store_m (unsigned_off 1) 0 1
 
 pub store_exact : (m : Arm64Memory)
     → MemStep initial_mem 0 str_x1 operands (advance operands) m
