@@ -276,8 +276,9 @@ same_table_step _ _ tb _
 same_table_step _ _ tb _ (DarwinStep.call_pthread_detach tid b af e task_r res can eff) =
     DarwinStep.call_pthread_detach tid b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can
       eff
-same_table_step _ _ tb _ (DarwinStep.call_pthread_self tid b af e task_r res can eff) =
-    DarwinStep.call_pthread_self tid b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
+same_table_step _ _ tb _ (DarwinStep.call_pthread_query tid query b af e task_r res can eff) =
+    DarwinStep.call_pthread_query tid query b af e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res)
+      can eff
 same_table_step _ _ tb _ (DarwinStep.call_pthread_exit tid b e task_r res can eff) =
     DarwinStep.call_pthread_exit tid b e task_r (ap (λ t. t.resolve b.pc) (sym tb) ∙ res) can eff
 same_table_step _ _ tb _ (DarwinStep.call_sched_yield tid b af e task_r res can eff) =
@@ -324,7 +325,7 @@ step_keeps_loaded (DarwinStep.call_mprotect _ _ _ _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.call_pthread_create_refused _ _ _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.call_pthread_detach _ _ _ _ _ _ _ _) = refl
-step_keeps_loaded (DarwinStep.call_pthread_self _ _ _ _ _ _ _ _) = refl
+step_keeps_loaded (DarwinStep.call_pthread_query _ _ _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.call_pthread_exit _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.call_sched_yield _ _ _ _ _ _ _ _) = refl
 step_keeps_loaded (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ _ _ _ _ _ _) = refl

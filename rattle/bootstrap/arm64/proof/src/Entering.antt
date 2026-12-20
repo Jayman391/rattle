@@ -20,7 +20,7 @@ from RattleDenotation.Context use Context, have_types
 from RattleDenotation.Denotation use
     aborting, check_result, context_of, goes_on, or_fault, reserving, run_body, run_function
 from RattleDenotation.Expressions use Locals, update
-from RattleDenotation.Operations use Room, call, for_frame, for_tables, reserve
+from RattleDenotation.Operations use Invocation, Room, call, for_frame, for_tables, reserve
 use RattleDenotation.Program as Mir
 from RattleDenotation.Tables use builds_tables
 from RattleFunction.Agreement use IsWellFormed, is_private
@@ -44,7 +44,7 @@ from RattleLanguage.Types use same_type
 from RattleLanguage.Value use Callee, Value
 from RattleLemmas.Proofs.Quantifiers use All-Contains, All_of_all
 from RattleMachine.Machine use runs_out
-from RattleMachine.Thread use Computation, at_node
+from RattleMachine.Thread use Caller, Computation, at_node
 from RattleMini.Code use is_valid, nothing, size_of, ◌++◌
 from RattleMini.Control use plan_for
 from RattleMini.Frames use Home, first_home, image_depth, result_depth, spare_depth, temporary_bytes
@@ -104,7 +104,7 @@ from native.Bool use eqb, ltb
 from native.List use get_elem?, length
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, not, true, ◌||◌
-from std.List use []
+from std.List use List, []
 from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -982,7 +982,21 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               (faulted this (initial_scope this) (Stop this) heap pc (entry_cpu this))
 
 -- At entry MIR still offers a frame reservation, even when the callee has no
--- compiled body. Only at that reservation may this path report stack overflow.
+-- compiled body. Both the startup check and the prologue can stop here.
+pub frame_offered : (program : Mir.Program) (invocation : Invocation) (callers : List Caller)
+    → runs_out (resumed (Mir.enter program invocation) callers) ≡ some stack_overflow
+frame_offered program (call callee args result) callers =
+    let (next, at_reserve) = offers (program.functions callee.id) in
+    ap runs_out (
+      ap (λ tree. resumed tree callers) at_reserve
+      ∙ ap (λ n. at_node n callers) (root-node (op (inl (reserve for_frame)) λ _. next)))
+  where
+    offers : (found : Option Function)
+        → (tree : Computation) × (Mir.tree_for program found (call callee args result)
+            ≡ reserving true for_frame tree)
+    offers (some _) = (_, refl)
+    offers none = (_, refl)
+
 mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
     (start : State (arm64 (mini_abi image_base host.places))) where
   abbrev machine : RattleFunction.Processor.Processor
@@ -1070,18 +1084,9 @@ mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
 
   waiting : IsOwnEntry machine host.setting site start → runs_out start.thread ≡ some stack_overflow
   waiting entered =
-      let (next, at_reserve) = offers (host.setting.program.functions site.callee.id) in
-      ap runs_out (
-        entered.has_entered
-        ∙ ap (λ tree. resumed tree site.callers) at_reserve
-        ∙ ap (λ n. at_node n site.callers) (root-node (op (inl (reserve for_frame)) λ _. next)))
-    where
-      offers : (found : Option Function)
-          → (tree : Computation) × (Mir.tree_for host.setting.program found
-                (call site.callee site.arguments site.result_type)
-              ≡ reserving true for_frame tree)
-      offers (some _) = (_, refl)
-      offers none = (_, refl)
+      ap runs_out entered.has_entered
+      ∙ frame_offered host.setting.program (call site.callee site.arguments site.result_type)
+          site.callers
 
   end_at_overflow : {goal : State machine → Type 0}
       → IsOwnEntry machine host.setting site start

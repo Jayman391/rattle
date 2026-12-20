@@ -60,7 +60,7 @@ SOURCE
 # Feed back the file itself as bounded rows of little-endian words. Signing
 # changes the header, so each image must pass its own check.
 check_image() {
-  local rows scenario wrap module=$1 image=$2
+  local rows scenario wrap stack check module=$1 image=$2
   rows=$(image_words "$image")
   printf 'pub mod %s\n' "$module" >> "$work/src/Lib.antt"
   cat > "$work/src/$module.antt" <<SOURCE
@@ -75,8 +75,9 @@ from RattleMiniArm64.MachO use linkedit_layout, payload
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_functions
 from RattleMiniArm64Proof.Startup use StackRoom, after_args, save_arguments
 from RattleMiniArm64Tests use
-    MatchesMIR, Overflowed, constrained_stack, run_guard, actions, startup, interrupted_dup, match_run, other_fd,
-    short_write, closed_stdout, valid_dup, smoke_image, smoke_launch, success
+    MatchesMIR, Overflowed, actions, closed_stdout, constrained_stack, interrupted_dup, match_run,
+    other_fd, query_stack, run_guard, run_to_overflow, short_stack, short_write, smoke_image,
+    smoke_launch, startup, success, valid_dup
 from native.List use drop, replicate, take
 from std.Bool use false, true
 from std.List use List, [], ◌∷◌
@@ -111,6 +112,14 @@ placed launch valid = loaded_functions $dest file launch valid functions refl re
 pub start : (launch : DarwinLaunch) → is_valid_launch $dest file launch ≡ true
     → Reachable (init_process file launch) (after_args file launch)
 start = save_arguments $dest file omega refl refl refl
+
+pub one_slot_short : (is_valid_launch $dest file short_stack ≡ true) × ¬ StackRoom file short_stack
+unfolding test_table matches_executable_bytes linkedit_layout replicate Rattle.base.specs.Item.child_id
+one_slot_short = (refl, omega)
+
+abbrev queried : Reached (init_process file short_stack)
+unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
+queried = get (query_stack file short_stack) tt
 SOURCE
   for scenario in success short_write closed_stdout other_fd interrupted_dup valid_dup; do
     cat >> "$work/src/$module.antt" <<SOURCE
@@ -133,15 +142,22 @@ unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Ite
 run_$scenario = match_run file layout.2 $scenario entry_$scenario path_$scenario refl refl refl refl
 SOURCE
   done
-  for wrap in false true; do
+  for wrap in startup false true; do
+    if [[ $wrap == startup ]]; then
+      stack=queried.0
+      check="run_to_overflow stack_$wrap"
+    else
+      stack="constrained_stack $wrap entry_success.0"
+      check="run_guard layout.3 stack_$wrap"
+    fi
     cat >> "$work/src/$module.antt" <<SOURCE
 
 abbrev stack_$wrap : DarwinProcess
-stack_$wrap = constrained_stack $wrap entry_success.0
+stack_$wrap = $stack
 
 abbrev guard_$wrap : Reached stack_$wrap
 unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id
-guard_$wrap = get (run_guard layout.3 stack_$wrap) tt
+guard_$wrap = get ($check) tt
 
 overflow_$wrap : Overflowed stack_$wrap guard_$wrap
 unfolding test_table with_inputs linkedit_layout replicate Rattle.base.specs.Item.child_id

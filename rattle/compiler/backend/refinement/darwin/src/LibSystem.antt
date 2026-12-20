@@ -16,14 +16,14 @@ from RattleDarwin.Rows use
     pointer_r, wide, wide_r
 from RattleDarwin.SystemCalls use max_path_bytes, same_name, to_system_call
 from RattleDarwinProcess.Dyld use
-    LibSysSym, PageProt, prot_none, sym_clock_gettime, sym_close, sym_open, sym_posix_row, sym_read,
-    sym_write
+    LibSysSym, PageProt, PthreadQuery, prot_none, stack_addr, stack_extent, sym_clock_gettime,
+    sym_close, sym_open, sym_posix_row, sym_read, sym_write, thread_self
 from RattleDarwinProcess.MachO use
     align_up_16k, darwin_page_size, has_prot, vm_prot_exec, vm_prot_read, vm_prot_write
 from RattleDenotation.Platform use Buffer, Event, Exchange, OpenCall, map_refused, spawn_refused
 from RattleFunction.Processor use Rights
 from RattleIntegers.Integer use negsuc, pos, ℤ
-from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Options use all, any, only_if, traverse, ◌>>=◌
 from RattleLanguage.Syntax use u32, u64
 from RattleLanguage.Value use Value, byte, no_provenance, uninit
@@ -257,10 +257,22 @@ pub record PthreadDetachEffect (before after : Registers) : Type 0 where
   pub abi : preserves_aapcs64 before after ≡ true
   pub returns_zero : after.x 0 ≡ 0
 
--- `_pthread_self()` returns the calling thread's opaque handle without mutating RAM.
-pub record PthreadSelfEffect (before after : Registers) (self_handle : ℕ) : Type 0 where
+-- The stack queries take the handle of the calling thread. The stack
+-- address marks the high end of the mapping.
+abbrev pub accepts_thread : PthreadQuery → ℕ → ℕ → Bool
+accepts_thread thread_self _ _ = true
+accepts_thread _ arg handle = eqb arg handle
+
+abbrev pub thread_value : PthreadQuery → ℕ → Range → ℕ
+thread_value thread_self handle _ = handle
+thread_value stack_addr _ stack = end_of stack
+thread_value stack_extent _ stack = stack.size
+
+pub record PthreadQueryEffect (query : PthreadQuery) (before after : Registers) (handle : ℕ)
+    (stack : Range) : Type 0 where
   pub abi : preserves_aapcs64 before after ≡ true
-  pub returns_handle : after.x 0 ≡ self_handle
+  pub argument : accepts_thread query (before.x 0) handle ≡ true
+  pub result : after.x 0 ≡ thread_value query handle stack
 
 -- `_sched_yield()` yields the CPU and returns 0.
 pub record SchedYieldEffect (before after : Registers) : Type 0 where

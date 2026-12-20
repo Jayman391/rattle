@@ -53,6 +53,9 @@ prot_of_bits bits = record {
 
 -- ## Non-interposed `libSystem.B.dylib` trampoline island
 
+pub data PthreadQuery : Type 0 where
+  thread_self stack_addr stack_extent : PthreadQuery
+
 pub data LibSysSym : Type 0 where
   sym_main_return_exit : LibSysSym
   sym_pthread_exit : LibSysSym
@@ -61,7 +64,7 @@ pub data LibSysSym : Type 0 where
   sym_mprotect : LibSysSym
   sym_pthread_create : LibSysSym
   sym_pthread_detach : LibSysSym
-  sym_pthread_self : LibSysSym
+  sym_pthread : PthreadQuery → LibSysSym
   sym_ulock_wait : LibSysSym
   sym_ulock_wait2 : LibSysSym
   sym_ulock_wake : LibSysSym
@@ -90,7 +93,9 @@ libsys_name sym_munmap = "_munmap"
 libsys_name sym_mprotect = "_mprotect"
 libsys_name sym_pthread_create = "_pthread_create"
 libsys_name sym_pthread_detach = "_pthread_detach"
-libsys_name sym_pthread_self = "_pthread_self"
+libsys_name (sym_pthread thread_self) = "_pthread_self"
+libsys_name (sym_pthread stack_addr) = "_pthread_get_stackaddr_np"
+libsys_name (sym_pthread stack_extent) = "_pthread_get_stacksize_np"
 libsys_name sym_ulock_wait = "___ulock_wait"
 libsys_name sym_ulock_wait2 = "___ulock_wait2"
 libsys_name sym_ulock_wake = "___ulock_wake"
@@ -127,10 +132,11 @@ find_posix_row idx (r ∷ rest) name =
 -- The two return trampolines are internal. Neither is a dylib export.
 abbrev pub fixed_imports : List LibSysSym
 fixed_imports = [ sym_mmap, sym_munmap, sym_mprotect, sym_pthread_create, sym_pthread_detach,
-    sym_pthread_self, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_os_sync_wait,
+    sym_pthread thread_self, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_os_sync_wait,
     sym_os_sync_wait_deadline, sym_os_sync_wake_any, sym_os_sync_wake_all, sym_sched_yield,
     sym_tlv_bootstrap, sym_error, sym_exit, sym_abort, sym_clock_gettime, sym_read, sym_write,
-    sym_open, sym_close, sym_os_sync_wait_timeout ]
+    sym_open, sym_close, sym_os_sync_wait_timeout, sym_pthread stack_addr,
+    sym_pthread stack_extent ]
 
 abbrev pub lookup_libsys_name : String → Option LibSysSym
 lookup_libsys_name name = elim (find (λ s. same_str name (libsys_name s)) fixed_imports) [

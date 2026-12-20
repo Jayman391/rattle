@@ -3,7 +3,7 @@
 
 -- Data seen by the relocation loop after dyld has bound the imports.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from Rattle.assembler.specs.Follows use AllPass
 from Rattle.link.specs.Internal.Bytes use HasAt
@@ -19,19 +19,34 @@ from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed, filled_in
 from RattleArm64.Processor use code_bytes
 from RattleArm64.Step use Registers, write_xzr
+from RattleBehavior.Behavior use has_aborted, is_running, overflowed
+from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, StartsIn, darwin_as_loaded
 from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw, slid_range
+from RattleDarwinProcess.Executable use MayShow, darwin_launched, darwin_source_of
 from RattleDarwinProcess.MachO use GotSlot, darwin_page_size, word
 from RattleDarwinProcess.Process use
     DarwinProcess, Reachable, fetch_text_word, image_of_process, init_process, loaded_byte,
-    loaded_constant, loaded_variable, stays
+    loaded_constant, loaded_variable, snapshot, stays
+from RattleDenotation.Program use enter
 from RattleFunction.Agreement use is_private
 from RattleFunction.Function use routine_of
+from RattleFunction.Operations use resumed
 from RattleFunction.Simulation use IsAt, State, encoding
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use all
+from RattleLanguage.Syntax use stack_overflow
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Proofs.Quantifiers use All-map, All_of_all
 from RattleLemmas.Quantifiers use All
+from RattleMachine.Fairness use Run
+from RattleMachine.History use empty_history
+use RattleMachine.Machine as Mir
+from RattleMachine.Machine use aborted, exhausts, halted, moves, pauses, running, schedules
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachine.Thread use calls as enter_call, new_thread
+from RattleMachine.World use World
+from RattleMemory.Memory use Memory
+from RattleMemory.Result use done as initialized_memory
 from RattleMini.Code use Code, bytes_of, size_of as code_size, ◌++◌
 from RattleMini.Item use function_item
 from RattleMini.Linker.Directory use Entry as Slot
@@ -44,9 +59,11 @@ from RattleMiniArm64.Linker use bytes_from_pieces
 from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names, payload, stack_size
 from RattleMiniArm64.Program use define, main_callee, runtime_or_nothing, usual_config
 from RattleMiniArm64.Runtime use
-    after_relocation, before_relocation, enter_main, input_bounds, relocation_loop, start_code
+    after_relocation, before_relocation, enter_main, input_bounds, relocation_loop, stack_probe,
+    start_code
 from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
 from RattleMiniArm64Proof.A64.State use WordsWellFormed
+from RattleMiniArm64Proof.Entering use frame_offered
 from RattleMiniArm64Proof.Exit use Completes, complete, exits
 from RattleMiniArm64Proof.InputBounds use loaded_inputs
 from RattleMiniArm64Proof.InputLoop use Intact, Slot as BoundsSlot, recorded, run as write_bounds
@@ -56,15 +73,17 @@ from RattleMiniArm64Proof.Linker use
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
 from RattleMiniArm64Proof.RelocationLoop use Located, at_regs, boot, opcode, run
+from RattleMiniArm64Proof.StackProbe use multiple, run as check_stack
 from RattleMiniArm64Proof.Startup use StackRoom, constant, continue_from, invoke, setup, starting
 from RattleMiniProof.Link.Claim use definition_for
 from RattleMiniProof.Link.Entries use entries_in
 from RattleMiniProof.Machine.Placed use At, first_of, has_size, rest_of
+from RattleTrees.Tree use pure
 from native.Bool use leb
 from native.List use drop, get_or, get_or-drop, get_or-take, length
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
-from std.Logic use inl, ◌↔◌, ◌⊎◌
+from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
@@ -411,33 +430,84 @@ mod _ (link : Loaded) where
   abbrev pub at_main : ℕ → ℕ
   at_main = recorded link.launch input_address initialized
 
+  abbrev launched : DarwinRuntimeConfig → DarwinSource
+  launched defaults =
+      darwin_launched link.launch sizes.locals
+        (darwin_source_of defaults (host link).setting.program link.source.main)
+
+  -- Use the same program and launch inputs as the process refinement. The
+  -- caller supplies the successful placement of the program's statics.
+  abbrev pub Accounted : DarwinProcess → Type 0
+  Accounted now =
+      (config : DarwinRuntimeConfig) (place : Placement link.source.declarations.target)
+      (mem : Memory)
+      → let source = launched config in
+        initial_memory (darwin_as_loaded source.config source.program) place
+          ≡ initialized_memory mem
+        → MayShow source (snapshot now)
+
+  observe : (r : Registers) (short : Bool)
+      → let now = at_regs process r at_main in
+        Accounted (cond short (record now { ended = some overflowed }) now)
+  observe r short config place mem loaded =
+      let now = at_regs process r at_main in
+      let source = launched config in
+      let main = source.main in
+      let w : World = record { memory = mem; history = empty_history; sleepers = []; trace = [] } in
+      let first = new_thread main in
+      let waiting = resumed (enter source.program main) [ pure ] in
+      let last = halted (aborted stack_overflow) [] in
+      let states : ℕ → Mir.State = elim [
+        | zero ↦ running [ first ] w
+        | suc zero ↦ running [ waiting ] w
+        | suc (suc _) ↦ last
+      ] in
+      let execution : Run source.program = record {
+        state = states;
+        step = elim [
+          | zero ↦ schedules [ first ] w 0 first refl refl (moves (enter_call main pure []))
+          | suc zero ↦
+              schedules [ waiting ] w 0 waiting refl refl
+                (exhausts waiting (frame_offered source.program main [ pure ]))
+          | suc (suc _) ↦ pauses last
+        ];
+      } in
+      let starts : StartsIn source (execution.state 0) = (place, rw loaded) in
+      elim short
+        as (λ b. MayShow source (snapshot (cond b (record now { ended = some overflowed }) now))) [
+          | true ↦ ∣ (execution, 2, starts, (has_aborted, tt, λ _. omega, λ _. omega)) ∣₁
+          | false ↦ ∣ (execution, 1, starts, (is_running, λ _. omega, λ _. omega, λ _. omega)) ∣₁
+        ]
+
   -- There is a Darwin execution to the entry of the compiled MIR main.
   pub record EntersMain : Type 0 where
     pub registers : Registers
     pub reached : Reachable process (at_regs process registers at_main)
+    pub explained : Accounted (at_regs process registers at_main)
     pub pc : registers.pc ≡ base link + (core link).main
     pub stack : registers.sp ≡ link.launch.sp_init
     pub base_reg : registers.x 22 ≡ base link
     pub limit : registers.x 27 ≡ link.launch.sp_init - stack_size
     pub tls : registers.x 28 ≡ 0
-    pub link_register : registers.x 30 ≡ base link + input_offset + 148 + 36
+    pub link_register : registers.x 30 ≡ base link + input_offset + 148 + 124 + 28
     pub preserved : Intact link.launch process at_main
     pub convention : (start : State (cpu link))
         → start.cpu.registers ≡ registers
         → IsAt (cpu link) (host link).setting (routine_of (main_site link)) start
-          × (StackRoom (file link) link.launch
-              ↔ (cpu link).Passes
-                  (host link).setting
-                  start.tables
-                  (encoding (cpu link) (host link).setting start)
-                  (is_private (host link).setting start.memory)
-                  (routine_of (main_site link))
-                  [] start.cpu)
+          × (cpu link).Passes
+              (host link).setting
+              start.tables
+              (encoding (cpu link) (host link).setting start)
+              (is_private (host link).setting start.memory)
+              (routine_of (main_site link))
+              [] start.cpu
     pub on_return : Completes link registers
 
-  -- The immediate before the input loop is the offset of the bounds slot.
   abbrev main_code : Code
-  main_code = enter_main sizes (core link).main stack_size
+  main_code = enter_main sizes (core link).main
+
+  abbrev probe : Code
+  probe = stack_probe sizes stack_size
 
   abbrev get_slot : Code
   get_slot = mov64_fixed 23 (core link).bounds
@@ -447,9 +517,18 @@ mod _ (link : Loaded) where
       RattleMini.Code.parts_of RattleMini.Code.before RattleMini.Code.given
   body_size = refl
 
-  pub enters_main : Relocates → EntersMain
+  abbrev pub Starts : Type 0
+  Starts =
+      (StackRoom (file link) link.launch × EntersMain)
+      ⊎ (¬ (StackRoom (file link) link.launch)
+          × (s : Registers) × let stopped = record (at_regs process s at_main) {
+            ended = some overflowed;
+          } in
+              Reachable process stopped × Accounted stopped)
+
+  pub startup : Relocates → Starts
   unfolding start_code
-  enters_main (aligned, r, here, sp, argc, argv, envp, image, wf, begins) =
+  startup (aligned, r, here, sp, argc, argv, envp, image, wf, begins) =
       let launch = link.launch in
       let f = file link in
       let first = start_placed link in
@@ -464,10 +543,12 @@ mod _ (link : Loaded) where
         aligned = grind_qf only (link.valid, aligned);
       } in
       let (load, more) =
-        split_arm64 get_slot (input_bounds ++ main_code) (size_of_mov64_fixed_mod4 23 offset)
-          location in
+        split_arm64 get_slot (input_bounds ++ probe ++ main_code)
+          (size_of_mov64_fixed_mod4 23 offset) location in
       let width = size_of_mov64_fixed 23 offset load.placed.is_valid in
-      let (body, call) = split_arm64 input_bounds main_code (omega only body_size) more in
+      let (body, checked_call) =
+        split_arm64 input_bounds (probe ++ main_code) (omega only body_size) more in
+      let (guard, call) = split_arm64 probe main_code (multiple sizes) checked_call in
       let goal_pc = base link + input_offset in
       let fixed : AtArm64 (image_of_process process) input_bounds goal_pc =
         moved_arm64 (omega only width) body in
@@ -477,8 +558,8 @@ mod _ (link : Loaded) where
       let prepared = at_regs process ready initialized in
       let fetch : Reachable (at_regs process r initialized) prepared =
         constant link.dest f launch link.valid refl (boot process initialized)
-          (starting process initialized refl intact.0) prepared 23 offset addr r omega load here
-          stays in
+          (starting process initialized refl λ a low. intact.0 a (omega only low)) prepared 23
+          offset addr r omega load here stays in
       let inputs = loaded_inputs link.dest f launch link.valid in
       let (u, next, kept, stable, stores) =
         write_bounds launch process goal_pc inputs known input_address bounds_slot ready initialized
@@ -486,43 +567,54 @@ mod _ (link : Loaded) where
           (grind_qf only (argv, inputs.high, inputs.pointers))
           (grind_qf only (envp, inputs.high, inputs.pointers))
           (grind_qf only (image, bounds_slot.high)) in
-      let (s, at, stack, has_base, limit, tls, lr, words, return_at, invoke_main) =
-        invoke link.dest f launch link.valid refl sizes (core link).main (goal_pc + 148) u at_main
-          stable.0 (moved_arm64 (omega only (width, body_size)) call) next (kept.0 ∙ sp)
-          (kept.4 ∙ image) (λ i inside. kept.5 i (grind_qf only (wf.0 i inside)), rw kept.0 wf.1)
-          (omega only (
-            places_fit link (function_item (main_callee link.source)) (core link).main
-              (core link).has_main)) in
-      record {
-        registers = s;
-        reached = continue_from begins (continue_from fetch (continue_from stores invoke_main));
-        pc = at;
-        stack = stack;
-        base_reg = has_base;
-        limit = limit;
-        tls = tls;
-        link_register = lr;
-        preserved = stable;
-        convention = λ start same.
-            let align : launch.sp_init % 16 ≡ 0 = grind_qf only link.valid in
-            let enough : stack_size ≤ launch.sp_init = grind_qf only link.valid in
-            (rw same (main_address link ∙ ap some (sym at)),
-              (λ room. record {
-                words = rw same words;
-                has_arguments = tt;
-                has_result_place = record {
-                  is_above = grind_qf only (same, stack, link.valid);
-                  each = λ _ inside. absurd (grind_qf only inside);
-                };
-                can_return = grind_qf only (same, lr, return_at.aligned, ends_low_arm64 return_at);
-                is_aligned = grind_qf only (same, stack, align);
-                has_thread_pointer = rw same tls;
-                has_limit = grind_qf only (same, limit, room);
-                is_above_limit = grind_qf only (same, limit, stack);
-              },
-              λ passed. grind_qf only (same, limit, enough, passed.has_limit)));
-        on_return = complete link s stack has_base (
-            rw lr (
-              exits f launch link.dest sizes (calls_made link.hints) (goal_pc + 148 + 36) link.valid
-                refl refl refl return_at));
-      }
+      let before = continue_from begins (continue_from fetch stores) in
+      let (size, checked) =
+        check_stack link at_main stable.0 (goal_pc + 148) u
+          (moved_arm64 (omega only (width, body_size)) guard) next (kept.0 ∙ sp) (kept.4 ∙ image)
+          (λ i inside. kept.5 i (grind_qf only (wf.0 i inside)), rw kept.0 wf.1) in
+      elim checked [
+        | inr (short, s, failure) ↦ inr (short, s, (continue_from before failure, observe s true))
+        | inl (room, v, pos, saved, base_reg, bound, wf_v, passed) ↦
+            let (s, at, stack, has_base, limit, tls, lr, words, return_at, invoke_main) =
+              invoke link.dest f launch link.valid refl sizes (core link).main (goal_pc + 148 + 124)
+                v at_main (λ a low. stable.0 a (omega only low))
+                (moved_arm64 (omega only (width, body_size, size)) call) pos saved base_reg bound
+                wf_v
+                (omega only (
+                  places_fit link (function_item (main_callee link.source)) (core link).main
+                    (core link).has_main)) in
+            inl (room,
+              record {
+                registers = s;
+                reached = continue_from before (continue_from passed invoke_main);
+                explained = observe s false;
+                pc = at;
+                stack = stack;
+                base_reg = has_base;
+                limit = limit;
+                tls = tls;
+                link_register = lr;
+                preserved = stable;
+                convention = λ start same.
+                    let align : launch.sp_init % 16 ≡ 0 = grind_qf only link.valid in
+                    (rw same (main_address link ∙ ap some (sym at)),
+                      record {
+                        words = rw same words;
+                        has_arguments = tt;
+                        has_result_place = record {
+                          is_above = grind_qf only (same, stack, link.valid);
+                          each = λ _ inside. absurd (grind_qf only inside);
+                        };
+                        can_return =
+                            grind_qf only (same, lr, return_at.aligned, ends_low_arm64 return_at);
+                        is_aligned = grind_qf only (same, stack, align);
+                        has_thread_pointer = rw same tls;
+                        has_limit = grind_qf only (same, limit, room);
+                        is_above_limit = grind_qf only (same, limit, stack);
+                      });
+                on_return = complete link s stack has_base (
+                    rw lr (
+                      exits f launch link.dest sizes (calls_made link.hints)
+                        (goal_pc + 148 + 124 + 28) link.valid refl refl refl return_at));
+              })
+      ]

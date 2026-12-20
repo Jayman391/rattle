@@ -14,6 +14,7 @@ from RattleArm64.Syntax use
     load_u, logical_shift, mov_wide, movz, op_orr, store_m, unsigned_off
 from RattleArm64.Words use lsl, ne, read_congr, read_le, sub_with_borrow, write_le, write_le_outside
 from RattleDarwinInputs.Inputs use terminated
+from RattleDarwinProcess.MachO use darwin_page_size
 from RattleDarwinProcess.Process use
     DarwinLaunch, DarwinProcess, Reachable, image_of_process, stays, step_then
 from RattleFunction.Proofs.Blocks use by_test
@@ -35,9 +36,10 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use refl, ◌∙◌, ◌≡◌
 
+-- The GOT occupies the first page after the code.
 abbrev pub Intact : DarwinLaunch → DarwinProcess → (ℕ → ℕ) → Type 0
 Intact l p bytes =
-    Same p (end_of (image_of_process p).code) bytes
+    Same p (end_of (image_of_process p).code + darwin_page_size) bytes
     × ((a : ℕ) → l.sp_init ≤ a → a < l.stack_top → bytes a ≡ p.mem.ram a)
 
 abbrev pub recorded : DarwinLaunch → (address : ℕ) → (ℕ → ℕ) → ℕ → ℕ
@@ -49,7 +51,7 @@ recorded l address bytes =
     let env = write_le 8 (middle l) (address + 8) end in write_le 8 (strings l) (address + 0) env
 
 pub record Slot (l : DarwinLaunch) (p : DarwinProcess) (address : ℕ) : Type 0 where
-  pub low : end_of (image_of_process p).code ≤ address
+  pub low : end_of (image_of_process p).code + darwin_page_size ≤ address
   pub high : address + 48 < 2 ^ 47
   pub apart : (address + 48 ≤ l.sp_init) ⊎ (l.stack_top ≤ address)
   pub writable : (a : ℕ) → address ≤ a → a < address + 48 → (p.perms a).writable ≡ true

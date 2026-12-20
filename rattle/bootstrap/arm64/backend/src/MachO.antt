@@ -43,7 +43,8 @@ main_stack_size = 1024 * 1024 + stack_size + 64 * 1024
 abbrev pub core_imports : List String
 core_imports = [ "_mmap", "_munmap", "_os_sync_wait_on_address",
     "_os_sync_wait_on_address_with_timeout", "_os_sync_wake_by_address_any",
-    "_os_sync_wake_by_address_all", "___error", "__exit" ]
+    "_os_sync_wake_by_address_all", "___error", "__exit", "_pthread_self",
+    "_pthread_get_stackaddr_np", "_pthread_get_stacksize_np" ]
 
 -- `_exit`/`exit_group` route to `__exit`, `report` routes to `_write` (stderr),
 -- and `getdirentries64` is absent from arm64 macOS/iOS `libSystem.B.tbd`.

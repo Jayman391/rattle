@@ -26,16 +26,18 @@ from RattleDarwinProcess.Claim use
     KeepsClaim, MeetsClaim, codesign_preserves_claim, executable_meets_claim
 from RattleDarwinProcess.Dyld use
     LibSysSym, PageProt, TrampolineTable, fixed_imports, imports_resolve, is_valid_libsys_sym,
-    lookup_libsys_name, main_registers, prot_none, prot_ro, prot_rw, sym_abort, sym_clock_gettime,
-    sym_close, sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap,
-    sym_open, sym_os_sync_wait, sym_os_sync_wait_deadline, sym_os_sync_wait_timeout,
-    sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row, sym_pthread_create,
-    sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read, sym_sched_yield,
-    sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
+    lookup_libsys_name, main_registers, prot_none, prot_ro, prot_rw, stack_addr, stack_extent,
+    sym_abort, sym_clock_gettime, sym_close, sym_error, sym_exit, sym_main_return_exit, sym_mmap,
+    sym_mprotect, sym_munmap, sym_open, sym_os_sync_wait, sym_os_sync_wait_deadline,
+    sym_os_sync_wait_timeout, sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row,
+    sym_pthread, sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_read,
+    sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write,
+    thread_self
 from RattleDarwinProcess.Executable use IsCompiledFrom, LoadedSlicesPreserved, darwin_launched
 from RattleDarwinProcess.LibSystem use
-    MmapOutcome, PosixCallEffect, can_call_libsystem, is_valid_darwin_prot, posix_key_of,
-    prepare_call, preserves_aapcs64, prot_of_darwin_flags, reply_memory, result_value, returned_bits
+    MmapOutcome, PosixCallEffect, accepts_thread, can_call_libsystem, is_valid_darwin_prot,
+    posix_key_of, prepare_call, preserves_aapcs64, prot_of_darwin_flags, reply_memory, result_value,
+    returned_bits, thread_value
 from RattleDarwinProcess.Library use
     EmbedsExport, IsCompiledLibraryFrom, codesign_preserves_library, library_implements_exports
 from RattleDarwinProcess.MachO use
@@ -95,6 +97,9 @@ from text.TextEquality use path_by_compare
 
 -- ## 1. Inhabited `TrampolineTable` and `dyld` symbol lookup
 
+abbrev fixed_symbols : List LibSysSym
+fixed_symbols = sym_main_return_exit ∷ sym_pthread_exit ∷ fixed_imports
+
 abbrev sym_slot : LibSysSym → ℕ
 sym_slot sym_main_return_exit = 0
 sym_slot sym_pthread_exit = 1
@@ -103,7 +108,7 @@ sym_slot sym_munmap = 3
 sym_slot sym_mprotect = 4
 sym_slot sym_pthread_create = 5
 sym_slot sym_pthread_detach = 6
-sym_slot sym_pthread_self = 7
+sym_slot (sym_pthread thread_self) = 7
 sym_slot sym_ulock_wait = 8
 sym_slot sym_ulock_wait2 = 9
 sym_slot sym_ulock_wake = 10
@@ -122,13 +127,14 @@ sym_slot sym_write = 22
 sym_slot sym_open = 23
 sym_slot sym_close = 24
 sym_slot sym_os_sync_wait_timeout = 25
-sym_slot (sym_posix_row idx) = 26 + idx
+sym_slot (sym_pthread stack_addr) = 26
+sym_slot (sym_pthread stack_extent) = 27
+sym_slot (sym_posix_row idx) = length fixed_symbols + idx
 
 abbrev slot_sym : ℕ → Option LibSysSym
 slot_sym n =
-    let fixed = sym_main_return_exit ∷ sym_pthread_exit ∷ fixed_imports in
-    let idx = n - length fixed in
-    cond (ltb n (length fixed)) (get_elem? fixed n)
+    let idx = n - length fixed_symbols in
+    cond (ltb n (length fixed_symbols)) (get_elem? fixed_symbols n)
       (cond (ltb idx (length darwin_rows)) (some (sym_posix_row idx)) none)
 
 pub slot_round_trip :
@@ -140,7 +146,7 @@ slot_round_trip sym_munmap _ = refl
 slot_round_trip sym_mprotect _ = refl
 slot_round_trip sym_pthread_create _ = refl
 slot_round_trip sym_pthread_detach _ = refl
-slot_round_trip sym_pthread_self _ = refl
+slot_round_trip (sym_pthread thread_self) _ = refl
 slot_round_trip sym_ulock_wait _ = refl
 slot_round_trip sym_ulock_wait2 _ = refl
 slot_round_trip sym_ulock_wake _ = refl
@@ -159,43 +165,18 @@ slot_round_trip sym_write _ = refl
 slot_round_trip sym_open _ = refl
 slot_round_trip sym_close _ = refl
 slot_round_trip sym_os_sync_wait_timeout _ = refl
+slot_round_trip (sym_pthread stack_addr) _ = refl
+slot_round_trip (sym_pthread stack_extent) _ = refl
 slot_round_trip (sym_posix_row idx) valid =
-    let eq_sub : (26 + idx) - 26 ≡ idx = omega in
-    let past : ltb (26 + idx) 26 ≡ false = grind_qf in
+    let eq_sub : (length fixed_symbols + idx) - length fixed_symbols ≡ idx = omega in
+    let past : ltb (length fixed_symbols + idx) (length fixed_symbols) ≡ false = grind_qf in
     let lt_ok : ltb idx (length darwin_rows) ≡ true = valid in grind_qf only (eq_sub, past, lt_ok)
 
-rows_fit : length darwin_rows < 4070
+rows_fit : length fixed_symbols + length darwin_rows ≤ 4096
 rows_fit = omega
 
 pub slot_bound : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → sym_slot s < 4096
-slot_bound sym_main_return_exit _ = omega
-slot_bound sym_pthread_exit _ = omega
-slot_bound sym_mmap _ = omega
-slot_bound sym_munmap _ = omega
-slot_bound sym_mprotect _ = omega
-slot_bound sym_pthread_create _ = omega
-slot_bound sym_pthread_detach _ = omega
-slot_bound sym_pthread_self _ = omega
-slot_bound sym_ulock_wait _ = omega
-slot_bound sym_ulock_wait2 _ = omega
-slot_bound sym_ulock_wake _ = omega
-slot_bound sym_os_sync_wait _ = omega
-slot_bound sym_os_sync_wait_deadline _ = omega
-slot_bound sym_os_sync_wake_any _ = omega
-slot_bound sym_os_sync_wake_all _ = omega
-slot_bound sym_sched_yield _ = omega
-slot_bound sym_tlv_bootstrap _ = omega
-slot_bound sym_error _ = omega
-slot_bound sym_exit _ = omega
-slot_bound sym_abort _ = omega
-slot_bound sym_clock_gettime _ = omega
-slot_bound sym_read _ = omega
-slot_bound sym_write _ = omega
-slot_bound sym_open _ = omega
-slot_bound sym_close _ = omega
-slot_bound sym_os_sync_wait_timeout _ = omega
-slot_bound (sym_posix_row idx) valid =
-    let lt_idx : idx < length darwin_rows = grind_qf only valid in omega only (lt_idx, rows_fit)
+slot_bound s valid = grind_qf only (rows_fit, slot_round_trip s valid)
 
 abbrev island_base : ℕ
 island_base = 0x180000000
@@ -331,7 +312,7 @@ pub append_steps :
 append_steps stays rest = rest
 append_steps (step_then step path) rest = step_then step (append_steps path rest)
 
-abbrev continue_from : {start : DarwinProcess}
+abbrev pub continue_from : {start : DarwinProcess}
     → Option (Reached start)
     → ((p : DarwinProcess) → Option (Reached p))
     → Option (Reached start)
@@ -432,6 +413,18 @@ mod _ (p : DarwinProcess) (r : Registers) (live : p.ended ≡ none) (task : p.ta
             kept_perms = λ _ eq. rw eq refl;
             kept_ram = refl;
           }))
+          stays)
+  service (sym_pthread query) resolved = do
+    let env = p.envs 0
+    arg ← checked (accepts_thread query (r.x 0) env.handle)
+    let value = thread_value query env.handle env.stack
+    let after = returning r value
+    abi ← checked (preserves_aapcs64 r after)
+    fits ← checked (ltb value (2 ^ 64))
+    some (_,
+        step_then
+          (DarwinStep.call_pthread_query 0 query r after live task resolved callable
+            (record { abi = abi; argument = arg; result = grind_qf only fits }))
           stays)
   service sym_error resolved = do
     let addr = (p.envs 0).errno_addr
@@ -1007,7 +1000,7 @@ mod _ (p : DarwinProcess) (r : Registers) (task0 : p.tasks 0 ≡ ready r)
           absurd (cannot_call eq_t rs)
       only_from_ready (DarwinStep.call_pthread_detach _ _ _ _ eq_t rs _ _) =
           absurd (cannot_call eq_t rs)
-      only_from_ready (DarwinStep.call_pthread_self _ _ _ _ eq_t rs _ _) =
+      only_from_ready (DarwinStep.call_pthread_query _ _ _ _ _ eq_t rs _ _) =
           absurd (cannot_call eq_t rs)
       only_from_ready (DarwinStep.call_pthread_exit _ _ _ eq_t rs _ _) =
           absurd (cannot_call eq_t rs)
@@ -1072,7 +1065,7 @@ only_from_ended ended (DarwinStep.call_pthread_create_ok _ _ _ _ _ _ _ _ _ e' _ 
 only_from_ended ended (DarwinStep.call_pthread_create_refused _ _ _ _ e' _ _ _ _) =
     absurd (ended e')
 only_from_ended ended (DarwinStep.call_pthread_detach _ _ _ e' _ _ _ _) = absurd (ended e')
-only_from_ended ended (DarwinStep.call_pthread_self _ _ _ e' _ _ _ _) = absurd (ended e')
+only_from_ended ended (DarwinStep.call_pthread_query _ _ _ _ e' _ _ _ _) = absurd (ended e')
 only_from_ended ended (DarwinStep.call_pthread_exit _ _ e' _ _ _ _) = absurd (ended e')
 only_from_ended ended (DarwinStep.call_sched_yield _ _ _ e' _ _ _ _) = absurd (ended e')
 only_from_ended ended (DarwinStep.call_ulock_wait_mismatch _ _ _ _ _ _ _ e' _ _ _ _ _) =
@@ -1224,7 +1217,7 @@ mod _ (launch : DarwinLaunch)
       absurd (cc only (exit_symbol eq_t rs))
   only_from_exit _ _ (DarwinStep.call_pthread_detach _ _ _ _ eq_t rs _ _) =
       absurd (cc only (exit_symbol eq_t rs))
-  only_from_exit _ _ (DarwinStep.call_pthread_self _ _ _ _ eq_t rs _ _) =
+  only_from_exit _ _ (DarwinStep.call_pthread_query _ _ _ _ _ eq_t rs _ _) =
       absurd (cc only (exit_symbol eq_t rs))
   only_from_exit _ _ (DarwinStep.call_pthread_exit _ _ _ eq_t rs _ _) =
       absurd (cc only (exit_symbol eq_t rs))

@@ -16,8 +16,7 @@ from RattleMiniArm64.MachO use payload
 from RattleMiniArm64Proof.Entering use linked_implements, supported
 from RattleMiniArm64Proof.Linker use Built, Loaded, cpu, executable, host
 from RattleMiniArm64Proof.Relocations use
-    EntersMain, LoadedData, Relocates, Table, data_loaded, enters_main, relocates, same_byte,
-    table_loaded
+    LoadedData, Relocates, Starts, Table, data_loaded, relocates, same_byte, startup, table_loaded
 from std.Bool use true
 from std.List use List
 from std.Path use refl, ◌≡◌
@@ -68,7 +67,7 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       LoadedData program
       × Table program
       × Relocates program
-      × EntersMain program
+      × Starts program
       × ((id : ℕ) → Implements (cpu program) (host program).setting id)
 
   pub compiled : Contract
@@ -76,4 +75,4 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       let loaded = data_loaded program preserved in
       let listed = table_loaded program loaded in
       let moved = relocates program listed in
-      (loaded, listed, moved, enters_main program moved, linked_implements program covers_bodies)
+      (loaded, listed, moved, startup program moved, linked_implements program covers_bodies)

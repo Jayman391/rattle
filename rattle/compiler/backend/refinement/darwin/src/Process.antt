@@ -29,17 +29,17 @@ from RattleDarwin.SystemCalls use darwin_row
 from RattleDarwinInputs.Inputs use Inputs, are_possible, input_bytes, pointer_vector, terminated
 from RattleDarwinProcess.Behavior use darwin_bytes_for
 from RattleDarwinProcess.Dyld use
-    LibSysSym, LoadedMachO, PageProt, TrampolineTable, dyld_load_preserves_wx, imports_resolve,
-    is_valid_slide, is_wx_prot, load_macho, load_segments, main_registers, outside_bindings,
-    outside_got, prot_none, prot_ro, prot_rw, prot_rx, slid_range, sym_abort, sym_error, sym_exit,
-    sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_os_sync_wait,
+    LibSysSym, LoadedMachO, PageProt, PthreadQuery, TrampolineTable, dyld_load_preserves_wx,
+    imports_resolve, is_valid_slide, is_wx_prot, load_macho, load_segments, main_registers,
+    outside_bindings, outside_got, prot_none, prot_ro, prot_rw, prot_rx, slid_range, sym_abort,
+    sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_os_sync_wait,
     sym_os_sync_wait_deadline, sym_os_sync_wait_timeout, sym_os_sync_wake_all, sym_os_sync_wake_any,
-    sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_sched_yield,
+    sym_pthread, sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_sched_yield,
     sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake
 from RattleDarwinProcess.LibSystem use
     AbortCallEffect, ErrorCallEffect, ExitCallEffect, MmapOutcome, MprotectOutcome, MunmapEffect,
     PosixCallEffect, PthreadCreateOutcome, PthreadDetachEffect, PthreadExitEffect,
-    PthreadSelfEffect, SchedYieldEffect, TlvCallEffect, UlockWaitOutcome, UlockWakeEffect,
+    PthreadQueryEffect, SchedYieldEffect, TlvCallEffect, UlockWaitOutcome, UlockWakeEffect,
     can_call_libsystem, posix_key_of, prepare_call, valid_call_stack
 from RattleDarwinProcess.MachO use
     Destination, MachOFile, align_up_16k, byte_bound, darwin_page_size, is_valid_executable,
@@ -674,12 +674,12 @@ pub data DarwinStep (p : DarwinProcess) : DarwinLabel → DarwinProcess → Type
       → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
       → PthreadDetachEffect before after
       → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
-  call_pthread_self : (tid : ThreadId) (before after : Registers)
+  call_pthread_query : (tid : ThreadId) (query : PthreadQuery) (before after : Registers)
       → p.ended ≡ none
       → p.tasks tid ≡ ready before
-      → p.loaded.table.resolve before.pc ≡ some sym_pthread_self
+      → p.loaded.table.resolve before.pc ≡ some (sym_pthread query)
       → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
-      → PthreadSelfEffect before after (p.envs tid).handle
+      → PthreadQueryEffect query before after (p.envs tid).handle (p.envs tid).stack
       → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
   call_pthread_exit : (tid : ThreadId) (before : Registers)
       → p.ended ≡ none
@@ -959,7 +959,7 @@ step_preserves_wx (call_error _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_tlv _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_pthread_create_refused _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_pthread_detach _ _ _ _ _ _ _ _) wx = wx
-step_preserves_wx (call_pthread_self _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_pthread_query _ _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_pthread_exit _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_sched_yield _ _ _ _ _ _ _ _) wx = wx
 step_preserves_wx (call_ulock_wait_mismatch _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
@@ -1003,7 +1003,7 @@ step_keeps_unkilled (call_mprotect _ _ _ _ _ e _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_pthread_create_ok _ _ _ _ _ _ _ _ _ e _ _ _ _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_pthread_create_refused _ _ _ _ e _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_pthread_detach _ _ _ e _ _ _ _) ih _ = ih e
-step_keeps_unkilled (call_pthread_self _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_pthread_query _ _ _ _ e _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_pthread_exit _ _ e _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_sched_yield _ _ _ e _ _ _ _) ih _ = ih e
 step_keeps_unkilled (call_ulock_wait_mismatch _ _ _ _ _ _ _ e _ _ _ _ _) ih _ = ih e

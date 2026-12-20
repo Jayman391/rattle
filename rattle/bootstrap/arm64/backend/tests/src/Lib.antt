@@ -23,10 +23,10 @@ from RattleDarwinProcess.MachO use
     Destination, HasNoWritableCode, MachOFile, darwin_page_size, device, is_valid_executable, mac,
     matches_executable_bytes, simulator
 from RattleDarwinProcess.Process use
-    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, init_process, ready,
-    set_task
+    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, fetch_exec_word,
+    init_process, ready, set_task
 from RattleDarwinProcessTests use
-    Reached, answer_call, run_main, runtime_call, test_launch, test_page
+    Reached, answer_call, continue_from, run_calls, run_main, runtime_call, test_launch, test_page
 from RattleDenotation.Program use Program
 from RattleGuarantees.Crates use CrateCode, link, with_id
 from RattleGuarantees.Guarantee use main_call
@@ -61,12 +61,12 @@ from RattleMiniArm64.Directory use
     places, same_symbol, start_of, text_end
 from RattleMiniArm64.Linker use bytes_from_pieces, piece_count
 from RattleMiniArm64.MachO use
-    bound_names, got_page_bytes, got_slot_index, header_page, linkedit_layout, macho_file_from,
-    main_stack_size, stack_size
+    bound_names, core_imports, got_page_bytes, got_slot_index, header_page, linkedit_layout,
+    macho_file_from, main_stack_size, stack_size
 from RattleMiniArm64.Program use
     anywhere, main_callee, piece as program_piece, program_of, usual_config
 from RattleMiniArm64.Runtime use
-    posix_syscall_code, runtime_definitions, test_success, wait_code, wake_code
+    posix_syscall_code, reserve, runtime_definitions, test_success, wait_code, wake_code
 from RattleMiniArm64.Survey use dummy_sizes
 from native.Bool use eqb, leb, ltb
 from native.List use length, replicate, set, take
@@ -79,10 +79,9 @@ from std.Path use refl, ◌≡◌
 
 -- The runtime calls each of these through its GOT slot.
 pub runtime_imports_are_bound :
-    all (λ (name : String). is_some (got_slot_index name)) [ "_mmap", "_munmap",
-      "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
-      "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
-      "_write", "_open", "_fcntl", "_getcwd" ]
+    all
+      (λ (name : String). is_some (got_slot_index name))
+      (core_imports ++ [ "_write", "_open", "_fcntl", "_getcwd" ])
     ≡ true
 runtime_imports_are_bound = refl
 
@@ -610,7 +609,11 @@ smoke_launch scenario =
       strings_addr = strings;
       envp_addr = envp;
       argv_addr = envp - 8 * (length args + 1);
-      sp_init = base_launch.stack_top - 128;
+      -- Exercise equality in the startup stack check on a full run.
+      sp_init = elim scenario [
+        | valid_dup ↦ base_launch.stack_top - main_stack_size + stack_size + reserve
+        | _ ↦ base_launch.stack_top - 128
+      ];
       open_fds = λ fd. elim scenario [
         | closed_stdout ↦ eqb fd 0 || eqb fd 2
         | other_fd ↦ ltb fd 3 || eqb fd 100
@@ -618,6 +621,23 @@ smoke_launch scenario =
         | _ ↦ ltb fd 3
       ];
     }
+
+abbrev pub short_stack : DarwinLaunch
+short_stack = record (smoke_launch valid_dup) { sp_init = (smoke_launch valid_dup).sp_init - 16 }
+
+abbrev pub query_stack :
+    (file : MachOFile) (launch : DarwinLaunch) → Option (Reached (init_process file launch))
+query_stack file launch =
+    run_calls [ runtime_call, runtime_call, runtime_call ] (init_process file launch)
+
+abbrev pub run_to_overflow : (p : DarwinProcess) → Option (Reached p)
+run_to_overflow =
+    run_main
+      (λ p. elim (p.tasks 0) [
+        | ready r ↦ elim (fetch_exec_word p r.pc) [ some w ↦ eqb w 0xd4200020 | none ↦ false ]
+        | _ ↦ false
+      ])
+      8
 
 abbrev prepared : (scenario : Scenario) (file : MachOFile) (address : ℕ) → DarwinProcess → Bool
 prepared scenario file address p =
@@ -707,7 +727,8 @@ mod _ (file : MachOFile) (main_offset : ℕ) where
 
   mod _ (scenario : Scenario) where
     abbrev pub startup : Option (Reached (init_process file (smoke_launch scenario)))
-    startup = run_main (at_main address) 128 (init_process file (smoke_launch scenario))
+    startup =
+        continue_from (query_stack file (smoke_launch scenario)) (run_main (at_main address) 24)
 
     abbrev result : Outcome
     result = returned (Value.int u8 (pos (status scenario)))
@@ -775,10 +796,11 @@ test_macho dest =
       ++ le.bytes in
     macho_file_from dest test_sizes test_calls 16384 bytes
 
--- The runtime's 8 imports and `_write`, in slot order.
+-- The runtime's imports and `_write`, in slot order.
 pub only_made_calls_are_bound : bound_names test_calls ≡ [ "_mmap", "_munmap",
     "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
-    "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit", "_write" ]
+    "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
+    "_pthread_self", "_pthread_get_stackaddr_np", "_pthread_get_stacksize_np", "_write" ]
 unfolding Rattle.base.specs.Item.child_id
 only_made_calls_are_bound = refl
 
@@ -804,7 +826,7 @@ pub rejects_corrupt_bindings :
     (changed (got + 6) 0 ≡ false)
     × (changed (got + 7) 0 ≡ false)
     × (changed imports 2 ≡ false)
-    × (changed (imports + 4 * 9 + 1) 0 ≡ false)
+    × (changed (imports + 4 * length (bound_names test_calls) + 1) 0 ≡ false)
 unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
     matches_executable_bytes
 rejects_corrupt_bindings = (refl, refl, refl, refl)

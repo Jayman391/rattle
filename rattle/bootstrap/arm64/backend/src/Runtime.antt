@@ -27,8 +27,8 @@ from RattleMini.Linker.Slots use named
 from RattleMini.Program use as_contents
 from RattleMiniArm64.Code use
     Code, add_imm, emit, invalid, is_valid, jump, jump_back, jump_if, jump_if_size, jump_size,
-    load_at, mov64, mov64_fixed, mov_from_sp, mov_reg, nothing, scratch0, scratch1, size_of,
-    store_at, sub_imm, ◌++◌
+    load_at, mov64, mov64_fixed, mov_reg, nothing, scratch0, scratch1, size_of, store_at, sub_imm,
+    ◌++◌
 from RattleMiniArm64.Directory use Sizes, marker_offset
 from RattleMiniArm64.MachO use got_slot_index, got_slot_offset, same_str
 from RattleMiniArm64.Statements.Calls use image_base_at
@@ -37,7 +37,7 @@ from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
--- `reserved_stack` kept aligned with `RattleMini.Frames`.
+-- Minimum space below X27 for runtime calls.
 abbrev pub reserve : ℕ
 reserve = 4112
 
@@ -51,27 +51,23 @@ os_clock_mach_absolute_time = 32
 abbrev pub as_def : Symbol → Code → Option Definition
 as_def symbol code = only_if (is_valid code) (named symbol (as_contents code))
 
--- Emit `x16 = *(image_base + got_slot_offset sizes idx)` at file offset `here_off`.
--- Clobbers only `x16` and `x17`, preserving `x0..x7` untouched.
+-- Load a bound libSystem address in X16, leaving argument registers untouched.
+abbrev pub load_slot : Sizes → (base idx : ℕ) → Code
+load_slot sizes base idx =
+    mov64_fixed scratch1 (got_slot_offset sizes idx)
+    ++ emit (add_sub_shift true false false lsl scratch1 0 base scratch0)
+    ++ emit (load_store RattleArm64.Syntax.a8 load_u (unsigned_off 0) scratch0 scratch0)
+
 unfoldable pub load_got_at : Sizes → (here_off : ℕ) → String → Code
 load_got_at sizes here_off name = elim (got_slot_index name) [
   | none ↦ invalid
-  | some idx ↦
-      image_base_at scratch0 scratch1 here_off
-      ++ mov64_fixed scratch1 (got_slot_offset sizes idx)
-      ++ emit (add_sub_shift true false false lsl scratch1 0 scratch0 scratch0)
-      ++ emit (load_store RattleArm64.Syntax.a8 load_u (unsigned_off 0) scratch0 scratch0)
+  | some idx ↦ image_base_at scratch0 scratch1 here_off ++ load_slot sizes scratch0 idx
 ]
 
--- Call `libSystem` symbol with `x22` already holding `image_base`.
 unfoldable pub call_got_x22 : Sizes → String → Code
 call_got_x22 sizes name = elim (got_slot_index name) [
   | none ↦ invalid
-  | some idx ↦
-      mov64_fixed scratch1 (got_slot_offset sizes idx)
-      ++ emit (add_sub_shift true false false lsl scratch1 0 22 scratch0)
-      ++ emit (load_store RattleArm64.Syntax.a8 load_u (unsigned_off 0) scratch0 scratch0)
-      ++ emit (branch_reg blr scratch0)
+  | some idx ↦ load_slot sizes 22 idx ++ emit (branch_reg blr scratch0)
 ]
 
 abbrev pub push_fp_lr : Code
@@ -158,22 +154,42 @@ abbrev pub return_from_main : Sizes → Code
 return_from_main sizes =
     emit (bitfield true ubfm 0 7 0 0) ++ call_got_x22 sizes "__exit" ++ emit (trap udf 0)
 
-abbrev pub enter_main : Sizes → (main_off stack_size : ℕ) → Code
-enter_main sizes main_off stack_size =
-    -- `address_of (local_item id)` already evaluates to `image_base + LocalsStart + rel_off`,
-    -- so the main thread's TLS base offset in `x28` is 0.
-    let setup_regs =
-      mov_from_sp 27 ++ sub_imm 27 27 stack_size scratch0 ++ emit (mov_wide true movz 0 0 28) in
-    let call_main =
-      mov64_fixed scratch0 main_off
-      ++ emit (add_sub_shift true false false lsl 22 0 scratch0 scratch0)
-      ++ emit (branch_reg blr scratch0)
-      ++ return_from_main sizes in
-    setup_regs ++ call_main
+abbrev pub check_limit : (stack_size : ℕ) → Code
+check_limit stack_size =
+    emit (add_sub_shift true true false lsl 0 0 24 24)
+    ++ add_imm 24 24 reserve scratch0
+    ++ sub_imm 27 31 stack_size scratch0
+    ++ emit (add_sub_shift true true true lsl 24 0 27 31)
+    ++ emit (branch_cond 2 Condition.cs)
+    ++ emit (trap brk 1)
+
+-- X23 holds pthread_self() across the first query. X24 holds the high
+-- address across the second. Check the low address before using X27.
+abbrev pub stack_probe : Sizes → (stack_size : ℕ) → Code
+stack_probe sizes stack_size =
+    call_got_x22 sizes "_pthread_self"
+    ++ mov_reg 23 0
+    ++ call_got_x22 sizes "_pthread_get_stackaddr_np"
+    ++ mov_reg 24 0
+    ++ mov_reg 0 23
+    ++ call_got_x22 sizes "_pthread_get_stacksize_np"
+    ++ check_limit stack_size
+
+abbrev pub enter_main : Sizes → (main_off : ℕ) → Code
+enter_main sizes main_off =
+    -- Main-thread local addresses already include the image base.
+    emit (mov_wide true movz 0 0 28)
+    ++ mov64_fixed scratch0 main_off
+    ++ emit (add_sub_shift true false false lsl 22 0 scratch0 scratch0)
+    ++ emit (branch_reg blr scratch0)
+    ++ return_from_main sizes
 
 abbrev pub after_relocation : Sizes → (main_off bounds_off stack_size : ℕ) → Code
 after_relocation sizes main_off bounds_off stack_size =
-    mov64_fixed 23 bounds_off ++ input_bounds ++ enter_main sizes main_off stack_size
+    mov64_fixed 23 bounds_off
+    ++ input_bounds
+    ++ stack_probe sizes stack_size
+    ++ enter_main sizes main_off
 
 -- ---- Entry point (`_start`)
 -- Called by `dyld` with `x0=argc, x1=argv, x2=envp`, `sp` 16-byte aligned.

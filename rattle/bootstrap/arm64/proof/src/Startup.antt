@@ -3,13 +3,13 @@
 
 -- Register setup at the entry point and the final call into main.
 
-from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_or-bitwise, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.object.types use PointersEnd, PointersStart
 from RattleArm64.Decode use decode, encode
 from RattleArm64.Memory use seen_by
 from RattleArm64.Step use Registers, advance, exec_instr, read_xzr, write_xzr
 from RattleArm64.Syntax use
-    Instr, add_sub_imm, add_sub_shift, adr, blr, branch_reg, logical_shift, mov_wide, movz, op_orr
+    Instr, add_sub_shift, adr, blr, branch_reg, logical_shift, mov_wide, movz, op_orr
 from RattleArm64.Words use lsl
 from RattleDarwinProcess.Dyld use main_registers, sym_main_return_exit
 from RattleDarwinProcess.MachO use Destination, MachOFile, word
@@ -19,7 +19,7 @@ from RattleDarwinProcess.Process use
     step_then
 from RattleLanguage.Bytes use end_of
 from RattleMini.Code use Code, size_of, ◌++◌
-from RattleMiniArm64.Code use emit, mov64_fixed, mov_reg, sub_imm
+from RattleMiniArm64.Code use emit, mov64_fixed, mov_reg
 from RattleMiniArm64.Directory use Sizes, marker_offset
 from RattleMiniArm64.MachO use stack_size
 from RattleMiniArm64.Runtime use before_relocation, enter_main, reserve, return_from_main
@@ -138,7 +138,7 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
   abbrev placed : Code → ℕ → Type 0
   placed = AtArm64 (image_of_process p)
 
-  fetched : (instr : Instr) (addr : ℕ)
+  pub fetched : (instr : Instr) (addr : ℕ)
       → placed (emit instr) addr
       → (opcode : ℕ) × (encode instr ≡ some opcode)
         × (opcode < 2 ^ 32 → fetch_exec_word p addr ≡ some opcode)
@@ -304,10 +304,11 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
   -- The link register points at the first instruction of the exit sequence.
   pub invoke : (sizes : Sizes) (main addr : ℕ) (r : Registers) (bytes : ℕ → ℕ)
       → Same p (end_of (image_of_process p).code) bytes
-      → placed (enter_main sizes main stack_size) addr
+      → placed (enter_main sizes main) addr
       → r.pc ≡ addr
       → r.sp ≡ launch.sp_init
       → r.x 22 ≡ base
+      → r.x 27 ≡ launch.sp_init - stack_size
       → WordsWellFormed r
       → base + main < 2 ^ 47
       → (s : Registers) × (s.pc ≡ base + main)
@@ -315,55 +316,41 @@ mod _ (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
         × (s.x 22 ≡ base)
         × (s.x 27 ≡ launch.sp_init - stack_size)
         × (s.x 28 ≡ 0)
-        × (s.x 30 ≡ addr + 36)
+        × (s.x 30 ≡ addr + 28)
         × WordsWellFormed s
-        × placed (return_from_main sizes) (addr + 36)
+        × placed (return_from_main sizes) (addr + 28)
         × Reachable (at_regs p r bytes) (at_regs p s bytes)
-  unfolding emit sub_imm RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
-  invoke sizes main addr r bytes same at here sp has_base words small =
-      let copy = add_sub_imm 1 0 0 0 0 31 27 in
-      let sub = add_sub_imm 1 1 0 1 (stack_size / 4096) 27 27 in
+  unfolding emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+  invoke sizes main addr r bytes same at here sp has_base limit words small =
       let zero_tls = mov_wide true movz 0 0 28 in
       let add = add_sub_shift true false false lsl 22 0 16 16 in
       let call = branch_reg blr 16 in
-      let stack = emit copy ++ emit sub ++ emit zero_tls in
       let exit = return_from_main sizes in
       let tail = emit add ++ emit call ++ exit in
-      let (layout, transfer) = split_arm64 stack (mov64_fixed 16 main ++ tail) refl at in
-      let (copy_at, pair) = split_arm64 (emit copy) (emit sub ++ emit zero_tls) refl layout in
-      let (sub_at, tls_at) = split_arm64 (emit sub) (emit zero_tls) refl pair in
+      let (tls_at, transfer) = split_arm64 (emit zero_tls) (mov64_fixed 16 main ++ tail) refl at in
       let (offset, rest) =
         split_arm64 (mov64_fixed 16 main) tail (size_of_mov64_fixed_mod4 16 main) transfer in
       let (add_at, more) = split_arm64 (emit add) (emit call ++ exit) refl rest in
       let (call_at, exit_at) = split_arm64 (emit call) exit refl more in
       let used = size_of_mov64_fixed 16 main offset.placed.is_valid in
-      let low : addr + 36 < 2 ^ 47 = omega only (used, ends_low_arm64 call_at) in
-      let room : (stack_size ≤ launch.sp_init) × (launch.sp_init < 2 ^ 47) = grind_qf only valid in
-      let r1 = advance (write_xzr true 27 launch.sp_init r) in
-      let r2 = advance (write_xzr true 27 (launch.sp_init - stack_size) r1) in
-      let r3 = advance (write_xzr true 28 0 r2) in
-      let r4 = record (write_xzr true 16 (main % 2 ^ 64) r3) { pc = addr + 12 + 16 } in
-      let r5 = advance (write_xzr true 16 (base + main) r4) in
-      let r6 = record (write_xzr true 30 (addr + 36) r5) { pc = base + main } in
-      let goal = at_regs p r6 bytes in
+      let low : addr + 28 < 2 ^ 47 = omega only (used, ends_low_arm64 call_at) in
+      let r1 = advance (write_xzr true 28 0 r) in
+      let r2 = record (write_xzr true 16 (main % 2 ^ 64) r1) { pc = addr + 4 + 16 } in
+      let r3 = advance (write_xzr true 16 (base + main) r2) in
+      let r4 = record (write_xzr true 30 (addr + 28) r3) { pc = base + main } in
+      let goal = at_regs p r4 bytes in
       let active = starting p bytes refl same in
       let one = single (boot p bytes) active goal in
-      (r6, refl, sp, has_base, grind_qf only room, refl, grind_qf only low,
+      (r4, refl, sp, has_base, limit, refl, grind_qf only low,
         (λ i inside. grind_qf only (words.0 i inside), words.1),
         moved_arm64 (omega only used) exit_at,
-        one copy addr r r1 copy_at (λ w enc. rw (← some-injective _ w enc) (omega, refl)) here
-          (grind_qf only (sp, room)) refl
-          (one sub (addr + 4) r1 r2 (moved_arm64 (omega only) sub_at)
-            (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only (here, low))
-            (grind_qf only room) refl
-            (one zero_tls (addr + 8) r2 r3 (moved_arm64 (omega only) tls_at)
-              (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only (here, low)) refl
-              refl
-              (constant (boot p bytes) active goal 16 main (addr + 12) r3 omega
-                (moved_arm64 (omega only) offset) (omega only (here, low))
-                (one add (addr + 28) r4 r5 (moved_arm64 (omega only used) add_at)
-                  (rt_add_sub_shift64 false false 22 16 16) (omega only)
-                  (grind_qf only (small, has_base)) refl
-                  (one call (addr + 32) r5 r6 (moved_arm64 (omega only used) call_at)
-                    (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only low)
-                    (grind_qf only (low, small)) refl stays))))))
+        one zero_tls addr r r1 tls_at (λ w enc. rw (← some-injective _ w enc) (omega, refl)) here
+          refl refl
+          (constant (boot p bytes) active goal 16 main (addr + 4) r1 omega
+            (moved_arm64 (omega only) offset) (omega only (here, low))
+            (one add (addr + 20) r2 r3 (moved_arm64 (omega only used) add_at)
+              (rt_add_sub_shift64 false false 22 16 16) (omega only)
+              (grind_qf only (small, has_base)) refl
+              (one call (addr + 24) r3 r4 (moved_arm64 (omega only used) call_at)
+                (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only low)
+                (grind_qf only (low, small)) refl stays))))

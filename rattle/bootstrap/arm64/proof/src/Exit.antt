@@ -4,13 +4,10 @@
 -- The return address saved by BLR leads to a call of _exit with the low
 -- byte of X0. The handoff preserves the trace and the resource ledger.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
 from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
-from RattleArm64.Memory use seen_by
 from RattleArm64.Step use Registers, advance, write_xzr
-from RattleArm64.Syntax use
-    a8, add_sub_shift, bitfield, blr, branch_reg, load_store, load_u, trap, ubfm, udf, unsigned_off
-from RattleArm64.Words use lsl, read_congr, read_le
+from RattleArm64.Syntax use bitfield, trap, ubfm, udf
 from RattleBehavior.Behavior use exited
 from RattleDarwinProcess.Dyld use sym_exit
 from RattleDarwinProcess.MachO use Destination, MachOFile
@@ -23,40 +20,31 @@ from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use u8
 from RattleLanguage.Value use Value
 from RattleMini.Code use ◌++◌
-from RattleMiniArm64.Code use emit, mov64_fixed
+from RattleMiniArm64.Code use emit
 from RattleMiniArm64.Directory use Sizes, places, text_end
-from RattleMiniArm64.MachO use bound_imports, got_slot_offset, got_slots_of, import_names
+from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names
 from RattleMiniArm64.Runtime use call_got_x22, return_from_main
-from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
-from RattleMiniArm64Proof.Bindings use loaded_binding
-from RattleMiniArm64Proof.Decode use rt_add_sub_shift64, rt_ubfm64
+from RattleMiniArm64Proof.Bindings use aligned, dispatch, via, visible as slot_visible
+from RattleMiniArm64Proof.Decode use rt_ubfm64
 from RattleMiniArm64Proof.Linker use Loaded, base, cpu, file, host, main_site
-from RattleMiniArm64Proof.Placed use
-    AtArm64, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
+from RattleMiniArm64Proof.Placed use AtArm64, ends_low_arm64, moved_arm64, split_arm64
 from RattleMiniArm64Proof.RelocationLoop use resume
-from RattleMiniArm64Proof.Startup use Active, constant, single
+from RattleMiniArm64Proof.Startup use Active, continue_from, single
 from RattleMiniArm64Proof.TargetBridge use as_x86, holds_to_x86
 from RattleMiniProof.Host use Describes
-from native.Bool use all_below_of_forall
-from std.Bool use Bool, false, true
+from std.Bool use Bool, true
 from std.List use []
-from std.Option use some, some-injective
+from std.Option use some
 from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
 
 mod _ (f : MachOFile) (l : DarwinLaunch) where
   abbrev initial : DarwinProcess
   initial = init_process f l
 
-  abbrev cell : ℕ
-  cell = l.slide + f.data_const.vmaddr + 8 * 7
-
   pub record Returned (p : DarwinProcess) (r : Registers) : Type 0 where
     pub active : Active initial p
     pub current : p.tasks 0 ≡ ready r
-    pub visible : (i : ℕ)
-        → i < 8
-        → (p.mem.ram (cell + i) ≡ initial.mem.ram (cell + i))
-          × (p.perms (cell + i) ≡ initial.perms (cell + i))
+    pub visible : slot_visible f l p 7
     pub drained : p.mem.pending_stores 0 ≡ []
     pub stack : (p.envs 0).stack ≡ (initial.envs 0).stack
 
@@ -78,75 +66,29 @@ mod _ (f : MachOFile) (l : DarwinLaunch) where
       → Stops pc
   unfolding call_got_x22 emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
   exits dest sizes calls pc valid backed dc slots placed p r here sp base_reg returned =
-      let bound =
-        loaded_binding dest f l valid (bound_imports calls) import_names slots 7 "__exit" sym_exit
-          (grind_qf only valid) refl refl refl refl in
-      let target = l.table.addr_of sym_exit in
-      let synced : seen_by p.mem 0 ≡ p.mem.ram = rw returned.drained in
-      let got : read_le 8 (seen_by p.mem 0) cell ≡ target = rw synced (
-        read_congr 8 cell p.mem.ram initial.mem.ram (λ i inside. (returned.visible i inside).0)
-        ∙ bound.0) in
-      let may =
-        all_below_of_forall 8 (λ i. (p.perms (cell + i)).readable)
-          λ i inside. rw ((returned.visible i inside).1, bound.1 i inside) in
-      let low : (cell + 8 < 2 ^ 47) × (target < 2 ^ 47) =
-        grind_qf only (valid, l.table.in_island sym_exit refl, l.table.aligned_island) in
-      let offset = got_slot_offset sizes 7 in
       let gets = bitfield true ubfm 0 7 0 0 in
-      let add = add_sub_shift true false false lsl 17 0 22 16 in
-      let load = load_store a8 load_u (unsigned_off 0) 16 16 in
-      let call = branch_reg blr 16 in
       let end = emit (trap udf 0) in
-      let last = emit add ++ emit load ++ emit call in
-      let (byte_at, more) =
-        split_arm64 (emit gets) ((mov64_fixed 17 offset ++ last) ++ end) refl placed in
-      let (lookup, _) = split_arm64 (mov64_fixed 17 offset ++ last) end (aligned offset) more in
-      let (mov, tail) =
-        split_arm64 (mov64_fixed 17 offset) last (size_of_mov64_fixed_mod4 17 offset) lookup in
-      let (add_at, pair) = split_arm64 (emit add) (emit load ++ emit call) refl tail in
-      let (load_at, call_at) = split_arm64 (emit load) (emit call) refl pair in
-      let used = size_of_mov64_fixed 17 offset mov.placed.is_valid in
-      let room : pc + 32 < 2 ^ 47 = omega only (used, ends_low_arm64 call_at) in
-      let r1 = advance (write_xzr true 0 (r.x 0 % 256) r) in
-      let r2 = record (write_xzr true 17 (offset % 2 ^ 64) r1) { pc = pc + 4 + 16 } in
-      let r3 = advance (write_xzr true 16 cell r2) in
-      let r4 = advance (write_xzr true 16 target r3) in
-      let out = record (write_xzr true 30 (pc + 32) r4) { pc = target } in
+      let (byte_at, more) = split_arm64 (emit gets) (via sizes 7 ++ end) refl placed in
+      let (lookup, _) = split_arm64 (via sizes 7) end (aligned sizes 7) more in
       let code = r.x 0 % 256 in
+      let r1 = advance (write_xzr true 0 code r) in
+      let (out, _, target, _, stack, arg, _, _, _, _, called) =
+        dispatch f l dest sizes calls valid backed dc slots p returned.active returned.drained 7
+          "__exit" sym_exit (grind_qf only valid) refl refl refl refl returned.visible (pc + 4) r1
+          (moved_arm64 (omega only) lookup) (omega only (here, ends_low_arm64 byte_at)) base_reg in
       let goal = record (resume p out) { ended = some (exited code) } in
       let done : Reachable (resume p out) goal =
         step_then
           (DarwinStep.call_exit 0 sym_exit out code returned.active.alive refl
-            (rw returned.active.bindings (l.table.round_trip sym_exit refl)) refl
-            (grind_qf only (returned.drained, returned.stack, sp, valid))
-            (record { exit_code = omega only }))
+            (rw (returned.active.bindings, target) (l.table.round_trip sym_exit refl)) refl
+            (grind_qf only (returned.drained, returned.stack, stack, sp, valid))
+            (record { exit_code = omega only arg }))
           stays in
-      let run = single dest f l valid backed p returned.active goal in
       let task : (resume p r).tasks ≡ p.tasks = fun_ext λ i. grind_qf only returned.current in
       (out,
         subst (λ tasks. Reachable (record p { tasks = tasks }) goal) task
-          (run gets pc r r1 byte_at (rt_ubfm64 0 7 0 0) here (grind_qf only) refl (
-            constant dest f l valid backed p returned.active goal 17 offset (pc + 4) r1 omega
-              (moved_arm64 (omega only) mov) (omega only (here, room))
-              (run add (pc + 20) r2 r3 (moved_arm64 (omega only used) add_at)
-                (rt_add_sub_shift64 false false 17 22 16) (omega only)
-                (grind_qf only (low, base_reg, dc)) refl
-                (run load (pc + 24) r3 r4 (moved_arm64 (omega only used) load_at)
-                  (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only room)
-                  (grind_qf only (low, got, may)) refl
-                  (run call (pc + 28) r4 out (moved_arm64 (omega only used) call_at)
-                    (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only room)
-                    (grind_qf only (low, room)) refl done))))))
-    where
-      aligned : (n : ℕ)
-          → RattleMini.Code.size_of (
-                mov64_fixed 17 n
-                ++ emit (add_sub_shift true false false lsl 17 0 22 16)
-                ++ emit (load_store a8 load_u (unsigned_off 0) 16 16)
-                ++ emit (branch_reg blr 16))
-              % 4
-            ≡ 0
-      aligned n = omega only (size_of_mov64_fixed_mod4 17 n)
+          (single dest f l valid backed p returned.active goal gets pc r r1 byte_at
+            (rt_ubfm64 0 7 0 0) here (grind_qf only) refl (continue_from called done)))
 
 -- The ABI constrains only the low byte of a returned u8.
 mod _ (link : Loaded) where
