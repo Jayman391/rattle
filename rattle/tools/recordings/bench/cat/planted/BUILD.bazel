@@ -1,0 +1,16 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:rules.bzl", "rattle_binary")
+
+# The crate above with proofs/Runs.antt planted, so it must not build: ../../must_not_build.sh checks that.
+# It is named `cat` so that the modules keep the names (Rattle.cat...) that the crate's proofs use.
+rattle_binary(
+    name = "cat",
+    proofs = ["proofs/Runs.antt"] + ["//tools/recordings/bench/cat:proofs/%s.antt" % it for it in ["Events", "Evidence", "Invariants", "Lib"]],
+    root = "//tools/recordings/bench/cat:src/main.rt",
+    specs = ["//tools/recordings/bench/cat:specs/Lib.antt"],
+    srcs = ["//tools/recordings/bench/cat:src/main.rt"],
+    tags = ["manual"],
+    deps = ["//library/std"],
+)

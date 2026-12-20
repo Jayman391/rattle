@@ -3,7 +3,7 @@
 
 load("//tests:defs.bzl", "program_test")
 
-# For ../cat_planted, which is this crate with one recorded run changed.
+# For planted/, which is this crate with one recorded run changed.
 exports_files(glob(["src/**", "specs/**", "proofs/**"]))
 
 program_test(

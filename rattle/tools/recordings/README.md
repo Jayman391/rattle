@@ -44,10 +44,10 @@ With `--signals` it drops a line for a signal that the program took and survived
 
     python3 -m unittest                  # in this folder; no Bazel
     bazel test //tools/recordings:all    # from the rattle/ folder, runs the same tests
-    sh example/must_not_build.sh         # a recording with one byte changed must be refused
+    sh bench/must_not_build.sh           # a recording with one byte changed must be refused
     bash bench/bench_test.sh             # the benchmark's scripts; or bazel test //tools/recordings/bench:all
 
-The worked example is `example/cat`. Its crate was built, and its theorem checked, on x86-64 Linux. `must_not_build.sh` needs Bazel. It builds `example/cat_planted`, which is `cat` with one byte of the `small` run's write changed, and passes only if the build fails with status 1 and its output names `Evidence.antt` and then `Runs.small-calls`, the planted run.
+The worked example is `bench/cat`, which is also rung 2 of the benchmark. Its crate was built, and its theorem checked, on x86-64 Linux. `must_not_build.sh` needs Bazel. It builds `bench/cat/planted`, which is `cat` with one byte of the `small` run's write changed, and passes only if the build fails with status 1 and its output names `Evidence.antt` and then `Runs.small-calls`, the planted run.
 
 `x86-model/x86-run/calls_check.sh` checks that `x86-run --calls` and `strace` give the same converted module for `cat`. It needs native x86-64 Linux 6.7 or later, `strace` and `lake`; run it from `x86-model/x86-run`:
 

@@ -9,7 +9,7 @@ What it costs to implement small Linux tools in Rattle, rung by rung (`ladder.ts
 - `common.sh` is what `record.sh` and `measure.sh` share: the ladder's row, rung 1's build and the seeded bytes.
 - `bench_test.sh` tests the shell parts without Linux, a tracer or Bazel: run `bash bench_test.sh`, or `bazel test //tools/recordings/bench:all` from the `rattle/` folder.
 
-`TARGET` is the crate's Bazel label. Rung 2's crate is the worked example, `//tools/recordings/example/cat:cat`. The other rungs' crates are here, one folder each: `hello`, `cat_file`, `wc_l`, `cp`, `ls`.
+`TARGET` is the crate's Bazel label. The rungs' crates are here, one folder each: `hello`, `cat`, `cat_file`, `wc_l`, `cp`, `ls`. `cat` is rung 2 and also the worked example that the skill names, and `must_not_build.sh` checks that its planted variant is refused.
 
 ## Method
 
