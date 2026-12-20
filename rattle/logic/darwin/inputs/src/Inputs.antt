@@ -12,8 +12,9 @@ from RattleLanguage.Syntax use
     scalar_constant, static_constant, u8
 from native.Bool use ltb
 from native.List use length
-from std.Bool use Bool, false, ◌&&◌
-from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
 
 pub record Inputs : Type 0 where
   pub arguments : List (List ℕ)
@@ -34,6 +35,36 @@ abbrev pub are_possible : Inputs → Bool
 are_possible inputs =
     all is_string (inputs.arguments ++ inputs.environment)
     && ltb (length (input_bytes inputs)) (2 ^ 31)
+
+abbrev pub is_byte : ℕ → Bool
+is_byte n = ltb n 256
+
+with_string : (rest after string : List ℕ)
+    → is_string string ≡ true
+    → all is_byte (rest ++ after) ≡ true
+    → all is_byte ((string ++ 0 ∷ rest) ++ after) ≡ true
+with_string _ _ [] _ later = later
+with_string rest after (first ∷ string) each later =
+    let is_one : is_byte first ≡ true = grind_qf only each in
+    λ i. is_one i && with_string rest after string (grind_qf only each) later i
+
+with_strings : (others : List (List ℕ)) (after : List ℕ) (strings : List (List ℕ))
+    → all is_string (strings ++ others) ≡ true
+    → (all is_string others ≡ true → all is_byte after ≡ true)
+    → all is_byte (terminated strings ++ after) ≡ true
+with_strings _ _ [] each later = later each
+with_strings others after (first ∷ rest) each later =
+    with_string (terminated rest) after first (grind_qf only each)
+      (with_strings others after rest (grind_qf only each) later)
+
+pub are_bytes : (inputs : Inputs)
+    → all is_string (inputs.arguments ++ inputs.environment) ≡ true
+    → all is_byte (input_bytes inputs) ≡ true
+are_bytes inputs are_strings =
+    with_strings inputs.environment (terminated inputs.environment) inputs.arguments are_strings
+      λ each.
+        rw (append-nil (terminated inputs.environment)) at (
+          with_strings [] [] inputs.environment (rw (append-nil inputs.environment) each) λ _. refl)
 
 abbrev pub input_bytes_id : StaticId
 input_bytes_id = 2000

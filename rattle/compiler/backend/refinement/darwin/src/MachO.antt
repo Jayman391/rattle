@@ -496,16 +496,16 @@ is_valid_executable dest f =
     && leb (f.data_seg.filesize + f.tls_bss_size) f.data_seg.vmsize
     && matches_executable_bytes f
 
+pub get_byte : (bs : List ℕ) → all (λ b. ltb b 256) bs ≡ true → (i : ℕ) → get_or bs i 0 < 256
+get_byte [] _ _ = omega
+get_byte (_ ∷ _) all_bytes zero = grind_qf only all_bytes
+get_byte (_ ∷ bs) all_bytes (suc off) = get_byte bs (grind_qf only all_bytes) off
+
 pub byte_bound : (f : MachOFile)
     → matches_executable_bytes f ≡ true
     → (off : ℕ) → read_file_byte f.bytes off < 256
 unfolding matches_executable_bytes
-byte_bound f checked = go f.bytes (grind_qf only checked)
-  where
-    go : (bs : List ℕ) → all (λ b. ltb b 256) bs ≡ true → (off : ℕ) → read_file_byte bs off < 256
-    go [] _ _ = omega
-    go (_ ∷ _) all_bytes zero = grind_qf only all_bytes
-    go (_ ∷ bs) all_bytes (suc off) = go bs (grind_qf only all_bytes) off
+byte_bound f checked = get_byte f.bytes (grind_qf only checked)
 
 abbrev pub is_valid_object : MachOFile → Bool
 is_valid_object f =

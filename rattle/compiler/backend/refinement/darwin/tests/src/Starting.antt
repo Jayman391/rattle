@@ -7,8 +7,8 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleBehavior.Proofs.Arrays use array_layout, byte_value, has_array_layout, pointer_count
 from RattleDarwinInputs.Inputs use
-    Inputs, are_possible, constants_of, input_bounds_id, input_bytes, input_bytes_id,
-    input_pointers_id, input_statics, is_string, pointers_to, read_only_array, terminated
+    Inputs, are_bytes, are_possible, constants_of, input_bounds_id, input_bytes, input_bytes_id,
+    input_pointers_id, input_statics, is_byte, pointers_to, read_only_array, terminated
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleDenotation.Operations use Invocation
 from RattleDenotation.Program use Program
@@ -38,7 +38,7 @@ from RattleMemory.ThreadLocals use cleanup
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, length-append, length-map
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
 
@@ -86,36 +86,6 @@ assuming_all : (Holds : Memory → Type 0) (a b c : Bool) (it : Pointer × Memor
         >>= λ (own : Pointer × Memory). done own.1)
 assuming_all _ true true true _ holds = gives (holds refl refl)
 assuming_all _ _ _ _ _ _ = never_happens
-
-abbrev is_byte : ℕ → Bool
-is_byte n = ltb n 256
-
-with_string : (rest after string : List ℕ)
-    → is_string string ≡ true
-    → all is_byte (rest ++ after) ≡ true
-    → all is_byte ((string ++ 0 ∷ rest) ++ after) ≡ true
-with_string _ _ [] _ later = later
-with_string rest after (first ∷ string) each later =
-    let is_one : is_byte first ≡ true = grind_qf only each in
-    λ i. is_one i && with_string rest after string (grind_qf only each) later i
-
-with_strings : (others : List (List ℕ)) (after : List ℕ) (strings : List (List ℕ))
-    → all is_string (strings ++ others) ≡ true
-    → (all is_string others ≡ true → all is_byte after ≡ true)
-    → all is_byte (terminated strings ++ after) ≡ true
-with_strings _ _ [] each later = later each
-with_strings others after (first ∷ rest) each later =
-    with_string (terminated rest) after first (grind_qf only each)
-      (with_strings others after rest (grind_qf only each) later)
-
-are_bytes : (inputs : Inputs)
-    → all is_string (inputs.arguments ++ inputs.environment) ≡ true
-    → all is_byte (input_bytes inputs) ≡ true
-are_bytes inputs are_strings =
-    with_strings inputs.environment (terminated inputs.environment) inputs.arguments are_strings
-      λ each.
-        rw (append-nil (terminated inputs.environment)) at (
-          with_strings [] [] inputs.environment (rw (append-nil inputs.environment) each) λ _. refl)
 
 abbrev block_for : BlockKind → Range → Bytes → Block
 block_for kind addresses bytes =

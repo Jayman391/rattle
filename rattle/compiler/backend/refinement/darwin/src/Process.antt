@@ -26,24 +26,25 @@ from RattleBehavior.Behavior use
 from RattleBehavior.Budget use Resource, mapped_bytes, new_threads, unmappings
 from RattleDarwin.Rows use DarwinRow
 from RattleDarwin.SystemCalls use darwin_row
-from RattleDarwinInputs.Inputs use Inputs, are_possible, input_bytes, pointer_vector, terminated
+from RattleDarwinInputs.Inputs use
+    Inputs, are_bytes, are_possible, input_bytes, pointer_vector, terminated
 from RattleDarwinProcess.Behavior use darwin_bytes_for
 from RattleDarwinProcess.Dyld use
-    LibSysSym, LoadedMachO, PageProt, PthreadQuery, TrampolineTable, dyld_load_preserves_wx,
-    imports_resolve, is_valid_slide, is_wx_prot, load_macho, load_segments, main_registers,
-    outside_bindings, outside_got, prot_none, prot_ro, prot_rw, prot_rx, slid_range, sym_abort,
-    sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_os_sync_wait,
-    sym_os_sync_wait_deadline, sym_os_sync_wait_timeout, sym_os_sync_wake_all, sym_os_sync_wake_any,
-    sym_pthread, sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_sched_yield,
-    sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake
+    LibSysSym, LoadedMachO, PageProt, PthreadQuery, TrampolineTable, bound_byte,
+    dyld_load_preserves_wx, imports_resolve, is_valid_slide, is_wx_prot, load_macho, load_segments,
+    main_registers, outside_bindings, outside_got, prot_none, prot_ro, prot_rw, prot_rx, slid_range,
+    sym_abort, sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap,
+    sym_os_sync_wait, sym_os_sync_wait_deadline, sym_os_sync_wait_timeout, sym_os_sync_wake_all,
+    sym_os_sync_wake_any, sym_pthread, sym_pthread_create, sym_pthread_detach, sym_pthread_exit,
+    sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake
 from RattleDarwinProcess.LibSystem use
     AbortCallEffect, ErrorCallEffect, ExitCallEffect, MmapOutcome, MprotectOutcome, MunmapEffect,
     PosixCallEffect, PthreadCreateOutcome, PthreadDetachEffect, PthreadExitEffect,
     PthreadQueryEffect, SchedYieldEffect, TlvCallEffect, UlockWaitOutcome, UlockWakeEffect,
     can_call_libsystem, posix_key_of, prepare_call, valid_call_stack
 from RattleDarwinProcess.MachO use
-    Destination, MachOFile, align_up_16k, byte_bound, darwin_page_size, is_valid_executable,
-    read_file_byte, word as file_word
+    Destination, MachOFile, align_up_16k, byte_bound, darwin_page_size, get_byte,
+    is_valid_executable, read_file_byte, word as file_word
 from RattleDenotation.Platform use
     Event, Exchange, OpenCall, calls_in, replied, requested, spawn_refused
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, updates
@@ -249,6 +250,23 @@ vector_word ptrs index address ram bytes =
 
 mod _ (dest : Destination) (f : MachOFile) (l : DarwinLaunch)
     (ok : is_valid_launch dest f l ≡ true) where
+  pub initial_byte : (a : ℕ) → (init_process f l).mem.ram a < 256
+  unfolding with_inputs
+  initial_byte a =
+      let inputs = inputs_of_launch l in
+      let bytes = input_bytes inputs in
+      let text = get_byte bytes (are_bytes inputs (grind_qf only ok)) (a - l.strings_addr) in
+      grind_qf only (vector (argv l) (a - l.argv_addr), vector (envp l) (a - l.envp_addr), text,
+        bound_byte f l.table l.slide a (grind_qf only ok))
+    where
+      unpacked : (n value i : ℕ) → get_or (unpack_le n value) i 0 < 256
+      unpacked zero _ _ = omega only
+      unpacked (suc _) _ zero = omega only
+      unpacked (suc n) value (suc i) = unpacked n (value / 256) i
+
+      vector : (ptrs : List ℕ) (offset : ℕ) → vector_byte ptrs offset < 256
+      vector ptrs offset = unpacked 8 (get_or ptrs (offset / 8) 0) (offset % 8)
+
   pub argv_word : (i : ℕ)
       → i ≤ length l.args
       → read_le 8 (init_process f l).mem.ram (l.argv_addr + i * 8) ≡ get_or (argv l) i 0 % 2 ^ 64
@@ -313,6 +331,20 @@ fetch_exec_word p pc = cond (is_exec_pc p.perms pc) (fetch_word (image_of_proces
 -- and GOT binding. The stack, guard, errno and trampoline island stay out.
 mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
     (valid : is_valid_launch dest f launch ≡ true) where
+  pub sealed_read_only : (a : ℕ)
+      → in_range (slid_range launch.slide f.text) a
+          || in_range (slid_range launch.slide f.data_const) a
+        ≡ true
+      → ((init_process f launch).perms a).writable ≡ false
+  sealed_read_only a part =
+      let text : in_range (slid_range launch.slide f.text) a ≡ true
+          ⊎ in_range (slid_range launch.slide f.data_const) a ≡ true =
+        grind_qf only part in
+      elim text [
+        | std.Logic.inl here ↦ grind_qf only (here, valid)
+        | std.Logic.inr here ↦ grind_qf only (here, valid)
+      ]
+
   pub loaded_byte : (off : ℕ)
       → off < f.text.filesize
       → let addr = launch.slide + f.text.vmaddr + off in
@@ -1016,6 +1048,15 @@ step_keeps_unkilled (call_exit _ _ _ _ e _ _ _ _ _) _ never = absurd (cc only ne
 step_keeps_unkilled (call_abort _ _ e _ _ _ _) _ never = absurd (cc only never)
 step_keeps_unkilled (external_kill _) _ never = absurd (cc only never)
 step_keeps_unkilled (ended_stays _ e) _ never = absurd (cc only (sym e ∙ never))
+
+pub reachable_unkilled_when_alive : {start now : DarwinProcess}
+    → Reachable start now
+    → (start.ended ≡ none → start.was_killed ≡ false)
+    → now.ended ≡ none
+    → now.was_killed ≡ false
+reachable_unkilled_when_alive stays init = init
+reachable_unkilled_when_alive (step_then step rest) init =
+    reachable_unkilled_when_alive rest (step_keeps_unkilled step init)
 
 pub run_unkilled_when_alive : {start : DarwinProcess} (run : DarwinRun start)
     → start.was_killed ≡ false

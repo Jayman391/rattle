@@ -10,8 +10,9 @@ from RattleArm64.Step use Registers
 from RattleArm64.Words use empty_flags, write_le, write_le_outside
 from RattleDarwin.Rows use DarwinRow, darwin_rows
 from RattleDarwinProcess.MachO use
-    GotSlot, MachOFile, Segment64, align_up_16k, darwin_page_size, has_prot, is_non_interposed_got,
-    read_file_byte, same_str, vm_prot_exec, vm_prot_read, vm_prot_write
+    GotSlot, MachOFile, Segment64, align_up_16k, byte_bound, darwin_page_size, has_prot,
+    is_non_interposed_got, matches_executable_bytes, read_file_byte, same_str, vm_prot_exec,
+    vm_prot_read, vm_prot_write
 from RattleLanguage.Bytes use Range, in_range, overlap, range
 from RattleLanguage.Options use all, find, is_some
 from native.Bool use eqb, leb, ltb
@@ -250,6 +251,29 @@ load_segments f slide =
     let text = load_segment_bytes f.bytes f.text slide λ _. 0 in
     let constants = load_segment_bytes f.bytes f.data_const slide text in
     load_segment_bytes f.bytes f.data_seg slide constants
+
+pub bound_byte : (f : MachOFile) (table : TrampolineTable) (slide a : ℕ)
+    → matches_executable_bytes f ≡ true
+    → bind_got_slots table slide f.got (load_segments f slide) a < 256
+bound_byte f table slide a checked =
+    let text = load_segment_bytes f.bytes f.text slide λ _. 0 in
+    let constants = load_segment_bytes f.bytes f.data_const slide text in
+    bound f.got (load_segments f slide) (
+      segment f.data_seg constants
+        (segment f.data_const text (segment f.text (λ _. 0) (omega only))))
+  where
+    segment :
+        (s : Segment64) (ram : ℕ → ℕ) → ram a < 256 → load_segment_bytes f.bytes s slide ram a < 256
+    segment s ram prior =
+        grind_qf only (prior, byte_bound f checked (s.fileoff + (a - (slide + s.vmaddr))))
+
+    bound : (slots : List GotSlot) (ram : ℕ → ℕ)
+        → ram a < 256
+        → bind_got_slots table slide slots ram a < 256
+    bound [] _ small = small
+    bound (slot ∷ rest) ram small =
+        bound rest (write_le 8 (target_address table slot) (slide + slot.vmaddr) ram)
+          (grind_qf only small)
 
 abbrev pub load_macho :
     MachOFile → TrampolineTable → (slide stack_top stack_size tls_base errno_addr : ℕ) → LoadedMachO
