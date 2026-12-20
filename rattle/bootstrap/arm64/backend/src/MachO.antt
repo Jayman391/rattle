@@ -5,30 +5,29 @@
 -- Uses `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64_OFFSET`) bound solely to `/usr/lib/libSystem.B.dylib`.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from Prim.Native.String use String, compare, ◌++◌ as str_append
+from Prim.Native.String use String, ◌++◌ as str_append
 from Rattle.base.specs.Item use item_id
 from Rattle.link.types use Data
 from RattleDarwin.Rows use DarwinRow, darwin_rows
 from RattleDarwinProcess.MachO use
     Destination, GotSlot, MachOFile, cpu_subtype_arm64_all, cpu_type_arm64, darwin_page_size,
     dyld_path, libsystem_ordinal, libsystem_path, mh_dyldlink, mh_execute, mh_magic_64, mh_noundefs,
-    mh_pie, mh_twolevel, platform_id, vm_prot_exec, vm_prot_read, vm_prot_write
+    mh_pie, mh_twolevel, platform_id, read_signature, runtime_min_os, vm_prot_exec, vm_prot_read,
+    vm_prot_write, with_code_signature
+pub from RattleDarwinProcess.MachO use same_str
 from RattleLemmas.Digits use to_le_bytes
 from RattleLemmas.Lists use flat_map
 from RattleLemmas.Text use codes
 from RattleLemmas.Widths use w16, w32, w64
 from RattleMiniArm64.Directory use Sizes, data_const_end, end_of_image, file_end, start_of, text_end
 from native.Bool use eqb, ltb
-from native.List use length, replicate
+from native.List use drop, length, replicate
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 abbrev pub image_base_vmaddr : ℕ
 image_base_vmaddr = 0x1_0000_0000
-
-abbrev pub same_str : String → String → Bool
-same_str a b = elim (compare a b) [ Prim.Native.Nat.eq ↦ true | _ ↦ false ]
 
 -- ---- Fixed `libSystem.B.dylib` GOT import table (two-level ordinal 1)
 
@@ -42,8 +41,9 @@ abbrev pub main_stack_size : ℕ
 main_stack_size = 1024 * 1024 + stack_size + 64 * 1024
 
 abbrev pub core_imports : List String
-core_imports = [ "_mmap", "_munmap", "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
-    "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit" ]
+core_imports = [ "_mmap", "_munmap", "_os_sync_wait_on_address",
+    "_os_sync_wait_on_address_with_timeout", "_os_sync_wake_by_address_any",
+    "_os_sync_wake_by_address_all", "___error", "__exit" ]
 
 -- `_exit`/`exit_group` route to `__exit`, `report` routes to `_write` (stderr),
 -- and `getdirentries64` is absent from arm64 macOS/iOS `libSystem.B.tbd`.
@@ -172,6 +172,12 @@ chained_fixups_bytes sizes calls =
         [ 0, starts_off, imports_off, symbols_off, length (bound_names calls), 1, 0, 0 ] in
     pad_to 8 (header ++ starts ++ imps ++ pool)
 
+abbrev header_symbol : String
+header_symbol = "__mh_execute_header"
+
+abbrev main_symbol : String
+main_symbol = "_main"
+
 abbrev pub exports_trie_bytes : (entryoff : ℕ) → List ℕ
 exports_trie_bytes entryoff =
     let main_term = 0 ∷ uleb128 entryoff in
@@ -179,10 +185,9 @@ exports_trie_bytes entryoff =
     let mh_node = [ 2, 0, 0, 0 ] in
     -- Root: term=0, 1 child: "_\0" -> offset 5.
     let root = [ 0, 1 ] ++ cstr "_" ++ [ 5 ] in
-    -- Child "_" node: term=0, 2 children: "main\0", "mh_execute_header\0".
-    let e_main_head = cstr "main" in
-    let e_mh_head = cstr "mh_execute_header" in
-    -- Reserve 2 bytes? Compute exact offsets for <128-byte trie.
+    -- Each edge continues the shared "_" prefix of the symbol table name.
+    let e_main_head = drop 1 (cstr main_symbol) in
+    let e_mh_head = drop 1 (cstr header_symbol) in
     let child_len = 2 + length e_main_head + 1 + length e_mh_head + 1 in
     let main_off = length root + child_len in
     let mh_off = main_off + length main_node in
@@ -228,8 +233,8 @@ linkedit_layout sizes calls entryoff =
     let base = file_end sizes in
     let fixups = chained_fixups_bytes sizes calls in
     let trie = exports_trie_bytes entryoff in
-    let s_mh = cstr "__mh_execute_header" in
-    let s_main = cstr "_main" in
+    let s_mh = cstr header_symbol in
+    let s_main = cstr main_symbol in
     let mh_off : ℕ = 1 in
     let main_off = mh_off + length s_mh in
     let (undef_syms, undef_pool) = undef_syms_of (main_off + length s_main) (bound_names calls) in
@@ -281,10 +286,6 @@ sect64 sectname segname addr size fileoff align flags reserved1 =
     ++ flat_map (to_le_bytes w64) [ addr, size ]
     ++ flat_map (to_le_bytes w32) [ fileoff, align, 0, 0, flags, reserved1, 0, 0 ]
 
-abbrev pub minos_version : Destination → ℕ
-minos_version Destination.mac = 0x000e0000
-minos_version _ = 0x000e0000
-
 abbrev pub load_commands : Destination → Sizes → (entryoff : ℕ) → LinkeditLayout → List ℕ
 load_commands dest sizes entryoff le =
     let text_sz = text_end sizes in
@@ -296,7 +297,7 @@ load_commands dest sizes entryoff le =
     let le_off = file_end sizes in
     let le_filesz = length le.bytes in
     let got_sz = 8 * length import_names in
-    let ver = minos_version dest in
+    let ver = runtime_min_os dest in
     let dylinker_cmd =
       flat_map (to_le_bytes w32) [ 0xe, 32, 12 ] ++ cstr dyld_path ++ replicate 6 0 in
     let dylib_cmd =
@@ -321,7 +322,8 @@ load_commands dest sizes entryoff le =
     ++ flat_map (to_le_bytes w32) [ 0x1b, 24, 0x52415454, 0x4c454136, 0x344d4143, 0x484f3031 ]
     ++ flat_map (to_le_bytes w32) [ 0x32, 32, platform_id dest, ver, ver, 1, 3, 0 ]
     ++ flat_map (to_le_bytes w32) [ 0x2a, 16, 0, 0 ]
-    ++ (flat_map (to_le_bytes w32) [ 0x80000028, 24 ] ++ flat_map (to_le_bytes w64) [ entryoff, main_stack_size ])
+    ++ (flat_map (to_le_bytes w32) [ 0x80000028, 24 ]
+        ++ flat_map (to_le_bytes w64) [ entryoff, main_stack_size ])
     ++ dylib_cmd
 
 unfoldable pub header_page : Destination → Sizes → (calls : ℕ → Bool) (entryoff : ℕ) → List ℕ
@@ -352,8 +354,7 @@ macho_file_from dest sizes calls entryoff bytes =
     let data_filesz = file_end sizes - data_off in
     let data_vmsz = end_of_image sizes - data_off in
     let le_off = file_end sizes in
-    let le = linkedit_layout sizes calls entryoff in
-    record {
+    let file : MachOFile = record {
       magic = mh_magic_64;
       cputype = cpu_type_arm64;
       cpusubtype = cpu_subtype_arm64_all;
@@ -417,21 +418,22 @@ macho_file_from dest sizes calls entryoff bytes =
         vmaddr = image_base_vmaddr + end_of_image sizes;
         vmsize = darwin_page_size;
         fileoff = le_off;
-        filesize = length le.bytes;
+        filesize = length (linkedit_layout sizes calls entryoff).bytes;
         maxprot = vm_prot_read;
         initprot = vm_prot_read;
         sections = [];
       };
       entryoff = entryoff;
+      requested_stack = main_stack_size;
       got = got_slots_of (image_base_vmaddr + dc_off) 0 (bound_imports calls) import_names;
       tlv_descriptors = [];
       tls_data_off = start_of sizes Data;
       tls_data_size = 0;
       tls_bss_size = sizes.locals;
       exports = [
-        record { name = "__mh_execute_header"; vmaddr = image_base_vmaddr },
-        record { name = "_main"; vmaddr = image_base_vmaddr + entryoff },
+        record { name = header_symbol; vmaddr = image_base_vmaddr },
+        record { name = main_symbol; vmaddr = image_base_vmaddr + entryoff },
       ];
-      function_starts = [ entryoff ];
       code_signature = none;
-    }
+    } in
+    elim (read_signature bytes) [ none ↦ file | some sig ↦ with_code_signature file sig bytes ]

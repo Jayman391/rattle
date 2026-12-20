@@ -5,7 +5,7 @@
 -- non-interposed `/usr/lib/libSystem.B.dylib` trampolines, and `darwin_calls`, with proved
 -- W^X preservation across all reachable states.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from RattleArm64.Decode use decode
 from RattleArm64.Memory use
@@ -29,10 +29,11 @@ from RattleDarwin.SystemCalls use darwin_row
 from RattleDarwinInputs.Inputs use Inputs, are_possible
 from RattleDarwinProcess.Behavior use darwin_bytes_for
 from RattleDarwinProcess.Dyld use
-    LibSysSym, LoadedMachO, PageProt, TrampolineTable, dyld_load_preserves_wx, is_valid_slide,
-    is_wx_prot, load_macho, main_registers, prot_none, prot_rw, slid_range, sym_abort, sym_error,
-    sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_os_sync_wait,
-    sym_os_sync_wait_deadline, sym_os_sync_wake_all, sym_os_sync_wake_any, sym_pthread_create,
+    LibSysSym, LoadedMachO, PageProt, TrampolineTable, before_got, dyld_load_preserves_wx,
+    imports_resolve, is_valid_slide, is_wx_prot, load_macho, load_segment_bytes, main_registers,
+    prot_none, prot_rw, prot_rx, slid_range, sym_abort, sym_error, sym_exit, sym_main_return_exit,
+    sym_mmap, sym_mprotect, sym_munmap, sym_os_sync_wait, sym_os_sync_wait_deadline,
+    sym_os_sync_wait_timeout, sym_os_sync_wake_all, sym_os_sync_wake_any, sym_pthread_create,
     sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_sched_yield, sym_tlv_bootstrap,
     sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake
 from RattleDarwinProcess.LibSystem use
@@ -41,7 +42,8 @@ from RattleDarwinProcess.LibSystem use
     PthreadSelfEffect, SchedYieldEffect, TlvCallEffect, UlockWaitOutcome, UlockWakeEffect,
     can_call_libsystem, posix_key_of, prepare_call, valid_call_stack
 from RattleDarwinProcess.MachO use
-    Destination, MachOFile, align_up_16k, darwin_page_size, is_valid_executable
+    Destination, MachOFile, align_up_16k, byte_bound, darwin_page_size, is_valid_executable,
+    read_file_byte, word as file_word
 from RattleDenotation.Platform use
     Event, Exchange, OpenCall, calls_in, replied, requested, spawn_refused
 from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, updates
@@ -94,9 +96,11 @@ is_valid_launch dest f launch =
       && not (overlap r (slid_range launch.slide f.data_seg))
       && not (overlap r launch.table.island) in
     is_valid_executable dest f
+    && imports_resolve f.got
     && is_valid_slide f launch.table launch.slide
     && are_possible (inputs_of_launch launch)
     && ltb 0 launch.stack_size
+    && leb f.requested_stack stack_sz
     && leb (2 ^ 32 + darwin_page_size + stack_sz) launch.stack_top
     && leb launch.stack_top (2 ^ 47 - darwin_page_size)
     && eqb (launch.stack_top % darwin_page_size) 0
@@ -226,6 +230,60 @@ is_exec_pc perms pc = all_below 4 λ i. (perms (pc + i)).executable && (perms (p
 abbrev pub fetch_exec_word : DarwinProcess → (pc : ℕ) → Option ℕ
 fetch_exec_word p pc = cond (is_exec_pc p.perms pc) (fetch_word (image_of_process p) pc) none
 
+-- Every file-backed instruction in __TEXT survives the slide, zero-fill
+-- and GOT binding. The stack, guard, errno and trampoline island stay out.
+mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
+    (valid : is_valid_launch dest f launch ≡ true) where
+  loaded_byte : (off : ℕ)
+      → off < f.text.filesize
+      → let addr = launch.slide + f.text.vmaddr + off in
+        let initial = init_process f launch in
+        (initial.mem.ram addr ≡ read_file_byte f.bytes off)
+        × (initial.perms addr ≡ prot_rx)
+        × (in_range (slid_range launch.slide f.text) addr ≡ true)
+        × (read_file_byte f.bytes off < 256)
+  loaded_byte off fits =
+      let addr = launch.slide + f.text.vmaddr + off in
+      let inside : in_range (slid_range launch.slide f.text) addr ≡ true =
+        grind_qf only (valid, fits) in
+      let base : ℕ → ℕ = λ _. 0 in
+      let tx = load_segment_bytes f.bytes f.text launch.slide base in
+      let dc = load_segment_bytes f.bytes f.data_const launch.slide tx in
+      let ds = load_segment_bytes f.bytes f.data_seg launch.slide dc in
+      let preserved =
+        before_got launch.table launch.slide f.data_const f.got ds addr (grind_qf only valid)
+          (grind_qf only (valid, inside)) in
+      let outside_dc : in_range (slid_range launch.slide f.data_const) addr ≡ false =
+        grind_qf only (valid, inside) in
+      let outside_ds : in_range (slid_range launch.slide f.data_seg) addr ≡ false =
+        grind_qf only (valid, inside) in
+      let mapped : ds addr ≡ read_file_byte f.bytes off =
+        grind_qf only (valid, fits, inside, outside_dc, outside_ds) in
+      (preserved ∙ mapped, grind_qf only (valid, inside), inside,
+        byte_bound f (grind_qf only valid) off)
+
+  pub fetch_text_word : (off : ℕ)
+      → off % 4 ≡ 0
+      → off + 4 ≤ f.text.filesize
+      → let pc = launch.slide + f.text.vmaddr + off in
+        (launch.table.resolve pc ≡ none)
+        × (fetch_exec_word (init_process f launch) pc ≡ some (file_word f.bytes off))
+  fetch_text_word off aligned fits =
+      let pc = launch.slide + f.text.vmaddr + off in
+      let b0 = loaded_byte off (omega only fits) in
+      let b1 = loaded_byte (off + 1) (omega only fits) in
+      let b2 = loaded_byte (off + 2) (omega only fits) in
+      let b3 = loaded_byte (off + 3) (omega only fits) in
+      let al : pc % 4 ≡ 0 = grind_qf only (valid, aligned) in
+      (launch.table.outside_island pc (grind_qf only (valid, b0.2)),
+        grind_qf only (b0, b1, b2, b3, al))
+
+  pub fetch_entry :
+      let start = init_process f launch in
+      (launch.table.resolve start.loaded.entry_pc ≡ none)
+      × (fetch_exec_word start start.loaded.entry_pc ≡ some (file_word f.bytes f.entryoff))
+  fetch_entry = fetch_text_word f.entryoff (grind_qf only valid) (grind_qf only valid)
+
 -- ## Weak-memory coupling of an A64 instruction step to `Arm64Memory`
 
 -- LSE reads and writes the same bytes in one step. Grant that range only
@@ -294,6 +352,7 @@ is_ulock_wait_sym sym_ulock_wait = true
 is_ulock_wait_sym sym_ulock_wait2 = true
 is_ulock_wait_sym sym_os_sync_wait = true
 is_ulock_wait_sym sym_os_sync_wait_deadline = true
+is_ulock_wait_sym sym_os_sync_wait_timeout = true
 is_ulock_wait_sym _ = false
 
 abbrev pub is_ulock_wake_sym : LibSysSym → Bool
@@ -310,6 +369,7 @@ is_exit_sym _ = false
 abbrev pub is_ulock_wait_has_timeout : LibSysSym → Bool
 is_ulock_wait_has_timeout sym_ulock_wait2 = true
 is_ulock_wait_has_timeout sym_os_sync_wait_deadline = true
+is_ulock_wait_has_timeout sym_os_sync_wait_timeout = true
 is_ulock_wait_has_timeout _ = false
 
 -- ## Single-step transition relation

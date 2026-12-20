@@ -454,7 +454,7 @@ pub codesign_preserves_claim {κ μ} :
     {config : DarwinRuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
     {main : FunctionId} {claim : Inputs → Claim {κ, μ}} {dest : Destination} {file : MachOFile}
     (sig : CodeSignature) (new_bytes : List ℕ)
-    → LoadedSlicesPreserved file new_bytes
+    → LoadedSlicesPreserved file sig new_bytes
     → IsVerified apple_arm64 limits darwin_calls darwin_loader crates main claim
     → IsCompiledFrom config (link apple_arm64 limits darwin_calls crates) main dest file
     → MeetsClaim config

@@ -4,7 +4,7 @@
 -- Top-level Darwin arm64 refinement statement (`IsExecutableOf`, `IsCompiledFrom`) and
 -- proved `LC_CODE_SIGNATURE` preservation (`codesign_preserves_compiled`).
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
 from RattleBehavior.Behavior use HangingCalls, Snapshot
 from RattleBehavior.Locals use LocalsNeed
 from RattleDarwin.SystemCalls use darwin_calls
@@ -12,9 +12,9 @@ from RattleDarwinProcess.Behavior use
     Allows, DarwinRuntimeConfig, DarwinSource, Explains, IsSafe, StartsIn, darwin_bytes_for
 from RattleDarwinProcess.Dyld use LoadedMachO, bind_got_slots, load_segment_bytes
 from RattleDarwinProcess.MachO use
-    CodeSignature, Destination, GotSlot, HasNoWritableCode, MachOFile, Segment64, align_up_16k,
-    codesign_preserves_valid_exec, codesign_preserves_wx, is_valid_executable, read_file_byte,
-    with_code_signature
+    CodeSignature, Destination, HasNoWritableCode, MachOFile, Segment64, align_up_16k,
+    codesign_preserves_valid_exec, codesign_preserves_wx, is_valid_executable,
+    matches_executable_bytes, read_file_byte, with_code_signature
 from RattleDarwinProcess.Process use
     DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, Defined,
     HasWxFreePerms, IsDarwinStart, IsNeverKilled, Reachable, fetch_exec_word, image_of_process,
@@ -22,13 +22,13 @@ from RattleDarwinProcess.Process use
 from RattleDenotation.Operations use call
 from RattleDenotation.Program use Program
 from RattleGuarantees.Guarantee use main_call
-from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Bytes use range
 from RattleLanguage.Syntax use Function, FunctionId, Ty, u8
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use scalar
 use RattleMachine.Fairness as Mir
 from native.Bool use leb, ltb
-from native.List use length
+from native.List use get_or-take, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, []
 from std.Logic use ◌⊎◌
@@ -108,107 +108,41 @@ pub record IsCompiledFrom (defaults : DarwinRuntimeConfig) (program : Program) (
 
 -- ## `LC_CODE_SIGNATURE` preservation across `load_macho` and `DarwinStep`
 
--- Signing rewrites `__LINKEDIT` and grows `bytes` without modifying the loaded segment/TLS prefix.
-pub record LoadedSlicesPreserved (f : MachOFile) (new_bytes : List ℕ) : Type 0 where
-  pub grew : leb (length f.bytes) (length new_bytes) ≡ true
-  pub prefix_same :
-      (off : ℕ) → off < length f.bytes → read_file_byte new_bytes off ≡ read_file_byte f.bytes off
-  pub tls_fits : f.tls_data_off + f.tls_data_size ≤ length f.bytes
+-- The loader maps the header too. Replacing a reserved signature can preserve
+-- these bytes, but adding a load command changes the mapped image.
+pub record LoadedSlicesPreserved (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
+    : Type 0 where
+  pub checked : matches_executable_bytes (with_code_signature f sig new_bytes) ≡ true
+  pub prefix_same : take f.linkedit.fileoff new_bytes ≡ take f.linkedit.fileoff f.bytes
 
-same_load_segment : (b1 b2 : List ℕ) (seg : Segment64) (slide : ℕ) (r1 r2 : ℕ → ℕ)
-    → leb (seg.fileoff + seg.filesize) (length b1) ≡ true
-    → ((off : ℕ) → off < length b1 → read_file_byte b2 off ≡ read_file_byte b1 off)
-    → ((a : ℕ) → r2 a ≡ r1 a)
-    → (a : ℕ) → load_segment_bytes b2 seg slide r2 a ≡ load_segment_bytes b1 seg slide r1 a
-same_load_segment b1 b2 seg slide r1 r2 fits same prev a =
-    by_in (in_range (range (slide + seg.vmaddr) seg.vmsize) a) refl
-  where
-    by_lt : (in_r : Bool)
-        → in_range (range (slide + seg.vmaddr) seg.vmsize) a ≡ in_r
-        → (lt_f : Bool) → ltb (a - (slide + seg.vmaddr)) seg.filesize ≡ lt_f
-        → load_segment_bytes b2 seg slide r2 a ≡ load_segment_bytes b1 seg slide r1 a
-    by_lt true in_r true lt_f =
-        let vm = slide + seg.vmaddr in
-        let bound : seg.fileoff + (a - vm) < length b1 = grind_qf only (fits, in_r, lt_f) in
-        let eq_b = same (seg.fileoff + (a - vm)) bound in
-        let h : load_segment_bytes b2 seg slide r2 a ≡ read_file_byte b2 (seg.fileoff + (a - vm)) =
-          subst
-            (λ b.
-              cond b
-                (cond (ltb (a - vm) seg.filesize) (read_file_byte b2 (seg.fileoff + (a - vm))) 0)
-                (r2 a)
-              ≡ read_file_byte b2 (seg.fileoff + (a - vm)))
-            (sym in_r)
-            (subst
-              (λ b.
-                cond b (read_file_byte b2 (seg.fileoff + (a - vm))) 0
-                ≡ read_file_byte b2 (seg.fileoff + (a - vm)))
-              (sym lt_f) refl) in
-        let h' : load_segment_bytes b1 seg slide r1 a ≡ read_file_byte b1 (seg.fileoff + (a - vm)) =
-          subst
-            (λ b.
-              cond b
-                (cond (ltb (a - vm) seg.filesize) (read_file_byte b1 (seg.fileoff + (a - vm))) 0)
-                (r1 a)
-              ≡ read_file_byte b1 (seg.fileoff + (a - vm)))
-            (sym in_r)
-            (subst
-              (λ b.
-                cond b (read_file_byte b1 (seg.fileoff + (a - vm))) 0
-                ≡ read_file_byte b1 (seg.fileoff + (a - vm)))
-              (sym lt_f) refl) in
-        h ∙ eq_b ∙ sym h'
-    by_lt true in_r false lt_f =
-        let vm = slide + seg.vmaddr in
-        let h : load_segment_bytes b2 seg slide r2 a ≡ 0 =
-          subst
-            (λ b.
-              cond b
-                (cond (ltb (a - vm) seg.filesize) (read_file_byte b2 (seg.fileoff + (a - vm))) 0)
-                (r2 a)
-              ≡ 0)
-            (sym in_r)
-            (subst (λ b. cond b (read_file_byte b2 (seg.fileoff + (a - vm))) 0 ≡ 0) (sym lt_f)
-              refl) in
-        let h' : load_segment_bytes b1 seg slide r1 a ≡ 0 =
-          subst
-            (λ b.
-              cond b
-                (cond (ltb (a - vm) seg.filesize) (read_file_byte b1 (seg.fileoff + (a - vm))) 0)
-                (r1 a)
-              ≡ 0)
-            (sym in_r)
-            (subst (λ b. cond b (read_file_byte b1 (seg.fileoff + (a - vm))) 0 ≡ 0) (sym lt_f)
-              refl) in
-        h ∙ sym h'
-    by_lt false out_r _ _ =
-        let vm = slide + seg.vmaddr in
-        subst
-          (λ b.
-            cond b (cond (ltb (a - vm) seg.filesize) (read_file_byte b2 (seg.fileoff + (a - vm))) 0)
-              (r2 a)
-            ≡ cond b
-                (cond (ltb (a - vm) seg.filesize) (read_file_byte b1 (seg.fileoff + (a - vm))) 0)
-                (r1 a))
-          (sym out_r) (prev a)
+mod _ {f : MachOFile} {sig : CodeSignature} {new_bytes : List ℕ}
+    (kept : LoadedSlicesPreserved f sig new_bytes) where
+  same_byte : (off : ℕ)
+      → off < f.linkedit.fileoff
+      → read_file_byte new_bytes off ≡ read_file_byte f.bytes off
+  same_byte off lt =
+      sym (get_or-take _ new_bytes off 0 lt)
+      ∙ ap (λ bs. read_file_byte bs off) kept.prefix_same
+      ∙ get_or-take _ f.bytes off 0 lt
 
-    by_in : (in_r : Bool)
-        → in_range (range (slide + seg.vmaddr) seg.vmsize) a ≡ in_r
-        → load_segment_bytes b2 seg slide r2 a ≡ load_segment_bytes b1 seg slide r1 a
-    by_in in_r eq = by_lt in_r eq (ltb (a - (slide + seg.vmaddr)) seg.filesize) refl
-
-same_bind_got :
-    (table : RattleDarwinProcess.Dyld.TrampolineTable) (slide : ℕ) (got : List GotSlot)
-    (r1 r2 : ℕ → ℕ)
-    → r2 ≡ r1
-    → bind_got_slots table slide got r2 ≡ bind_got_slots table slide got r1
-same_bind_got table slide got _ _ eq = ap (bind_got_slots table slide got) eq
+  same_load_segment : (seg : Segment64) (slide : ℕ) (r1 r2 : ℕ → ℕ)
+      → leb (seg.fileoff + seg.filesize) f.linkedit.fileoff ≡ true
+      → ((a : ℕ) → r2 a ≡ r1 a)
+      → (a : ℕ)
+      → load_segment_bytes new_bytes seg slide r2 a ≡ load_segment_bytes f.bytes seg slide r1 a
+  same_load_segment seg slide r1 r2 fits prev a =
+      let off = a - (slide + seg.vmaddr) in
+      let read : ltb off seg.filesize ≡ true
+          → read_file_byte new_bytes (seg.fileoff + off)
+            ≡ read_file_byte f.bytes (seg.fileoff + off) =
+        λ lt. same_byte _ (grind_qf only (lt, fits)) in
+      grind_qf only (prev a, read)
 
 pub same_loaded_after_codesign :
     (dest : Destination) (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
     (launch : DarwinLaunch)
     → is_valid_executable dest f ≡ true
-    → LoadedSlicesPreserved f new_bytes
+    → LoadedSlicesPreserved f sig new_bytes
     → let l1 = (init_process f launch).loaded in
       let l2 = (init_process (with_code_signature f sig new_bytes) launch).loaded in
       (l2.slide ≡ l1.slide)
@@ -225,15 +159,11 @@ pub same_loaded_after_codesign :
       × (l2.file.text ≡ l1.file.text)
 same_loaded_after_codesign dest f sig new_bytes launch valid kept =
     let s1 =
-      same_load_segment f.bytes new_bytes f.text launch.slide (λ _. 0) (λ _. 0)
-        (grind_qf only valid) kept.prefix_same λ _. refl in
-    let s2 =
-      same_load_segment f.bytes new_bytes f.data_const launch.slide _ _ (grind_qf only valid)
-        kept.prefix_same s1 in
-    let s3 =
-      same_load_segment f.bytes new_bytes f.data_seg launch.slide _ _ (grind_qf only valid)
-        kept.prefix_same s2 in
-    let ram_eq = same_bind_got launch.table launch.slide f.got _ _ (fun_ext s3) in
+      same_load_segment kept f.text launch.slide (λ _. 0) (λ _. 0) (grind_qf only valid)
+        λ _. refl in
+    let s2 = same_load_segment kept f.data_const launch.slide _ _ (grind_qf only valid) s1 in
+    let s3 = same_load_segment kept f.data_seg launch.slide _ _ (grind_qf only valid) s2 in
+    let ram_eq = ap (bind_got_slots launch.table launch.slide f.got) (fun_ext s3) in
     let tls_eq : (init_process (with_code_signature f sig new_bytes) launch).loaded.tls_template
         ≡ (init_process f launch).loaded.tls_template =
       fun_ext λ off. by_tls off (ltb off f.tls_data_size) refl in
@@ -244,7 +174,7 @@ same_loaded_after_codesign dest f sig new_bytes launch valid kept =
         → cond (ltb off f.tls_data_size) (read_file_byte new_bytes (f.tls_data_off + off)) 0
           ≡ cond (ltb off f.tls_data_size) (read_file_byte f.bytes (f.tls_data_off + off)) 0
     by_tls off true lt_t =
-        let eq_b = kept.prefix_same (f.tls_data_off + off) (grind_qf only (kept.tls_fits, lt_t)) in
+        let eq_b = same_byte kept (f.tls_data_off + off) (grind_qf only (valid, lt_t)) in
         grind_qf only (lt_t, eq_b)
     by_tls off false lt_t = grind_qf only lt_t
 
@@ -459,15 +389,15 @@ same_table_fair _ _ _ _ _ fair = record { to_threads = fair.to_threads; to_store
 pub codesign_preserves_executable :
     {source : DarwinSource} {dest : Destination} {f : MachOFile} (sig : CodeSignature)
     (new_bytes : List ℕ)
-    → LoadedSlicesPreserved f new_bytes
+    → LoadedSlicesPreserved f sig new_bytes
     → IsExecutableOf source dest f
     → IsExecutableOf source dest (with_code_signature f sig new_bytes)
 unfolding same_table_run
 codesign_preserves_executable {source} {dest} {f} sig new_bytes kept exec = record {
-  valid_exec = codesign_preserves_valid_exec dest f sig new_bytes kept.grew exec.valid_exec;
+  valid_exec = codesign_preserves_valid_exec dest f sig new_bytes kept.checked exec.valid_exec;
   launchable = (exec.launchable.0,
       grind_qf only (exec.launchable.1,
-        codesign_preserves_valid_exec dest f sig new_bytes kept.grew exec.valid_exec));
+        codesign_preserves_valid_exec dest f sig new_bytes kept.checked exec.valid_exec));
   no_writable_code = codesign_preserves_wx f sig new_bytes exec.no_writable_code;
   locals_size = exec.locals_size;
   locals_need_it = exec.locals_need_it;
@@ -516,7 +446,7 @@ codesign_preserves_executable {source} {dest} {f} sig new_bytes kept exec = reco
 pub codesign_preserves_compiled :
     {defaults : DarwinRuntimeConfig} {program : Program} {main : FunctionId} {dest : Destination}
     {f : MachOFile} (sig : CodeSignature) (new_bytes : List ℕ)
-    → LoadedSlicesPreserved f new_bytes
+    → LoadedSlicesPreserved f sig new_bytes
     → IsCompiledFrom defaults program main dest f
     → IsCompiledFrom defaults program main dest (with_code_signature f sig new_bytes)
 codesign_preserves_compiled sig new_bytes kept compiled = record {

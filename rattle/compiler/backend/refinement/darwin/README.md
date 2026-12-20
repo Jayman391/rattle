@@ -1,18 +1,34 @@
 # Darwin process model
 
-A model of an arm64 Mach-O process on macOS (platform 1), iOS (2) and the iOS simulator (7), and the statements that a compiler for it would prove. It is part of the trusted base and isn't tested against Darwin.
+A model of an arm64 Mach-O process on macOS, iOS and the iOS Simulator. The model is part of the trusted base.
 
 | Module | Contents |
 |---|---|
-| `MachO` | A 16 KiB-paged image as a record of its parsed fields, and the W^X check |
-| `Dyld` | Binding of GOT and thread-local slots without interposition |
+| `MachO` | File bytes, load commands, chained imports, exports and page permissions |
+| `Dyld` | Segment loading and binding of the global offset table (GOT) without interposition |
 | `LibSystem` | The calling convention and results of the `libSystem.B.dylib` calls that the runtime makes |
 | `Behavior`, `Traces` | What a run shows, reusing `RattleBehavior` |
 | `Process` | Threads, steps and fair runs, over `RattleArm64` |
 | `Executable`, `Claim`, `Library` | `IsCompiledFrom`, `MeetsClaim` and `IsCompiledLibraryFrom` |
 | `Threads` | `darwin_simulation_runs_as` derives `RunsAs` from a fair simulation |
 
+## Stage 0
+
+The [smoke test](../../../../bootstrap/arm64/smoke.sh) builds a fixed MIR program with Rattle's arm64 linker. With AnTT and `build/mounts` ready, run these commands from `rattle/`.
+
+```sh
+bootstrap/arm64/smoke.sh
+bootstrap/arm64/smoke.sh ios-simulator build/smoke-sim
+bootstrap/arm64/smoke.sh ios build/smoke-ios
+```
+
+The first command runs the program on macOS and checks for `ARM64_STAGE0_OK` and exit status 42. The others write ad hoc signed executables. For a provisioned app, run `bootstrap/arm64/smoke.sh --check-layout ios Example.app/Example` after signing. Stage 0 imports the public address-wait APIs and targets macOS 14.4 or iOS 17.4 and later.
+
 ## What is proved
+
+For each smoke image, AnTT checks the file before and after signing. The check covers the arm64 header, segment and section mappings, platform, entry point, requested stack size, chained bindings, exports and signature range. It requires a concrete valid launch. For every valid launch, the first three instructions save `argc`, `argv` and `envp` in X19–X21. The script supplies the file words and layout to AnTT.
+
+`fetch_text_word` proves that an aligned, file-backed instruction in `__TEXT` survives loading, including GOT fixups. The signature preservation theorem requires a fresh layout check and identical bytes before `__LINKEDIT`. A signature that changes the mapped header needs a new proof.
 
 `IsCompiledFrom` requires a defined `main` and a valid launch. On every permitted launch of a safe source, `RunsAs` requires each runnable thread to have a non-crashing step once its stores drain. A pending buffer can flush its oldest store. The [tests](tests/src/Lib.antt) prove the exit-zero example and rule out replacing its first instruction with a store to an unmapped page.
 
@@ -23,5 +39,5 @@ The POSIX call model reconstructs arguments from registers and the variadic stac
 ## Open obligations
 
 - A compiler must still construct the fair simulation, including progress at every related state. The stage-0 compiler has no such proof yet.
-- A `MachOFile` supplies parsed fields. The signing proofs assume the loaded byte slices are preserved.
+- The executable checker recognizes the linker's command order. It does not authenticate signatures or model the OS loader in full. The process model treats `__LINKEDIT` as loader metadata. The object-file model still takes its section and export records as inputs.
 - The model cannot yet describe vectored I/O, `kevent`, or buffers whose sizes must be read through pointers. Those requests cannot step. Descriptor lifetimes, signal handling and child-thread startup still need a model.

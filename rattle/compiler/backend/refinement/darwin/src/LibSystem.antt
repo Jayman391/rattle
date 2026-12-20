@@ -267,8 +267,7 @@ pub record SchedYieldEffect (before after : Registers) : Type 0 where
   pub abi : preserves_aapcs64 before after ≡ true
   pub returns_zero : after.x 0 ≡ 0
 
--- `___ulock_wait`, `___ulock_wait2`, `_os_sync_wait_on_address`, and
--- `_os_sync_wait_on_address_with_deadline`: 32-bit aligned compare-and-block, wake, or timeout.
+-- Ulock and os_sync waits on a 32-bit word, including timed waits.
 pub data UlockWaitOutcome (addr expected : ℕ) (has_timeout : Bool) (before after : Registers)
     (ram_before ram_after : ℕ → ℕ) (errno_addr : ℕ) : Type 0 where
   ulock_mismatch :

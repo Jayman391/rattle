@@ -13,7 +13,7 @@ from RattleArm64.Step use
 from RattleArm64.Syntax use
     a8, atomic_cas, atomic_rmw, branch_reg, hint, ldadd, load_store, load_store_pair,
     load_store_simd, mov_wide, movz, nop, pair_pre, ret, store_exclusive, store_m, unsigned_off
-from RattleArm64.Words use read_le, trunc, write_le
+from RattleArm64.Words use read_le, trunc, unpack_le, write_le
 from RattleArm64Tests use copy_code, copy_implemented, exec_of_non_stxr, test_abi, test_setting
 from RattleBehavior.Behavior use
     HangingCalls, Shows, crashed, exited, has_returned, is_running, running as proc_running
@@ -24,26 +24,28 @@ from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, Explain
 from RattleDarwinProcess.Claim use
     KeepsClaim, MeetsClaim, codesign_preserves_claim, executable_meets_claim
 from RattleDarwinProcess.Dyld use
-    LibSysSym, TrampolineTable, is_valid_libsys_sym, lookup_libsys_name, main_registers, prot_none,
-    prot_ro, prot_rw, prot_rx, slid_range, sym_abort, sym_clock_gettime, sym_close, sym_error,
-    sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap, sym_open, sym_os_sync_wait,
-    sym_os_sync_wait_deadline, sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row,
-    sym_pthread_create, sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read,
-    sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
+    LibSysSym, TrampolineTable, fixed_imports, imports_resolve, is_valid_libsys_sym,
+    lookup_libsys_name, main_registers, prot_none, prot_ro, prot_rw, sym_abort, sym_clock_gettime,
+    sym_close, sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap,
+    sym_open, sym_os_sync_wait, sym_os_sync_wait_deadline, sym_os_sync_wait_timeout,
+    sym_os_sync_wake_all, sym_os_sync_wake_any, sym_posix_row, sym_pthread_create,
+    sym_pthread_detach, sym_pthread_exit, sym_pthread_self, sym_read, sym_sched_yield,
+    sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_write
 from RattleDarwinProcess.Executable use IsCompiledFrom, LoadedSlicesPreserved, darwin_launched
 from RattleDarwinProcess.LibSystem use PosixCallEffect, prepare_call, reply_memory
 from RattleDarwinProcess.Library use
     EmbedsExport, IsCompiledLibraryFrom, codesign_preserves_library, library_implements_exports
 from RattleDarwinProcess.MachO use
     CodeSignature, Destination, HasNoWritableCode, MachOFile, Segment64, cpu_subtype_arm64_all,
-    cpu_type_arm64, darwin_page_size, dyld_path, is_valid_executable, libsystem_path, mh_dyldlink,
-    mh_execute, mh_magic_64, mh_noundefs, mh_object, mh_pie, mh_twolevel, read_file_byte,
-    with_code_signature
+    cpu_type_arm64, darwin_page_size, dyld_path, is_valid_executable, libsystem_path,
+    matches_executable_bytes, mh_dyldlink, mh_execute, mh_magic_64, mh_noundefs, mh_object, mh_pie,
+    mh_twolevel, read_file_byte, with_code_signature
 from RattleDarwinProcess.Process use
     DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DefinedAt,
-    IsDarwinStart, MemStep, Reachable, absent, advancing, awaiting_posix, fetch_exec_word,
-    halted_step, init_process, inputs_of_launch, instruction_rights, is_valid_launch, ready,
-    rights_of_perms, set_task, snapshot, stays, step_then
+    IsDarwinStart, MemStep, Reachable, absent, advancing, awaiting_posix, fetch_entry,
+    fetch_exec_word, fetch_text_word, halted_step, init_process, inputs_of_launch,
+    instruction_rights, is_valid_launch, ready, rights_of_perms, set_task, snapshot, stays,
+    step_then
 from RattleDarwinProcess.Threads use HasFairSimulation, darwin_simulation_runs_as
 from RattleDarwinProcessTests.Starting use
     IsFresh, darwin_apart, darwin_as_usual, darwin_inputs_start, darwin_starts_fresh, world_from
@@ -58,7 +60,7 @@ from RattleGuarantees.Typed use CrateHeaders, next_crate, no_crates
 from RattleGuarantees.Verified use IsVerified
 from RattleIntegers.Integer use negsuc, pos
 from RattleLanguage.Bytes use in_range, range
-from RattleLanguage.Options use bind
+from RattleLanguage.Options use bind, repeat
 from RattleLanguage.Syntax use
     AbortKind, Function, constant, int, return, skip, stack_overflow, u8, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
@@ -80,9 +82,9 @@ from RattleTrees.Node use op, ret
 from RattleTrees.Tree use node, pure, root
 from RattleTypeCheck.Headers use Signature
 from native.Bool use eqb, leb, ltb
-from native.List use drop, get_elem?, length
+from native.List use get_elem?, length, set, take
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
-from std.List use List, [], ◌++◌, ◌∷◌
+from std.List use List, [], flat_map, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, get, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
@@ -116,69 +118,15 @@ sym_slot sym_read = 21
 sym_slot sym_write = 22
 sym_slot sym_open = 23
 sym_slot sym_close = 24
-sym_slot (sym_posix_row idx) = 25 + idx
+sym_slot sym_os_sync_wait_timeout = 25
+sym_slot (sym_posix_row idx) = 26 + idx
 
 abbrev slot_sym : ℕ → Option LibSysSym
-slot_sym zero = some sym_main_return_exit
-slot_sym (suc zero) = some sym_pthread_exit
-slot_sym (suc (suc zero)) = some sym_mmap
-slot_sym (suc (suc (suc zero))) = some sym_munmap
-slot_sym (suc (suc (suc (suc zero)))) = some sym_mprotect
-slot_sym (suc (suc (suc (suc (suc zero))))) = some sym_pthread_create
-slot_sym (suc (suc (suc (suc (suc (suc zero)))))) = some sym_pthread_detach
-slot_sym (suc (suc (suc (suc (suc (suc (suc zero))))))) = some sym_pthread_self
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) = some sym_ulock_wait
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))) = some sym_ulock_wait2
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) = some sym_ulock_wake
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))) =
-    some sym_os_sync_wait
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))) =
-    some sym_os_sync_wait_deadline
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero))))))))))))) =
-    some sym_os_sync_wake_any
-slot_sym (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))))))) =
-    some sym_os_sync_wake_all
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc
-          (suc zero))))))))))))))) =
-    some sym_sched_yield
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc
-          (suc zero)))))))))))))))) =
-    some sym_tlv_bootstrap
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc
-          (suc zero))))))))))))))))) =
-    some sym_error
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc
-          (suc zero)))))))))))))))))) =
-    some sym_exit
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc
-          (suc zero))))))))))))))))))) =
-    some sym_abort
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (
-        suc (suc zero)))))))))))))))))))) =
-    some sym_clock_gettime
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (
-        suc (suc (suc zero))))))))))))))))))))) =
-    some sym_read
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (
-        suc (suc (suc (suc zero)))))))))))))))))))))) =
-    some sym_write
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (
-        suc (suc (suc (suc (suc zero))))))))))))))))))))))) =
-    some sym_open
-slot_sym
-      (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (
-        suc (suc (suc (suc (suc (suc zero)))))))))))))))))))))))) =
-    some sym_close
-slot_sym n = cond (ltb (n - 25) (length darwin_rows)) (some (sym_posix_row (n - 25))) none
+slot_sym n =
+    let fixed = sym_main_return_exit ∷ sym_pthread_exit ∷ fixed_imports in
+    let idx = n - length fixed in
+    cond (ltb n (length fixed)) (get_elem? fixed n)
+      (cond (ltb idx (length darwin_rows)) (some (sym_posix_row idx)) none)
 
 slot_round_trip : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → slot_sym (sym_slot s) ≡ some s
 slot_round_trip sym_main_return_exit _ = refl
@@ -206,19 +154,13 @@ slot_round_trip sym_read _ = refl
 slot_round_trip sym_write _ = refl
 slot_round_trip sym_open _ = refl
 slot_round_trip sym_close _ = refl
+slot_round_trip sym_os_sync_wait_timeout _ = refl
 slot_round_trip (sym_posix_row idx) valid =
-    let eq_sub : (25 + idx) - 25 ≡ idx = omega in
-    let lt_ok : ltb idx (length darwin_rows) ≡ true = valid in go idx lt_ok
-  where
-    go : (i : ℕ) → ltb i (length darwin_rows) ≡ true → slot_sym (25 + i) ≡ some (sym_posix_row i)
-    go i lt_i =
-        let eq_c : slot_sym (25 + i)
-            ≡ cond (ltb ((25 + i) - 25) (length darwin_rows)) (some (sym_posix_row ((25 + i) - 25)))
-                none =
-          grind_qf in
-        eq_c ∙ grind_qf only lt_i
+    let eq_sub : (26 + idx) - 26 ≡ idx = omega in
+    let past : ltb (26 + idx) 26 ≡ false = grind_qf in
+    let lt_ok : ltb idx (length darwin_rows) ≡ true = valid in grind_qf only (eq_sub, past, lt_ok)
 
-rows_fit : length darwin_rows < 4071
+rows_fit : length darwin_rows < 4070
 rows_fit = omega
 
 slot_bound : (s : LibSysSym) → is_valid_libsys_sym s ≡ true → sym_slot s < 4096
@@ -247,6 +189,7 @@ slot_bound sym_read _ = omega
 slot_bound sym_write _ = omega
 slot_bound sym_open _ = omega
 slot_bound sym_close _ = omega
+slot_bound sym_os_sync_wait_timeout _ = omega
 slot_bound (sym_posix_row idx) valid =
     let lt_idx : idx < length darwin_rows = grind_qf only valid in omega only (lt_idx, rows_fit)
 
@@ -281,20 +224,63 @@ test_table = record {
         (sym out) refl;
 }
 
+pub test_island : test_table.island ≡ range 0x180000000 darwin_page_size
+unfolding test_table
+test_island = refl
+
 pub lookup_write_ok : lookup_libsys_name "_write" ≡ some sym_write
 lookup_write_ok = refl
 
 pub lookup_fcntl_ok : lookup_libsys_name "_fcntl" ≡ some (sym_posix_row 16)
 lookup_fcntl_ok = refl
 
+pub timeout_wait_is_bound :
+    lookup_libsys_name "_os_sync_wait_on_address_with_timeout" ≡ some sym_os_sync_wait_timeout
+timeout_wait_is_bound = refl
+
+pub no_internal_import :
+    imports_resolve [ record { vmaddr = 0; dylib_ordinal = 1; symbol = "__rattle_main_exit" } ]
+    ≡ false
+no_internal_import = refl
+
 -- ## 2. Concrete 16 KiB `MH_EXECUTE` Mach-O image (`nop; movz w0, #0; ret`)
 
-abbrev pub test_exec_bytes : List ℕ
-test_exec_bytes = [
-  0x1f, 0x20, 0x03, 0xd5,  -- nop
-  0x00, 0x00, 0x80, 0x52,  -- movz w0, #0
-  0xc0, 0x03, 0x5f, 0xd6,  -- ret
+-- The words of a thin arm64 image with no imports. The header and load
+-- commands occupy 672 bytes. The last command reserves four bytes in __LINKEDIT.
+abbrev test_header : List ℕ
+test_header = flat_map (unpack_le 4) [
+  0xfeedfacf, 0x100000c, 0, 2, 12, 640, 0x200085, 0,
+  -- __PAGEZERO
+  0x19, 72, 0x41505f5f, 0x455a4547, 0x4f52, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+  -- __TEXT and __text
+  0x19, 152, 0x45545f5f, 0x5458, 0, 0, 0, 1, 16384, 0, 0, 0, 16384, 0, 5, 5, 1, 0, 0x65745f5f,
+  0x7478, 0, 0, 0x45545f5f, 0x5458, 0, 0, 1024, 1, 12, 0, 1024, 2, 0, 0, 0x80000400, 0, 0, 0,
+  -- __DATA_CONST, __DATA, __LINKEDIT
+  0x19, 72, 0x41445f5f, 0x435f4154, 0x54534e4f, 0, 16384, 1, 16384, 0, 0, 0, 0, 0, 3, 3, 0, 16,
+  0x19, 72, 0x41445f5f, 0x4154, 0, 0, 32768, 1, 16384, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0x19, 72,
+  0x494c5f5f, 0x44454b4e, 0x5449, 0, 49152, 1, 16384, 0, 16384, 0, 4, 0, 1, 1, 0, 0,
+  -- /usr/lib/dyld, UUID, iOS, source version, LC_MAIN, libSystem, LC_CODE_SIGNATURE
+  0xe, 32, 12, 0x7273752f, 0x62696c2f, 0x6c79642f, 0x64, 0, 0x1b, 24, 1, 2, 3, 4, 0x32, 32, 2,
+  0x110400, 0x110400, 1, 3, 0, 0x2a, 16, 0, 0, 0x80000028, 24, 1024, 0, 0, 0, 0xc, 56, 24, 2,
+  0x054f2803, 0x10000, 0x7273752f, 0x62696c2f, 0x62696c2f, 0x74737953, 0x422e6d65, 0x6c79642e,
+  0x6269, 0, 0x1d, 16, 16384, 4,
 ]
+
+abbrev test_image : (first : ℕ) → List ℕ → List ℕ
+test_image first signature =
+    test_header
+    ++ repeat 352 0
+    ++ unpack_le 4 first
+    ++ unpack_le 4 0x52800000
+    ++ unpack_le 4 0xd65f03c0
+    ++ repeat (darwin_page_size - 1036) 0
+    ++ signature
+
+abbrev pub test_exec_bytes : List ℕ
+test_exec_bytes = test_image 0xd503201f [ 0, 0, 0, 0 ]
+
+abbrev signature_slot : CodeSignature
+signature_slot = record { dataoff = darwin_page_size; datasize = 4 }
 
 abbrev mk_seg :
     (name : Prim.Native.String.String) (vmaddr vmsize fileoff filesize prot : ℕ) → Segment64
@@ -321,23 +307,74 @@ test_exec_macho = record {
   dylinker = dyld_path;
   dylibs = [ libsystem_path ];
   pagezero_size = 2 ^ 32;
-  text = mk_seg "__TEXT" 0x100000000 darwin_page_size 0 12 5;
+  text = record (mk_seg "__TEXT" 0x100000000 darwin_page_size 0 darwin_page_size 5) {
+    sections = [
+      record {
+        segname = "__TEXT";
+        sectname = "__text";
+        addr = 0x100000400;
+        size = 12;
+        fileoff = 1024;
+        flags = 0x80000400;
+      },
+    ];
+  };
   data_const = mk_seg "__DATA_CONST" 0x100004000 darwin_page_size 0 0 3;
   data_seg = mk_seg "__DATA" 0x100008000 darwin_page_size 0 0 3;
-  linkedit = mk_seg "__LINKEDIT" 0x10000c000 darwin_page_size 12 0 1;
-  entryoff = 0;
+  linkedit = mk_seg "__LINKEDIT" 0x10000c000 darwin_page_size darwin_page_size 4 1;
+  entryoff = 1024;
+  requested_stack = 0;
   got = [];
   tlv_descriptors = [];
   tls_data_off = 0;
   tls_data_size = 0;
   tls_bss_size = 0;
   exports = [];
-  function_starts = [ 0 ];
-  code_signature = none;
+  code_signature = some signature_slot;
 }
 
 pub test_exec_is_valid : is_valid_executable Destination.device test_exec_macho ≡ true
+unfolding flat_map matches_executable_bytes
 test_exec_is_valid = refl
+
+-- Keep every witness field intact and change only the file.
+abbrev accepts_edit : (offset value : ℕ) → Bool
+accepts_edit offset value =
+    is_valid_executable Destination.device
+      (record test_exec_macho { bytes = set test_exec_bytes offset value })
+
+pub rejects_header_edits :
+    (accepts_edit 0 0 ≡ false)
+    × (accepts_edit 16 11 ≡ false)
+    × (accepts_edit 20 8 ≡ false)
+    × (accepts_edit 24 0 ≡ false)
+    × (accepts_edit 36 64 ≡ false)
+    × (accepts_edit 1000 256 ≡ false)
+unfolding flat_map matches_executable_bytes
+rejects_header_edits = (refl, refl, refl, refl, refl, refl)
+
+-- __TEXT.initprot, build platform, LC_MAIN, the dylib path and the signature offset.
+pub rejects_loader_edits :
+    (accepts_edit 164 7 ≡ false)
+    × (accepts_edit 536 1 ≡ false)
+    × (accepts_edit 584 4 ≡ false)
+    × (accepts_edit 593 128 ≡ false)
+    × (accepts_edit 624 0 ≡ false)
+    × (accepts_edit 664 8 ≡ false)
+unfolding flat_map matches_executable_bytes
+rejects_loader_edits = (refl, refl, refl, refl, refl, refl)
+
+pub rejects_short_image :
+    is_valid_executable Destination.device
+      (record test_exec_macho { bytes = take 672 test_exec_bytes })
+    ≡ false
+unfolding flat_map matches_executable_bytes
+rejects_short_image = refl
+
+pub rejects_forged_entry :
+    is_valid_executable Destination.device (record test_exec_macho { entryoff = 1028 }) ≡ false
+unfolding flat_map matches_executable_bytes
+rejects_forged_entry = refl
 
 pub test_exec_no_wx : HasNoWritableCode test_exec_macho
 test_exec_no_wx = (refl, refl, refl, refl, refl, refl, refl, refl)
@@ -359,8 +396,19 @@ test_launch = record {
 }
 
 pub test_launch_is_valid : is_valid_launch Destination.device test_exec_macho test_launch ≡ true
-unfolding test_table
+unfolding test_table flat_map matches_executable_bytes
 test_launch_is_valid = refl
+
+-- A valid LC_MAIN asking for two pages cannot launch on the one-page stack.
+pub rejects_small_stack :
+    let file = record test_exec_macho {
+      requested_stack = 32768;
+      bytes = set test_exec_bytes 593 128;
+    } in
+    (is_valid_executable Destination.device file ≡ true)
+    × (is_valid_launch Destination.device file test_launch ≡ false)
+unfolding test_table flat_map matches_executable_bytes
+rejects_small_stack = (refl, refl)
 
 -- ## 3. Verified `fn main() -> u8 { 0 }` on `apple_arm64`
 
@@ -810,118 +858,22 @@ mod _ (launch : DarwinLaunch)
   abbrev lp4 : DarwinProcess
   lp4 = record lp3 { ended = some (exited 0) }
 
-  text_byte_eq : (off : ℕ)
-      → off < 12
-      → lp0.mem.ram (launch.slide + 0x100000000 + off) ≡ read_file_byte test_exec_bytes off
-  text_byte_eq off lt12 =
-      let not_dc : in_range (slid_range launch.slide test_exec_macho.data_const)
-            (launch.slide + 0x100000000 + off)
-          ≡ false =
-        grind_qf only (valid, lt12) in
-      let not_ds : in_range (slid_range launch.slide test_exec_macho.data_seg)
-            (launch.slide + 0x100000000 + off)
-          ≡ false =
-        grind_qf only (valid, lt12) in
-      let in_tx : in_range (slid_range launch.slide test_exec_macho.text)
-            (launch.slide + 0x100000000 + off)
-          ≡ true =
-        grind_qf only lt12 in
-      let sub_eq : (launch.slide + 0x100000000 + off) - (launch.slide + 0x100000000) ≡ off =
-        omega in
-      grind_qf only (not_dc, not_ds, in_tx, sub_eq, lt12)
+  entry : (launch.table.resolve lr0.pc ≡ none) × (fetch_exec_word lp0 lr0.pc ≡ some 0xd503201f)
+  unfolding flat_map
+  entry = fetch_entry Destination.device test_exec_macho launch valid
 
-  text_perm_rx : (off : ℕ) → off < 12 → lp0.perms (launch.slide + 0x100000000 + off) ≡ prot_rx
-  text_perm_rx off lt12 =
-      let not_st : in_range lp0.loaded.stack (launch.slide + 0x100000000 + off) ≡ false =
-        grind_qf only (valid, lt12) in
-      let not_gd : in_range lp0.loaded.stack_guard (launch.slide + 0x100000000 + off) ≡ false =
-        grind_qf only (valid, lt12) in
-      let in_tx : in_range (slid_range launch.slide test_exec_macho.text)
-            (launch.slide + 0x100000000 + off)
-          ≡ true =
-        grind_qf only lt12 in
-      grind_qf only (valid, lt12, not_st, not_gd, in_tx)
+  next_word : (launch.table.resolve lr1.pc ≡ none) × (fetch_exec_word lp0 lr1.pc ≡ some 0x52800000)
+  unfolding flat_map
+  next_word =
+      let pc : lr1.pc ≡ launch.slide + test_exec_macho.text.vmaddr + 1028 = grind_qf only valid in
+      rw pc (fetch_text_word Destination.device test_exec_macho launch valid 1028 refl omega)
 
-  text_not_island :
-      (off : ℕ) → off < 12 → launch.table.resolve (launch.slide + 0x100000000 + off) ≡ none
-  text_not_island off lt12 =
-      launch.table.outside_island (launch.slide + 0x100000000 + off) (grind_qf only (valid, lt12))
-
-  fetch_at_k : (k w : ℕ)
-      → k < 3
-      → read_file_byte test_exec_bytes (4 * k)
-          + 256
-            * (read_file_byte test_exec_bytes (4 * k + 1)
-                + 256
-                  * (read_file_byte test_exec_bytes (4 * k + 2)
-                      + 256 * read_file_byte test_exec_bytes (4 * k + 3)))
-        ≡ w
-      → fetch_exec_word lp0 (launch.slide + 0x100000000 + 4 * k) ≡ some w
-  fetch_at_k k w lt3 eq_w =
-      let p0 = text_perm_rx (4 * k) (omega only lt3) in
-      let p1 = text_perm_rx (4 * k + 1) (omega only lt3) in
-      let p2 = text_perm_rx (4 * k + 2) (omega only lt3) in
-      let p3 = text_perm_rx (4 * k + 3) (omega only lt3) in
-      let b0 = text_byte_eq (4 * k) (omega only lt3) in
-      let b1 = text_byte_eq (4 * k + 1) (omega only lt3) in
-      let b2 = text_byte_eq (4 * k + 2) (omega only lt3) in
-      let b3 = text_byte_eq (4 * k + 3) (omega only lt3) in
-      let in0 : in_range (slid_range launch.slide test_exec_macho.text)
-            (launch.slide + 0x100000000 + 4 * k)
-          ≡ true =
-        grind_qf only lt3 in
-      let in1 : in_range (slid_range launch.slide test_exec_macho.text)
-            (launch.slide + 0x100000000 + 4 * k + 1)
-          ≡ true =
-        grind_qf only lt3 in
-      let in2 : in_range (slid_range launch.slide test_exec_macho.text)
-            (launch.slide + 0x100000000 + 4 * k + 2)
-          ≡ true =
-        grind_qf only lt3 in
-      let in3 : in_range (slid_range launch.slide test_exec_macho.text)
-            (launch.slide + 0x100000000 + 4 * k + 3)
-          ≡ true =
-        grind_qf only lt3 in
-      let al : (launch.slide + 0x100000000 + 4 * k) % 4 ≡ 0 = grind_qf only valid in
-      grind_qf only (p0, p1, p2, p3, b0, b1, b2, b3, in0, in1, in2, in3, al, eq_w)
-
-  lr0_pc : lr0.pc ≡ launch.slide + 0x100000000
-  lr0_pc = omega
-
-  lr1_pc : lr1.pc ≡ launch.slide + 0x100000000 + 4
-  lr1_pc = grind_qf only valid
-
-  lr2_pc : lr2.pc ≡ launch.slide + 0x100000000 + 8
-  lr2_pc = grind_qf only valid
-
-  fetch_w0 : fetch_exec_word lp0 lr0.pc ≡ some 0xd503201f
-  fetch_w0 =
-      let eq0 : launch.slide + 0x100000000 + 4 * 0 ≡ launch.slide + 0x100000000 = omega in
-      subst (λ a. fetch_exec_word lp0 a ≡ some 0xd503201f) (sym lr0_pc)
-        (subst (λ a. fetch_exec_word lp0 a ≡ some 0xd503201f) eq0
-          (fetch_at_k 0 0xd503201f omega refl))
-
-  fetch_w1 : fetch_exec_word lp0 lr1.pc ≡ some 0x52800000
-  fetch_w1 =
-      subst (λ a. fetch_exec_word lp0 a ≡ some 0x52800000) (sym lr1_pc)
-        (fetch_at_k 1 0x52800000 omega refl)
-
-  fetch_w2 : fetch_exec_word lp0 lr2.pc ≡ some 0xd65f03c0
-  fetch_w2 =
-      subst (λ a. fetch_exec_word lp0 a ≡ some 0xd65f03c0) (sym lr2_pc)
-        (fetch_at_k 2 0xd65f03c0 omega refl)
-
-  not_island_0 : launch.table.resolve lr0.pc ≡ none
-  not_island_0 =
-      let eq0 : launch.slide + 0x100000000 + 0 ≡ launch.slide + 0x100000000 = omega in
-      subst (λ a. launch.table.resolve a ≡ none) (sym lr0_pc)
-        (subst (λ a. launch.table.resolve a ≡ none) eq0 (text_not_island 0 omega))
-
-  not_island_1 : launch.table.resolve lr1.pc ≡ none
-  not_island_1 = subst (λ a. launch.table.resolve a ≡ none) (sym lr1_pc) (text_not_island 4 omega)
-
-  not_island_2 : launch.table.resolve lr2.pc ≡ none
-  not_island_2 = subst (λ a. launch.table.resolve a ≡ none) (sym lr2_pc) (text_not_island 8 omega)
+  return_word :
+      (launch.table.resolve lr2.pc ≡ none) × (fetch_exec_word lp0 lr2.pc ≡ some 0xd65f03c0)
+  unfolding flat_map
+  return_word =
+      let pc : lr2.pc ≡ launch.slide + test_exec_macho.text.vmaddr + 1032 = grind_qf only valid in
+      rw pc (fetch_text_word Destination.device test_exec_macho launch valid 1032 refl omega)
 
   exit_addr_fits :
       trunc 64 (launch.table.addr_of sym_main_return_exit)
@@ -933,23 +885,24 @@ mod _ (launch : DarwinLaunch)
   step_lp0 : DarwinStep lp0 (advancing 0) lp1
   step_lp0 =
       DarwinStep.exec_user 0 lr0 0xd503201f (hint nop)
-        (record { registers = lr1; bytes = lp0.mem.ram }) lp0.mem refl refl not_island_0 fetch_w0
-        refl (A64Step.retires 0xd503201f (hint nop) (grind_qf only fetch_w0) refl refl) refl
+        (record { registers = lr1; bytes = lp0.mem.ram }) lp0.mem refl refl entry.0 entry.1 refl
+        (A64Step.retires 0xd503201f (hint nop) (grind_qf only entry.1) refl refl) refl
 
   step_lp1 : DarwinStep lp1 (advancing 0) lp2
   step_lp1 =
       DarwinStep.exec_user 0 lr1 0x52800000 (mov_wide false movz 0 0 0)
-        (record { registers = lr2; bytes = lp1.mem.ram }) lp1.mem refl refl not_island_1 fetch_w1
+        (record { registers = lr2; bytes = lp1.mem.ram }) lp1.mem refl refl next_word.0 next_word.1
         refl
-        (A64Step.retires 0x52800000 (mov_wide false movz 0 0 0) (grind_qf only fetch_w1) refl refl)
+        (A64Step.retires 0x52800000 (mov_wide false movz 0 0 0) (grind_qf only next_word.1) refl
+          refl)
         refl
 
   step_lp2 : DarwinStep lp2 (advancing 0) lp3
   step_lp2 =
       DarwinStep.exec_user 0 lr2 0xd65f03c0 (branch_reg ret 30)
-        (record { registers = lr3; bytes = lp2.mem.ram }) lp2.mem refl refl not_island_2 fetch_w2
-        refl
-        (A64Step.retires 0xd65f03c0 (branch_reg ret 30) (grind_qf only fetch_w2) refl
+        (record { registers = lr3; bytes = lp2.mem.ram }) lp2.mem refl refl return_word.0
+        return_word.1 refl
+        (A64Step.retires 0xd65f03c0 (branch_reg ret 30) (grind_qf only return_word.1) refl
           (grind_qf only exit_addr_fits))
         refl
 
@@ -1047,21 +1000,21 @@ mod _ (launch : DarwinLaunch)
   pub step_from_lp0 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp0 lbl' b → (b ≡ lp1) ⊎ (b ≡ lpk lp0)
   step_from_lp0 =
-      register_step lp0 lr0 refl (λ _. grind_qf) not_island_0 0xd503201f (hint nop) refl (λ _. refl)
-        fetch_w0 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr1 (λ _ _ same. same) refl
+      register_step lp0 lr0 refl (λ _. grind_qf) entry.0 0xd503201f (hint nop) refl (λ _. refl)
+        entry.1 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr1 (λ _ _ same. same) refl
 
   pub step_from_lp1 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp1 lbl' b → (b ≡ lp2) ⊎ (b ≡ lpk lp1)
   step_from_lp1 =
-      register_step lp1 lr1 refl (λ _. grind_qf) not_island_1 0x52800000 (mov_wide false movz 0 0 0)
-        refl (λ _. refl) fetch_w1 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr2 (λ _ _ same. same)
+      register_step lp1 lr1 refl (λ _. grind_qf) next_word.0 0x52800000 (mov_wide false movz 0 0 0)
+        refl (λ _. refl) next_word.1 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr2 (λ _ _ same. same)
         refl
 
   pub step_from_lp2 :
       (lbl' : DarwinLabel) (b : DarwinProcess) → DarwinStep lp2 lbl' b → (b ≡ lp3) ⊎ (b ≡ lpk lp2)
   step_from_lp2 =
-      register_step lp2 lr2 refl (λ _. grind_qf) not_island_2 0xd65f03c0 (branch_reg ret 30) refl
-        (λ _. refl) fetch_w2 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr3 (λ _ _ same. same)
+      register_step lp2 lr2 refl (λ _. grind_qf) return_word.0 0xd65f03c0 (branch_reg ret 30) refl
+        (λ _. refl) return_word.1 refl (λ _ _ eq. cc only eq) (λ _ _ h. h) lr3 (λ _ _ same. same)
         (grind_qf only exit_addr_fits)
 
   pub run_stays_p4 : (run : DarwinRun lp0)
@@ -1406,17 +1359,21 @@ zero_is_compiled = record {
                 let iv = invs (suc (suc (suc (suc k)))) in
                 let ep = stays4 k in
                 elim iv [
-                  | inl (h, _) ↦ absurd (cc only (sym ep ∙ h))
-                  | inr (inl (h, _)) ↦ absurd (cc only (sym ep ∙ h))
-                  | inr (inr (inl (h, _))) ↦ absurd (cc only (sym ep ∙ h))
-                  | inr (inr (inr (inl (h, _)))) ↦ absurd (cc only (sym ep ∙ h))
+                  | inl (h, _) ↦ absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
+                  | inr (inl (h, _)) ↦ absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
+                  | inr (inr (inl (h, _))) ↦
+                      absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
+                  | inr (inr (inr (inl (h, _)))) ↦
+                      absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
                   | inr (inr (inr (inr (inl (_, es))))) ↦ es
-                  | inr (inr (inr (inr (inr (inl (h, _)))))) ↦ absurd (cc only (sym ep ∙ h))
-                  | inr (inr (inr (inr (inr (inr (inl (h, _))))))) ↦ absurd (cc only (sym ep ∙ h))
+                  | inr (inr (inr (inr (inr (inl (h, _)))))) ↦
+                      absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
+                  | inr (inr (inr (inr (inr (inr (inl (h, _))))))) ↦
+                      absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
                   | inr (inr (inr (inr (inr (inr (inr (inl (h, _)))))))) ↦
-                      absurd (cc only (sym ep ∙ h))
+                      absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
                   | inr (inr (inr (inr (inr (inr (inr (inr (h, _)))))))) ↦
-                      absurd (cc only (sym ep ∙ h))
+                      absurd (cc only (ap (λ state. state.ended) (sym ep ∙ h)))
                 ] in
               record {
                 to_threads = λ id now. (suc (suc (suc (suc now))), omega,
@@ -1454,7 +1411,7 @@ test_keeps_claim =
 -- STR X1, [X0, #8] at entry with argc=0 writes into the unmapped page.
 -- There is an external kill transition, but no step the thread can take.
 abbrev bad_file : MachOFile
-bad_file = record test_exec_macho { bytes = [ 0x01, 0x04, 0x00, 0xf9 ] ++ drop 4 test_exec_bytes }
+bad_file = record test_exec_macho { bytes = test_image 0xf9000401 [ 0, 0, 0, 0 ] }
 
 abbrev bad_start : DarwinProcess
 bad_start = init_process bad_file test_launch
@@ -1467,7 +1424,7 @@ str_x1 = load_store a8 store_m (unsigned_off 1) 0 1
 
 pub cannot_compile_stuck_store :
     IsCompiledFrom zero_defaults zero_program 0 Destination.device bad_file → ⊥
-unfolding test_table
+unfolding test_table flat_map matches_executable_bytes
 cannot_compile_stuck_store compiled =
     let meets = executable_meets_claim zero_is_verified bad_file compiled in
     let run = meets.runs test_launch (λ _ _. false) bad_start (refl, refl) in
@@ -1546,9 +1503,7 @@ invalidated_exclusive_cannot_succeed _ (inr (same, _)) = cc only (ap (λ r. r.x 
 -- LDADDAL X1, X2, [X0] reads zero, returns it in X2 and writes seven.
 abbrev add_program : DarwinProcess
 add_program =
-    let file = record test_exec_macho {
-      bytes = [ 0x02, 0x00, 0xe1, 0xf8 ] ++ drop 4 test_exec_bytes;
-    } in
+    let file = record test_exec_macho { bytes = test_image 0xf8e10002 [ 0, 0, 0, 0 ] } in
     record (init_process file test_launch) { tasks = set_task 0 (ready operands) λ _. absent }
 
 abbrev add_op : RattleArm64.Syntax.Instr
@@ -1560,7 +1515,7 @@ pub atomic_add_steps :
       tasks = set_task 0 (ready after) add_program.tasks;
       mem = record add_program.mem { ram = write_le 8 7 data_base add_program.mem.ram };
     })
-unfolding test_table
+unfolding test_table flat_map
 atomic_add_steps =
     DarwinStep.exec_user 0 operands 0xf8e10002 add_op
       (record {
@@ -1738,30 +1693,46 @@ pub errno_cannot_alias_text :
     is_valid_launch Destination.device test_exec_macho
       (record test_launch { errno_addr = test_exec_macho.text.vmaddr })
     ≡ false
-unfolding test_table
+unfolding test_table flat_map matches_executable_bytes
 errno_cannot_alias_text = refl
 
 -- `codesign` transport over `LC_CODE_SIGNATURE` in `__LINKEDIT`.
-abbrev pub test_sig : CodeSignature
-test_sig = record { dataoff = 12; datasize = 4 }
-
 abbrev pub signed_exec_bytes : List ℕ
-signed_exec_bytes = test_exec_bytes ++ [ 0xfa, 0xde, 0x0c, 0xc0 ]
+signed_exec_bytes = test_image 0xd503201f [ 0xfa, 0xde, 0x0c, 0xc0 ]
 
-pub signed_exec_preserves : LoadedSlicesPreserved test_exec_macho signed_exec_bytes
-signed_exec_preserves = record {
-  grew = refl;
-  prefix_same = λ off lt. grind_qf only lt;
-  tls_fits = omega;
-}
+pub signed_exec_preserves : LoadedSlicesPreserved test_exec_macho signature_slot signed_exec_bytes
+unfolding flat_map matches_executable_bytes
+signed_exec_preserves = record { checked = refl; prefix_same = refl }
+
+-- A developer signature can span a second __LINKEDIT page. It changes
+-- the mapped header, so valid layout alone cannot transport the old proof.
+abbrev large_sig : CodeSignature
+large_sig = record { dataoff = darwin_page_size; datasize = 20480 }
+
+abbrev expanded : List ℕ
+expanded =
+    let bytes = test_image 0xd503201f (repeat large_sig.datasize 0) in
+    let segment = set (set (set bytes 433 128) 448 0) 449 80 in set (set segment 668 0) 669 80
+
+pub larger_signature_fits :
+    is_valid_executable Destination.device (with_code_signature test_exec_macho large_sig expanded)
+    ≡ true
+unfolding flat_map matches_executable_bytes
+larger_signature_fits = refl
+
+pub changed_header_needs_new_proof : LoadedSlicesPreserved test_exec_macho large_sig expanded → ⊥
+unfolding flat_map
+changed_header_needs_new_proof kept =
+    let different : ◌≡◌ {A = ℕ} 128 64 = ap (λ bs. read_file_byte bs 433) kept.prefix_same in
+    omega only different
 
 pub signed_zero_meets_claim :
     MeetsClaim zero_defaults zero_program 0
       (λ _. zero_claim)
       Destination.device
-      (with_code_signature test_exec_macho test_sig signed_exec_bytes)
+      (with_code_signature test_exec_macho signature_slot signed_exec_bytes)
 signed_zero_meets_claim =
-    codesign_preserves_claim test_sig signed_exec_bytes signed_exec_preserves zero_is_verified
+    codesign_preserves_claim signature_slot signed_exec_bytes signed_exec_preserves zero_is_verified
       zero_is_compiled
 
 -- ## 5. Verified `MH_OBJECT` library reusing `RattleArm64Tests`
@@ -1783,13 +1754,13 @@ test_obj_macho = record {
   data_seg = mk_seg "__DATA" 0 0 0 0 0;
   linkedit = mk_seg "__LINKEDIT" 0 0 12 0 1;
   entryoff = 0;
+  requested_stack = 0;
   got = [];
   tlv_descriptors = [];
   tls_data_off = 0;
   tls_data_size = 0;
   tls_bss_size = 0;
   exports = [ record { name = "_copy_byte"; vmaddr = 4096 } ];
-  function_starts = [ 4096 ];
   code_signature = none;
 }
 
@@ -1845,6 +1816,9 @@ pub copy_library_export :
     × (sym_e.vmaddr % 4 ≡ 0)
     × Implements (RattleArm64.Processor.arm64 test_abi) copy_library_compiled.has_host_setting.1 0
 copy_library_export = library_implements_exports copy_library_compiled "_copy_byte" 0 refl
+
+abbrev test_sig : CodeSignature
+test_sig = record { dataoff = 12; datasize = 4 }
 
 abbrev pub signed_obj_bytes : List ℕ
 signed_obj_bytes = copy_code ++ [ 0xfa, 0xde, 0x0c, 0xc0 ]

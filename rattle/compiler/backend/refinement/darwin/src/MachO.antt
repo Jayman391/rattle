@@ -3,14 +3,16 @@
 
 -- 64-bit arm64 Mach-O image model with 16 KiB paging, W^X, TLS, GOT, and `LC_CODE_SIGNATURE`.
 
-from Prim.Native.Nat use bit_and, eq, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
-from Prim.Native.String use String, compare
-from RattleLanguage.Bytes use Range, in_range, overlap, range
-from RattleLanguage.Options use all
+from Prim.Native.Char use code
+from Prim.Native.Nat use bit_and, eq, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.String use String, [] as empty, compare, ◌∷◌ as cons
+from RattleArm64.Words use read_le
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from RattleLanguage.Options use all, is_some
 from native.Bool use eqb, leb, ltb
-from native.List use get_elem?, length
+from native.List use drop, get_elem?, get_or, length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
@@ -80,6 +82,11 @@ platform_id mac = 1
 platform_id device = 2
 platform_id simulator = 7
 
+-- Stage 0 imports the public os_sync_wait_on_address family unconditionally.
+abbrev pub runtime_min_os : Destination → ℕ
+runtime_min_os mac = 0x000e0400
+runtime_min_os _ = 0x00110400
+
 -- ## Segments, sections, GOT slots, TLS descriptors, and exports
 
 pub record Section64 : Type 0 where
@@ -145,13 +152,13 @@ pub record MachOFile : Type 0 where
   pub data_seg : Segment64
   pub linkedit : Segment64
   pub entryoff : ℕ
+  pub requested_stack : ℕ
   pub got : List GotSlot
   pub tlv_descriptors : List TlvDescriptor
   pub tls_data_off : ℕ
   pub tls_data_size : ℕ
   pub tls_bss_size : ℕ
   pub exports : List ExportSymbol
-  pub function_starts : List ℕ
   pub code_signature : Option CodeSignature
 
 -- ## Alignment, W^X, and Mach-O well-formedness invariants
@@ -169,8 +176,16 @@ is_page_aligned_seg seg =
 abbrev pub slice_fits : (total : ℕ) → Segment64 → Bool
 slice_fits total seg = leb seg.filesize seg.vmsize && leb (seg.fileoff + seg.filesize) total
 
-abbrev pub segments_disjoint : Segment64 → Segment64 → Bool
-segments_disjoint a b = not (overlap (seg_range a) (seg_range b))
+-- The linker puts the segments in the same order on disk and in memory.
+-- A segment consisting entirely of zero-fill has no file range.
+abbrev precedes : Segment64 → Segment64 → Bool
+precedes a b =
+    leb (a.vmaddr + a.vmsize) b.vmaddr
+    && eqb (b.fileoff % darwin_page_size) 0
+    && cond (eqb b.filesize 0) (eqb b.fileoff 0) (leb (a.fileoff + a.filesize) b.fileoff)
+
+abbrev permissions : Segment64 → ℕ → Bool
+permissions seg prot = eqb seg.maxprot prot && eqb seg.initprot prot
 
 -- No writable+executable permissions anywhere (W^X enforced on macOS & iOS).
 abbrev pub HasNoWritableCode : MachOFile → Type 0
@@ -195,7 +210,251 @@ is_non_interposed_got dc slot =
 
 -- File-level Mach-O byte lookup.
 abbrev pub read_file_byte : List ℕ → ℕ → ℕ
-read_file_byte bytes off = elim (get_elem? bytes off) [ some b ↦ b | none ↦ 0 ]
+read_file_byte bytes off = get_or bytes off 0
+
+-- Check the load commands in the order emitted by the arm64 linker. The
+-- segment and symbol records are witnesses, never a substitute for file bytes.
+abbrev pub word : List ℕ → ℕ → ℕ
+word bytes = read_le 4 (read_file_byte bytes)
+
+abbrev wide : List ℕ → ℕ → ℕ
+wide bytes = read_le 8 (read_file_byte bytes)
+
+abbrev words : List ℕ → List ℕ → Bool
+words _ [] = true
+words bytes (w ∷ more) = eqb (word bytes 0) w && words (drop 4 bytes) more
+
+abbrev named : List ℕ → String → Bool
+named [] _ = false
+named (b ∷ _) empty = eqb b 0
+named (b ∷ bs) (cons c rest) = ltb 0 b && eqb b (code c) && named bs rest
+
+abbrev segment_command : List ℕ → String → Segment64 → (flags : ℕ) → Bool
+segment_command cmd name seg flags =
+    let count = length seg.sections in
+    words cmd [ 0x19, 72 + 80 * count ]
+    && same_str seg.segname name
+    && named (drop 8 cmd) name
+    && eqb (wide cmd 24) seg.vmaddr
+    && eqb (wide cmd 32) seg.vmsize
+    && eqb (wide cmd 40) seg.fileoff
+    && eqb (wide cmd 48) seg.filesize
+    && words (drop 56 cmd) [ seg.maxprot, seg.initprot, count, flags ]
+
+abbrev section_command : List ℕ → Segment64 → Section64 → String → (align flags : ℕ) → Bool
+section_command cmd seg sec name align flags =
+    let bytes = drop 72 cmd in
+    same_str sec.sectname name
+    && same_str sec.segname seg.segname
+    && named bytes name
+    && named (drop 16 bytes) seg.segname
+    && eqb (wide bytes 32) sec.addr
+    && eqb (wide bytes 40) sec.size
+    && eqb sec.flags flags
+    && words (drop 48 bytes) [ sec.fileoff, align, 0, 0, flags, 0, 0, 0 ]
+    && is_inside (range sec.fileoff sec.size) (range seg.fileoff seg.filesize)
+    && eqb sec.addr (seg.vmaddr + sec.fileoff - seg.fileoff)
+    && eqb (sec.addr % 2 ^ align) 0
+
+-- DYLD_CHAINED_PTR_64_OFFSET binds in one page of __DATA_CONST. Each
+-- nonzero next field advances in four-byte units, even across unbound slots.
+mod _ (got imports symbols : List ℕ) (base size : ℕ) where
+  abbrev bindings : (ordinal off : ℕ) → List GotSlot → Bool
+  bindings _ _ [] = true
+  bindings ordinal off (slot ∷ rest) =
+      let pointer = wide got off in
+      let stride = pointer / 2 ^ 51 % 4096 in
+      let entry = word imports (4 * ordinal) in
+      leb (off + 8) size
+      && eqb slot.vmaddr (base + off)
+      && eqb pointer (2 ^ 63 + stride * 2 ^ 51 + ordinal)
+      && eqb (entry % 512) slot.dylib_ordinal
+      && named (drop (entry / 512) symbols) slot.symbol
+      && elim rest [
+        | [] ↦ eqb stride 0
+        | _ ∷ _ ↦ ltb 0 stride && bindings (suc ordinal) (off + 4 * stride) rest
+      ]
+
+abbrev chained_fixups : MachOFile → Section64 → (size : ℕ) → Bool
+chained_fixups f got size =
+    let fixups = take size (drop f.linkedit.fileoff f.bytes) in
+    let count = length f.got in
+    let pool = 80 + 4 * count in
+    -- dyld_chained_fixups_header, starts_in_image, then starts_in_segment.
+    ltb 0 count
+    && ltb pool size
+    && words fixups
+        [ 0, 32, 80, pool, count, 1, 0, 0, 5, 0, 0, 24, 0, 0, 24, darwin_page_size + 6 * 2 ^ 16 ]
+    && eqb (wide fixups 64) (got.addr - f.text.vmaddr)
+    && words (drop 72 fixups) [ 0, 1 ]
+    && eqb got.addr f.data_const.vmaddr
+    && leb got.size darwin_page_size
+    && bindings (drop got.fileoff f.bytes) (drop 80 fixups) (drop pool fixups) got.addr got.size 0 0
+        f.got
+
+abbrev payload_end : MachOFile → ℕ
+payload_end f = elim f.code_signature [
+  | none ↦ f.linkedit.fileoff + f.linkedit.filesize
+  | some sig ↦ sig.dataoff
+]
+
+-- Recognise one canonical ULEB128 and consume exactly the terminal payload.
+abbrev encodes_offset : List ℕ → ℕ → Bool
+encodes_offset [] _ = false
+encodes_offset [ b ] n = ltb n 128 && eqb b n
+encodes_offset (b ∷ more) n = leb 128 n && eqb b (128 + n % 128) && encodes_offset more (n / 128)
+
+-- Both names share the root edge "_". The two one-byte child offsets
+-- follow "main\0" and "_mh_execute_header\0", respectively.
+abbrev export_trie : List ℕ → ℕ → Bool
+export_trie trie entry =
+    let byte = read_file_byte trie in
+    let main = byte 12 in
+    let header = byte 32 in
+    let size = byte main in
+    eqb (byte 0) 0
+    && eqb (byte 1) 1
+    && named (drop 2 trie) "_"
+    && eqb (byte 4) 5
+    && eqb (byte 5) 0
+    && eqb (byte 6) 2
+    && named (drop 7 trie) "main"
+    && named (drop 13 trie) "_mh_execute_header"
+    && eqb main 33
+    && eqb header (main + size + 2)
+    && leb (header + 4) (length trie)
+    && eqb (byte (main + 1)) 0
+    && encodes_offset (take (size - 1) (drop (main + 2) trie)) entry
+    && eqb (byte (header - 1)) 0
+    && eqb (word trie header) 2
+
+abbrev exported_symbol :
+    (symbols strings : List ℕ) → ExportSymbol → String → (addr flags : ℕ) → Bool
+exported_symbol symbols strings sym name addr flags =
+    same_str sym.name name
+    && eqb sym.vmaddr addr
+    && named (drop (word symbols 0) strings) name
+    && eqb (word symbols 4) flags
+    && eqb (wide symbols 8) addr
+
+abbrev imports_match : (symbols strings : List ℕ) → List GotSlot → Bool
+imports_match _ _ [] = true
+imports_match symbols strings (slot ∷ slots) =
+    named (drop (word symbols 0) strings) slot.symbol
+    && eqb (word symbols 4) (1 + libsystem_ordinal * 2 ^ 24)
+    && eqb (wide symbols 8) 0
+    && imports_match (drop 16 symbols) strings slots
+
+-- The offsets are relative to the start of the four link-edit commands.
+abbrev link_commands : MachOFile → Section64 → List ℕ → Bool
+link_commands f got cmd =
+    let start = f.linkedit.fileoff in
+    let fixups_size = word cmd 12 in
+    let trie_size = word cmd 28 in
+    let syms = start + fixups_size + trie_size in
+    let count = 2 + length f.got in
+    let indirect = syms + 16 * count in
+    let strings = indirect + 4 * (got.size / 8) in
+    let nlist = drop syms f.bytes in
+    let names = take (word cmd 52) (drop strings f.bytes) in
+    words cmd [ 0x80000034, 16, start, fixups_size, 0x80000033, 16, start + fixups_size, trie_size,
+      2, 24, syms, count, strings ]
+    && ltb 0 trie_size
+    && leb (strings + word cmd 52) (payload_end f)
+    && words (drop 56 cmd)
+        [ 0xb, 80, 0, 0, 0, 2, 2, count - 2, 0, 0, 0, 0, 0, 0, indirect, got.size / 8, 0, 0, 0, 0 ]
+    && chained_fixups f got fixups_size
+    && export_trie (take trie_size (drop (start + fixups_size) f.bytes)) f.entryoff
+    && elim f.exports [
+      | [ header, main ] ↦
+          exported_symbol nlist names header "__mh_execute_header" f.text.vmaddr 0x10010f
+          && exported_symbol (drop 16 nlist) names main "_main" (f.text.vmaddr + f.entryoff) 0x10f
+          && imports_match (drop 32 nlist) names f.got
+      | _ ↦ false
+    ]
+
+-- codesign appends its command at the end of sizeofcmds. The layout
+-- check below independently verifies the count, position and payload.
+abbrev pub read_signature : List ℕ → Option CodeSignature
+read_signature bytes =
+    let last = drop (32 + word bytes 20 - 16) bytes in
+    cond (words last [ 0x1d, 16 ])
+      (some (record { dataoff = word last 8; datasize = word last 12 })) none
+
+abbrev signature_command : MachOFile → List ℕ → Bool
+signature_command f cmd = elim f.code_signature [
+  | none ↦ true
+  | some sig ↦
+      words cmd [ 0x1d, 16, sig.dataoff, sig.datasize ]
+      && leb f.linkedit.fileoff sig.dataoff
+      && ltb 0 sig.datasize
+      && eqb (sig.dataoff + sig.datasize) (length f.bytes)
+]
+
+abbrev launch_commands : MachOFile → List ℕ → Bool
+launch_commands f cmd =
+    words cmd [ 0xe, 32, 12 ]
+    && named (drop 12 cmd) dyld_path
+    && words (drop 32 cmd) [ 0x1b, 24 ]
+    && words (drop 56 cmd) [ 0x32, 32, platform_id f.destination ]
+    && leb (runtime_min_os f.destination) (word cmd 68)
+    && leb (word cmd 68) (word cmd 72)
+    && eqb (word cmd 76) 1
+    && words (drop 88 cmd) [ 0x2a, 16 ]
+    && words (drop 104 cmd) [ 0x80000028, 24 ]
+    && eqb (wide cmd 112) f.entryoff
+    && eqb (wide cmd 120) f.requested_stack
+    && words (drop 128 cmd) [ 0xc, 56, 24 ]
+    && named (drop 152 cmd) libsystem_path
+    && signature_command f (drop 184 cmd)
+
+unfoldable pub matches_executable_bytes : MachOFile → Bool
+matches_executable_bytes f =
+    let header = f.bytes in
+    let pagezero = drop 32 header in
+    let text = drop 72 pagezero in
+    let dc = drop 152 text in
+    let has_got : Bool = elim f.data_const.sections [ [] ↦ false | _ ∷ _ ↦ true ] in
+    let variables = drop (cond has_got 152 72) dc in
+    let link = drop 72 variables in
+    let commands = drop 72 link in
+    let signed = is_some f.code_signature in
+    let count = cond has_got 15 11 + cond signed 1 0 in
+    let size = cond has_got 840 624 + cond signed 16 0 in
+    all (λ b. ltb b 256) header
+    && words header [ f.magic, f.cputype, f.cpusubtype, f.filetype, count, size, f.flags, 0 ]
+    && words pagezero [ 0x19, 72 ]
+    && named (drop 8 pagezero) "__PAGEZERO"
+    && eqb (wide pagezero 24) 0
+    && eqb (wide pagezero 32) f.pagezero_size
+    && words (drop 40 pagezero) [ 0, 0, 0, 0, 0, 0, 0, 0 ]
+    && segment_command text "__TEXT" f.text 0
+    && elim f.text.sections [
+      | [ code_section ] ↦
+          section_command text f.text code_section "__text" 2 0x80000400
+          && leb (32 + size) code_section.fileoff
+          && is_inside (range f.entryoff 4) (range code_section.fileoff code_section.size)
+      | _ ↦ false
+    ]
+    && segment_command dc "__DATA_CONST" f.data_const 0x10
+    && segment_command variables "__DATA" f.data_seg 0
+    && eqb (length f.data_seg.sections) 0
+    && segment_command link "__LINKEDIT" f.linkedit 0
+    && eqb (length f.linkedit.sections) 0
+    && eqb (f.linkedit.fileoff + f.linkedit.filesize) (length header)
+    && leb f.linkedit.filesize f.linkedit.vmsize
+    && permissions f.linkedit vm_prot_read
+    && is_page_aligned_seg f.linkedit
+    && precedes f.data_seg f.linkedit
+    && elim f.data_const.sections [
+      | [] ↦ eqb (length f.got) 0 && eqb (length f.exports) 0 && launch_commands f commands
+      | [ got ] ↦
+          section_command dc f.data_const got "__got" 3 6
+          && eqb (got.size % 8) 0
+          && link_commands f got commands
+          && launch_commands f (drop 136 commands)
+      | _ ↦ false
+    ]
 
 abbrev pub is_valid_header : MachOFile → Bool
 is_valid_header f =
@@ -208,10 +467,7 @@ is_valid_executable dest f =
     is_valid_header f
     && eqb (platform_id f.destination) (platform_id dest)
     && eqb f.filetype mh_execute
-    && has_prot f.flags mh_noundefs
-    && has_prot f.flags mh_dyldlink
-    && has_prot f.flags mh_twolevel
-    && has_prot f.flags mh_pie
+    && eqb f.flags (mh_noundefs + mh_dyldlink + mh_twolevel + mh_pie)
     && same_str f.dylinker dyld_path
     && eqb (length f.dylibs) 1
     && elim (get_elem? f.dylibs 0) [ some d ↦ same_str d libsystem_path | none ↦ false ]
@@ -221,27 +477,35 @@ is_valid_executable dest f =
     && is_page_aligned_seg f.data_const
     && is_page_aligned_seg f.data_seg
     && leb f.pagezero_size f.text.vmaddr
-    && segments_disjoint f.text f.data_const
-    && segments_disjoint f.text f.data_seg
-    && segments_disjoint f.data_const f.data_seg
-    && slice_fits (length f.bytes) f.text
-    && slice_fits (length f.bytes) f.data_const
-    && slice_fits (length f.bytes) f.data_seg
-    && ltb f.entryoff f.text.vmsize
+    && eqb f.text.fileoff 0
+    && precedes f.text f.data_const
+    && precedes f.text f.data_seg
+    && precedes f.data_const f.data_seg
+    && slice_fits f.linkedit.fileoff f.text
+    && slice_fits f.linkedit.fileoff f.data_const
+    && slice_fits f.linkedit.fileoff f.data_seg
+    && leb (f.tls_data_off + f.tls_data_size) f.linkedit.fileoff
+    && leb (f.entryoff + 4) f.text.filesize
     && eqb (f.entryoff % 4) 0
-    && has_prot f.text.initprot vm_prot_read
-    && has_prot f.text.initprot vm_prot_exec
-    && not (has_prot f.text.initprot vm_prot_write)
-    && not (has_prot f.text.maxprot vm_prot_write)
-    && has_prot f.data_const.initprot vm_prot_read
-    && not (has_prot f.data_const.initprot vm_prot_exec)
-    && not (has_prot f.data_const.maxprot vm_prot_exec)
-    && has_prot f.data_seg.initprot vm_prot_read
-    && has_prot f.data_seg.initprot vm_prot_write
-    && not (has_prot f.data_seg.initprot vm_prot_exec)
-    && not (has_prot f.data_seg.maxprot vm_prot_exec)
+    && permissions f.text (vm_prot_read + vm_prot_exec)
+    && permissions f.data_const (vm_prot_read + vm_prot_write)
+    && permissions f.data_seg (vm_prot_read + vm_prot_write)
     && all (is_non_interposed_got f.data_const) f.got
-    && all (λ (d : TlvDescriptor). in_range (seg_range f.data_seg) d.vmaddr) f.tlv_descriptors
+    && eqb (length f.tlv_descriptors) 0
+    && eqb f.tls_data_size 0
+    && leb (f.data_seg.filesize + f.tls_bss_size) f.data_seg.vmsize
+    && matches_executable_bytes f
+
+pub byte_bound : (f : MachOFile)
+    → matches_executable_bytes f ≡ true
+    → (off : ℕ) → read_file_byte f.bytes off < 256
+unfolding matches_executable_bytes
+byte_bound f checked = go f.bytes (grind_qf only checked)
+  where
+    go : (bs : List ℕ) → all (λ b. ltb b 256) bs ≡ true → (off : ℕ) → read_file_byte bs off < 256
+    go [] _ _ = omega
+    go (_ ∷ _) all_bytes zero = grind_qf only all_bytes
+    go (_ ∷ bs) all_bytes (suc off) = go bs (grind_qf only all_bytes) off
 
 abbrev pub is_valid_object : MachOFile → Bool
 is_valid_object f =
@@ -257,11 +521,13 @@ is_valid_object f =
 -- Replacing or attaching an `LC_CODE_SIGNATURE` inside `__LINKEDIT` preserves every code/data
 -- segment, GOT binding, TLV descriptor, entry point, and export symbol.
 abbrev pub with_code_signature : MachOFile → CodeSignature → List ℕ → MachOFile
-with_code_signature f sig new_linkedit_bytes = record f {
-  bytes = new_linkedit_bytes;
-  linkedit = record f.linkedit { filesize = sig.dataoff + sig.datasize - f.linkedit.fileoff };
-  code_signature = some sig;
-}
+with_code_signature f sig new_bytes =
+    let size = sig.dataoff + sig.datasize - f.linkedit.fileoff in
+    record f {
+      bytes = new_bytes;
+      linkedit = record f.linkedit { filesize = size; vmsize = align_up_16k size };
+      code_signature = some sig;
+    }
 
 pub codesign_preserves_segments : (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
     → let signed = with_code_signature f sig new_bytes in
@@ -282,11 +548,10 @@ pub codesign_preserves_wx : (f : MachOFile) (sig : CodeSignature) (new_bytes : L
     → HasNoWritableCode (with_code_signature f sig new_bytes)
 codesign_preserves_wx _ _ _ wx = wx
 
--- If `new_bytes` preserves the file slices of `__TEXT`, `__DATA_CONST`, and `__DATA`,
--- then `is_valid_executable` holds after code signing as well.
+-- Recheck the signed bytes, including the actual LC_CODE_SIGNATURE command.
 pub codesign_preserves_valid_exec :
     (dest : Destination) (f : MachOFile) (sig : CodeSignature) (new_bytes : List ℕ)
-    → leb (length f.bytes) (length new_bytes) ≡ true
+    → matches_executable_bytes (with_code_signature f sig new_bytes) ≡ true
     → is_valid_executable dest f ≡ true
     → is_valid_executable dest (with_code_signature f sig new_bytes) ≡ true
-codesign_preserves_valid_exec dest f sig new_bytes grew valid = grind_qf only (grew, valid)
+codesign_preserves_valid_exec dest f sig new_bytes checked valid = grind_qf only (checked, valid)

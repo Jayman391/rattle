@@ -7,18 +7,20 @@
 from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String, ◌++◌
 from RattleArm64.Step use Registers
-from RattleArm64.Words use empty_flags, write_le
+from RattleArm64.Words use empty_flags, write_le, write_le_outside
 from RattleDarwin.Rows use DarwinRow, darwin_rows
 from RattleDarwinProcess.MachO use
-    GotSlot, MachOFile, Segment64, align_up_16k, darwin_page_size, has_prot, read_file_byte,
-    same_str, vm_prot_exec, vm_prot_read, vm_prot_write
+    GotSlot, MachOFile, Segment64, align_up_16k, darwin_page_size, has_prot, is_non_interposed_got,
+    read_file_byte, same_str, vm_prot_exec, vm_prot_read, vm_prot_write
 from RattleLanguage.Bytes use Range, in_range, overlap, range
+from RattleLanguage.Options use all, find, is_some
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
+from std.Logic use inl
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use refl, ◌∙◌, ◌≡◌
 
 -- ## Page permissions (enforcing W^X)
 
@@ -65,6 +67,7 @@ pub data LibSysSym : Type 0 where
   sym_ulock_wake : LibSysSym
   sym_os_sync_wait : LibSysSym
   sym_os_sync_wait_deadline : LibSysSym
+  sym_os_sync_wait_timeout : LibSysSym
   sym_os_sync_wake_any : LibSysSym
   sym_os_sync_wake_all : LibSysSym
   sym_sched_yield : LibSysSym
@@ -93,6 +96,7 @@ libsys_name sym_ulock_wait2 = "___ulock_wait2"
 libsys_name sym_ulock_wake = "___ulock_wake"
 libsys_name sym_os_sync_wait = "_os_sync_wait_on_address"
 libsys_name sym_os_sync_wait_deadline = "_os_sync_wait_on_address_with_deadline"
+libsys_name sym_os_sync_wait_timeout = "_os_sync_wait_on_address_with_timeout"
 libsys_name sym_os_sync_wake_any = "_os_sync_wake_by_address_any"
 libsys_name sym_os_sync_wake_all = "_os_sync_wake_by_address_all"
 libsys_name sym_sched_yield = "_sched_yield"
@@ -120,38 +124,22 @@ find_posix_row idx (r ∷ rest) name =
     cond (same_str name ("_" ++ r.name)) (some (sym_posix_row idx))
       (find_posix_row (suc idx) rest name)
 
+-- The two return trampolines are internal. Neither is a dylib export.
+abbrev pub fixed_imports : List LibSysSym
+fixed_imports = [ sym_mmap, sym_munmap, sym_mprotect, sym_pthread_create, sym_pthread_detach,
+    sym_pthread_self, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake, sym_os_sync_wait,
+    sym_os_sync_wait_deadline, sym_os_sync_wake_any, sym_os_sync_wake_all, sym_sched_yield,
+    sym_tlv_bootstrap, sym_error, sym_exit, sym_abort, sym_clock_gettime, sym_read, sym_write,
+    sym_open, sym_close, sym_os_sync_wait_timeout ]
+
 abbrev pub lookup_libsys_name : String → Option LibSysSym
-lookup_libsys_name name = cond (same_str name "__rattle_main_exit") (some sym_main_return_exit) (
-    cond (same_str name "__rattle_pthread_exit") (some sym_pthread_exit) (
-      cond (same_str name "_mmap") (some sym_mmap) (
-        cond (same_str name "_munmap") (some sym_munmap) (
-          cond (same_str name "_mprotect") (some sym_mprotect) (
-            cond (same_str name "_pthread_create") (some sym_pthread_create) (
-              cond (same_str name "_pthread_detach") (some sym_pthread_detach) (
-                cond (same_str name "_pthread_self") (some sym_pthread_self) (
-                  cond (same_str name "___ulock_wait") (some sym_ulock_wait) (
-                    cond (same_str name "___ulock_wait2") (some sym_ulock_wait2) (
-                      cond (same_str name "___ulock_wake") (some sym_ulock_wake) (
-                        cond (same_str name "_os_sync_wait_on_address") (some sym_os_sync_wait) (
-                          cond (same_str name "_os_sync_wait_on_address_with_deadline")
-                            (some sym_os_sync_wait_deadline)
-                            (cond (same_str name "_os_sync_wake_by_address_any")
-                              (some sym_os_sync_wake_any)
-                              (cond (same_str name "_os_sync_wake_by_address_all")
-                                (some sym_os_sync_wake_all)
-                                (cond (same_str name "_sched_yield") (some sym_sched_yield) (
-                                  cond (same_str name "__tlv_bootstrap") (some sym_tlv_bootstrap) (
-                                    cond (same_str name "___error") (some sym_error) (
-                                      cond (same_str name "__exit") (some sym_exit) (
-                                        cond (same_str name "_abort") (some sym_abort) (
-                                          cond (same_str name "_clock_gettime")
-                                            (some sym_clock_gettime)
-                                            (cond (same_str name "_read") (some sym_read) (
-                                              cond (same_str name "_write") (some sym_write) (
-                                                cond (same_str name "_open") (some sym_open) (
-                                                  cond (same_str name "_close") (some sym_close) (
-                                                    find_posix_row 0 darwin_rows
-                                                      name)))))))))))))))))))))))))
+lookup_libsys_name name = elim (find (λ s. same_str name (libsys_name s)) fixed_imports) [
+  | some s ↦ some s
+  | none ↦ find_posix_row 0 darwin_rows name
+]
+
+abbrev pub imports_resolve : List GotSlot → Bool
+imports_resolve = all λ slot. is_some (lookup_libsys_name slot.symbol)
 
 pub record TrampolineTable : Type 0 where
   pub island : Range  -- 16 KiB-aligned R-X region disjoint from user segments
@@ -192,15 +180,33 @@ load_segment_bytes file_bytes seg slide base addr =
         cond (ltb off seg.filesize) (read_file_byte file_bytes (seg.fileoff + off)) 0)
       (base addr)
 
--- Resolve GOT slots in `__DATA_CONST` to non-interposed `libSystem` trampoline addresses.
+-- A valid launch requires imports_resolve, which rules out the missing case.
+abbrev target_address : TrampolineTable → GotSlot → ℕ
+target_address table slot = elim (lookup_libsys_name slot.symbol) [
+  | some s ↦ table.addr_of s
+  | none ↦ 0
+]
+
 abbrev pub bind_got_slots : TrampolineTable → (slide : ℕ) → List GotSlot → (ℕ → ℕ) → ℕ → ℕ
 bind_got_slots _ _ [] base = base
 bind_got_slots table slide (slot ∷ rest) base =
-    let target : ℕ = elim (lookup_libsys_name slot.symbol) [
-      | some s ↦ table.addr_of s
-      | none ↦ 0
-    ] in
-    bind_got_slots table slide rest (write_le 8 target (slide + slot.vmaddr) base)
+    bind_got_slots table slide rest
+      (write_le 8 (target_address table slot) (slide + slot.vmaddr) base)
+
+-- A chained fixup can change only a word in __DATA_CONST.
+pub before_got :
+    (table : TrampolineTable) (slide : ℕ) (dc : Segment64) (slots : List GotSlot) (ram : ℕ → ℕ)
+    (addr : ℕ)
+    → all (is_non_interposed_got dc) slots ≡ true
+    → addr < slide + dc.vmaddr
+    → bind_got_slots table slide slots ram addr ≡ ram addr
+before_got _ _ _ [] _ _ _ _ = refl
+before_got table slide dc (slot ∷ rest) ram addr bound earlier =
+    let target = target_address table slot in
+    before_got table slide dc rest (write_le 8 target (slide + slot.vmaddr) ram) addr
+      (grind_qf only bound) earlier
+    ∙ write_le_outside 8 target (slide + slot.vmaddr) addr ram
+        (inl (grind_qf only (bound, earlier)))
 
 -- Initial loaded image state before `_main` executes: `__DATA_CONST` is already sealed `R--`!
 pub record LoadedMachO : Type 0 where

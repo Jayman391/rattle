@@ -3,7 +3,7 @@
 
 -- Formal and executable smoke tests for `RattleMiniArm64`.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.Nat use bit_or-bitwise, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
 from Prim.Native.String use String
 from Rattle.base.specs.Item use item_id
 from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
@@ -11,11 +11,21 @@ from Rattle.object.specs.Contents use size_of as contents_size
 from Rattle.object.specs.Object use Definition, symbol_of
 from Rattle.object.types use
     MapPages, Overflow, Panic, RemapPages, Spawn, Start, UnmapPages, Wait, Wake,
-    symbol-Runtime as Runtime
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from RattleArm64.Decode use decode
+from RattleArm64.Step use Registers, Step as A64Step, advance, read_xzr, write_xzr
+from RattleArm64.Syntax use logical_shift, op_orr
+from RattleArm64.Words use lsl
 from RattleDarwin.Rows use DarwinRow, darwin_rows, pointer_r, wide_r, zero_r
 from RattleDarwin.SystemCalls use same_name
+from RattleDarwinProcess.Dyld use imports_resolve, main_registers
 from RattleDarwinProcess.MachO use
-    HasNoWritableCode, MachOFile, darwin_page_size, is_valid_executable, mac
+    Destination, HasNoWritableCode, MachOFile, darwin_page_size, device, is_valid_executable, mac,
+    matches_executable_bytes, simulator, word
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, fetch_exec_word,
+    fetch_text_word, init_process, is_valid_launch, ready, set_task, stays, step_then
+from RattleLanguage.Options use all, any, bind, find, is_some
 from RattleLanguage.Syntax use
     Constants, Function, Generics, Static, StaticId, ThreadLocal, Ty, add, aggregate_constant, arm,
     assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, deref, eq, exit,
@@ -23,7 +33,6 @@ from RattleLanguage.Syntax use
     otherwise, raw_pointer, return, scalar_constant, skip, static_constant, static_pointer, store,
     switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u64, u8, unary,
     unmap_pages, wrapping, ◌⨾◌
-from RattleLanguage.Options use all, any, bind, find, is_some
 from RattleLanguage.Target use apple_arm64
 from RattleLemmas.Digits use to_le_bytes
 from RattleLemmas.Lists use flat_map
@@ -36,29 +45,30 @@ from RattleMini.Symbols use symbol_at
 from RattleMiniArm64.Code use bytes_of, is_valid, jump_back, mov64_fixed, size_of
 from RattleMiniArm64.Control use compiled
 from RattleMiniArm64.Directory use
-    Batches, Entries, Entry, Hints, Sizes, batch, entry, hash, no_entries, same_symbol, start_of
-from RattleMiniArm64.Linker use piece_count
+    Batches, Entries, Entry, Hints, Sizes, batch, entry, file_end, hash, no_entries, offset_of,
+    same_symbol, start_of, text_end
+from RattleMiniArm64.Linker use bytes_from_pieces, piece_count
 from RattleMiniArm64.MachO use
-    bound_names, got_slot_index, header_page, linkedit_layout, macho_file_from
+    bound_names, got_page_bytes, got_slot_index, header_page, linkedit_layout, macho_file_from
 from RattleMiniArm64.Program use anywhere, piece as program_piece, usual_config
 from RattleMiniArm64.Runtime use
     posix_syscall_code, runtime_definitions, test_success, wait_code, wake_code
 from RattleMiniArm64.Survey use dummy_sizes
 from native.Bool use eqb, leb, ltb
-from native.List use length, replicate, take
+from native.List use length, replicate, set, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
-from std.Path use refl, ◌≡◌
+from std.Path use fun_ext, refl, subst, sym, ◌≡◌
 
 -- ---- Imports
 
 -- The runtime calls each of these through its GOT slot.
 pub runtime_imports_are_bound :
-    all (λ (name : String). is_some (got_slot_index name))
-      [ "_mmap", "_munmap", "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
-        "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
-        "_write", "_open", "_fcntl", "_getcwd" ]
+    all (λ (name : String). is_some (got_slot_index name)) [ "_mmap", "_munmap",
+      "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
+      "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
+      "_write", "_open", "_fcntl", "_getcwd" ]
     ≡ true
 runtime_imports_are_bound = refl
 
@@ -72,29 +82,37 @@ abbrev words : List ℕ → List ℕ
 words = flat_map (to_le_bytes w32)
 
 -- `sxtw x0, w0; cmn x0, #1`
-pub int_failure_is_sign_extended :
-    bytes_of (test_success zero_r) ≡ words [ 0x93407c00, 0xb100041f ]
-unfolding RattleMini.Code.bytes_before RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before Rattle.object.specs.Code.little_endian
+pub int_failure_is_sign_extended : bytes_of (test_success zero_r) ≡ words [ 0x93407c00, 0xb100041f ]
+unfolding RattleMini.Code.bytes_before RattleMini.Code.◌++◌ RattleMini.Code.parts_of
+    RattleMiniArm64.Code.emit RattleMini.Code.before Rattle.object.specs.Code.little_endian
 int_failure_is_sign_extended = refl
 
 -- `cmn x0, #1`
 pub long_failure_is_minus_one : bytes_of (test_success wide_r) ≡ words [ 0xb100041f ]
-unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit Rattle.object.specs.Code.little_endian
+unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit
+    Rattle.object.specs.Code.little_endian
 long_failure_is_minus_one = refl
 
 -- `cmp x0, #0`
 pub pointer_failure_is_null : bytes_of (test_success pointer_r) ≡ words [ 0xf100001f ]
-unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit Rattle.object.specs.Code.little_endian
+unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit
+    Rattle.object.specs.Code.little_endian
 pointer_failure_is_null = refl
 
 abbrev opening : Option (List ℕ)
-opening = bind (find (λ (r : DarwinRow). same_name r.name "open") darwin_rows) λ r.
-    some (take 16 (bytes_of (posix_syscall_code dummy_sizes 0 r)))
+opening =
+    bind (find (λ (r : DarwinRow). same_name r.name "open") darwin_rows)
+      λ r. some (take 16 (bytes_of (posix_syscall_code dummy_sizes 0 r)))
 
 -- The frame, then `sub sp, sp, #16; str x2, [sp]`: `open`'s mode is variadic.
 pub open_mode_is_on_the_stack :
     opening ≡ some (words [ 0xd10043ff, 0xa9007bfd, 0xd10043ff, 0xf90003e2 ])
-unfolding RattleMini.Code.bytes_before posix_syscall_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.sub_imm RattleMiniArm64.Code.store_at RattleMiniArm64.Runtime.load_got_at RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.add_imm RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Code.jump Rattle.object.specs.Code.little_endian
+unfolding RattleMini.Code.bytes_before posix_syscall_code RattleMini.Code.◌++◌
+    RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before
+    RattleMiniArm64.Code.sub_imm RattleMiniArm64.Code.store_at RattleMiniArm64.Runtime.load_got_at
+    RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.add_imm
+    RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Code.jump
+    Rattle.object.specs.Code.little_endian
 open_mode_is_on_the_stack = refl
 
 -- The frame, then `mov x5, x3; uxtb w6, w2; ubfx x1, x1, #0, #32; mov x2, #4; mov x3, #0;
@@ -103,14 +121,22 @@ pub wait_passes_a_32_bit_value :
     take 36 (bytes_of (wait_code dummy_sizes 0))
     ≡ words [ 0xd10043ff, 0xa9007bfd, 0xaa0303e5, 0x53001c46, 0xd3407c21, 0xd2800082, 0xd2800003,
         0xd2800404, 0xf10000df ]
-unfolding RattleMini.Code.bytes_before wait_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump Rattle.object.specs.Code.little_endian
+unfolding RattleMini.Code.bytes_before wait_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of
+    RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if
+    RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at
+    RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump
+    Rattle.object.specs.Code.little_endian
 wait_passes_a_32_bit_value = refl
 
 -- The frame, then `cmp x1, #1; mov x1, #4; mov x2, #0`.
 pub wake_passes_a_32_bit_size :
     take 20 (bytes_of (wake_code dummy_sizes 0))
     ≡ words [ 0xd10043ff, 0xa9007bfd, 0xf100043f, 0xd2800081, 0xd2800002 ]
-unfolding RattleMini.Code.bytes_before wake_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump Rattle.object.specs.Code.little_endian
+unfolding RattleMini.Code.bytes_before wake_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of
+    RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if
+    RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at
+    RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump
+    Rattle.object.specs.Code.little_endian
 wake_passes_a_32_bit_size = refl
 
 -- ---- Multi-function smoke test program
@@ -238,8 +264,9 @@ fn_main = record {
       ⨾ store (deref (copy 9) (int u8)) (copy 10)
       ⨾ assign 11 (load (deref (copy 9) (int u8)))
       ⨾ assign 12 (intrinsic unmap_pages [ copy 9, constant (int u64) 16384 ])
-      ⨾ assign 13 (intrinsic (system_call "fcntl")
-          [ constant (int u64) 1, constant (int u64) 0, constant (int u64) 100 ])
+      ⨾ assign 13 (
+          intrinsic (system_call "fcntl")
+            [ constant (int u64) 1, constant (int u64) 0, constant (int u64) 100 ])
       ⨾ assign 14 (binary ne (int u64) (copy 13) (constant (int u64) 100))
       ⨾ mir_cond (copy 14) (return (constant (int u8) 2) ⨾ skip) skip
       ⨾ assign 15 (intrinsic (system_call "dup") [ constant (int u64) 9999 ])
@@ -328,21 +355,25 @@ abbrev rt_size : Item → ℕ
 rt_size item = find_rt_size item smoke_rt_defs
 
 abbrev smoke_text_items : List (Item × ℕ)
-smoke_text_items = sort_items ([
-  (function_item (record { id = 0; generic_args = [] }), fn_size 0),
-  (function_item (record { id = 1; generic_args = [] }), fn_size 1),
-  (function_item (record { id = 2; generic_args = [] }), fn_size 2),
-  (routine_item Start, rt_size (routine_item Start)),
-  (routine_item Panic, rt_size (routine_item Panic)),
-  (routine_item Overflow, rt_size (routine_item Overflow)),
-  (routine_item MapPages, rt_size (routine_item MapPages)),
-  (routine_item UnmapPages, rt_size (routine_item UnmapPages)),
-  (routine_item RemapPages, rt_size (routine_item RemapPages)),
-  (routine_item Spawn, rt_size (routine_item Spawn)),
-  (routine_item Wait, rt_size (routine_item Wait)),
-  (routine_item Wake, rt_size (routine_item Wake)),
-] ++ map (λ id. (routine_item (Runtime.SystemCall id), rt_size (routine_item (Runtime.SystemCall id))))
-  smoke_calls)
+smoke_text_items = sort_items (
+    [
+      (function_item (record { id = 0; generic_args = [] }), fn_size 0),
+      (function_item (record { id = 1; generic_args = [] }), fn_size 1),
+      (function_item (record { id = 2; generic_args = [] }), fn_size 2),
+      (routine_item Start, rt_size (routine_item Start)),
+      (routine_item Panic, rt_size (routine_item Panic)),
+      (routine_item Overflow, rt_size (routine_item Overflow)),
+      (routine_item MapPages, rt_size (routine_item MapPages)),
+      (routine_item UnmapPages, rt_size (routine_item UnmapPages)),
+      (routine_item RemapPages, rt_size (routine_item RemapPages)),
+      (routine_item Spawn, rt_size (routine_item Spawn)),
+      (routine_item Wait, rt_size (routine_item Wait)),
+      (routine_item Wake, rt_size (routine_item Wake)),
+    ]
+    ++ map
+        (λ id.
+          (routine_item (Runtime.SystemCall id), rt_size (routine_item (Runtime.SystemCall id))))
+        smoke_calls)
 
 abbrev total_text_size : List (Item × ℕ) → ℕ
 total_text_size [] = 0
@@ -402,8 +433,80 @@ jump_back_valid = refl
 pub smoke_piece_count : ℕ
 smoke_piece_count = piece_count smoke_hints
 
-pub smoke_piece : (index : ℕ) → Option (List ℕ)
-smoke_piece = program_piece smoke_source smoke_ids smoke_hints mac
+pub smoke_piece : Destination → (index : ℕ) → Option (List ℕ)
+smoke_piece = program_piece smoke_source smoke_ids smoke_hints
+
+pub smoke_layout : ℕ × ℕ
+smoke_layout = (smoke_sizes.text, offset_of smoke_hints (Symbol.Runtime Start))
+
+abbrev pub smoke_image : Destination → (layout : ℕ × ℕ) → List (List ℕ) → MachOFile
+smoke_image dest layout chunks =
+    macho_file_from dest (record smoke_sizes { text = layout.0 }) smoke_wanted layout.1
+      (bytes_from_pieces chunks)
+
+-- The first three instructions of Runtime.start_code save argc, argv and
+-- envp in X19..X21 before the relocation loop clobbers the argument registers.
+abbrev save_arg : (index : ℕ) → Registers → Registers
+save_arg index r = advance (write_xzr true (19 + index) (read_xzr r index) r)
+
+mod _ (file : MachOFile) (launch : DarwinLaunch) where
+  abbrev initial : Registers
+  initial =
+      main_registers (init_process file launch).loaded (length launch.args) launch.argv_addr
+        launch.envp_addr launch.sp_init
+
+  abbrev at_regs : Registers → DarwinProcess
+  at_regs r = record (init_process file launch) { tasks = set_task 0 (ready r) λ _. absent }
+
+  abbrev pub after_args : DarwinProcess
+  after_args = at_regs (save_arg 2 (save_arg 1 (save_arg 0 initial)))
+
+  mod _ (dest : Destination) (valid : is_valid_launch dest file launch ≡ true) where
+    save_step : (r : Registers) (index offset opcode : ℕ)
+        → r.pc ≡ launch.slide + file.text.vmaddr + offset
+        → offset % 4 ≡ 0
+        → offset + 4 ≤ file.text.filesize
+        → word file.bytes offset ≡ opcode
+        → decode opcode ≡ some (logical_shift true op_orr false lsl index 0 31 (19 + index))
+        → DarwinStep (at_regs r) (advancing 0) (at_regs (save_arg index r))
+    save_step r index offset opcode pc aligned fits bytes decoded =
+        let start = at_regs r in
+        let (outside, fetched) = fetch_text_word dest file launch valid offset aligned fits in
+        let fetch : fetch_exec_word start r.pc ≡ some opcode = rw (pc, sym bytes) fetched in
+        let instr = logical_shift true op_orr false lsl index 0 31 (19 + index) in
+        let after = save_arg index r in
+        let same : set_task 0 (ready after) start.tasks ≡ (at_regs after).tasks =
+          fun_ext λ tid. grind_qf in
+        subst (λ tasks. DarwinStep start (advancing 0) (record start { tasks = tasks })) same
+          (DarwinStep.exec_user 0 r opcode instr
+            (record { registers = after; bytes = start.mem.ram }) start.mem refl refl
+            (rw pc outside) fetch decoded
+            (A64Step.retires opcode instr (grind_qf only fetch) decoded
+              (grind_qf only (bit_or-bitwise 0 (read_xzr r index))))
+            refl)
+
+pub save_arguments : (dest : Destination) (file : MachOFile)
+    → file.entryoff + 12 ≤ file.text.filesize
+    → word file.bytes file.entryoff ≡ 0xaa0003f3
+    → word file.bytes (file.entryoff + 4) ≡ 0xaa0103f4
+    → word file.bytes (file.entryoff + 8) ≡ 0xaa0203f5
+    → (launch : DarwinLaunch) → is_valid_launch dest file launch ≡ true
+    → Reachable (init_process file launch) (after_args file launch)
+save_arguments dest file fits first second third launch valid =
+    let r = initial file launch in
+    let r1 = save_arg 0 r in
+    let r2 = save_arg 1 r1 in
+    let entry = file.entryoff in
+    let step0 =
+      save_step file launch dest valid r 0 entry _ refl (grind_qf only valid) (omega only fits)
+        first refl in
+    let step1 =
+      save_step file launch dest valid r1 1 (entry + 4) _ (grind_qf only (valid, fits))
+        (grind_qf only valid) (omega only fits) second refl in
+    let step2 =
+      save_step file launch dest valid r2 2 (entry + 8) _ (grind_qf only (valid, fits))
+        (grind_qf only valid) (omega only fits) third refl in
+    step_then step0 (step_then step1 (step_then step2 stays))
 
 -- ---- Mach-O header & metadata validity checks
 
@@ -421,29 +524,63 @@ test_sizes = record {
 abbrev test_calls : ℕ → Bool
 test_calls = eqb (call_id "write")
 
-abbrev test_macho : MachOFile
-test_macho =
+abbrev test_macho : Destination → MachOFile
+test_macho dest =
     let le = linkedit_layout test_sizes test_calls 16384 in
-    let dummy_bytes =
-      header_page mac test_sizes test_calls 16384
-      ++ replicate
-          (RattleMiniArm64.Directory.file_end test_sizes - darwin_page_size + length le.bytes) 0 in
-    macho_file_from mac test_sizes test_calls 16384 dummy_bytes
+    let bytes =
+      header_page dest test_sizes test_calls 16384
+      ++ replicate (text_end test_sizes - darwin_page_size) 0
+      ++ got_page_bytes test_calls
+      ++ replicate (file_end test_sizes - text_end test_sizes - darwin_page_size) 0
+      ++ le.bytes in
+    macho_file_from dest test_sizes test_calls 16384 bytes
 
 -- The runtime's 8 imports and `_write`, in slot order.
-pub only_made_calls_are_bound :
-    bound_names test_calls
-    ≡ [ "_mmap", "_munmap", "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
-        "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
-        "_write" ]
+pub only_made_calls_are_bound : bound_names test_calls ≡ [ "_mmap", "_munmap",
+    "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
+    "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit", "_write" ]
 unfolding Rattle.base.specs.Item.child_id
 only_made_calls_are_bound = refl
 
-pub test_macho_valid : is_valid_executable mac test_macho ≡ true
+pub test_macho_valid :
+    (is_valid_executable mac (test_macho mac) ≡ true)
+    × (is_valid_executable device (test_macho device) ≡ true)
+    × (is_valid_executable simulator (test_macho simulator) ≡ true)
+    × (imports_resolve (test_macho mac).got ≡ true)
 unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
-test_macho_valid = refl
+    matches_executable_bytes
+test_macho_valid = (refl, refl, refl, refl)
 
-pub test_macho_wx_free : HasNoWritableCode test_macho
+abbrev changed : (off value : ℕ) → Bool
+changed off value =
+    let file = test_macho mac in
+    is_valid_executable mac (record file { bytes = set file.bytes off value })
+
+-- Corrupt a chain stride, clear the bind bit, change the library ordinal
+-- and rename the first import in the string pool.
+pub rejects_corrupt_bindings :
+    let got = text_end test_sizes in
+    let imports = file_end test_sizes + 80 in
+    (changed (got + 6) 0 ≡ false)
+    × (changed (got + 7) 0 ≡ false)
+    × (changed imports 2 ≡ false)
+    × (changed (imports + 4 * 9 + 1) 0 ≡ false)
+unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
+    matches_executable_bytes
+rejects_corrupt_bindings = (refl, refl, refl, refl)
+
+-- The second edge starts with the second underscore of __mh_execute_header.
+pub rejects_corrupt_exports :
+    let le = linkedit_layout test_sizes test_calls 16384 in
+    (changed (le.trie_off + 13) 109 ≡ false)
+    × (changed (le.symoff + 24) 4 ≡ false)
+    × (changed (le.stroff + 2) 109 ≡ false)
+unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
+    matches_executable_bytes
+rejects_corrupt_exports = (refl, refl, refl)
+
+pub test_macho_wx_free : HasNoWritableCode (test_macho mac)
+unfolding header_page replicate
 test_macho_wx_free = (refl, refl, refl, refl, refl, refl, refl, refl)
 
 pub test_linkedit_fits :
