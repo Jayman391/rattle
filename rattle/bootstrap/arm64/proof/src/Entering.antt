@@ -35,7 +35,7 @@ from RattleFunction.Simulation use
     Reaches, State, aborts, after_instruction, arrives, assumes, by_step, faults, plain_rights
 from RattleInstances.Program use or_instance
 from RattleInstances.Thread use ThreadStep, reserves
-from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Bytes use same_type_iff
 from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
 from RattleLanguage.Syntax use Function, FunctionId, local_types, stack_overflow, type_overflow
@@ -60,8 +60,8 @@ from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Control use RunsBody, Stop, body_runs, resume, supports_body
 from RattleMiniArm64Proof.Decode use rt_add_sub_imm
 from RattleMiniArm64Proof.Host use
-    DirectCallsLinked, HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, RuntimeLinked,
-    arguments_end_arm64, mini_abi, slot_word_arm64
+    HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, Linkage, arguments_end_arm64, mini_abi,
+    slot_word_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, HasRegisters, HasValue, HoldsAt, IsFrame, IsLaidOut,
     PreparedFunction, Ready, command_finishes, compiled_body, encoding_in, entry_cpu, frame_pointer,
@@ -1131,10 +1131,8 @@ abbrev pub SupportedFunction : {image_base : ℕ} {host : Host image_base} {call
     → PreparedFunction host callee
     → Type 0
 SupportedFunction {host} prepared =
-    (links : Option (DirectCallsLinked host)) × (routines : Option (RuntimeLinked host))
-    × (supports_body prepared.context prepared.plan host.places (is_some links) (is_some routines)
-          prepared.f.body
-        ≡ true)
+    (links : Linkage host) × (supports_body prepared.context prepared.plan links prepared.f.body
+      ≡ true)
 
 -- Recover the layout from the function at the entry address.
 pub compiled_simulates :
@@ -1157,7 +1155,7 @@ pub compiled_simulates :
           (IsExit (arm64 (mini_abi image_base host.places)) host.setting site start)
 unfolding prologue open_frame
 compiled_simulates {image_base} host site offset start placed entered pc way linked
-      (links, routines, supported) =
+      (links, supported) =
     let code = (compiled_body host site.callee offset placed).2 in
     let regs = start.cpu.registers in
     let limit = regs.x r_limit + 16 + prepared.plan.size + temporary_bytes in
@@ -1190,8 +1188,7 @@ compiled_simulates {image_base} host site offset start placed entered pc way lin
     active : Facts → Activation image_base
     active facts = record {
       host = host;
-      direct_calls = links;
-      routines = routines;
+      links = links;
       site = site;
       prepared = prepared;
       start = start;

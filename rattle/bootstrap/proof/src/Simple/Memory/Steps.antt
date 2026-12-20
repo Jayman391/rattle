@@ -7,12 +7,14 @@ from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌^◌
 from Rattle.assembler.specs.Lemmas.Running use Goal, use_memory
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
-from RattleDenotation.Context use Action, Context, performs, with_layout
+from RattleBehavior.Locals use layout_of_local
+from RattleDenotation.Context use Action, Context, performs, type_layout, with_layout
 from RattleDenotation.Denotation use or_fault, run_action
 from RattleDenotation.Expressions use Locals
 from RattleDenotation.Operations use on_memory
-from RattleFunction.Agreement use block_is, is_own, is_real
+from RattleFunction.Agreement use IsPublic, IsWellFormed, block_is, is_own, is_real
 use RattleFunction.Frames as Stack
+from RattleFunction.Processor use Setting
 from RattleFunction.Proofs.Blocks use by_test, set_changes
 from RattleFunction.Proofs.Frame use
     Grows, after_change, block_found, change_agrees, change_grows, own_view
@@ -20,11 +22,11 @@ from RattleFunction.Proofs.Moves use from_done
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Layout use Layout, layout_of
 from RattleLanguage.MemoryOp use find_static, load
-from RattleLanguage.Options use only_if
-from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Syntax use StaticId, ThreadLocal
 from RattleLanguage.Target use x86_64
-from RattleLanguage.Types use Concrete
-from RattleLanguage.Value use BlockId, Pointer, Value, uninit
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
+from RattleLanguage.Value use BlockId, Pointer, Provenance, Value, uninit
 use RattleMachine.History
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use
@@ -81,6 +83,26 @@ pub layout_found :
     → with_layout context ty then ≡ then layout
 layout_found _ _ _ _ has_layout = rw has_layout
 
+pub local_layout :
+    (declarations : Declarations) (id : StaticId) (item : ThreadLocal) (environment : Environment)
+    (layout : Layout)
+    → declarations.thread_locals id ≡ some item
+    → instantiate declarations (record { parameter_count = 0; terms = item.terms }) []
+      ≡ some environment
+    → type_layout (record { declarations = declarations; environment = environment }) item.type
+      ≡ some layout
+    → layout_of_local declarations id ≡ some layout
+local_layout declarations _ item _ _ has_item has_environment has_layout =
+    let typed = λ (it : ThreadLocal) (terms : Environment).
+      type_layout (record { declarations = declarations; environment = terms }) it.type in
+    ap
+      (λ found. bind found λ (it : ThreadLocal).
+        bind (instantiate declarations (record { parameter_count = 0; terms = it.terms }) [])
+          (typed it))
+      has_item
+    ∙ ap (λ found. bind found (typed item)) has_environment
+    ∙ has_layout
+
 -- ## Statics
 
 found_block : (test : Block → Bool) (first : ℕ) (memory : Memory) (id : BlockId) (it : Block)
@@ -114,7 +136,7 @@ result_found : (memory : Memory) (option : Option (BlockId × Block)) (answer : 
 result_found _ (some found) _ gives = (found, refl, from_done _ _ gives)
 result_found _ none _ gives = absurd (cc only gives)
 
-static_is_possible : (id : StaticId) (memory : Memory)
+pub static_is_possible : (id : StaticId) (memory : Memory)
     → ¬ (perform_memory x86_64 (find_static id) tt memory ≡ impossible)
 static_is_possible id memory =
     elim (find_block (holds_static id) 0 memory)
@@ -131,6 +153,27 @@ exposing memory id found = elim found [
 
 abbrev is_some_real : Option Block → Bool
 is_some_real found = elim found [ some it ↦ is_real it | none ↦ false ]
+
+pub static_answer :
+    {setting : Setting} {bytes : ℕ → ℕ} (describes : Provenance → Type 0) (id : StaticId)
+    (memory : Memory) (answer : Pointer) (later : Memory)
+    → IsWellFormed setting memory bytes
+    → perform_memory x86_64 (find_static id) tt memory ≡ done (answer, later)
+    → (answer.address ≡ setting.image.static_address id)
+      × IsPublic describes memory answer.provenance
+      × (later ≡ memory)
+static_answer describes id memory answer later wf gives =
+    let (found, is_found, same) =
+      result_found memory (find_block (holds_static id) 0 memory) (answer, later) gives in
+    let (index, is_id, is_block, is_static) =
+      found_block (holds_static id) 0 memory found.0 found.1 is_found in
+    let is_index : found.0 ≡ index = omega only is_id in
+    let has_block = ap (get_elem? memory) is_index ∙ is_block in
+    let (real, placed) = wf.has_statics found.0 found.1 id has_block is_static in
+    (sym (ap (λ p. p.0.address) same) ∙ placed,
+      subst (λ p. IsPublic describes memory p.provenance) (ap (λ p. p.0) same)
+        (ap is_some_real has_block ∙ real),
+      sym (ap (λ p. p.1) same))
 
 pub after_exposing :
     {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
@@ -234,21 +277,10 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
         use_memory (find_static id) next this.site.callers refl tt tt
           (λ _. static_is_possible id h.memory)
           λ _ answer memory gives.
-            let (found, is_found, same) =
-              result_found h.memory (find_block (holds_static id) 0 h.memory) (answer, memory)
-                gives in
-            let (index, is_id, is_block, is_static) =
-              found_block (holds_static id) 0 h.memory found.0 found.1 is_found in
-            let is_index : found.0 ≡ index = omega only is_id in
-            let has_block = ap (get_elem? h.memory) is_index ∙ is_block in
-            let (is_really, is_placed) =
-              now.well_formed.has_statics found.0 found.1 id has_block is_static in
-            (subst
-              (λ (pair : Pointer × Memory).
-                At this goal frames (next pair.0) (record h { memory = pair.1 }) pc s)
-              same
-              (rest (pointer_into found.0 found.1.addresses.start) is_placed
-                (ap is_some_real has_block ∙ is_really))).from)
+            let (placed, public, same) =
+              static_answer (Described this) id h.memory answer memory now.well_formed gives in
+            (subst⁻¹ (λ m. At this goal frames (next answer) (record h { memory = m }) pc s) same
+              (rest answer placed public)).from)
 
     pub loads_into :
         (home : Home) (from : Object) (command : Command) (pointer : Pointer) (ty : Concrete)

@@ -13,12 +13,15 @@ from Rattle.x64_refinement.specs.Convention use
 from Rattle.x64_refinement.specs.Interface use result_of
 from RattleArm64.Processor use Abi
 from RattleArm64.Step use Registers
+from RattleBehavior.Locals use layout_of_local
 from RattleFunction.Processor use Cpu, Encoding, Routine, Setting, function
 from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use StaticId
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee, Value
-from RattleMini.Item use Item, Places, function_item, routine_item
+from RattleMini.Item use Item, Places, function_item, local_item, routine_item, static_item
 from RattleMiniArm64.A64 use r_limit, r_tp
 from RattleMiniArm64.Runtime use reserve
 from RattleMiniArm64.Statements.Calls use r_lr, r_xr
@@ -26,7 +29,7 @@ from RattleMiniArm64Proof.A64.State use WordsWellFormed
 from RattleMiniProof.Host use item_for, no_cache, signature_for
 from std.Bool use Bool, true
 from std.List use List, [], ◌∷◌
-from std.Option use some
+from std.Option use Option, some
 from std.Path use ◌≡◌
 
 -- Stage 0 passes six words in X0–X5 and uses X8 for an indirect result.
@@ -145,3 +148,19 @@ RuntimeLinked {image_base} host =
     → item_for routine ≡ some (routine_item symbol)
     → host.places (routine_item symbol) ≡ some offset
     → host.setting.image.entry routine ≡ some (image_base + offset)
+
+-- These are facts about the loaded image, supplied only for the references
+-- used by a function. Thread-local offsets are relative to X28.
+pub record Linkage {image_base : ℕ} (host : Host image_base) : Type 0 where
+  pub functions : Option (DirectCallsLinked host)
+  pub routines : Option (RuntimeLinked host)
+  pub statics : Option (
+      (id : StaticId) (offset : ℕ)
+      → host.places (static_item id) ≡ some offset
+      → host.setting.image.static_address id ≡ image_base + offset)
+  pub thread_locals : Option (
+      (id : StaticId) (offset : ℕ) (layout : Layout)
+      → host.places (local_item id) ≡ some offset
+      → layout_of_local host.setting.program.declarations id ≡ some layout
+      → host.setting.image.thread_local_offset id layout.size layout.align
+        ≡ some (image_base + offset))

@@ -28,13 +28,13 @@ from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
     Arms, Body, Local, Operand, Rvalue, Statement, arm, assign, block, call, exit, function,
-    intrinsic, label, local_types, loop, otherwise, return, skip, switch, unreachable, ◌⨾◌
+    intrinsic, label, local_types, loop, otherwise, return, skip, static_pointer, switch,
+    thread_local_pointer, unreachable, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, given, invalid, nothing, size_of, ◌++◌
 from RattleMini.Control use bits_of, is_one_of
 from RattleMini.Frames use Plan
-from RattleMini.Item use Places
 from RattleMini.Numbers use Number
 use RattleMini.Operands
 from RattleMini.Simple use simple
@@ -47,13 +47,14 @@ from RattleMiniArm64.Control use
     run_statement as compile_statement
 from RattleMiniArm64Proof.A64 use jump_if_zero_runs
 from RattleMiniArm64Proof.A64.State use Kept, working_is_kept
+from RattleMiniArm64Proof.Addressing use static_runs, thread_local_runs
 from RattleMiniArm64Proof.Calling use Pending, direct_call, enters, site_of
 from RattleMiniArm64Proof.Commands use
     kept_is_saved, passes, size_of_command_code_mod4, split_branch
-from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Host use Host, Linkage, mini_abi
 from RattleMiniArm64Proof.Invariant use
-    Activation, At, GoalArm64, IsFrame, Ready, Scope, has_registers_kept, initial_scope, is_at_of,
-    is_ordered, simple_code, stack_pointer, statement_runs, station_of
+    Activation, At, GoalArm64, IsDoneBy, IsFrame, Ready, Scope, has_registers_kept, initial_scope,
+    is_at_of, is_ordered, simple_code, stack_pointer, statement_runs, station_of
 from RattleMiniArm64Proof.Placed use
     AtArm64, first_arm64, given_arm64, jump_at, jump_back_at, loop_back, not_invalid_arm64,
     was_given_arm64
@@ -84,12 +85,19 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use ap, fun_ext, refl, subst⁻¹, ◌∙◌, ◌≡◌
 
-abbrev allowed_assignment : Bool → Rvalue → Option Command → Bool
-allowed_assignment _ rv (some _) = from_operands rv
-allowed_assignment can_run (intrinsic name _) none = can_run && is_runtime name
-allowed_assignment _ _ none = false
+mod _ {image_base : ℕ} {host : Host image_base} (links : Linkage host) where
+  abbrev by_command : Rvalue → Bool
+  by_command (static_pointer _) = is_some links.statics
+  by_command (thread_local_pointer _) = is_some links.thread_locals
+  by_command rv = from_operands rv
 
-mod _ (context : Context) (plan : Plan) (places : Places) (can_call can_run : Bool) where
+  abbrev allowed_assignment : Rvalue → Option Command → Bool
+  allowed_assignment rv (some _) = by_command rv
+  allowed_assignment (intrinsic name _) none = is_some links.routines && is_runtime name
+  allowed_assignment _ none = false
+
+mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Plan)
+    (links : Linkage host) where
   abbrev mutual
     pub supports_body : Body → Bool
     supports_body skip = true
@@ -97,11 +105,11 @@ mod _ (context : Context) (plan : Plan) (places : Places) (can_call can_run : Bo
     supports_body (unreachable ⨾ _) = true
     supports_body (label _ ⨾ tail) = supports_body tail
     supports_body (assign i rv ⨾ tail) =
-        allowed_assignment can_run rv (simple context plan places (assign i rv))
+        allowed_assignment links rv (simple context plan host.places (assign i rv))
         && supports_body tail
     supports_body (Statement.cond _ positive negative ⨾ tail) =
         supports_body positive && (supports_body negative && supports_body tail)
-    supports_body (call _ (function _ _) _ ⨾ tail) = can_call && supports_body tail
+    supports_body (call _ (function _ _) _ ⨾ tail) = is_some links.functions && supports_body tail
     supports_body (switch _ arms ⨾ tail) = supports_arms arms && supports_body tail
     supports_body (block body ⨾ tail) = supports_body body && supports_body tail
     supports_body (loop body ⨾ tail) = supports_body body && supports_body tail
@@ -136,10 +144,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
   machine = arm64 (mini_abi image_base this.host.places)
 
   abbrev Supported : Body → Type 0
-  Supported body =
-      supports_body this.prepared.context this.prepared.plan this.host.places
-        (is_some this.direct_calls) (is_some this.routines) body
-      ≡ true
+  Supported body = supports_body this.prepared.context this.prepared.plan this.links body ≡ true
 
   abbrev turn : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
   turn body locals = body_tree body locals >>= λ flow. pure (after_iteration flow)
@@ -657,10 +662,20 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
       rw (bind_assoc (body_tree body locals) (λ flow. pure (after_block flow)) rest)
         (correct (position ∷ exits) position _ locals pc placed (in_block next) h cpu ready)
 
+  by_simple : (i : Local) (rhs : Rvalue) (command : Command)
+      → by_command this.links rhs ≡ true
+      → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs)
+        ≡ some command
+      → (late_method (assign i rhs) ≡ none) × IsDoneBy this scope (assign i rhs) command
+  by_simple i (static_pointer id) command ok compiled =
+      (refl, static_runs this scope i id command ok compiled)
+  by_simple i (thread_local_pointer id) command ok compiled =
+      (refl, thread_local_runs this scope i id command ok compiled)
+  by_simple i rhs command ok compiled =
+      (no_late_method i rhs ok, assignment_done this scope i rhs command ok compiled)
+
   assignment : (i : Local) (rv : Rvalue)
-      → allowed_assignment
-          (is_some this.routines)
-          rv
+      → allowed_assignment this.links rv
           (simple this.prepared.context this.prepared.plan this.host.places (assign i rv))
         ≡ true
       → (late_method (assign i rv) ≡ none) × CorrectStatement (assign i rv)
@@ -668,20 +683,21 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     where
       selected : (rhs : Rvalue) (found : Option Command)
           → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs) ≡ found
-          → allowed_assignment (is_some this.routines) rhs found ≡ true
+          → allowed_assignment this.links rhs found ≡ true
           → (late_method (assign i rhs) ≡ none) × CorrectStatement (assign i rhs)
-      selected rhs (some command) compiled direct = (no_late_method i rhs direct,
-          λ exits position rest locals pc placed next h cpu ready.
-            let stmt = assign i rhs in
-            let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
-              rw (simple_code this stmt command scope.top exits position compiled)
-                (size_of_command_code_mod4 this.host.places command) in
-            statement_runs this {scope = scope} {statement = stmt} {command = command} {Goal = Stop}
-              {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest compiled
-              (assignment_done this scope i rhs command direct compiled) placed ready
-              (next.falls (omega only (aligned, placed.aligned))))
+      selected rhs (some command) compiled direct =
+          let (early, run) = by_simple i rhs command direct compiled in
+          (early,
+            λ exits position rest locals pc placed next h cpu ready.
+              let stmt = assign i rhs in
+              let aligned : size_of (statement_at exits stmt position) % 4 ≡ 0 =
+                rw (simple_code this stmt command scope.top exits position compiled)
+                  (size_of_command_code_mod4 this.host.places command) in
+              statement_runs this {scope = scope} {statement = stmt} {command = command}
+                {Goal = Stop} {locals = locals} {h = h} {pc = pc} {cpu = cpu} exits position rest
+                compiled run placed ready (next.falls (omega only (aligned, placed.aligned))))
       selected (intrinsic name operands) none missing allowed =
-          let (links, _) = some_found this.routines (grind_qf only allowed) in
+          let (links, _) = some_found this.links.routines (grind_qf only allowed) in
           (refl,
             λ exits position rest locals pc placed next h cpu ready.
               routine_runs this scope i name operands exits position rest Stop locals pc h cpu links
@@ -722,7 +738,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
             (body_correct right (grind_qf only ok)))
           (grind_qf only ok) (body_correct tail)
     body_correct (call target (function id types) args ⨾ tail) ok =
-        let (linked, _) = some_found this.direct_calls (grind_qf only ok) in
+        let (linked, _) = some_found this.links.functions (grind_qf only ok) in
         sequence (call target (function id types) args) tail refl
           (λ exits position rest locals pc placed next h cpu ready cur thread mem frames touched
               current at.
@@ -748,11 +764,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     body_correct _ never = absurd (cc only never)
 
     arms_correct : (arms : Arms)
-        → supports_arms this.prepared.context this.prepared.plan this.host.places
-            (is_some this.direct_calls)
-            (is_some this.routines)
-            arms
-          ≡ true
+        → supports_arms this.prepared.context this.prepared.plan this.links arms ≡ true
         → CorrectArms arms
     arms_correct (otherwise body) ok _ _ exits position _ rest locals _ _ =
         body_correct body ok exits position rest locals
