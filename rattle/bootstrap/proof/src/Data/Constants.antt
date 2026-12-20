@@ -24,7 +24,7 @@ from RattleLanguage.Syntax use
     Constant, Constants, IntTy, StaticId, Ty, aggregate_constant, function_constant, next_constant,
     no_constants, non_null, raw_pointer, repeat_constant, scalar_constant, static_constant,
     table_constant
-from RattleLanguage.Target use Target, little_endian, x86_64
+from RattleLanguage.Target use Target, little_endian, little_endian_64
 from RattleLanguage.Types use
     Concrete, Environment, instance_of, lookup, maybe_uninit_of, same_type, scalar, variants_of
 from RattleLanguage.Value use
@@ -62,7 +62,8 @@ mod _ (program : Program) (placement : Placement program.declarations.target) (i
 
   -- MIR puts each function, table and static where the pointers point.
   pub record AreRight : Type 0 where
-    pub is_for_x86 : program.declarations.target ≡ x86_64
+    pub word_layout :
+        program.declarations.target ≡ little_endian_64 program.declarations.target.page_size
     pub plain : MayName no_provenance
     pub blank : (n : ℕ) → Stands uninit n
     pub is_mapped :
@@ -212,7 +213,7 @@ mod _ (program : Program) (placement : Placement program.declarations.target) (i
             let encodes : (int_layout target own).encode 0 value
                 ≡ some (Bytes.digits bits no_provenance) =
               rw (eqb_IntTy_refl own, fits-from_bits own bits below,
-                to_bits-from_bits own bits below, right.is_for_x86) in
+                to_bits-from_bits own bits below, right.word_layout) in
             let counted = length-digits size bits in
             subst (λ it. Gives (scalar_constant ty bits) it chunks) (some-injective _ _ has_layout)
               (subst (Gives (scalar_constant ty bits) (int_layout target own)) same (value,
@@ -242,11 +243,15 @@ mod _ (program : Program) (placement : Placement program.declarations.target) (i
     pointer_of : (wanted : Concrete) (layout : Layout)
         → is_pointer wanted ≡ true
         → layout_of program.declarations wanted ≡ some layout
-        → (lowest : ℕ) × (lowest < 2) × (pointer_layout x86_64 lowest ≡ layout)
+        → (lowest : ℕ) × (lowest < 2)
+          × (pointer_layout (little_endian_64 program.declarations.target.page_size) lowest
+              ≡ layout)
     pointer_of (scalar raw_pointer) _ _ found = (0, omega,
-        ap (λ (it : Target). pointer_layout it 0) (sym right.is_for_x86) ∙ some-injective _ _ found)
+        ap (λ (it : Target). pointer_layout it 0) (sym right.word_layout)
+          ∙ some-injective _ _ found)
     pointer_of (scalar non_null) _ _ found = (1, omega,
-        ap (λ (it : Target). pointer_layout it 1) (sym right.is_for_x86) ∙ some-injective _ _ found)
+        ap (λ (it : Target). pointer_layout it 1) (sym right.word_layout)
+          ∙ some-injective _ _ found)
     pointer_of (scalar _) _ never _ = absurd (cc only never)
     pointer_of _ _ never _ = absurd (cc only never)
 
@@ -274,15 +279,20 @@ mod _ (program : Program) (placement : Placement program.declarations.target) (i
           grind_qf only (is_low, mapped, is_small, is_at) in
         let value = ptr (record { address = at; provenance = provenance }) in
         subst (λ it. Represents it value chunks) is_layout
-          (subst (Represents (pointer_layout x86_64 lowest) value) same (record {
-            size = refl;
-            bytes = Bytes.digits at provenance;
-            encodes = rw test;
-            each = λ i early.
-                rw (digits-word_bytes at provenance i,
-                    in_first address (pointer item addend) [] i early, ← is_at)
-                  (names (word_bytes at i));
-          }))
+          (subst
+            (Represents
+              (pointer_layout (little_endian_64 program.declarations.target.page_size) lowest)
+              value)
+            same
+            (record {
+              size = refl;
+              bytes = Bytes.digits at provenance;
+              encodes = rw test;
+              each = λ i early.
+                  rw (digits-word_bytes at provenance i,
+                      in_first address (pointer item addend) [] i early, ← is_at)
+                    (names (word_bytes at i));
+            }))
 
     -- The machine's bytes from `start` on are those of the chunks.
     abbrev Shows : (actual : ℕ → ℕ) (start : ℕ) → List Chunk → Type 0
@@ -395,7 +405,7 @@ mod _ (program : Program) (placement : Placement program.declarations.target) (i
         let holds = shows piece (subst (IsAmong piece) is_piece (inl refl)) in
         let counted = length-digits shape.tag.size n in
         (overwrite shape.tag (number_bytes little_endian shape.tag.size n no_provenance) bytes,
-          rw right.is_for_x86,
+          rw right.word_layout,
           λ i.
             by_test (in_range shape.tag i)
               (λ within.

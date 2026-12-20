@@ -42,7 +42,7 @@ pub record Target : Type 0 where
   pub has_threads : Bool
   pub has_thread_locals : Bool
 
-abbrev little_endian_64 : (page_size : ℕ) → Target
+abbrev pub little_endian_64 : (page_size : ℕ) → Target
 little_endian_64 page_size = record {
   pointer_size = bits64;
   pointer_align = 8;

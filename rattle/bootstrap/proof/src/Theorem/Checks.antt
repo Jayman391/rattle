@@ -112,7 +112,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
       let (item, it) = kept first (grind_qf only passes) in
       (item, it, rw it.is_found, grind_qf only passes)
 
-  each_is_kept : (ids : List StaticId)
+  pub each_is_kept : (ids : List StaticId)
       → AllKept ids
       → Each (λ (item : Static). IsKept item.id item) (statics_with source ids)
   each_is_kept [] _ = tt
@@ -120,7 +120,7 @@ mod _ (source : Source) (all_ids : List StaticId) (known : Places) where
       let (item, it, same, later) = unrolled first rest passes in
       rw same (subst (λ id. IsKept id item) (sym it.has_id) it, each_is_kept rest later)
 
-  listed : (ids : List StaticId)
+  pub listed : (ids : List StaticId)
       → AllKept ids
       → (id : StaticId) → is_among ids id ≡ true
       → is_some (position_of id (statics_with source ids)) ≡ true
