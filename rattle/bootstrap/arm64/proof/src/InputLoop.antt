@@ -50,6 +50,11 @@ recorded l address bytes =
     let end = write_le 8 (past l) (address + 16) vectors in
     let env = write_le 8 (middle l) (address + 8) end in write_le 8 (strings l) (address + 0) env
 
+pub outside_bounds : (l : DarwinLaunch) (address : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → (a < address) ⊎ (address + 48 ≤ a)
+    → recorded l address bytes a ≡ bytes a
+outside_bounds l address bytes a outside = grind_qf only outside
+
 pub record Slot (l : DarwinLaunch) (p : DarwinProcess) (address : ℕ) : Type 0 where
   pub low : end_of (image_of_process p).code + darwin_page_size ≤ address
   pub high : address + 48 < 2 ^ 47

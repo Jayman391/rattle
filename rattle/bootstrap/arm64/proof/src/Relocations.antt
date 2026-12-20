@@ -15,14 +15,14 @@ from Rattle.object.specs.Contents use pointers_of, size_of
 from Rattle.object.specs.Object use Definition
 from Rattle.object.types use symbol-Symbol as Symbol
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use
-    MayBeFilled, Misses, PointerFits, all_miss, entries_of, lists_items, pointers_miss
+    MayBeFilled, Misses, PointerFits, all_miss, entries_of, lists_items, others_miss, pointers_miss
 from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed, filled_in
 from RattleArm64.Processor use code_bytes
 from RattleArm64.Step use Registers, write_xzr
 from RattleBehavior.Behavior use has_aborted, is_running, overflowed
-from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, StartsIn, darwin_as_loaded
+from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, IsSafe, StartsIn, darwin_as_loaded
 from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw, slid_range
-from RattleDarwinProcess.Executable use MayShow, darwin_launched, darwin_source_of
+from RattleDarwinProcess.Executable use MayShow
 from RattleDarwinProcess.MachO use GotSlot, darwin_page_size, word
 from RattleDarwinProcess.Process use
     DarwinProcess, Reachable, fetch_text_word, image_of_process, init_process, loaded_byte,
@@ -65,6 +65,7 @@ from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
 from RattleMiniArm64Proof.A64.State use WordsWellFormed
 from RattleMiniArm64Proof.Entering use frame_offered
 from RattleMiniArm64Proof.Exit use Completes, complete, exits
+from RattleMiniArm64Proof.InitialMemory use initial, launched
 from RattleMiniArm64Proof.InputBounds use loaded_inputs
 from RattleMiniArm64Proof.InputLoop use Intact, Slot as BoundsSlot, recorded, run as write_bounds
 from RattleMiniArm64Proof.Linker use
@@ -75,14 +76,15 @@ from RattleMiniArm64Proof.Placed use
 from RattleMiniArm64Proof.RelocationLoop use Located, at_regs, boot, opcode, run
 from RattleMiniArm64Proof.StackProbe use multiple, run as check_stack
 from RattleMiniArm64Proof.Startup use StackRoom, constant, continue_from, invoke, setup, starting
+from RattleMiniArm64Proof.Statics use place as placement
 from RattleMiniProof.Link.Claim use definition_for
 from RattleMiniProof.Link.Entries use entries_in
 from RattleMiniProof.Machine.Placed use At, first_of, has_size, rest_of
 from RattleTrees.Tree use pure
 from native.Bool use leb
-from native.List use drop, get_or, get_or-drop, get_or-take, length
+from native.List use drop, get_or, get_or-drop, get_or-map_of_lt, get_or-take, length, length-map
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], map, ◌∷◌
+from std.List use List, [], map, ◌++◌ as append, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
@@ -211,7 +213,7 @@ mod _ (link : Loaded) where
   abbrev pub end : ℕ
   end = start + sizes.pointers
 
-  abbrev made : Slot → Definition
+  abbrev pub made : Slot → Definition
   made =
       definition_for link.hints (runtime_or_nothing link.source link.ids link.hints)
         (define link.source link.ids (places link.hints))
@@ -343,9 +345,52 @@ mod _ (link : Loaded) where
   abbrev pub initialized : ℕ → ℕ
   initialized = filled_in (base link) entries process.mem.ram
 
+  misses : (a k : ℕ) (d : Slot)
+      → k < length (entries_in link.hints Data)
+      → let at = get_or (entries_in link.hints Data) k d in
+        (a < base link + at.offset) ⊎ (base link + at.offset + size_of (made at).contents ≤ a)
+        → Misses (base link) (offset_of link.hints) a (made at)
+  misses a k d inside outside =
+      let offset = offset_of link.hints in
+      let it = made (get_or (entries_in link.hints Data) k d) in
+      let fine = (checked link).variables.1.are_fine k d inside in
+      pointers_miss (base link) offset (start_of_item offset it) (size_of it.contents) a
+        (omega only (outside, fine.starts)) (pointers_of it.contents) (pointers_fit k d inside)
+
+  -- At each byte of a variable only that variable's own relocations matter.
+  pub variable : (index : ℕ) (d : Slot) (i : ℕ)
+      → index < length (entries_in link.hints Data)
+      → let at = get_or (entries_in link.hints Data) index d in
+        let address = base link + at.offset + i in
+        i < size_of (made at).contents
+        → initialized address
+          ≡ filled_in
+              (base link)
+              (entries_of (base link) (offset_of link.hints) (made at))
+              process.mem.ram address
+  variable index d i inside within =
+      let slots = entries_in link.hints Data in
+      let at = get_or slots index d in
+      let address = base link + at.offset + i in
+      let off = offset_of link.hints in
+      let order = (checked link).variables.1.in_order.ascend in
+      let count = length-map slots made in
+      let only_one =
+        others_miss (base link) off address definitions index (made d) (omega only (inside, count))
+          (λ k default bounded other.
+            let present : k < length slots = omega only (bounded, count) in
+            let before_or_after : (k < index) ⊎ (index < k) = omega only other in
+            rw (get_or-map_of_lt slots d default k made present) (
+              misses address k d present (elim before_or_after [
+                | inl before ↦ inr (omega only (order k index d before inside))
+                | inr after ↦ inl (omega only (within, order index k d after present))
+              ])))
+          process.mem.ram in
+      rw (get_or-map_of_lt slots d (made d) index made inside) at only_one
+
   -- The loader may place the stack on either side of the image. Prove
   -- preservation outside the initialized data segment in both directions.
-  unchanged : (a : ℕ)
+  pub unchanged : (a : ℕ)
       → (a < base link + start_of sizes Data)
         ⊎ (base link + start_of sizes Data + sizes.variables ≤ a)
       → initialized a ≡ process.mem.ram a
@@ -354,12 +399,7 @@ mod _ (link : Loaded) where
       let section = (checked link).variables.1 in
       all_miss (base link) offset a definitions
         (All-map (Misses (base link) offset a) made (entries_in link.hints Data) λ k d inside.
-          let it = made (get_or (entries_in link.hints Data) k d) in
-          let fine = section.are_fine k d inside in
-          let range = section.in_order.within k d inside in
-          pointers_miss (base link) offset (start_of_item offset it) (size_of it.contents) a
-            (omega only (outside, fine.starts, range)) (pointers_of it.contents)
-            (pointers_fit k d inside))
+          misses a k d inside (omega only (outside, section.in_order.within k d inside)))
         process.mem.ram
 
   intact : Intact link.launch process initialized
@@ -430,28 +470,23 @@ mod _ (link : Loaded) where
   abbrev pub at_main : ℕ → ℕ
   at_main = recorded link.launch input_address initialized
 
-  abbrev launched : DarwinRuntimeConfig → DarwinSource
-  launched defaults =
-      darwin_launched link.launch sizes.locals
-        (darwin_source_of defaults (host link).setting.program link.source.main)
-
-  -- Use the same program and launch inputs as the process refinement. The
-  -- caller supplies the successful placement of the program's statics.
   abbrev pub Accounted : DarwinProcess → Type 0
   Accounted now =
-      (config : DarwinRuntimeConfig) (place : Placement link.source.declarations.target)
-      (mem : Memory)
-      → let source = launched config in
+      (config : DarwinRuntimeConfig)
+      → IsSafe (launched link config)
+      → MayShow (launched link config) (snapshot now)
+
+  pub observe :
+      (r : Registers) (short : Bool) (config : DarwinRuntimeConfig)
+      (place : Placement link.source.declarations.target) (mem : Memory)
+      → let source = launched link config in
+        let now = at_regs process r at_main in
         initial_memory (darwin_as_loaded source.config source.program) place
           ≡ initialized_memory mem
-        → MayShow source (snapshot now)
-
-  observe : (r : Registers) (short : Bool)
-      → let now = at_regs process r at_main in
-        Accounted (cond short (record now { ended = some overflowed }) now)
+        → MayShow source (snapshot (cond short (record now { ended = some overflowed }) now))
   observe r short config place mem loaded =
       let now = at_regs process r at_main in
-      let source = launched config in
+      let source = launched link config in
       let main = source.main in
       let w : World = record { memory = mem; history = empty_history; sleepers = []; trace = [] } in
       let first = new_thread main in
@@ -478,6 +513,13 @@ mod _ (link : Loaded) where
           | true ↦ ∣ (execution, 2, starts, (has_aborted, tt, λ _. omega, λ _. omega)) ∣₁
           | false ↦ ∣ (execution, 1, starts, (is_running, λ _. omega, λ _. omega, λ _. omega)) ∣₁
         ]
+
+  accounted : (r : Registers) (short : Bool)
+      → let now = at_regs process r at_main in
+        Accounted (cond short (record now { ended = some overflowed }) now)
+  accounted r short config safe =
+      let (blocks, loaded) = initial link config safe in
+      observe r short config (placement link) (append blocks.globals blocks.arrays) loaded
 
   -- There is a Darwin execution to the entry of the compiled MIR main.
   pub record EntersMain : Type 0 where
@@ -573,7 +615,7 @@ mod _ (link : Loaded) where
           (moved_arm64 (omega only (width, body_size)) guard) next (kept.0 ∙ sp) (kept.4 ∙ image)
           (λ i inside. kept.5 i (grind_qf only (wf.0 i inside)), rw kept.0 wf.1) in
       elim checked [
-        | inr (short, s, failure) ↦ inr (short, s, (continue_from before failure, observe s true))
+        | inr (short, s, failure) ↦ inr (short, s, (continue_from before failure, accounted s true))
         | inl (room, v, pos, saved, base_reg, bound, wf_v, passed) ↦
             let (s, at, stack, has_base, limit, tls, lr, words, return_at, invoke_main) =
               invoke link.dest f launch link.valid refl sizes (core link).main (goal_pc + 148 + 124)
@@ -587,7 +629,7 @@ mod _ (link : Loaded) where
               record {
                 registers = s;
                 reached = continue_from before (continue_from passed invoke_main);
-                explained = observe s false;
+                explained = accounted s false;
                 pc = at;
                 stack = stack;
                 base_reg = has_base;

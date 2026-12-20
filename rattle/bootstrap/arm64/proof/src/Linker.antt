@@ -18,6 +18,7 @@ from RattleArm64.Processor use arm64, code_bytes
 from RattleArm64.Syntax use brk, trap, udf
 from RattleBehavior.Locals use layout_of_local
 from RattleDarwin.Rows use DarwinRow, darwin_rows
+from RattleDarwinInputs.Inputs use input_bounds_id, input_bytes_id, input_pointers_id
 from RattleDarwinProcess.Dyld use prot_rw, slid_range
 from RattleDarwinProcess.MachO use Destination, MachOFile, darwin_page_size
 from RattleDarwinProcess.Process use
@@ -25,7 +26,7 @@ from RattleDarwinProcess.Process use
 from RattleFunction.Function use CallSite
 from RattleFunction.Processor use Image, Processor, function
 from RattleFunction.Proofs.Blocks use by_test
-from RattleLanguage.Bytes use in_range
+from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Layout use Layout
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
@@ -46,6 +47,7 @@ from RattleMini.Item use Item, function_item, local_item, routine_item, static_i
 from RattleMini.Linker use batches_in, is_placed, pack
 from RattleMini.Linker.Directory use Entry, Hints, places
 from RattleMini.Linker.Slots use definition_at, first_named, named
+from RattleMini.Program use is_among
 from RattleMini.Source use Source
 from RattleMini.Symbols use symbol_at
 use RattleMiniArm64.Code as A64
@@ -64,15 +66,17 @@ from RattleMiniArm64.Runtime use
     as_def, calls_among, map_pages_code, remap_pages_code, row_code, row_definition,
     runtime_definitions, spawn_code, start_code, unmap_pages_code, wait_code, wake_code
 from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked, mini_abi
+from RattleMiniArm64Proof.InputBounds use strings
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_code
 from RattleMiniProof.Control.Atomics.Spelling use some_found
+from RattleMiniProof.Data.Loaded use address_in
 from RattleMiniProof.Data.Statics use local_found
 from RattleMiniProof.Host use item_for
 from RattleMiniProof.Link.Claim use bytes_in, file_from
 from RattleMiniProof.Link.Directory use placed_is_listed
 from RattleMiniProof.Link.Entries use all_entries, entries_in
 from RattleMiniProof.Link.Items use HasItems, IsLaid, laid_in, laid_sections, size_in
-from RattleMiniProof.Link.Origins use has_symbol, is_first
+from RattleMiniProof.Link.Origins use has_symbol, is_first, origin
 from RattleMiniProof.Link.Pieces use
     Yields, all_yield, items_are_run, pointers_are_listed, pointers_at, unpacks, yields_both
 from RattleMiniProof.Link.Sections use padded
@@ -178,6 +182,13 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
           → index < length pieces
           → Program.piece source ids hints dest index ≡ some (get_or pieces index []))
 
+  pub complete : (pieces : List (List ℕ)) → Built pieces → is_complete source ids hints ≡ true
+  unfolding jobs piece_count Program.piece
+  complete pieces built =
+      let head = built.1 0 (omega only built.0) in
+      by_test (is_complete source ids hints) (λ holds. holds)
+        λ bad. absurd (cc only (rw bad at head))
+
   pub has_main : (pieces : List (List ℕ))
       → Built pieces
       → (main : ℕ) × (places hints (function_item (Program.main_callee source)) ≡ some main)
@@ -186,14 +197,10 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
               (calls_made hints)
               main Program.usual_config.stack_size
             ≡ some (runtime tt))
-  unfolding jobs piece_count Program.piece is_complete
+  unfolding is_complete
   has_main pieces built =
-      let head = built.1 0 (omega only built.0) in
-      let complete : is_complete source ids hints ≡ true =
-        by_test (is_complete source ids hints) (λ holds. holds)
-          λ bad. absurd (cc only (rw bad at head)) in
-      let (definitions, made) =
-        some_found (Program.runtime source ids hints) (grind_qf only complete) in
+      let ok = complete pieces built in
+      let (definitions, made) = some_found (Program.runtime source ids hints) (grind_qf only ok) in
       let (main, found, built_rt) =
         bind_found (places hints (function_item (Program.main_callee source))) _ made in
       (main, found,
@@ -452,14 +459,21 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
         let (address, present, proof) = routine_bytes name (code offset) it valid listed in
         (offset, found, rw (some-injective _ _ (sym present ∙ found)) at proof)
 
+    abbrev BoundsSlot : ℕ → Type 0
+    BoundsSlot offset =
+        (start_of hints.sizes Bss ≤ offset)
+        × (offset + 48 ≤ start_of hints.sizes Bss + hints.sizes.bss)
+        × (contents_at hints runtime (define source ids (places hints))
+              (record { item = static_item input_bounds_id; offset = offset })
+            ≡ Kinds.Zeroed 48 8)
+
     bounds_fit : (offset : ℕ)
-        → places hints (static_item 2001) ≡ some offset
+        → places hints (static_item input_bounds_id) ≡ some offset
         → Contains (runtime tt) (named bounds_symbol (Kinds.Zeroed 48 8))
-        → (start_of hints.sizes Bss ≤ offset)
-          × (offset + 48 ≤ start_of hints.sizes Bss + hints.sizes.bss)
+        → BoundsSlot offset
     unfolding definition_at is_whole
     bounds_fit offset found listed =
-        let at : Entry = record { item = static_item 2001; offset = offset } in
+        let at : Entry = record { item = static_item input_bounds_id; offset = offset } in
         let laid = entry at.item offset found in
         let def = named bounds_symbol (Kinds.Zeroed 48 8) in
         let first = is_first (runtime tt) def (grind_qf only placed.whole) listed in
@@ -468,17 +482,15 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
           ap (λ (d : Definition). d.contents)
             (some-injective _ _ (sym laid.is_fine.is_defined ∙ first)) in
         let section : laid.section ≡ Bss = laid.is_fine.in_section ∙ ap section_of kind in
-        let inside = rw (section, kind) at laid.is_within in omega only inside
+        let inside = rw (section, kind) at laid.is_within in (inside.0, inside.1, kind)
 
     -- Each runtime routine has a matching code slot.
     pub record RuntimeText : Type 0 where
       pub main : ℕ
       pub has_main : places hints (function_item (Program.main_callee source)) ≡ some main
       pub bounds : ℕ
-      pub has_bounds : places hints (static_item 2001) ≡ some bounds
-      pub input_slot :
-          (start_of hints.sizes Bss ≤ bounds)
-          × (bounds + 48 ≤ start_of hints.sizes Bss + hints.sizes.bss)
+      pub has_bounds : places hints (static_item input_bounds_id) ≡ some bounds
+      pub input_slot : BoundsSlot bounds
       pub start :
           Located Start λ pc. start_code hints.sizes pc main bounds Program.usual_config.stack_size
       pub panic : Located Runtime.Panic λ _. A64.emit (trap udf 0)
@@ -505,7 +517,7 @@ mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) wh
         let (u, has_u, more) = bind_found (known (routine_item Runtime.UnmapPages)) _ more in
         let (w, has_w, more) = bind_found (known (routine_item Runtime.Wait)) _ more in
         let (k, has_k, more) = bind_found (known (routine_item Runtime.Wake)) _ more in
-        let (bounds, has_bounds, more) = bind_found (known (static_item 2001)) _ more in
+        let (bounds, has_bounds, more) = bind_found (known (static_item input_bounds_id)) _ more in
         let init = λ (pc : ℕ). start_code sizes pc main bounds Program.usual_config.stack_size in
         let (start, starts, more) = bind_found (as_def (Symbol.Runtime Start) (init s)) _ more in
         let (panic, panics, more) =
@@ -619,6 +631,33 @@ mod _ (link : Loaded) where
   abbrev initial : Image
   initial = image_of_process (init_process file link.launch)
 
+  -- The loader supplies the input strings and vectors directly on the stack.
+  -- The six bounds have an ordinary slot in the image.
+  abbrev pub of_static : StaticId → ℕ
+  of_static id =
+      let address = address_in base (places link.hints) (static_item id) in
+      cond (is_among link.ids id) address (
+        cond (eqb id input_bytes_id) (strings link.launch)
+          (cond (eqb id input_pointers_id) link.launch.argv_addr address))
+
+  pub static_location : (id offset : ℕ)
+      → places link.hints (static_item id) ≡ some offset
+      → of_static id ≡ base + offset
+  unfolding define
+  static_location id offset found =
+      let known = places link.hints in
+      let at : Entry = record { item = static_item id; offset = offset } in
+      let laid = entry link.source link.ids link.hints link.dest checked at.item offset found in
+      let source =
+        origin link.hints (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids known) at _ laid.is_fine.is_defined in
+      elim source [
+        | inl runtime ↦ rw found (grind_qf only runtime.0)
+        | inr (_, _, made, _) ↦
+            let (_, enabled, _) = bind_found (only_if (is_among link.ids id) tt) _ made in
+            rw ((only_if_found _ _ enabled).0, found)
+      ]
+
   -- Only the sealed segments are immutable. Addresses in __DATA belong to MIR.
   abbrev pub image : Image
   image = record initial {
@@ -628,7 +667,7 @@ mod _ (link : Loaded) where
     entry = λ routine.
         bind (item_for routine)
           λ item. bind (places link.hints item) λ offset. some (base + offset);
-    static_address = λ id. base + offset_of link.hints (Symbol.Static id);
+    static_address = of_static;
     thread_local_offset = λ id size align. bind (places link.hints (local_item id)) λ offset.
         bind (define link.source link.ids (places link.hints) (local_item id) offset) λ slot.
           elim slot [
@@ -657,7 +696,10 @@ mod _ (link : Loaded) where
     setting = record {
       image = image;
       program = Program.program_of link.source link.ids;
-      stack = (init_process file link.launch).loaded.stack;
+      -- Only the part below the entry SP is available for call frames.
+      stack =
+          let bottom = (init_process file link.launch).loaded.stack.start in
+          range bottom (link.launch.sp_init - bottom);
       thread_pointer = 0;
     };
     is_for_arm64 = link.arm;
@@ -741,9 +783,7 @@ mod _ (link : Loaded) where
   links = record {
     functions = some λ _ _ found _. rw found;
     routines = some runtime_linked;
-    statics = some λ id offset found.
-        ap (λ n. base + n)
-          (fits link.source link.ids link.hints link.dest checked (static_item id) offset found).0;
+    statics = some static_location;
     thread_locals = some local_address;
   }
 

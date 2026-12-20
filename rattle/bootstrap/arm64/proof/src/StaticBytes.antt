@@ -1,0 +1,329 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Relate one static's MIR initializer to the bytes at its relocated address
+-- after the entry point has also filled the input bounds.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Sections use section_of
+from Rattle.link.specs.Memory use bytes_at
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
+from Rattle.object.specs.Contents use pointers_of, size_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use Constant, Variable, Zeroed
+from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use get_or-zeros
+from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use entries_at, filling_is_pointwise
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, MayHold, each_at
+from RattleBehavior.Proofs.Arrays use same_value
+from RattleDarwinInputs.Inputs use input_bounds_id, input_statics
+from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, IsSafe, darwin_as_loaded
+from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw
+from RattleDarwinProcess.Process use DarwinProcess, init_process, inputs_of_launch
+from RattleDenotation.Context use Context
+from RattleFunction.Agreement use Encodes, is_real, shadow
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLemmas.Proofs.Quantifiers use All-Contains, All-append
+from RattleLemmas.Quantifiers use All, AllZip
+from RattleMachine.Statics use initial_memory, value_of_constant
+from RattleMemory.Memory use Block, Memory, has_address, holds_static
+from RattleMemory.Result use done
+from RattleMini.Item use static_item
+from RattleMini.Linker.Directory use Entry, Hints
+from RattleMiniArm64.Directory use offset_of, places, start_of
+from RattleMiniArm64.Linker use file_bytes
+from RattleMiniArm64Proof.InitialMemory use
+    Blocks, Resident, Stored, actual_blocks, block_for, encode, initial, launched, off_stack,
+    static_at
+from RattleMiniArm64Proof.InputLoop use outside_bounds
+from RattleMiniArm64Proof.Linker use Loaded, base, checked, core, file, host, of_static, zero_byte
+from RattleMiniArm64Proof.Relocations use
+    LoadedData, Mapped, at_main, initialized, input_address, made, unchanged, variable
+from RattleMiniArm64Proof.Statics use Emitted, contents, disjoint, place, statics
+from RattleMiniProof.Data.Loaded use relocated
+from RattleMiniProof.Data.Statics use Stands
+from RattleMiniProof.Host use Describes
+from RattleMiniProof.Link.Directory use placed_is_listed
+from RattleMiniProof.Link.Entries use all_entries, entries_in
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, length-eq-zero_iff
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (link : Loaded) where
+  abbrev hints : Hints
+  hints = link.hints
+
+  abbrev p : DarwinProcess
+  p = init_process (file link) link.launch
+
+  abbrev payload : Entry → Contents
+  payload at = (made link at).contents
+
+  -- A read-only static with pointers lives in Data so the runtime can
+  -- relocate it. The program still sees a read-only MIR block.
+  abbrev Shape : ℕ → Bool → Contents → Type 0
+  Shape start writable it =
+      ((file_bytes hints start it ≡ bytes_at (offset_of hints) start it)
+        × ((section_of it ≡ Data)
+            ⊎ ((section_of it ≡ Rodata) × (pointers_of it ≡ []) × (writable ≡ false))))
+      ⊎ ((section_of it ≡ Bss)
+          × (pointers_of it ≡ [])
+          × ((i : ℕ) → get_or (bytes_at (offset_of hints) start it) i 0 ≡ 0))
+
+  shape :
+      (start : ℕ) (writable : Bool) (it : Contents) → MayHold writable it → Shape start writable it
+  shape _ _ (Variable _) _ = inl (refl, inl refl)
+  shape _ _ (Zeroed n _) _ = inr (refl, refl, get_or-zeros n)
+  shape _ _ (Constant value) fixed = inl (refl,
+      by_test (eqb (length value.pointers) 0)
+        (λ empty.
+          inr (rw empty, (length-eq-zero_iff value.pointers).0 (grind_qf only empty), fixed))
+        λ has. inl (rw has))
+  shape _ _ _ never = absurd never
+
+  abbrev Holds : Entry → Type 0
+  Holds at =
+      (writable : Bool)
+      → MayHold writable (payload at)
+      → (i : ℕ) → i < size_of (payload at)
+      → let a = base link + at.offset + i in
+        (initialized link a ≡ relocated (base link) (offset_of hints) at.offset (payload at) a)
+        × ((p.perms a).readable ≡ true)
+        × (writable ≡ true → (p.perms a).writable ≡ true)
+
+  from_file : (start : ℕ) (bytes : List ℕ) (prot : PageProt) (at : Entry) (i : ℕ)
+      → Mapped link start bytes prot
+      → start ≤ at.offset
+      → let own = file_bytes hints at.offset (payload at) in
+        HasAt bytes (at.offset - start) own × (length own ≡ size_of (payload at))
+        → file_bytes hints at.offset (payload at)
+          ≡ bytes_at (offset_of hints) at.offset (payload at)
+        → i < size_of (payload at)
+        → let a = base link + at.offset + i in
+          (p.mem.ram a ≡ get_or (bytes_at (offset_of hints) at.offset (payload at)) i 0)
+          × (p.perms a ≡ prot)
+  from_file start bytes prot at i loaded lo (written, size) same inside =
+      let index = at.offset - start + i in
+      let (before, accessible) = loaded index (omega only (written.fits, size, inside)) in
+      let address : base link + start + index ≡ base link + at.offset + i = omega only lo in
+      (rw (address, same) at (before ∙ written.byte i (omega only (size, inside))),
+        rw address at accessible)
+
+  variable_holds : (loaded : LoadedData link) → All Holds (entries_in hints Data)
+  variable_holds loaded k d inside writable may i below =
+      let at = get_or (entries_in hints Data) k d in
+      let section = (checked link).variables.1 in
+      let fine = section.are_fine k d inside in
+      let offset = offset_of hints in
+      let start = at.offset in
+      let a = base link + start + i in
+      let kinds = shape start writable (payload at) may in
+      let same : file_bytes hints start (payload at) ≡ bytes_at offset start (payload at) =
+        elim kinds [
+          | inl (same, _) ↦ same
+          | inr (other, _, _) ↦ absurd (cc only (fine.in_section, other))
+        ] in
+      let (before, perm) =
+        from_file (start_of hints.sizes Data) _ prot_rw at i loaded.variables
+          (section.in_order.within k d inside).0 ((section.in_file refl).1 k d inside) same below in
+      let got = variable link k d i inside below in
+      let under =
+        λ (x : ℕ). get_or (bytes_at offset start (payload at)) (x - (base link + start)) 0 in
+      let old : p.mem.ram a ≡ under a =
+        before ∙ ap (λ j. get_or (bytes_at offset start (payload at)) j 0) (omega only) in
+      let kept =
+        filling_is_pointwise (base link)
+          (entries_at (base link) offset start (pointers_of (payload at))) p.mem.ram under a old in
+      ((rw fine.starts at got) ∙ kept, rw perm, λ _. rw perm)
+
+  constants_hold : (loaded : LoadedData link) → All Holds (entries_in hints Rodata)
+  constants_hold loaded k d inside writable may i below =
+      let at = get_or (entries_in hints Rodata) k d in
+      let section = (checked link).rodata.1 in
+      let fine = section.are_fine k d inside in
+      let limits = section.in_order.within k d inside in
+      let start = at.offset in
+      let a = base link + start + i in
+      elim (shape start writable (payload at) may) [
+        | inl (same, inr (_, empty, fixed)) ↦
+            let (before, perm) =
+              from_file (start_of hints.sizes Rodata) _ prot_ro at i loaded.constants limits.0
+                ((section.in_file refl).1 k d inside) same below in
+            let read = unchanged link a (inl (omega only (limits, below))) ∙ before in
+            let index : a - (base link + start) ≡ i = omega only in
+            (rw (empty, index) read, rw perm, λ yes. absurd (cc only (yes, fixed)))
+        | inl (_, inl other) ↦ absurd (cc only (fine.in_section, other))
+        | inr (other, _, _) ↦ absurd (cc only (fine.in_section, other))
+      ]
+
+  zeros_hold : All Holds (entries_in hints Bss)
+  zeros_hold k d inside writable may i below =
+      let at = get_or (entries_in hints Bss) k d in
+      let section = (checked link).bss in
+      let fine = section.are_fine k d inside in
+      let limits = section.in_order.within k d inside in
+      let a = base link + at.offset + i in
+      elim (shape at.offset writable (payload at) may) [
+        | inr (_, empty, zeros) ↦
+            let zero =
+              zero_byte link (at.offset + i) (omega only limits) (omega only (limits, below)) in
+            let address : base link + (at.offset + i) ≡ a = omega only in
+            let (read, perm) = rw address at zero in
+            let known = unchanged link a (inr (omega only limits)) ∙ read in
+            (rw empty (known ∙ sym (zeros _)), rw perm, λ _. rw perm)
+        | inl (_, inl other) ↦ absurd (cc only (fine.in_section, other))
+        | inl (_, inr (other, _, _)) ↦ absurd (cc only (fine.in_section, other))
+      ]
+
+  code_or_local : (at : Entry)
+      → (Text ≡ section_of (payload at)) ⊎ (ThreadLocals ≡ section_of (payload at))
+      → Holds at
+  code_or_local at other writable may _ _ = elim (shape at.offset writable (payload at) may) [
+    | inl (_, inl own) ↦ absurd (grind_qf only (other, own))
+    | inl (_, inr (own, _, _)) ↦ absurd (grind_qf only (other, own))
+    | inr (own, _, _) ↦ absurd (grind_qf only (other, own))
+  ]
+
+  all_hold : LoadedData link → All Holds (all_entries hints)
+  all_hold loaded =
+      let parts = checked link in
+      All-append Holds (entries_in hints Rodata) _ (constants_hold loaded) (
+        All-append Holds (entries_in hints Text) _
+          (λ k d inside. code_or_local _ (inl (parts.text.1.are_fine k d inside).in_section))
+          (All-append Holds (entries_in hints Data) _ (variable_holds loaded) (
+            All-append Holds (entries_in hints Bss) (entries_in hints ThreadLocals) zeros_hold
+              λ k d inside. code_or_local _ (inr (parts.locals.are_fine k d inside).in_section))))
+
+  abbrev StaticBytes : Type 0
+  StaticBytes =
+      (item : Static) (it : Emitted link item) (i : ℕ)
+      → i < it.value.layout.size
+      → let a = base link + it.offset + i in
+        Stands (host link).setting.program (base link) (places hints) (of_static link)
+          (it.value.bytes i) (at_main link a)
+        × ((p.perms a).readable ≡ true)
+        × (item.writable ≡ true → (p.perms a).writable ≡ true)
+
+  holds : LoadedData link → StaticBytes
+  holds loaded item it i inside =
+      let at : Entry = record { item = static_item item.id; offset = it.offset } in
+      let a = base link + it.offset + i in
+      let listed = placed_is_listed hints at.item it.offset it.found in
+      let below : i < size_of (contents link item.id it.offset) =
+        omega only (it.value.has_shape.0, inside) in
+      let (read, readable, writes) =
+        All-Contains Holds (all_entries hints) at (all_hold loaded) listed item.writable
+          it.value.has_shape.2 i below in
+      let slot = core link in
+      let apart =
+        disjoint link item.id input_bounds_id it.offset slot.bounds it.found slot.has_bounds
+          (grind_qf only it.is_own) in
+      let kept =
+        outside_bounds link.launch (input_address link) (initialized link) a
+          (omega only (below, rw slot.input_slot.2 at apart)) in
+      (rw (kept, read) (it.value.encodes i inside), readable, writes)
+
+  -- Appending the three input arrays does not change the indices of
+  -- statics referenced from the program's own initializers.
+  same_block : (item : Static) (b : Block) (it : Emitted link item)
+      → Stored link (encode link) item b
+      → b ≡ block_for link item it.value.layout it.value.bytes
+  same_block item b it stored =
+      let program = (host link).setting.program in
+      let placement = place link in
+      let v = it.value in
+      let ctx : Context = record {
+        declarations = program.declarations;
+        environment = v.environment;
+      } in
+      let env = some-injective _ _ (sym stored.instance ∙ v.has_environment) in
+      let layout = some-injective _ _ (sym (rw env at stored.typed) ∙ v.has_layout) in
+      let (val, found, encoded) =
+        bind_found (value_of_constant program placement item.id ctx item.initial)
+          (v.layout.encode 0) v.has_bytes in
+      let extra = input_statics (inputs_of_launch link.launch) in
+      let same = same_value program placement extra item.id ctx item.initial val found in
+      let actual = rw (env, layout) at stored.filled in
+      let bytes =
+        some-injective _ _ (sym actual ∙ ap (λ opt. bind opt (v.layout.encode 0)) same ∙ encoded) in
+      stored.written ∙ (rw (layout, bytes))
+
+  mod _ (blocks : Blocks link (encode link)) where
+    abbrev memory : Memory
+    memory = blocks.globals ++ blocks.arrays
+
+    abbrev Matches : Block → Type 0
+    Matches b =
+        (a : ℕ)
+        → has_address b a ≡ true
+        → Encodes (Describes (base link) (places hints)) memory (b.contents a) (at_main link a)
+          × ((p.perms a).readable ≡ true)
+          × (b.writable ≡ true → (p.perms a).writable ≡ true)
+
+    agrees :
+        StaticBytes
+        → (item : Static) (it : Emitted link item)
+        → Matches (block_for link item it.value.layout it.value.bytes)
+    agrees loaded item it a within =
+        let start = of_static link item.id in
+        let i = a - start in
+        let aligned : (base link + it.offset + i ≡ a) × (i < it.value.layout.size) =
+          grind_qf only (it.address, within) in
+        let (stored, read, write) = loaded item it i aligned.1 in
+        let inside : in_range (block_for link item it.value.layout it.value.bytes).addresses a
+            ≡ true =
+          grind_qf only within in
+        let same = stored memory (actual_blocks link blocks) in
+        (rw inside (rw aligned.0 at same), rw aligned.0 at read, rw aligned.0 at write)
+
+    globals_match :
+        StaticBytes
+        → (items : List Static) (globals : Memory) → Each (Emitted link) items
+        → AllZip (Stored link (encode link)) items globals
+        → Each Matches globals
+    globals_match _ _ [] _ _ = tt
+    globals_match _ [] (_ ∷ _) _ never = absurd never
+    globals_match loaded (item ∷ rest) (b ∷ later) (it, emitted) (first, others) =
+        (subst Matches (sym (same_block item b it first)) (agrees loaded item it),
+          globals_match loaded rest later emitted others)
+
+    pub record Agreement : Type 0 where
+      pub globals : Each Matches blocks.globals
+      pub addresses : (index : ℕ) (b : Block) (id : StaticId)
+          → get_elem? memory index ≡ some b
+          → holds_static id b ≡ true
+          → (is_real b ≡ true) × (b.addresses.start ≡ (host link).setting.image.static_address id)
+      pub stack : (index : ℕ) (b : Block) (a : ℕ)
+          → get_elem? memory index ≡ some b
+          → has_address b a ≡ true
+          → let stack = (host link).setting.stack in
+            in_range stack a || in_range (shadow stack) a ≡ false
+
+  abbrev pub MainMemory : Type 0
+  MainMemory =
+      (config : DarwinRuntimeConfig)
+      → IsSafe (launched link config)
+      → let source = launched link config in
+        (blocks : Blocks link (encode link)) × (initial_memory
+            (darwin_as_loaded source.config source.program) (place link)
+          ≡ done (blocks.globals ++ blocks.arrays))
+        × Agreement blocks
+
+  pub main_memory : LoadedData link → MainMemory
+  main_memory loaded config safe =
+      let (blocks, start) = initial link config safe in
+      let located = each_at (Resident link) _ blocks.locations in
+      (blocks, start,
+        record {
+          globals = globals_match blocks (holds loaded) _ _ (statics link) blocks.values;
+          addresses = λ index b id found. static_at link b (located index b found) id;
+          stack = λ index b a found. off_stack link b (located index b found) a;
+        })

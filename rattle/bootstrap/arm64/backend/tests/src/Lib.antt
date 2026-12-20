@@ -35,11 +35,11 @@ from RattleIntegers.Integer use negsuc, pos, ℤ
 from RattleLanguage.Options use all, any, bind, find, is_some, traverse
 from RattleLanguage.Syntax use
     Constants, Function, Generics, Static, StaticId, ThreadLocal, Ty, add, aggregate_constant, arm,
-    assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, deref, eq, exit,
-    function, int, intrinsic, load, loop, map_pages, ne, next_constant, no_constants, operand,
-    otherwise, raw_pointer, return, scalar_constant, skip, static_constant, static_pointer, store,
-    switch, system_call, thread_local_pointer, trailing_zeros, truncating_cast, u128, u64, u8,
-    unary, unmap_pages, wrapping, ◌⨾◌
+    assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, default_repr, deref,
+    eq, exit, field_of, function, int, intrinsic, load, loop, map_pages, ne, next_constant,
+    no_constants, operand, otherwise, raw_pointer, return, scalar_constant, skip, static_constant,
+    static_pointer, store, switch, system_call, thread_local_pointer, trailing_zeros,
+    truncating_cast, u128, u64, u8, unary, unmap_pages, wrapping, ◌⨾◌
 from RattleLanguage.Target use apple_arm64
 from RattleLanguage.Value use Callee, Value
 from RattleLemmas.Digits use to_le_bytes
@@ -175,12 +175,14 @@ msg_static =
       writable = false;
     }
 
-abbrev msg_ptr_static : Static
-msg_ptr_static = record {
+abbrev message : Static
+message = record {
   id = 11;
   terms = [];
-  type = raw_pointer;
-  initial = static_constant 10 0;
+  type = Ty.named 0;
+  initial = aggregate_constant (Ty.named 0) 0 (
+      next_constant (scalar_constant (int u64) (length msg_bytes))
+        (next_constant (static_constant msg_static.id 0) no_constants));
   writable = true;
 }
 
@@ -255,15 +257,8 @@ fn_math_test = record {
       ⨾ skip;
 }
 
--- `fn main() -> u8`:
--- 1. Loads relocated pointer from static 11 -> static 10 ("ARM64_STAGE0_OK\n").
--- 2. Calls `write(1, msg_ptr, 16)` and checks return == 16.
--- 3. Calls `add8(1,2,3,4,5,6,7,8)` (= 36) and `math_test(0x3f)` (= 6).
--- 4. Stores `36 + 6 = 42` in thread-local 20 and reads it back.
--- 5. Calls `map_pages(16384)`, stores `42u8`, reads back, calls `unmap_pages(page, 16384)`.
--- 6. Calls `fcntl(1, F_DUPFD, 100)`, whose variadic 100 is read from the stack, and checks 100.
--- 7. Calls `dup(9999)` and checks `-EBADF`.
--- 8. Returns 42.
+-- Load both fields of { length, pointer } so the relocation is inside
+-- the struct. Pass the length to write before reusing local 4 for the sum.
 abbrev fn_main : Function
 fn_main = record {
   generics = no_generics;
@@ -272,10 +267,10 @@ fn_main = record {
   variables = [ raw_pointer, raw_pointer, Ty.isize, Ty.bool, int u64, int u64, int u64, raw_pointer,
       int u64, raw_pointer, int u8, int u8, Ty.unit, Ty.isize, Ty.bool, Ty.isize, Ty.bool ];
   body =
-      assign 0 (static_pointer 11)
-      ⨾ assign 1 (load (deref (copy 0) raw_pointer))
-      ⨾ assign 2
-          (intrinsic (system_call "write") [ constant (int u64) 1, copy 1, constant (int u64) 16 ])
+      assign 0 (static_pointer message.id)
+      ⨾ assign 1 (load (field_of (deref (copy 0) message.type) 0 1))
+      ⨾ assign 4 (load (field_of (deref (copy 0) message.type) 0 0))
+      ⨾ assign 2 (intrinsic (system_call "write") [ constant (int u64) 1, copy 1, copy 4 ])
       ⨾ assign 3 (binary ne Ty.isize (copy 2) (constant Ty.isize 16))
       ⨾ mir_cond (copy 3) (return (constant (int u8) 1) ⨾ skip) skip
       ⨾ call 4 (function 1 []) [ constant (int u64) 1, constant (int u64) 2, constant (int u64) 3,
@@ -305,10 +300,18 @@ fn_main = record {
 
 abbrev smoke_code : CrateCode
 smoke_code = record {
-  types = [];
+  types = [
+    (0,
+        record {
+          generics = no_generics;
+          variants = [ [ int u64, raw_pointer ] ];
+          repr = default_repr;
+          hides_niche = false;
+        }),
+  ];
   impls = [];
   functions = [ (0, fn_main), (1, fn_add8), (2, fn_math_test), (3, fn_wide_add) ];
-  statics = [ msg_static, msg_ptr_static ];
+  statics = [ msg_static, message ];
   thread_locals = [ (20, tls_counter) ];
 }
 
@@ -331,7 +334,7 @@ source_is_linked = refl
 
 abbrev smoke_headers : CrateHeaders
 smoke_headers = record {
-  type_kinds = [];
+  type_kinds = [ [] ];
   impl_kinds = [];
   traits = [];
   imported = [];
@@ -434,7 +437,7 @@ smoke_sizes = record {
   pointers = 24;
   rodata = 16;
   text = total_text_size smoke_text_items;
-  variables = 16;
+  variables = 32;
   bss = 64;
   locals = 16;
 }
@@ -449,8 +452,9 @@ smoke_hints =
             [ record { item = static_item 10; offset = start_of smoke_sizes Rodata } ];
       text = single_batch (start_of smoke_sizes Text) t_end 0 ts;
       variables =
-          single_batch (start_of smoke_sizes Data) (start_of smoke_sizes Data + 16) 24
-            [ record { item = static_item 11; offset = start_of smoke_sizes Data } ];
+          single_batch (start_of smoke_sizes Data)
+            (start_of smoke_sizes Data + smoke_sizes.variables) 24
+            [ record { item = static_item message.id; offset = start_of smoke_sizes Data } ];
       bss =
           single_batch (start_of smoke_sizes Bss) (start_of smoke_sizes Bss + 64) 0
             [ record { item = static_item 2001; offset = start_of smoke_sizes Bss } ];
@@ -653,7 +657,8 @@ prepared scenario file address p =
     let bounds = base_launch.slide + file.data_seg.vmaddr + file.data_seg.filesize in
     let static = (smoke_places file).of_static in
     at_main address p
-    && eqb (read_le 8 p.mem.ram (static msg_ptr_static.id)) (static msg_static.id)
+    && eqb (read_le 8 p.mem.ram (static message.id)) (length msg_bytes)
+    && eqb (read_le 8 p.mem.ram (static message.id + 8)) (static msg_static.id)
     && eqb (read_le 8 p.mem.ram bounds) first
     && eqb (read_le 8 p.mem.ram (bounds + 8)) middle
     && eqb (read_le 8 p.mem.ram (bounds + 16)) end

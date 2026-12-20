@@ -17,6 +17,7 @@ from RattleMiniArm64Proof.Entering use linked_implements, supported
 from RattleMiniArm64Proof.Linker use Built, Loaded, cpu, executable, host
 from RattleMiniArm64Proof.Relocations use
     LoadedData, Relocates, Starts, Table, data_loaded, relocates, same_byte, startup, table_loaded
+from RattleMiniArm64Proof.StaticBytes use MainMemory, main_memory
 from std.Bool use true
 from std.List use List
 from std.Path use refl, ◌≡◌
@@ -50,11 +51,12 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
   covers_bodies : supported program ≡ true
   unfolding RattleMini.Control.plan_for RattleMini.Control.size_for RattleMini.Control.storage_at
       RattleMini.Objects.alignment RattleMini.Objects.element RattleMini.Objects.advance
-      RattleMini.Operands.write RattleMini.Objects.move RattleMini.Control.homes_from
-      RattleMini.Control.plan_with RattleMini.Control.in_group RattleMini.Control.in_groups
-      RattleMini.Simple.simple RattleMini.Simple.evaluate RattleMini.Operands.local
-      RattleMini.Statements.Scalars.computed RattleMini.Operands.read RattleMini.Objects.get
-      RattleMini.Objects.set RattleMini.Objects.size RattleMini.Layouts.extent
+      RattleMini.Objects.field RattleMini.Operands.write RattleMini.Objects.move
+      RattleMini.Control.homes_from RattleMini.Control.plan_with RattleMini.Control.in_group
+      RattleMini.Control.in_groups RattleMini.Simple.simple RattleMini.Simple.evaluate
+      RattleMini.Operands.local RattleMini.Statements.Scalars.computed RattleMini.Operands.read
+      RattleMini.Objects.get RattleMini.Objects.set RattleMini.Objects.size
+      RattleMini.Layouts.extent RattleMini.Layouts.find_field RattleMini.Layouts.arrangement
       RattleMini.Settled.settled RattleMini.Layouts.level RattleMini.Simple.run_intrinsic
       RattleMini.Operands.place RattleMini.Operands.read_word RattleMini.Operands.item_address
       RattleMini.Linker.Directory.places RattleMini.Linker.Directory.look_up
@@ -68,6 +70,7 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       × Table program
       × Relocates program
       × Starts program
+      × MainMemory program
       × ((id : ℕ) → Implements (cpu program) (host program).setting id)
 
   pub compiled : Contract
@@ -75,4 +78,5 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       let loaded = data_loaded program preserved in
       let listed = table_loaded program loaded in
       let moved = relocates program listed in
-      (loaded, listed, moved, startup program moved, linked_implements program covers_bodies)
+      (loaded, listed, moved, startup program moved, main_memory program loaded,
+        linked_implements program covers_bodies)
