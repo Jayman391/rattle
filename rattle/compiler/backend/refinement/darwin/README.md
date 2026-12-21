@@ -83,7 +83,7 @@ The [stack guard](../../../../bootstrap/arm64/proof/src/Stack.antt) checks for s
 
 Two additional image checks start at `main` with deliberately constrained registers. Each reaches the linked `BRK #1` and takes a Darwin overflow step with unchanged memory and trace. These checks exercise the guard in isolation.
 
-[`body_runs`](../../../../bootstrap/arm64/proof/src/Control.antt) covers supported assignments, labels, Boolean branches, integer switches, blocks, loops, exits and returns. A switch tests keys in order, including both words of a 128-bit key. Each loop back edge pairs one silent MIR step with an arm64 branch, so both sides make progress even in an empty loop. Reaching `unreachable` or falling off the end of a function faults in MIR.
+[`body_runs`](../../../../bootstrap/arm64/proof/src/Control.antt) covers supported assignments, labels, Boolean branches, integer switches, blocks, loops, exits, returns, aborts, `with_witness` and late-method table traps. A switch tests keys in order, including both words of a 128-bit key. Each loop back edge pairs one silent MIR step with an arm64 branch, so both sides make progress even in an empty loop. Reaching `unreachable` or falling off the end of a function faults in MIR.
 
 A [`with_storage` block](../../../../bootstrap/arm64/proof/src/Storage.antt) allocates an aligned stack slot, writes its address into the pointer local and releases it on fallthrough, exit or return. The proof tracks live slots across calls and loop iterations.
 
