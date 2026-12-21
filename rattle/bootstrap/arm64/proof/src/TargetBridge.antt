@@ -15,14 +15,15 @@ from RattleLanguage.Layout.Rules use Arrangement, Extent
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
-    Constant, Constants, Function, Generics, Impl, Operand, Place, Rvalue, Static, StaticId, Term,
-    Ty, aggregate_constant, deref, element_of, field_of, function_constant, further, int,
+    Constant, Constants, Function, Generics, Impl, Local, Operand, Place, Rvalue, Static, StaticId,
+    Term, Ty, aggregate_constant, deref, element_of, field_of, function_constant, further, int,
     next_constant, no_constants, repeat_constant, scalar_constant, static_constant, table_constant,
     type_term, unaligned
 from RattleLanguage.Target use apple_arm64, x86_64
 from RattleLanguage.Types use
-    Concrete, Declarations, Environment, add_terms, array_of, concrete_term, environment_by,
-    instantiate, maybe_uninit_of, part_of, same_type, scalar, simd_of, variants_of
+    Concrete, Declarations, Environment, a_const, add_terms, array_of, concrete_term,
+    environment_by, instance_of, instantiate, lookup, maybe_uninit_of, part_of, same_type, scalar,
+    simd_of, variants_of, witness_of
 from RattleLanguage.Value use Value
 from RattleMini.Chunks use Chunk, lay, repeated, sorted, zeros
 from RattleMini.Data use
@@ -33,10 +34,18 @@ from RattleMini.Frames use Plan
 from RattleMini.Item use Places
 from RattleMini.Layouts use
     arrange_by, arrangement, extent, extent_by, find_field, level, unless_known, usual
-from RattleMini.Objects use Object, advance, alignment, element, field, object, size
-from RattleMini.Operands use local, place, read_word
+from RattleMini.Objects use
+    Object, advance, alignment, build, element, field, fill_array, get_variant, move, object, set,
+    set_tag, size, write_fields
+from RattleMini.Operands use
+    callee_pointer, item_address, local, place, read as op_read, read_word, reader, source,
+    type_of as op_type_of, write
 from RattleMini.Settled use settled
-from RattleMini.Words use Word
+from RattleMini.Simple use evaluate as mini_evaluate, run_intrinsic as mini_run_intrinsic, simple
+from RattleMini.Statements.Scalars use computed
+from RattleMini.Statements.Vectors use
+    each_of, in_lane, lane_in, lane_number, lane_of, lane_reader, lane_type, make, top_bit, vector
+from RattleMini.Words use Command, Word
 from RattleMiniProof.Objects.Layouts use extent_agrees
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length
@@ -198,6 +207,95 @@ pub alignment_as_x86 : (d : Declarations)
 unfolding alignment
 alignment_as_x86 d is_arm64 ty = rw (extent_as_x86 d is_arm64 ty)
 
+pub move_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (to from : Object) → move (as_x86 d) to from ≡ move d to from
+unfolding move
+move_as_x86 d is_arm64 to from = rw (size_as_x86 d is_arm64 to.type)
+
+pub get_variant_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (it : Object) → get_variant (as_x86 d) it ≡ get_variant d it
+unfolding get_variant
+get_variant_as_x86 d is_arm64 (record { address = _; type = array_of ty count }) =
+    rw (size_as_x86 d is_arm64 (array_of ty count)) refl
+get_variant_as_x86 d is_arm64 (record { address = _; type = simd_of ty count }) =
+    rw (size_as_x86 d is_arm64 (simd_of ty count)) refl
+get_variant_as_x86 d is_arm64 (record { address = _; type = scalar ty }) =
+    rw (size_as_x86 d is_arm64 (scalar ty), arrangement_as_x86 d is_arm64 (scalar ty)) refl
+get_variant_as_x86 d is_arm64 (record { address = _; type = maybe_uninit_of ty }) =
+    rw (size_as_x86 d is_arm64 (maybe_uninit_of ty),
+        arrangement_as_x86 d is_arm64 (maybe_uninit_of ty))
+      refl
+get_variant_as_x86 d is_arm64 (record { address = _; type = instance_of id args }) =
+    rw (size_as_x86 d is_arm64 (instance_of id args),
+        arrangement_as_x86 d is_arm64 (instance_of id args))
+      refl
+get_variant_as_x86 d is_arm64 (record { address = _; type = a_const n }) =
+    rw (size_as_x86 d is_arm64 (a_const n), arrangement_as_x86 d is_arm64 (a_const n)) refl
+get_variant_as_x86 d is_arm64 (record { address = _; type = witness_of id args }) =
+    rw (size_as_x86 d is_arm64 (witness_of id args),
+        arrangement_as_x86 d is_arm64 (witness_of id args))
+      refl
+
+pub set_tag_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (it : Object) (variant : ℕ) → set_tag (as_x86 d) it variant ≡ set_tag d it variant
+unfolding set_tag
+set_tag_as_x86 _ _ (record { address = _; type = array_of _ _ }) _ = refl
+set_tag_as_x86 _ _ (record { address = _; type = simd_of _ _ }) _ = refl
+set_tag_as_x86 d is_arm64 (record { address = _; type = scalar ty }) _ =
+    rw (arrangement_as_x86 d is_arm64 (scalar ty)) refl
+set_tag_as_x86 d is_arm64 (record { address = _; type = maybe_uninit_of ty }) _ =
+    rw (arrangement_as_x86 d is_arm64 (maybe_uninit_of ty)) refl
+set_tag_as_x86 d is_arm64 (record { address = _; type = instance_of id args }) _ =
+    rw (arrangement_as_x86 d is_arm64 (instance_of id args)) refl
+set_tag_as_x86 d is_arm64 (record { address = _; type = a_const n }) _ =
+    rw (arrangement_as_x86 d is_arm64 (a_const n)) refl
+set_tag_as_x86 d is_arm64 (record { address = _; type = witness_of id args }) _ =
+    rw (arrangement_as_x86 d is_arm64 (witness_of id args)) refl
+
+pub fill_array_as_x86 : (d : Declarations)
+    → d.target ≡ apple_arm64
+    → (w : Object → Option Command) (it : Object) → fill_array (as_x86 d) w it ≡ fill_array d w it
+unfolding fill_array
+fill_array_as_x86 d is_arm64 w (record { address = addr; type = array_of ty count }) =
+    rw (size_as_x86 d is_arm64 (array_of ty count)) (
+      bind_congr (size d (array_of ty count)) _ _ λ total.
+        elim total
+          as (λ k.
+            elim k [
+              | zero ↦ some RattleMini.Words.skip
+              | suc _ ↦ RattleLanguage.Options.◌>>=◌ (w (object addr ty)) λ first.
+                  RattleLanguage.Options.◌>>=◌ (size (as_x86 d) ty) λ bytes.
+                    some (RattleMini.Words.◌⨾◌ first (RattleMini.Words.spread addr bytes count))
+            ]
+            ≡ elim k [
+              | zero ↦ some RattleMini.Words.skip
+              | suc _ ↦ RattleLanguage.Options.◌>>=◌ (w (object addr ty)) λ first.
+                  RattleLanguage.Options.◌>>=◌ (size d ty) λ bytes.
+                    some (RattleMini.Words.◌⨾◌ first (RattleMini.Words.spread addr bytes count))
+            ]) [
+              | zero ↦ refl
+              | suc _ ↦ bind_congr (w (object addr ty)) _ _ λ _. rw (size_as_x86 d is_arm64 ty) refl
+            ])
+fill_array_as_x86 d is_arm64 _ (record { address = _; type = scalar ty }) =
+    rw (size_as_x86 d is_arm64 (scalar ty)) (bind_congr (size d (scalar ty)) _ _ λ _. refl)
+fill_array_as_x86 d is_arm64 _ (record { address = _; type = simd_of ty count }) =
+    rw (size_as_x86 d is_arm64 (simd_of ty count))
+      (bind_congr (size d (simd_of ty count)) _ _ λ _. refl)
+fill_array_as_x86 d is_arm64 _ (record { address = _; type = maybe_uninit_of ty }) =
+    rw (size_as_x86 d is_arm64 (maybe_uninit_of ty))
+      (bind_congr (size d (maybe_uninit_of ty)) _ _ λ _. refl)
+fill_array_as_x86 d is_arm64 _ (record { address = _; type = instance_of id args }) =
+    rw (size_as_x86 d is_arm64 (instance_of id args))
+      (bind_congr (size d (instance_of id args)) _ _ λ _. refl)
+fill_array_as_x86 d is_arm64 _ (record { address = _; type = a_const n }) =
+    rw (size_as_x86 d is_arm64 (a_const n)) (bind_congr (size d (a_const n)) _ _ λ _. refl)
+fill_array_as_x86 d is_arm64 _ (record { address = _; type = witness_of id args }) =
+    rw (size_as_x86 d is_arm64 (witness_of id args))
+      (bind_congr (size d (witness_of id args)) _ _ λ _. refl)
+
 -- ---- Denotation and `RattleMini` data lowering
 
 wrap_ctx_eq : (d : Declarations) (opt : Option Environment)
@@ -353,6 +451,343 @@ mod _ (c : Context) (target : c.declarations.target ≡ apple_arm64) (plan : Pla
         (bind_congr (place c plan places name) _ _
           λ it. bind_congr (read_word c plan places a) _ _ (advance_same c.declarations target it))
   place_as_x86 (unaligned name) = place_as_x86 name
+
+  field_as_x86 : (it : Object) (variant index : ℕ)
+      → field (as_x86 c.declarations) it variant index ≡ field c.declarations it variant index
+  unfolding field
+  field_as_x86 it variant index =
+      rw (size_as_x86 c.declarations target it.type,
+          find_field_same c.declarations target it.type variant index)
+        refl
+
+  write_fields_as_x86 : (it : Object) (variant index : ℕ) (ws : List (Object → Option Command))
+      → write_fields (as_x86 c.declarations) it variant index ws
+        ≡ write_fields c.declarations it variant index ws
+  unfolding write_fields
+  write_fields_as_x86 _ _ _ [] = refl
+  write_fields_as_x86 it variant index (w ∷ rest) =
+      rw (field_as_x86 it variant index, write_fields_as_x86 it variant (suc index) rest) refl
+
+  build_as_x86 : (variant : ℕ) (ws : List (Object → Option Command)) (it : Object)
+      → build (as_x86 c.declarations) variant ws it ≡ build c.declarations variant ws it
+  unfolding build
+  build_as_x86 variant ws it =
+      rw (size_as_x86 c.declarations target it.type, write_fields_as_x86 it variant 0 ws,
+          set_tag_as_x86 c.declarations target it variant)
+        refl
+
+  type_of_same :
+      (a : Operand) → op_type_of (ctx_as_x86 c) plan places a ≡ op_type_of c plan places a
+  unfolding op_type_of local
+  type_of_same a =
+      subst (λ it. op_type_of (ctx_as_x86 c) plan places a ≡ op_type_of it plan places a)
+        (ctx_as_arm64_eq c target) refl
+
+  op_read_same : (a : Operand) → op_read (ctx_as_x86 c) plan places a ≡ op_read c plan places a
+  unfolding op_read local
+  op_read_same a =
+      subst (λ it. op_read (ctx_as_x86 c) plan places a ≡ op_read it plan places a)
+        (ctx_as_arm64_eq c target) refl
+
+  source_same : (a : Operand) → source (ctx_as_x86 c) plan places a ≡ source c plan places a
+  unfolding source local
+  source_same a =
+      subst (λ it. source (ctx_as_x86 c) plan places a ≡ source it plan places a)
+        (ctx_as_arm64_eq c target) refl
+
+  write_same :
+      (a : Operand) (to : Object) → write (ctx_as_x86 c) plan places a to ≡ write c plan places a to
+  unfolding write op_read local
+  write_same (RattleLanguage.Syntax.copy index) to =
+      bind_congr (local c plan places index) _ _ (move_as_x86 c.declarations target to)
+  write_same (RattleLanguage.Syntax.constant ty bits) to = rw (concrete_as_x86 c target ty) refl
+
+  item_address_same : (item : RattleMini.Item.Item)
+      → item_address (ctx_as_x86 c) plan places item ≡ item_address c plan places item
+  unfolding item_address
+  item_address_same _ = refl
+
+  table_same : (arg : RattleLanguage.Syntax.GenericArg)
+      → RattleMini.Operands.table (ctx_as_x86 c) plan places arg
+        ≡ RattleMini.Operands.table c plan places arg
+  unfolding RattleMini.Operands.table item_address read_word op_read local
+  table_same arg =
+      subst
+        (λ it.
+          RattleMini.Operands.table (ctx_as_x86 c) plan places arg
+          ≡ RattleMini.Operands.table it plan places arg)
+        (ctx_as_arm64_eq c target) refl
+
+  callee_same : (name : RattleLanguage.Syntax.FunctionRef)
+      → callee_pointer (ctx_as_x86 c) plan places name ≡ callee_pointer c plan places name
+  unfolding callee_pointer item_address RattleMini.Operands.table read_word op_read local
+  callee_same name =
+      subst
+        (λ it. callee_pointer (ctx_as_x86 c) plan places name ≡ callee_pointer it plan places name)
+        (ctx_as_arm64_eq c target) refl
+
+  computed_same : (rv : Rvalue)
+      → computed (ctx_as_x86 c) (reader (ctx_as_x86 c) plan places) rv
+        ≡ computed c (reader c plan places) rv
+  unfolding computed op_read op_type_of local
+  computed_same rv =
+      subst
+        (λ it.
+          computed (ctx_as_x86 c) (reader (ctx_as_x86 c) plan places) rv
+          ≡ computed it (reader it plan places) rv)
+        (ctx_as_arm64_eq c target) refl
+
+  lane_in_same : (index : Local) (lane : ℕ) (it : Object) (ty : Concrete)
+      → lane_in (ctx_as_x86 c) plan places index lane it ty ≡ lane_in c plan places index lane it ty
+  lane_in_same _ lane it (simd_of (scalar _) _) = field_as_x86 it 0 lane
+  lane_in_same _ _ _ _ = refl
+
+  lane_of_same : (index : Local) (lane : ℕ) (other : Local)
+      → lane_of (ctx_as_x86 c) plan places index lane other ≡ lane_of c plan places index lane other
+  unfolding lane_of local
+  lane_of_same index lane other =
+      bind_congr (only_if (std.Bool.not (eqb other index)) tt) _ _
+        λ _. bind_congr (local c plan places other) _ _ λ it. lane_in_same index lane it it.type
+
+  lane_type_same : (index : Local) (lane : ℕ) (a : Operand)
+      → lane_type (ctx_as_x86 c) plan places index lane a ≡ lane_type c plan places index lane a
+  unfolding lane_type
+  lane_type_same index lane (RattleLanguage.Syntax.copy other) =
+      rw (lane_of_same index lane other) refl
+  lane_type_same _ _ (RattleLanguage.Syntax.constant ty bits) =
+      type_of_same (RattleLanguage.Syntax.constant ty bits)
+
+  lane_number_same : (index : Local) (lane : ℕ) (a : Operand)
+      → lane_number (ctx_as_x86 c) plan places index lane a ≡ lane_number c plan places index lane a
+  unfolding lane_number
+  lane_number_same index lane (RattleLanguage.Syntax.copy other) =
+      rw (lane_of_same index lane other) refl
+  lane_number_same _ _ (RattleLanguage.Syntax.constant ty bits) =
+      op_read_same (RattleLanguage.Syntax.constant ty bits)
+
+  lane_computed_same : (index : Local) (lane : ℕ) (rv : Rvalue)
+      → in_lane (ctx_as_x86 c) plan places index lane rv ≡ in_lane c plan places index lane rv
+  unfolding computed
+  lane_computed_same index lane rv =
+      let r_eq : lane_reader (ctx_as_x86 c) plan places index lane
+          ≡ lane_reader c plan places index lane =
+        ap (λ f. record { type = f; number = lane_number (ctx_as_x86 c) plan places index lane })
+          (fun_ext (lane_type_same index lane))
+        ∙ ap (λ g. record { type = lane_type c plan places index lane; number = g })
+            (fun_ext (lane_number_same index lane)) in
+      rw r_eq (
+        subst
+          (λ it.
+            computed (ctx_as_x86 c) (lane_reader c plan places index lane) rv
+            ≡ computed it (lane_reader c plan places index lane) rv)
+          (ctx_as_arm64_eq c target) refl)
+
+  top_bit_same : (index : Local) (lane : ℕ) (a : Operand)
+      → top_bit (ctx_as_x86 c) plan places index lane a ≡ top_bit c plan places index lane a
+  unfolding top_bit
+  top_bit_same index lane a = rw (lane_type_same index lane a, lane_number_same index lane a) refl
+
+  make_same : (index : Local) (to : Object) (f g : ℕ → Option RattleMini.Numbers.Number)
+      → ((lane : ℕ) → f lane ≡ g lane)
+      → make (ctx_as_x86 c) plan places index to f ≡ make c plan places index to g
+  unfolding make
+  make_same _ (record { address = addr; type = simd_of ty count }) f g same = rw (fun_ext same) (
+      bind_congr (each_of count g) _ _ λ numbers.
+        build_as_x86 0 (map (λ it part. set part it) numbers) (object addr (simd_of ty count)))
+  make_same _ (record { address = _; type = scalar _ }) _ _ _ = refl
+  make_same _ (record { address = _; type = array_of _ _ }) _ _ _ = refl
+  make_same _ (record { address = _; type = maybe_uninit_of _ }) _ _ _ = refl
+  make_same _ (record { address = _; type = instance_of _ _ }) _ _ _ = refl
+  make_same _ (record { address = _; type = a_const _ }) _ _ _ = refl
+  make_same _ (record { address = _; type = witness_of _ _ }) _ _ _ = refl
+
+  vector_same : (index : Local) (to : Object) (op : RattleLanguage.Syntax.VectorOp)
+      → vector (ctx_as_x86 c) plan places index to op ≡ vector c plan places index to op
+  unfolding vector
+  vector_same _ to (RattleLanguage.Syntax.from_array a) = rw (source_same a) (
+      bind_congr (source c plan places a) _ _ λ from.
+        rw (size_as_x86 c.declarations target from.type, size_as_x86 c.declarations target to.type)
+          (bind_congr (size c.declarations from.type) _ _ λ _.
+            bind_congr (size c.declarations to.type) _ _
+              λ _. bind_congr _ _ _ λ _. move_as_x86 c.declarations target to from))
+  vector_same _ to (RattleLanguage.Syntax.to_array a) = rw (source_same a) (
+      bind_congr (source c plan places a) _ _ λ from.
+        rw (size_as_x86 c.declarations target from.type, size_as_x86 c.declarations target to.type)
+          (bind_congr (size c.declarations from.type) _ _ λ _.
+            bind_congr (size c.declarations to.type) _ _
+              λ _. bind_congr _ _ _ λ _. move_as_x86 c.declarations target to from))
+  vector_same index to (RattleLanguage.Syntax.each_lane rv) =
+      make_same index to _ _ λ lane. lane_computed_same index lane rv
+  vector_same index to (RattleLanguage.Syntax.all_ones_if rv) =
+      make_same index to _ _ λ lane. rw (lane_computed_same index lane rv) refl
+  vector_same index to (RattleLanguage.Syntax.select (RattleLanguage.Syntax.top_bits mask) a b) =
+      make_same index to _ _ λ lane.
+        rw (top_bit_same index lane mask,
+            lane_computed_same index lane (RattleLanguage.Syntax.operand a),
+            lane_computed_same index lane (RattleLanguage.Syntax.operand b))
+          refl
+  vector_same index to (RattleLanguage.Syntax.to_bitmask a) =
+      rw (type_of_same a, fun_ext λ lane. top_bit_same index lane a) refl
+  vector_same _ _ _ = refl
+
+  mini_run_intrinsic_same :
+      (index : Local) (to : Object) (name : RattleLanguage.Syntax.Intrinsic)
+      (operands : List Operand)
+      → mini_run_intrinsic (ctx_as_x86 c) plan places index to name operands
+        ≡ mini_run_intrinsic c plan places index to name operands
+  unfolding mini_run_intrinsic
+  mini_run_intrinsic_same index to (RattleLanguage.Syntax.wide op ty) (a ∷ rest) =
+      rw (type_of_same a, fun_ext op_read_same)
+        (ap (RattleMini.Operands.unless_among index (a ∷ rest)) (
+          bind_congr (bind (op_type_of c plan places a) RattleMini.Statements.Scalars.as_int) _ _
+            λ own.
+              bind_congr (RattleLanguage.Options.traverse (op_read c plan places) (a ∷ rest)) _ _
+                λ numbers. bind_congr (RattleMini.Arithmetic.wide own op numbers) _ _ λ results.
+                  build_as_x86 0 [ λ part. set part results.0, λ part. set part results.1 ] to))
+  mini_run_intrinsic_same _ to (RattleLanguage.Syntax.select _) [ test, a, b ] =
+      rw (word_same test, write_same a to, write_same b to) refl
+  mini_run_intrinsic_same index to (RattleLanguage.Syntax.repeat _) [ a ] =
+      ap (RattleMini.Operands.unless_among index [ a ]) (
+        rw (fun_ext (write_same a))
+          (fill_array_as_x86 c.declarations target (write c plan places a) to))
+  mini_run_intrinsic_same _ to (RattleLanguage.Syntax.black_box _) [ a ] = write_same a to
+  mini_run_intrinsic_same _ to (RattleLanguage.Syntax.transmute from _) [ a ] =
+      rw (concrete_as_x86 c target from) (
+        bind_congr (concrete c from) _ _ λ old.
+          rw (size_as_x86 c.declarations target old, size_as_x86 c.declarations target to.type)
+            (bind_congr (size c.declarations old) _ _ λ _.
+              bind_congr (size c.declarations to.type) _ _
+                λ _. bind_congr _ _ _ λ _. write_same a (object to.address old)))
+  mini_run_intrinsic_same _ to RattleLanguage.Syntax.expose_provenance [ a ] =
+      rw (op_read_same a) refl
+  mini_run_intrinsic_same _ to RattleLanguage.Syntax.with_exposed_provenance [ a ] =
+      rw (op_read_same a) refl
+  mini_run_intrinsic_same _ _ RattleLanguage.Syntax.prefetch _ = refl
+  mini_run_intrinsic_same _ _ RattleLanguage.Syntax.spin_loop _ = refl
+  mini_run_intrinsic_same _ to name operands =
+      rw (computed_same (RattleLanguage.Syntax.intrinsic name operands)) refl
+
+  pub mini_evaluate_as_x86 : (index : Local) (to : Object) (rv : Rvalue)
+      → mini_evaluate (ctx_as_x86 c) plan places index to rv
+        ≡ mini_evaluate c plan places index to rv
+  unfolding mini_evaluate item_address
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.operand a) = write_same a to
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.choose_bits _ a) =
+      rw (source_same a)
+        (bind_congr (source c plan places a) _ _ (move_as_x86 c.declarations target to))
+  mini_evaluate_as_x86 index to (RattleLanguage.Syntax.construct _ variant operands) =
+      ap (RattleMini.Operands.unless_among index operands) (
+        rw (fun_ext λ a. fun_ext (write_same a))
+          (build_as_x86 variant (map (write c plan places) operands) to))
+  mini_evaluate_as_x86 index to (RattleLanguage.Syntax.extract a variant part) =
+      ap (RattleMini.Operands.unless_among index [ a ]) (
+        rw (source_same a) (
+          bind_congr (source c plan places a) _ _ λ whole. rw (field_as_x86 whole variant part) (
+            bind_congr (field c.declarations whole variant part) _ _
+              (move_as_x86 c.declarations target to))))
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.variant_of a) =
+      ap (λ opt. RattleLanguage.Options.◌>>=◌ opt λ word. set to (RattleMini.Numbers.of_word word))
+        (rw (source_same a)
+          (bind_congr (source c plan places a) _ _ (get_variant_as_x86 c.declarations target)))
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.load from) =
+      let sized_eq : bind (place (ctx_as_x86 c) plan places from)
+            (λ it. bind (size (as_x86 c.declarations) it.type) λ _. some it)
+          ≡ bind (place c plan places from)
+              (λ it. bind (size c.declarations it.type) λ _. some it) =
+        rw (place_as_x86 from) (
+          bind_congr (place c plan places from) _ _
+            λ it. rw (size_as_x86 c.declarations target it.type) refl) in
+      rw sized_eq (
+        bind_congr
+          (bind (place c plan places from) λ it. bind (size c.declarations it.type) λ _. some it) _
+          _ (move_as_x86 c.declarations target to))
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.address_of it) = rw (place_as_x86 it) refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.variant_at it) =
+      ap (λ opt. RattleLanguage.Options.◌>>=◌ opt λ word. set to (RattleMini.Numbers.of_word word))
+        (rw (place_as_x86 it)
+          (bind_congr (place c plan places it) _ _ (get_variant_as_x86 c.declarations target)))
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.size_of ty) =
+      ap (λ opt. bind opt λ n. set to (RattleMini.Numbers.literal n))
+        (rw (concrete_as_x86 c target ty)
+          (bind_congr (concrete c ty) _ _ (size_as_x86 c.declarations target)))
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.align_of ty) =
+      ap (λ opt. bind opt λ n. set to (RattleMini.Numbers.literal n))
+        (rw (concrete_as_x86 c target ty)
+          (bind_congr (concrete c ty) _ _ (alignment_as_x86 c.declarations target)))
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.size_from of) = rw (table_same of) refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.align_from of) = rw (table_same of) refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.const_value _) = refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.is_same a b) =
+      rw (table_same a, table_same b) refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.function_pointer name) =
+      rw (callee_same name) refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.table_pointer term) =
+      rw (table_same (RattleLanguage.Syntax.known term)) refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.static_pointer id) = refl
+  mini_evaluate_as_x86 _ to (RattleLanguage.Syntax.thread_local_pointer id) = refl
+  mini_evaluate_as_x86 index to (RattleLanguage.Syntax.intrinsic name operands) =
+      mini_run_intrinsic_same index to name operands
+  mini_evaluate_as_x86 _ to rv = rw (computed_same rv) refl
+
+  pub simple_as_x86 : (stmt : RattleLanguage.Syntax.Statement)
+      → simple (ctx_as_x86 c) plan places stmt ≡ simple c plan places stmt
+  unfolding simple local item_address
+  simple_as_x86 (RattleLanguage.Syntax.assign index rv) =
+      bind_congr (local c plan places index) _ _ λ to. mini_evaluate_as_x86 index to rv
+  simple_as_x86 (RattleLanguage.Syntax.store to a) =
+      let sized_eq : bind (place (ctx_as_x86 c) plan places to)
+            (λ it. bind (size (as_x86 c.declarations) it.type) λ _. some it)
+          ≡ bind (place c plan places to) (λ it. bind (size c.declarations it.type) λ _. some it) =
+        rw (place_as_x86 to) (
+          bind_congr (place c plan places to) _ _
+            λ it. rw (size_as_x86 c.declarations target it.type) refl) in
+      rw sized_eq (
+        bind_congr
+          (bind (place c plan places to) λ it. bind (size c.declarations it.type) λ _. some it) _ _
+          λ it. write_same a it)
+  simple_as_x86 (RattleLanguage.Syntax.vector index op) =
+      bind_congr (local c plan places index) _ _ λ to. vector_same index to op
+  simple_as_x86 (RattleLanguage.Syntax.bulk index op operands) =
+      bind_congr (local c plan places index) _ _ λ to. rw (fun_ext word_same) refl
+  simple_as_x86
+        (RattleLanguage.Syntax.read_constant index
+          (RattleLanguage.Syntax.known witness)
+          trait which) =
+      let same_held =
+        subst
+          (λ it.
+            bind (lookup c.environment witness)
+              (λ x. RattleDenotation.Constants.constant_of (as_x86 c.declarations) x trait which)
+            ≡ bind (lookup c.environment witness)
+                λ x. RattleDenotation.Constants.constant_of it x trait which)
+          (as_arm64_eq c.declarations target) refl in
+      bind_congr (local c plan places index) _ _ λ to. rw same_held (
+        bind_congr
+          (bind (lookup c.environment witness)
+            λ it. RattleDenotation.Constants.constant_of c.declarations it trait which)
+          _ _
+          λ held.
+            elim held
+              as (λ k.
+                elim k [
+                  | RattleDenotation.Constants.by_static id ↦
+                      bind
+                        (item_address (ctx_as_x86 c) plan places (RattleMini.Item.static_item id))
+                        λ address. move (ctx_as_x86 c).declarations to (object address to.type)
+                  | RattleDenotation.Constants.by_table n ↦ set to (RattleMini.Numbers.literal n)
+                ]
+                ≡ elim k [
+                  | RattleDenotation.Constants.by_static id ↦
+                      bind (item_address c plan places (RattleMini.Item.static_item id))
+                        λ address. move c.declarations to (object address to.type)
+                  | RattleDenotation.Constants.by_table n ↦ set to (RattleMini.Numbers.literal n)
+                ]) [
+                  | RattleDenotation.Constants.by_static id ↦
+                      bind_congr (item_address c plan places (RattleMini.Item.static_item id)) _ _
+                        λ address. move_as_x86 c.declarations target to (object address to.type)
+                  | RattleDenotation.Constants.by_table _ ↦ refl
+                ])
+  simple_as_x86 _ = refl
 
 pub evaluate_as_x86 : (c : Context)
     → c.declarations.target ≡ apple_arm64

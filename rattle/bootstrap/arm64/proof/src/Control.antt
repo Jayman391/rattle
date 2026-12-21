@@ -31,8 +31,9 @@ from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
     AbortKind, Arms, Body, FunctionRef, Local, Operand, Rvalue, Statement, Ty, abort, address_of,
-    arm, assign, block, call, exit, function, intrinsic, label, load, local_types, loop, otherwise,
-    return, skip, static_pointer, store, switch, thread_local_pointer, unreachable, user_abort,
+    arm, assign, block, bulk, call, exit, expose_provenance, function, intrinsic, known, label,
+    load, local_types, loop, otherwise, read_constant, return, skip, static_pointer, store, switch,
+    thread_local_pointer, unreachable, user_abort, variant_at, vector, with_exposed_provenance,
     with_storage, with_witness, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
@@ -53,8 +54,12 @@ from RattleMiniArm64.Control use
 from RattleMiniArm64.Statements.Calls use go_to
 from RattleMiniArm64Proof.A64 use jump_if_zero_runs, size_of_into_mod4, word_code_runs
 from RattleMiniArm64Proof.A64.State use Kept, working_is_kept
-from RattleMiniArm64Proof.Accesses use address_runs, load_runs, store_runs
-from RattleMiniArm64Proof.Addressing use static_runs, thread_local_runs
+from RattleMiniArm64Proof.Accesses use
+    address_runs, load_runs, read_constant_runs, store_runs, variant_at_runs
+from RattleMiniArm64Proof.Addressing use
+    expose_runs, static_runs, thread_local_runs, with_exposed_runs
+from RattleMiniArm64Proof.Aggregates use aggregate_runs, is_aggregate
+from RattleMiniArm64Proof.Bulk use bulk_runs
 from RattleMiniArm64Proof.Calling use Pending, direct_call, enters, site_of
 from RattleMiniArm64Proof.Commands use
     kept_is_saved, passes, size_of_command_code_mod4, split_branch
@@ -69,10 +74,12 @@ from RattleMiniArm64Proof.Resuming use Continuation, resume_call
 from RattleMiniArm64Proof.Returning use Exits, Unwind, finish, return_runs
 from RattleMiniArm64Proof.Routines use routine_runs
 from RattleMiniArm64Proof.Simple use
-    after_scratch, assignment_done, faulted, from_operands, no_late_method, on_arm64, reads, scene
+    after_scratch, assignment_done, faulted, from_operands, is_scalar, on_arm64, reads, scalar_done,
+    scene
 from RattleMiniArm64Proof.Step use jump_back_step, jump_runs, step_det
 from RattleMiniArm64Proof.Storage use begin, release
 from RattleMiniArm64Proof.TargetBridge use ctx_as_arm64_eq, ctx_as_x86, read_as_x86
+from RattleMiniArm64Proof.Vectors use vector_runs
 from RattleMiniProof.Control.Atomics.Spelling use some_found
 from RattleMiniProof.Control.Inside use Inside, ending
 from RattleMiniProof.Control.Routines use is_runtime
@@ -91,7 +98,7 @@ from RattleTrees.Proofs.Tree use
 from RattleTrees.Tree use Tree, pure, step, ◌>>=◌
 from native.Bool use eqb, leb
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
@@ -101,9 +108,12 @@ mod _ {image_base : ℕ} {host : Host image_base} (links : Linkage host) where
   abbrev by_command : Rvalue → Bool
   by_command (address_of _) = true
   by_command (load _) = true
+  by_command (variant_at _) = true
   by_command (static_pointer _) = is_some links.statics
   by_command (thread_local_pointer _) = is_some links.thread_locals
-  by_command rv = from_operands rv
+  by_command (intrinsic expose_provenance _) = true
+  by_command (intrinsic with_exposed_provenance _) = true
+  by_command rv = from_operands rv || is_scalar rv || is_aggregate rv
 
   abbrev allowed_assignment : Rvalue → Option Command → Bool
   allowed_assignment rv (some _) = by_command rv
@@ -126,6 +136,14 @@ mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Pl
           && supports_body tail)
     supports_body (store name a ⨾ tail) =
         is_some (simple context plan host.places (store name a)) && supports_body tail
+    supports_body (vector target kind ⨾ tail) =
+        is_some (simple context plan host.places (vector target kind)) && supports_body tail
+    supports_body (bulk target kind operands ⨾ tail) =
+        is_some (simple context plan host.places (bulk target kind operands)) && supports_body tail
+    supports_body (read_constant target (known term) trait index ⨾ tail) =
+        is_some links.statics
+        && is_some (simple context plan host.places (read_constant target (known term) trait index))
+        && supports_body tail
     supports_body (Statement.cond _ positive negative ⨾ tail) =
         supports_body positive && (supports_body negative && supports_body tail)
     supports_body (call _ (function _ _) _ ⨾ tail) = is_some links.functions && supports_body tail
@@ -706,12 +724,47 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         (refl, address_runs this scope i name command compiled)
     by_simple i (load name) command _ compiled =
         (refl, load_runs this scope i name command compiled)
+    by_simple i (variant_at name) command _ compiled =
+        (refl, variant_at_runs this scope i name command compiled)
     by_simple i (static_pointer id) command ok compiled =
         (refl, static_runs this scope i id command ok compiled)
     by_simple i (thread_local_pointer id) command ok compiled =
         (refl, thread_local_runs this scope i id command ok compiled)
+    by_simple i (intrinsic expose_provenance operands) command _ compiled =
+        (refl, expose_runs this scope i operands command compiled)
+    by_simple i (intrinsic with_exposed_provenance operands) command _ compiled =
+        (refl, with_exposed_runs this scope i operands command compiled)
     by_simple i rhs command ok compiled =
-        (no_late_method i rhs ok, assignment_done this scope i rhs command ok compiled)
+        let early : late_method (assign i rhs) ≡ none =
+          elim rhs as (λ r. by_command this.links r ≡ true → late_method (assign i r) ≡ none) [
+            | Rvalue.function_pointer _ ↦ λ never. absurd (cc only never)
+            | _ ↦ λ _. refl
+          ]
+            ok in
+        let done : IsDoneBy this scope (assign i rhs) command =
+          elim (from_operands rhs)
+              as (λ b. from_operands rhs ≡ b → IsDoneBy this scope (assign i rhs) command) [
+                | true ↦ λ yes. assignment_done this scope i rhs command yes compiled
+                | false ↦ λ no_op.
+                    elim (is_scalar rhs)
+                        as (λ b. is_scalar rhs ≡ b → IsDoneBy this scope (assign i rhs) command) [
+                          | true ↦ λ yes. scalar_done this scope i rhs command yes compiled
+                          | false ↦ λ no_sc.
+                              elim (is_aggregate rhs)
+                                  as (λ b.
+                                    is_aggregate rhs ≡ b
+                                    → IsDoneBy this scope (assign i rhs) command) [
+                                      | true ↦ λ yes.
+                                          aggregate_runs this scope i rhs command yes compiled
+                                      | false ↦
+                                          λ no_ag. absurd (grind_qf only (ok, no_op, no_sc, no_ag))
+                                    ]
+                                refl
+                        ]
+                      refl
+              ]
+            refl in
+        (early, done)
 
     simple_statement : (stmt : Statement) (command : Command)
         → simple this.prepared.context this.prepared.plan this.host.places stmt ≡ some command
@@ -985,6 +1038,34 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         sequence scope stmt tail refl
           (simple_statement scope stmt command compiled
             (store_runs this scope name a command compiled))
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (vector target kind ⨾ tail) ok =
+        let stmt = vector target kind in
+        let (command, compiled) =
+          some_found (simple this.prepared.context this.prepared.plan this.host.places stmt)
+            (grind_qf only ok) in
+        sequence scope stmt tail refl
+          (simple_statement scope stmt command compiled
+            (vector_runs this scope target kind command compiled))
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (bulk target kind operands ⨾ tail) ok =
+        let stmt = bulk target kind operands in
+        let (command, compiled) =
+          some_found (simple this.prepared.context this.prepared.plan this.host.places stmt)
+            (grind_qf only ok) in
+        sequence scope stmt tail refl
+          (simple_statement scope stmt command compiled
+            (bulk_runs this scope target kind operands command compiled))
+          (grind_qf only ok) (body_correct scope tail)
+    body_correct scope (read_constant target (known term) trait index ⨾ tail) ok =
+        let stmt = read_constant target (known term) trait index in
+        let (command, compiled) =
+          some_found (simple this.prepared.context this.prepared.plan this.host.places stmt)
+            (grind_qf only ok) in
+        sequence scope stmt tail refl
+          (simple_statement scope stmt command compiled (
+            read_constant_runs this scope target term trait index command (grind_qf only ok)
+              compiled))
           (grind_qf only ok) (body_correct scope tail)
     body_correct scope (Statement.cond a left right ⨾ tail) ok =
         sequence scope (Statement.cond a left right) tail refl
