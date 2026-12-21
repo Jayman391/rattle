@@ -35,6 +35,7 @@ pub mod Addressing
 pub mod Accesses
 pub mod Bulk
 pub mod Vectors
+pub mod Floats
 pub mod Storage
 pub mod Passing
 pub mod Callees

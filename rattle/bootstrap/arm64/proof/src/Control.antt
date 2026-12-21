@@ -31,11 +31,11 @@ from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
     AbortKind, Arms, Body, FunctionRef, Local, Operand, Rvalue, Statement, Ty, abort, address_of,
-    align_from, arm, assign, block, bulk, call, exit, expose_provenance, function, function_pointer,
-    intrinsic, is_same, known, label, load, local_types, loop, otherwise, read_constant, return,
-    size_from, skip, static_pointer, store, switch, table_pointer, thread_local_pointer,
-    unreachable, user_abort, variant_at, vector, with_exposed_provenance, with_storage,
-    with_witness, ◌⨾◌
+    align_from, arm, assign, binary, block, bulk, call, exit, expose_provenance, function,
+    function_pointer, intrinsic, is_same, known, label, load, local_types, loop, otherwise,
+    read_constant, return, rounding_cast, size_from, skip, static_pointer, store, switch,
+    table_pointer, thread_local_pointer, unreachable, user_abort, variant_at, vector,
+    with_exposed_provenance, with_storage, with_witness, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, given, invalid, nothing, size_of, ◌++◌
@@ -67,6 +67,7 @@ from RattleMiniArm64Proof.Callees use
 from RattleMiniArm64Proof.Calling use Pending, call_runs, direct_call, enters, site_of
 from RattleMiniArm64Proof.Commands use
     kept_is_saved, passes, size_of_command_code_mod4, split_branch
+from RattleMiniArm64Proof.Floats use float_runs, is_float_rvalue
 from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked, mini_abi
 from RattleMiniArm64Proof.Invariant use
     Activation, At, GoalArm64, IsDoneBy, IsFrame, Ready, Scope, has_registers_kept, initial_scope,
@@ -127,7 +128,7 @@ mod _ {image_base : ℕ} {host : Host image_base} (links : Linkage host) where
   abbrev allowed_assignment : Rvalue → Option Command → Bool
   allowed_assignment rv (some _) = by_command rv
   allowed_assignment (intrinsic name _) none = is_some links.routines && is_runtime name
-  allowed_assignment _ none = false
+  allowed_assignment rv none = is_float_rvalue rv
 
 mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Plan)
     (links : Linkage host) where
@@ -951,6 +952,14 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               λ exits position rest locals pc placed next h cpu ready.
                 routine_runs this scope i name operands exits position rest Stop locals pc h cpu
                   links (grind_qf only allowed) missing placed ready next.falls)
+        selected (binary bop ty a b) none missing allowed = (refl,
+            λ exits position rest locals pc placed next h cpu ready.
+              float_runs this scope i (binary bop ty a b) exits position rest Stop locals pc h cpu
+                allowed missing placed ready next.falls)
+        selected (rounding_cast mode old new a) none missing allowed = (refl,
+            λ exits position rest locals pc placed next h cpu ready.
+              float_runs this scope i (rounding_cast mode old new a) exits position rest Stop locals
+                pc h cpu allowed missing placed ready next.falls)
         selected _ none _ never = absurd (cc only never)
 
   finish_body : (pc : ℕ) → Continues (initial_scope this) [] 0 pc (finish this)
