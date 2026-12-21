@@ -1,0 +1,843 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Tables, pointers to functions and tables, and indirect callees on Darwin arm64.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    eq_of_same_type, low_part_of_bytes, word_bytes-load
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers
+from RattleDenotation.Context use Action, Context, usize_value
+from RattleDenotation.Denotation use
+    Flow, finish_with, or_fault, run_action, run_rvalue, run_statement
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use
+    Locals, any_pointer, as_witness, callee_too_deep, declares_method, evaluate as evaluate_mir,
+    holds_of, impl_of, method_of, nonzero_addresses, part_too_deep, pointer_to, read_any,
+    read_callee, read_generic, read_known, read_pointee, unless_too_deep
+from RattleDenotation.Intrinsics use as_callee
+from RattleDenotation.Tables use if_late, late_method
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, function, program_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use by_step
+from RattleInstances.Thread use ThreadStep, chooses
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+use RattleLanguage.Syntax as Syntax
+from RattleLanguage.Syntax use
+    FunctionRef, GenericArg, Impl, Local, Operand, TermIndex, TraitId, assign, from_table, indirect,
+    known, local_types, method, table_part
+from RattleLanguage.Target use address_space, unsigned_word
+from RattleLanguage.Types use
+    Concrete, Declarations, compare_concrete, from_args, instantiate, lookup, part_of, same_type,
+    witness_of
+from RattleLanguage.Value use Callee, Provenance, Value, int, ptr, to_function, to_table
+from RattleMachine.Thread use Computation, at_node
+from RattleMini.Item use Item, descriptor_item, function_item, table_item
+from RattleMini.Numbers use of_word
+from RattleMini.Objects use plus
+from RattleMini.Operands use
+    callee_code, callee_pointer, code_behind, item_address, pointer_to as mini_pointer_to,
+    read_word, table, word_at
+from RattleMini.Simple use evaluate, simple
+from RattleMini.Words use Command, Word, address_of, binary, is_equal, load
+from RattleMiniArm64Proof.Host use DirectCallsLinked, mini_abi
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, IsDoneBy, Ready, Scope, is_ordered, is_temporary,
+    rights_in, the_frame
+from RattleMiniArm64Proof.Simple use
+    faulted, finish, on_arm64, read_word_agrees, read_word_is, scene, selection, set_local
+from RattleMiniArm64Proof.TargetBridge use read_as_x86
+from RattleMiniProof.Control.Atomics.Spelling use some_found
+from RattleMiniProof.Host use HasTables, HasWord, IsAt
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use CanCompute, value as value_of
+from RattleMiniProof.Machine.Scene use Gives, Is, Scene
+from RattleMiniProof.Machine.Words use read_is_word
+from RattleMiniProof.Objects.Addresses use plus_is
+from RattleMiniProof.Operands.Callees use same_function
+from RattleTrees.Node use Choice
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+witness_found : (it : Value) (witness : Concrete)
+    → as_witness it ≡ some witness
+    → (address : ℕ) × (it ≡ ptr
+          (record { address = address; provenance = to_table address witness }))
+witness_found (ptr record { address = address; provenance = to_table origin own }) witness found =
+    let (test, same) = only_if_found (eqb address origin) own found in
+    let is_origin : origin ≡ address = grind_qf only test in
+    (address, λ i. ptr (record { address = address; provenance = to_table (is_origin i) (same i) }))
+witness_found _ witness found = absurd (none-ne-some witness found)
+
+callee_found : (it : Value) (callee : Callee)
+    → as_callee it ≡ some callee
+    → (address : ℕ) × (it ≡ ptr
+          (record { address = address; provenance = to_function address callee }))
+callee_found (ptr record { address = address; provenance = to_function origin own }) callee found =
+    let (test, same) = only_if_found (eqb address origin) own found in
+    let is_origin : origin ≡ address = grind_qf only test in
+    (address,
+      λ i. ptr (record { address = address; provenance = to_function (is_origin i) (same i) }))
+callee_found _ callee found = absurd (none-ne-some callee found)
+
+has_method :
+    (declarations : Declarations) (witness : Concrete) (trait : TraitId) (index : ℕ)
+    (more : List Concrete) (callee : Callee)
+    → method_of declarations witness trait index more ≡ some callee
+    → is_some (method_of declarations witness trait index []) ≡ true
+has_method declarations (witness_of id arguments) trait index more callee found =
+    let (impl, has_impl, first) = bind_found (declarations.impls id) _ found in
+    let (terms, has_terms, second) =
+      bind_found (instantiate declarations impl.generics (from_args arguments)) _ first in
+    let (entry, has_entry, third) = bind_found (get_elem? impl.methods index) _ second in
+    let (own, has_own, fourth) = bind_found (traverse (lookup terms) entry.1) _ third in
+    let (test, _) = only_if_found (eqb impl.trait trait) _ fourth in
+    rw (has_impl, has_terms, has_entry, has_own, test)
+has_method _ _ _ _ _ callee found = absurd (none-ne-some callee found)
+
+never_holds : {A : Type 0} (option : Option A) (test : A → Bool)
+    → ((a : A) → option ≡ some a → test a ≡ false)
+    → holds_of option test ≡ false
+never_holds none _ _ = refl
+never_holds (some a) _ fails = fails a refl
+
+same_as_itself : (a : Concrete) → same_type a a ≡ true
+same_as_itself a = by_decision (compare_concrete a a)
+  where
+    by_decision : (decision : Dec (a ≡ a))
+        → (elim decision as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true
+    by_decision (yes _) = refl
+    by_decision (no differs) = absurd (differs refl)
+
+word_gives : (s : Scene) (size : ℕ) (word : Word) (n bits : ℕ)
+    → size ≤ 8
+    → Is s word n
+    → (n + 2 ^ 64 * 0) % 256 ^ size ≡ bits % 256 ^ size
+    → Gives s size (of_word word) bits
+unfolding value_of
+word_gives _ size _ _ _ is_short it same = record {
+  low = it.can_compute;
+  high = λ is_long. absurd (omega only (is_short, is_long));
+  has_bits = ap (λ n. (n + 2 ^ 64 * 0) % 256 ^ size) it.has_value ∙ same;
+}
+
+are_equal : (s : Scene) (a b : Word) (x y : ℕ)
+    → Is s a x
+    → Is s b y
+    → Is s (binary is_equal a b) (Rattle.assembler.specs.Machine.bit (eqb x y))
+unfolding CanCompute value_of
+are_equal _ _ _ _ _ first second = record {
+  can_compute = (first.can_compute, second.can_compute, tt);
+  has_value =
+      λ i. Rattle.assembler.specs.Machine.bit (eqb (first.has_value i) (second.has_value i));
+}
+
+any_found : (c : Context) (locals : Locals) (src : GenericArg) (witness : Concrete)
+    → read_any c locals src ≡ some witness
+    → read_generic c locals src ≡ some witness
+any_found c locals src witness found =
+    let (own, is_read, rest) = bind_found (read_generic c locals src) _ found in
+    let (_, _, last) = bind_found (impl_of c.declarations own) _ rest in
+    is_read ∙ ap some (only_if_found _ own last).1
+
+pub pointer_not_late :
+    {image_base : ℕ} (this : Activation image_base) (target : Local) (name : FunctionRef)
+    (word : Word)
+    → callee_pointer this.prepared.context this.prepared.plan this.host.places name ≡ some word
+    → late_method (assign target (Syntax.function_pointer name)) ≡ none
+unfolding callee_pointer
+pointer_not_late _ _ (Syntax.function _ _) _ _ = refl
+pointer_not_late _ _ (method (known _) _ _ _) _ _ = refl
+pointer_not_late _ _ (method (from_table _) _ _ []) _ _ = refl
+pointer_not_late _ _ (method (table_part _ _) _ _ []) _ _ = refl
+pointer_not_late _ _ (indirect _) _ _ = refl
+pointer_not_late _ _ _ word never = absurd (none-ne-some word never)
+
+same_known : (c : Context) (locals : Locals) (arguments : List GenericArg)
+    → traverse (read_known c locals) arguments ≡ traverse (read_known c λ _. none) arguments
+same_known _ _ [] = refl
+same_known c locals (known index ∷ rest) =
+    ap (λ later. bind (lookup c.environment index) λ b. bind later λ it. some (b ∷ it))
+      (same_known c locals rest)
+same_known _ _ (_ ∷ _) = refl
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev c : Context
+  c = this.prepared.context
+
+  pub tables_of :
+      is_some this.links.tables ≡ true
+      → HasTables c.declarations this.host.setting.image image_base this.host.places
+  tables_of has =
+      let (tbl, _) = some_found this.links.tables has in
+      subst⁻¹ (λ d. HasTables d this.host.setting.image image_base this.host.places)
+        this.prepared.same_declarations tbl
+
+  pub item_found : (item : Item) (word : Word)
+      → item_address c this.prepared.plan this.host.places item ≡ some word
+      → (address : ℕ) × IsAt image_base this.host.places item address
+        × (word ≡ address_of item)
+        × ((s : Scene) → s.frame ≡ the_frame this → Is s word address)
+  unfolding item_address CanCompute value_of
+  item_found item word found =
+      let (offset, has_place, same) = bind_found (this.host.places item) _ found in
+      let is_word : word ≡ address_of item = sym (some-injective _ _ same) in
+      (image_base + offset, (offset, has_place, refl), is_word,
+        λ s is_frame. rw is_word (record {
+          can_compute = tt;
+          has_value =
+              ap (λ it. RattleMiniProof.Machine.Meaning.address_for it item) is_frame
+              ∙ rw has_place;
+        }))
+
+  is_placed : {item : Item} {address : ℕ}
+      → IsAt image_base this.host.places item address
+      → 0 < address × address + 8 < 2 ^ 47
+  is_placed is_at =
+      omega only (is_at.2, this.host.is_not_null, this.host.places_fit _ is_at.0 is_at.1)
+
+  mod _ {scope : Scope this} {locals : Locals} {h : Heap} {cpu : Cpu Registers}
+      (ready : Ready this scope locals h.memory cpu)
+      (wf : IsWellFormed this.host.setting h.memory cpu.bytes) where
+    abbrev now : Scene
+    now = scene this {h = h} ready wf
+
+    image_byte : (address n : ℕ)
+        → this.host.setting.image.bytes address ≡ some n
+        → ((rights_in this h).may_read address ≡ true) × (cpu.bytes address ≡ n) × address < 2 ^ 47
+    image_byte address n found =
+        let order = is_ordered this in
+        let has : is_some (this.host.setting.image.bytes address) ≡ true = ap is_some found in
+        let apart = wf.image_is_apart address (grind_qf only has) in
+        let is_not : is_temporary this address ≡ false =
+          by_test (is_temporary this address)
+            (λ inside. absurd (
+              grind_qf only (inside, apart, order.has_reserve, order.has_frame, order.has_return,
+                order.is_inside)))
+            λ outside. outside in
+        (grind_qf only (has, is_not), wf.has_image address n found,
+          omega only (wf.is_mapped address (grind_qf only has)))
+
+    loads_word : (word : Word) (address n : ℕ)
+        → Is now word address
+        → HasWord this.host.setting.image address n
+        → Is now (load Bits64 word) n
+    unfolding CanCompute value_of
+    loads_word word address n it has =
+        let low : Rattle.assembler.specs.Machine.load 8 address cpu.bytes % 256 ^ 8 ≡ n % 256 ^ 8 =
+          low_part_of_bytes 8 _ n λ i inside.
+            word_bytes-load 8 address i cpu.bytes inside
+            ∙ ap (λ b. b % 256) (image_byte (address + i) _ (has.each i inside)).1
+            ∙ omega in
+        record {
+          can_compute = (it.can_compute,
+              λ a above below.
+                let within : (address ≤ a) × (a < address + 8) =
+                  omega only (above, below, it.has_value) in
+                let is_at : address + (a - address) ≡ a = omega only within in
+                subst (λ b. (rights_in this h).may_read b ≡ true) is_at
+                  (image_byte _ _ (has.each (a - address) (omega only within))).0);
+          has_value =
+              ap (λ a. Rattle.assembler.specs.Machine.load 8 a cpu.bytes) it.has_value
+              ∙ omega only (low, has.is_word, read_is_word Bits64 address cpu.bytes);
+        }
+
+    pub reads_word : (word : Word) (address offset n : ℕ)
+        → Is now word address
+        → HasWord this.host.setting.image (address + offset) n
+        → Is now (word_at word offset) n
+    reads_word word address offset n it has =
+        loads_word (plus word offset) (address + offset) n
+          (plus_is now word address offset (omega only (image_byte _ _ (has.each 0 omega)).2) it)
+          has
+
+    reads_behind : (word : Word) (address n : ℕ)
+        → Is now word (address + 8)
+        → HasWord this.host.setting.image address n
+        → Is now (code_behind word) n
+    unfolding CanCompute value_of
+    reads_behind word address n it has =
+        loads_word _ address n
+          (record {
+            can_compute = (it.can_compute, tt, tt);
+            has_value = omega only (it.has_value, (image_byte _ _ (has.each 0 omega)).2);
+          })
+          has
+
+    table_in : (pointer : Operand) (word : Word) (witness : Concrete)
+        → read_word c this.prepared.plan this.host.places pointer ≡ some word
+        → bind (Mir.read c locals pointer) as_witness ≡ some witness
+        → (address : ℕ) × IsAt image_base this.host.places (table_item witness) address
+          × Is now word address
+    table_in pointer word witness has_word found =
+        let (it, is_read, is_witness) = bind_found (Mir.read c locals pointer) as_witness found in
+        let (address, same) = witness_found it witness is_witness in
+        let (is_word, (is_public, is_small)) =
+          read_word_is this {h = h} ready wf pointer word _ _
+            (read_word_agrees this pointer ∙ has_word)
+            (read_as_x86 c (on_arm64 this) locals pointer ∙ is_read ∙ ap some same) refl in
+        (address, is_public, subst (Is now word) (omega only is_small) is_word)
+
+    pub table_found :
+        (tables : HasTables c.declarations this.host.setting.image image_base this.host.places)
+        (name : GenericArg) (word : Word)
+        → table c this.prepared.plan this.host.places name ≡ some word
+        → (part_too_deep c locals name ≡ false)
+          × ((it : Concrete)
+              → read_generic c locals name ≡ some it
+              → (address : ℕ) × IsAt image_base this.host.places (table_item it) address
+                × Is now word address)
+    unfolding table
+    table_found _ (known index) word found = (refl,
+        λ it is_read.
+          let (address, is_at, _, is_word) =
+            item_found (table_item it) word (rw is_read at found) in
+          (address, is_at, is_word now refl))
+    table_found _ (from_table pointer) word found = (refl, λ it. table_in pointer word it found)
+    table_found tables (table_part pointer index) word found =
+        let declarations = c.declarations in
+        let (whole, has_whole, last) =
+          bind_found (read_word c this.prepared.plan this.host.places pointer) _ found in
+        let given = bind (Mir.read c locals pointer) as_witness in
+        let part = λ (witness : Concrete).
+          part_of declarations declarations.limits.max_type_depth witness index in
+        (by_test (is_some (bind given part))
+            (λ has.
+              ap
+                (λ b.
+                  not b
+                  && holds_of (bind given (impl_of declarations))
+                      λ impl. ltb index (length impl.parts))
+                has)
+            λ has_not.
+              let never =
+                never_holds (bind given (impl_of declarations))
+                  (λ (impl : Impl). ltb index (length impl.parts))
+                  λ impl is_impl.
+                    let (witness, is_given, has_impl) =
+                      bind_found given (impl_of declarations) is_impl in
+                    let (address, is_at, _) = table_in pointer whole witness has_whole is_given in
+                    by_test (ltb index (length impl.parts))
+                      (λ inside.
+                        let has =
+                          (tables.has_all witness address impl index is_at has_impl).0
+                            (grind_qf only inside) in
+                        absurd (
+                          cc only
+                            (has, sym (ap (λ it. is_some (bind it part)) is_given) ∙ has_not)))
+                      λ outside. outside in
+              λ i. not (has_not i) && never i,
+          λ it is_read.
+            let (witness, is_given, is_part) = bind_found given part is_read in
+            let (address, is_at, is_word) = table_in pointer whole witness has_whole is_given in
+            let (own, is_own, has) = tables.part witness address index it is_at is_part in
+            (own, is_own,
+              subst (λ w. Is now w own) (some-injective _ _ last)
+                (reads_word whole address (16 * index + 8) own is_word
+                  (subst (λ a. HasWord this.host.setting.image a own) omega has))))
+
+    abbrev IsPointer : Word → Callee → Type 0
+    IsPointer word callee =
+        (origin : ℕ) × Described this (to_function origin callee) × Is now word origin
+
+    known_pointer : (callee : Callee) (word : Word)
+        → mini_pointer_to c this.prepared.plan this.host.places callee ≡ some word
+        → IsPointer word callee
+    known_pointer callee word found =
+        let (first, has_first, last) =
+          bind_found (item_address c this.prepared.plan this.host.places (descriptor_item callee)) _
+            found in
+        let (address, is_at, _, is_word) = item_found (descriptor_item callee) first has_first in
+        (address + 8, (address, is_at, refl),
+          subst (λ w. Is now w (address + 8)) (some-injective _ _ last)
+            (plus_is now first address 8
+              (omega only (is_at.2, this.host.places_fit _ is_at.0 is_at.1)) (is_word now refl)))
+
+    same_method : (witness trait index : ℕ) (more : List GenericArg)
+        → read_callee c locals (method (known witness) trait index more)
+          ≡ read_callee c (λ _. none) (method (known witness) trait index more)
+    same_method witness trait index more =
+        ap
+          (λ found.
+            bind (lookup c.environment witness)
+              λ own. bind found (method_of c.declarations own trait index))
+          (same_known c locals more)
+
+    known_is_shallow : (witness trait index : ℕ) (more : List GenericArg) (callee : Callee)
+        → read_callee c (λ _. none) (method (known witness) trait index more) ≡ some callee
+        → callee_too_deep c locals (method (known witness) trait index more) ≡ false
+    known_is_shallow witness trait index more callee found =
+        let (own, has_own, rest) = bind_found (lookup c.environment witness) _ found in
+        let (values, _, is_method) = bind_found (traverse (read_known c λ _. none) more) _ rest in
+        never_holds (lookup c.environment witness) _ λ other is_other.
+          let same : own ≡ other = some-injective _ _ (sym has_own ∙ is_other) in
+          rw (← same, has_method c.declarations own trait index values callee is_method)
+
+    through_table :
+        (tables : HasTables c.declarations this.host.setting.image image_base this.host.places)
+        (src : GenericArg) (trait index : ℕ) (word : Word)
+        → bind
+            (table c this.prepared.plan this.host.places src)
+            (λ it. some (word_at it (16 * index)))
+          ≡ some word
+        → (callee_too_deep c locals (method src trait index []) ≡ false)
+          × ((callee : Callee)
+              → read_callee c locals (method src trait index []) ≡ some callee
+              → IsPointer word callee)
+    through_table tables src trait index word found =
+        let declarations = c.declarations in
+        let (whole, has_whole, last) =
+          bind_found (table c this.prepared.plan this.host.places src) _ found in
+        let (is_shallow, located) = table_found tables src whole has_whole in
+        let never =
+          never_holds (read_generic c locals src)
+            (λ witness.
+              not (is_some (method_of declarations witness trait index []))
+              && holds_of (impl_of declarations witness) (declares_method witness trait index))
+            λ witness is_read.
+              let (address, is_at, _) = located witness is_read in
+              by_test (is_some (method_of declarations witness trait index [])) (λ has. rw has)
+                λ has_not.
+                  let undeclared =
+                    never_holds (impl_of declarations witness) (declares_method witness trait index)
+                      λ impl has_impl.
+                        by_test (declares_method witness trait index impl)
+                          (λ declared. absurd (
+                            cc only (has_not,
+                              (tables.has_all witness address impl index is_at has_impl).1 trait
+                                declared)))
+                          λ other. other in
+                  λ i. not (has_not i) && undeclared i in
+        (λ i. is_shallow i || never i,
+          λ callee is_read.
+            let (witness, is_witness, is_method) =
+              bind_found (read_generic c locals src) _ is_read in
+            let (address, is_at, is_word) = located witness is_witness in
+            let (origin, described, has) =
+              tables.method witness address trait index callee is_at is_method in
+            (origin, described,
+              subst (λ w. Is now w origin) (some-injective _ _ last)
+                (reads_word whole address (16 * index) origin is_word has)))
+
+    through_pointer : (pointer : Operand) (word : Word) (callee : Callee)
+        → read_word c this.prepared.plan this.host.places pointer ≡ some word
+        → bind (Mir.read c locals pointer) as_callee ≡ some callee
+        → IsPointer word callee
+    through_pointer pointer word callee has_word found =
+        let (it, is_read, is_callee) = bind_found (Mir.read c locals pointer) as_callee found in
+        let (address, same) = callee_found it callee is_callee in
+        let (is_word, (is_public, is_small)) =
+          read_word_is this {h = h} ready wf pointer word _ _
+            (read_word_agrees this pointer ∙ has_word)
+            (read_as_x86 c (on_arm64 this) locals pointer ∙ is_read ∙ ap some same) refl in
+        (address, is_public, subst (Is now word) (omega only is_small) is_word)
+
+    pub pointer_found :
+        (tables : HasTables c.declarations this.host.setting.image image_base this.host.places)
+        (name : FunctionRef) (word : Word)
+        → callee_pointer c this.prepared.plan this.host.places name ≡ some word
+        → (if_late name ≡ none)
+          × (callee_too_deep c locals name ≡ false)
+          × ((callee : Callee) → read_pointee c locals name ≡ some callee → IsPointer word callee)
+    unfolding callee_pointer
+    pointer_found _ (Syntax.function id arguments) word found = (refl, refl,
+        λ callee is_read.
+          known_pointer callee word
+            (rw (sym (same_function c locals id arguments) ∙ is_read) at found))
+    pointer_found _ (method (known witness) trait index more) word found =
+        let (own, is_known, last) = bind_found _ _ found in
+        (refl, known_is_shallow witness trait index more own is_known,
+          λ callee is_read.
+            let same : own ≡ callee =
+              some-injective _ _
+                (sym is_known ∙ sym (same_method witness trait index more) ∙ is_read) in
+            subst (IsPointer word) same (known_pointer own word last))
+    pointer_found tables (method (from_table it) trait index []) word found =
+        let both = through_table tables (from_table it) trait index word found in
+        (refl, both.0, both.1)
+    pointer_found tables (method (table_part it part) trait index []) word found =
+        let both = through_table tables (table_part it part) trait index word found in
+        (refl, both.0, both.1)
+    pointer_found _ (indirect pointer) word found =
+        (refl, refl, λ callee. through_pointer pointer word callee found)
+    pointer_found _ _ word found = absurd (none-ne-some word found)
+
+    abbrev IsCode : Word → Callee → Type 0
+    IsCode word callee =
+        (address : ℕ) × IsAt image_base this.host.places (function_item callee) address
+        × Is now word address
+        × ((result : Concrete)
+            → this.host.setting.image.entry (function callee result 1) ≡ some address)
+
+    known_code : (linked : DirectCallsLinked this.host) (callee : Callee) (word : Word)
+        → item_address c this.prepared.plan this.host.places (function_item callee) ≡ some word
+        → IsCode word callee
+    known_code linked callee word found =
+        let (address, is_at, _, is_word) = item_found (function_item callee) word found in
+        (address, is_at, is_word now refl,
+          λ result. rw is_at.2 (linked callee is_at.0 is_at.1 result))
+
+    code_by_pointer :
+        (linked : DirectCallsLinked this.host)
+        (tables : HasTables c.declarations this.host.setting.image image_base this.host.places)
+        (pointer : Word) (callee : Callee)
+        → IsPointer pointer callee
+        → IsCode (code_behind pointer) callee
+    code_by_pointer linked tables pointer callee (_, (address, is_at, same), is_word) =
+        let (code, is_code, has) = tables.descriptor callee address is_at in
+        (code, is_code, reads_behind pointer address code (subst (Is now pointer) same is_word) has,
+          λ result. rw is_code.2 (linked callee is_code.0 is_code.1 result))
+
+    behind :
+        (linked : DirectCallsLinked this.host)
+        (tables : HasTables c.declarations this.host.setting.image image_base this.host.places)
+        (name : FunctionRef) (word : Word)
+        → read_pointee c locals name ≡ read_callee c locals name
+        → bind
+            (callee_pointer c this.prepared.plan this.host.places name)
+            (λ it. some (code_behind it))
+          ≡ some word
+        → (callee_too_deep c locals name ≡ false)
+          × ((callee : Callee) → read_callee c locals name ≡ some callee → IsCode word callee)
+    behind linked tables name word same found =
+        let (pointer, has_pointer, last) =
+          bind_found (callee_pointer c this.prepared.plan this.host.places name) _ found in
+        let (_, is_shallow, located) = pointer_found tables name pointer has_pointer in
+        (is_shallow,
+          λ callee is_read.
+            subst (λ w. IsCode w callee) (some-injective _ _ last)
+              (code_by_pointer linked tables pointer callee (located callee (same ∙ is_read))))
+
+    pub code_found :
+        (linked : DirectCallsLinked this.host)
+        (tables : HasTables c.declarations this.host.setting.image image_base this.host.places)
+        (name : FunctionRef) (word : Word)
+        → callee_code c this.prepared.plan this.host.places name ≡ some word
+        → (if_late name ≡ none)
+          × (callee_too_deep c locals name ≡ false)
+          × ((callee : Callee)
+              → read_callee c locals name ≡ some callee
+              → (address : ℕ) × IsAt image_base this.host.places (function_item callee) address
+                × Is now word address
+                × ((result : Concrete)
+                    → this.host.setting.image.entry (function callee result 1) ≡ some address))
+    unfolding callee_code callee_pointer
+    code_found linked _ (Syntax.function id arguments) word found = (refl, refl,
+        λ callee is_read.
+          known_code linked callee word
+            (rw (sym (same_function c locals id arguments) ∙ is_read) at found))
+    code_found linked _ (method (known witness) trait index more) word found =
+        let (own, is_known, last) = bind_found _ _ found in
+        (refl, known_is_shallow witness trait index more own is_known,
+          λ callee is_read.
+            let same : own ≡ callee =
+              some-injective _ _
+                (sym is_known ∙ sym (same_method witness trait index more) ∙ is_read) in
+            subst (IsCode word) same (known_code linked own word last))
+    code_found linked tables (method (from_table it) trait index []) word found =
+        let both = behind linked tables (method (from_table it) trait index []) word refl found in
+        (refl, both.0, both.1)
+    code_found linked tables (method (table_part it part) trait index []) word found =
+        let both =
+          behind linked tables (method (table_part it part) trait index []) word refl found in
+        (refl, both.0, both.1)
+    code_found linked tables (indirect pointer) word found =
+        let both = behind linked tables (indirect pointer) word refl found in (refl, both.0, both.1)
+    code_found _ _ _ word found = absurd (none-ne-some word found)
+
+  mod _ (scope : Scope this) (goal : GoalArm64 this) (h : Heap) (pc : ℕ) (cpu : Cpu Registers)
+      (next : Value → Computation) where
+    abbrev machine : RattleFunction.Processor.Processor
+    machine = arm64 (mini_abi image_base this.host.places)
+
+    if_shallow : (test : Bool) (action : Option Action)
+        → test ≡ false
+        → At this goal scope.frames (run_action action >>= next) h pc cpu
+        → At this goal scope.frames (run_action (unless_too_deep test action) >>= next) h pc cpu
+    if_shallow _ action is_shallow =
+        subst⁻¹
+          (λ b. At this goal scope.frames (run_action (unless_too_deep b action) >>= next) h pc cpu)
+          is_shallow
+
+    if_found : {A : Type 0} (option : Option A) (follow : A → Option Action)
+        → ((a : A)
+            → option ≡ some a
+            → At this goal scope.frames (run_action (follow a) >>= next) h pc cpu)
+        → At this goal scope.frames (run_action (bind option follow) >>= next) h pc cpu
+    if_found none _ _ = rw (fault-bind next) (faulted this scope goal h pc cpu)
+    if_found (some a) _ rest = rest a refl
+
+    pointing : (provenance : ℕ → Provenance) (locals : Locals) (address : ℕ)
+        → 0 < address × address < 2 ^ 47
+        → At this goal scope.frames
+            (next (ptr (record { address = address; provenance = provenance address })))
+            h pc cpu
+        → At this goal scope.frames (run_action (any_pointer c locals provenance) >>= next) h pc cpu
+    pointing provenance _ address bounds rest cur thread mem frames touched current at =
+        let arity = nonzero_addresses c.declarations.target in
+        let choice : Choice arity = (address - 1,
+          subst⁻¹ (λ target. address - 1 < suc (address_space target - 2)) (on_arm64 this)
+            (omega only bounds)) in
+        let is_chosen : address - 1 + 1 ≡ address = omega only bounds in
+        let follow : Choice arity → Computation =
+          λ it. or_fault (some (pointer_to provenance it.0)) >>= next in
+        let before : cur.thread ≡ at_node (RattleTrees.Node.choose arity follow) this.site.callers =
+          rw (node-bind _ next, root-node (RattleTrees.Node.choose arity follow)) at thread in
+        let after = resumed (follow choice) this.site.callers in
+        let step : ThreadStep (program_in this.host.setting) cur.thread after =
+          subst⁻¹ (λ t. ThreadStep (program_in this.host.setting) t after) before
+            (chooses arity follow this.site.callers choice) in
+        by_step step (
+          rest _
+            (rw (pure-bind (pointer_to provenance choice.0) next,
+              ap (λ a. next (ptr (record { address = a; provenance = provenance a }))) is_chosen))
+            mem (ap (λ t. frames_after t cur.frames) before ∙ frames) touched current at)
+
+    eval_rw : (locals : Locals) (target : Local) (rv : Syntax.Rvalue) (rest : Flow → Computation)
+        → run_rvalue c.declarations.target rv (evaluate_mir c locals rv)
+          ≡ run_action (evaluate_mir c locals rv)
+        → At this goal scope.frames
+            (run_action (evaluate_mir c locals rv) >>= λ v.
+              finish_with c (local_types this.prepared.f) locals target v >>= rest)
+            h pc cpu
+        → At this goal scope.frames
+            (run_statement c (local_types this.prepared.f) (assign target rv) locals >>= rest)
+            h pc cpu
+    eval_rw locals target rv rest same run =
+        let cont = finish_with c (local_types this.prepared.f) locals target in
+        let rval = run_action (evaluate_mir c locals rv) in
+        λ cur thread mem frames touched current at.
+          run cur (rw (same, bind_assoc rval cont rest) at thread) mem frames touched current at
+
+  mod _ (scope : Scope this) (target : Local) where
+    usize_gives : (s : Scene) (word : Word) (n : ℕ)
+        → Is s word n
+        → Gives s
+            (RattleMiniProof.Scalars.scalar_size (usize_value c n))
+            (of_word word)
+            (RattleMiniProof.Scalars.bits_of (usize_value c n))
+    usize_gives s word n it =
+        subst⁻¹
+          (λ target.
+            Gives s (RattleMiniProof.Scalars.scalar_size (int (unsigned_word target) (pos n)))
+              (of_word word) (RattleMiniProof.Scalars.bits_of (int (unsigned_word target) (pos n))))
+          (on_arm64 this) (word_gives s 8 word n _ omega it omega)
+
+    pub size_from_runs : (of : GenericArg) (command : Command)
+        → is_some this.links.tables ≡ true
+        → simple c this.prepared.plan this.host.places (assign target (Syntax.size_from of))
+          ≡ some command
+        → IsDoneBy this scope (assign target (Syntax.size_from of)) command
+    unfolding evaluate
+    size_from_runs of command has_tbl compiled goal locals h pc cpu rest ready next cur thread mem
+          frames touched current at =
+        let tables = tables_of has_tbl in
+        let (home, listed, code) = selection this target (Syntax.size_from of) command compiled in
+        let (word, has_word, is_set) =
+          bind_found (table c this.prepared.plan this.host.places of) _ code in
+        RattleFunction.Simulation.assumes λ valid.
+          let wf_h : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let (is_shallow, located) = table_found ready wf_h tables of word has_word in
+          let cont : Value → Computation =
+            λ v. finish_with c (local_types this.prepared.f) locals target v >>= rest in
+          let run_it = if_shallow scope goal h pc cpu cont _ _ is_shallow (
+            if_found scope goal h pc cpu cont _ _ λ layout has.
+              let (ty, is_read, has_layout) =
+                bind_found (read_generic c locals of) (layout_of c.declarations) has in
+              let (address, is_at, is_word) = located ty is_read in
+              let held = (tables.layout ty address layout is_at has_layout).0 in
+              rw (pure-bind (usize_value c layout.size) cont) (
+                finish this scope goal h pc cpu locals target home listed command rest ready wf_h
+                  (λ changed. next changed h cpu) (usize_value c layout.size)
+                  (set_local this {h = h} ready wf_h target home listed command
+                    (usize_value c layout.size) (of_word (word_at word 0)) (pos layout.size) is_set
+                    refl tt
+                    (usize_gives (scene this {h = h} ready wf_h) (word_at word 0) layout.size (
+                      reads_word ready wf_h word address 0 layout.size is_word (
+                        subst (λ a. HasWord this.host.setting.image a layout.size) omega
+                          held)))))) in
+          eval_rw scope goal h pc cpu cont locals target (Syntax.size_from of) rest refl run_it cur
+            thread mem frames touched current at
+
+    pub align_from_runs : (of : GenericArg) (command : Command)
+        → is_some this.links.tables ≡ true
+        → simple c this.prepared.plan this.host.places (assign target (Syntax.align_from of))
+          ≡ some command
+        → IsDoneBy this scope (assign target (Syntax.align_from of)) command
+    unfolding evaluate
+    align_from_runs of command has_tbl compiled goal locals h pc cpu rest ready next cur thread mem
+          frames touched current at =
+        RattleFunction.Simulation.assumes λ valid.
+          let tables = tables_of has_tbl in
+          let (home, listed, code) =
+            selection this target (Syntax.align_from of) command compiled in
+          let (word, has_word, is_set) =
+            bind_found (table c this.prepared.plan this.host.places of) _ code in
+          let wf_h : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let (is_shallow, located) = table_found ready wf_h tables of word has_word in
+          let cont : Value → Computation =
+            λ v. finish_with c (local_types this.prepared.f) locals target v >>= rest in
+          let run_it = if_shallow scope goal h pc cpu cont _ _ is_shallow (
+            if_found scope goal h pc cpu cont _ _ λ layout has.
+              let (ty, is_read, has_layout) =
+                bind_found (read_generic c locals of) (layout_of c.declarations) has in
+              let (address, is_at, is_word) = located ty is_read in
+              rw (pure-bind (usize_value c layout.align) cont) (
+                finish this scope goal h pc cpu locals target home listed command rest ready wf_h
+                  (λ changed. next changed h cpu) (usize_value c layout.align)
+                  (set_local this {h = h} ready wf_h target home listed command
+                    (usize_value c layout.align) (of_word (word_at word 8)) (pos layout.align)
+                    is_set refl tt
+                    (usize_gives (scene this {h = h} ready wf_h) (word_at word 8) layout.align (
+                      reads_word ready wf_h word address 8 layout.align is_word
+                        (tables.layout ty address layout is_at has_layout).1))))) in
+          eval_rw scope goal h pc cpu cont locals target (Syntax.align_from of) rest refl run_it cur
+            thread mem frames touched current at
+
+    pub is_same_runs : (a b : GenericArg) (command : Command)
+        → is_some this.links.tables ≡ true
+        → simple c this.prepared.plan this.host.places (assign target (Syntax.is_same a b))
+          ≡ some command
+        → IsDoneBy this scope (assign target (Syntax.is_same a b)) command
+    unfolding evaluate
+    is_same_runs a b command has_tbl compiled goal locals h pc cpu rest ready next cur thread mem
+          frames touched current at =
+        RattleFunction.Simulation.assumes λ valid.
+          let tables = tables_of has_tbl in
+          let (home, listed, code) = selection this target (Syntax.is_same a b) command compiled in
+          let (first, has_first, later) =
+            bind_found (table c this.prepared.plan this.host.places a) _ code in
+          let (second, has_second, is_set) =
+            bind_found (table c this.prepared.plan this.host.places b) _ later in
+          let wf_h : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let (a_is_shallow, a_located) = table_found ready wf_h tables a first has_first in
+          let (b_is_shallow, b_located) = table_found ready wf_h tables b second has_second in
+          let cont : Value → Computation =
+            λ v. finish_with c (local_types this.prepared.f) locals target v >>= rest in
+          let run_it = if_shallow scope goal h pc cpu cont _ _ a_is_shallow (
+            if_found scope goal h pc cpu cont (read_any c locals a) _ λ x has_x.
+              if_shallow scope goal h pc cpu cont _ _ b_is_shallow (
+                if_found scope goal h pc cpu cont (read_any c locals b) _ λ y has_y.
+                  let (here, x_at, x_is) = a_located x (any_found c locals a x has_x) in
+                  let (there, y_at, y_is) = b_located y (any_found c locals b y has_y) in
+                  let same : eqb here there ≡ same_type x y =
+                    by_test (same_type x y)
+                      (λ equal.
+                        let offsets = some-injective _ _ (
+                          sym x_at.1
+                          ∙ ap (λ it. this.host.places (table_item it)) (eq_of_same_type x y equal)
+                          ∙ y_at.1) in
+                        let test : eqb here there ≡ true =
+                          grind_qf only (offsets, x_at.2, y_at.2) in
+                        test ∙ sym equal)
+                      λ differ.
+                        by_test (eqb here there)
+                          (λ test.
+                            let together : there ≡ here = grind_qf only test in
+                            let equal = tables.differ x y here x_at (
+                              subst (IsAt image_base this.host.places (table_item y)) together
+                                y_at) in
+                            absurd
+                              (cc only (differ, ap (same_type x) (sym equal) ∙ same_as_itself x)))
+                          λ test. test ∙ sym differ in
+                  rw (pure-bind (RattleLanguage.Value.bool (same_type x y)) cont) (
+                    finish this scope goal h pc cpu locals target home listed command rest ready
+                      wf_h (λ changed. next changed h cpu)
+                      (RattleLanguage.Value.bool (same_type x y))
+                      (set_local this {h = h} ready wf_h target home listed command
+                        (RattleLanguage.Value.bool (same_type x y))
+                        (of_word (binary is_equal first second)) _ is_set refl tt
+                        (word_gives (scene this {h = h} ready wf_h) 1 _ _ _ omega
+                          (are_equal (scene this {h = h} ready wf_h) first second here there x_is
+                            y_is)
+                          (rw same omega)))))) in
+          eval_rw scope goal h pc cpu cont locals target (Syntax.is_same a b) rest refl run_it cur
+            thread mem frames touched current at
+
+    pub function_pointer_runs : (name : FunctionRef) (command : Command)
+        → is_some this.links.tables ≡ true
+        → simple c this.prepared.plan this.host.places
+            (assign target (Syntax.function_pointer name))
+          ≡ some command
+        → IsDoneBy this scope (assign target (Syntax.function_pointer name)) command
+    unfolding evaluate
+    function_pointer_runs name command has_tbl compiled goal locals h pc cpu rest ready next cur
+          thread mem frames touched current at =
+        RattleFunction.Simulation.assumes λ valid.
+          let tables = tables_of has_tbl in
+          let (home, listed, code) =
+            selection this target (Syntax.function_pointer name) command compiled in
+          let (word, has_word, is_set) =
+            bind_found (callee_pointer c this.prepared.plan this.host.places name) _ code in
+          let wf_h : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let (_, is_shallow, located) = pointer_found ready wf_h tables name word has_word in
+          let cont : Value → Computation =
+            λ v. finish_with c (local_types this.prepared.f) locals target v >>= rest in
+          let run_it = if_shallow scope goal h pc cpu cont _ _ is_shallow (
+            if_found scope goal h pc cpu cont (read_pointee c locals name) _ λ callee is_read.
+              let (origin, described, is_word) = located callee is_read in
+              pointing scope goal h pc cpu cont (λ it. to_function it callee) locals origin
+                (omega only (described.2, is_placed described.1))
+                (finish this scope goal h pc cpu locals target home listed command rest ready wf_h
+                  (λ changed. next changed h cpu)
+                  (ptr (record { address = origin; provenance = to_function origin callee }))
+                  (set_local this {h = h} ready wf_h target home listed command
+                    (ptr (record { address = origin; provenance = to_function origin callee }))
+                    (of_word word) (pos origin) is_set refl described
+                    (word_gives (scene this {h = h} ready wf_h) 8 word origin origin omega is_word
+                      omega)))) in
+          eval_rw scope goal h pc cpu cont locals target (Syntax.function_pointer name) rest refl
+            run_it cur thread mem frames touched current at
+
+    pub table_pointer_runs : (term : TermIndex) (command : Command)
+        → is_some this.links.tables ≡ true
+        → simple c this.prepared.plan this.host.places (assign target (Syntax.table_pointer term))
+          ≡ some command
+        → IsDoneBy this scope (assign target (Syntax.table_pointer term)) command
+    unfolding evaluate
+    table_pointer_runs term command has_tbl compiled goal locals h pc cpu rest ready next cur thread
+          mem frames touched current at =
+        RattleFunction.Simulation.assumes λ valid.
+          let tables = tables_of has_tbl in
+          let (home, listed, code) =
+            selection this target (Syntax.table_pointer term) command compiled in
+          let (word, has_word, is_set) =
+            bind_found (table c this.prepared.plan this.host.places (known term)) _ code in
+          let wf_h : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let cont : Value → Computation =
+            λ v. finish_with c (local_types this.prepared.f) locals target v >>= rest in
+          let run_it =
+            if_found scope goal h pc cpu cont (lookup c.environment term) _ λ witness is_read.
+              let (origin, is_at, is_word) =
+                (table_found ready wf_h tables (known term) word has_word).1 witness is_read in
+              pointing scope goal h pc cpu cont (λ it. to_table it witness) locals origin
+                (omega only (is_placed is_at))
+                (finish this scope goal h pc cpu locals target home listed command rest ready wf_h
+                  (λ changed. next changed h cpu)
+                  (ptr (record { address = origin; provenance = to_table origin witness }))
+                  (set_local this {h = h} ready wf_h target home listed command
+                    (ptr (record { address = origin; provenance = to_table origin witness }))
+                    (of_word word) (pos origin) is_set refl is_at
+                    (word_gives (scene this {h = h} ready wf_h) 8 word origin origin omega is_word
+                      omega))) in
+          eval_rw scope goal h pc cpu cont locals target (Syntax.table_pointer term) rest refl
+            run_it cur thread mem frames touched current at

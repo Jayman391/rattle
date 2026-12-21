@@ -10,7 +10,9 @@ from Rattle.link.specs.Internal.Sections use section_of
 from Rattle.link.specs.Lemmas.Bytes use HasAt-left, HasAt-move, HasAt-right, HasAt-self
 from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals, section-Section as Section
 from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Contents use size_of as contents_size
 from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use
     Start, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
 from Rattle.runtime.specs.Inputs use bounds_symbol
@@ -41,9 +43,12 @@ from RattleLemmas.Proofs.Quantifiers use
 from RattleLemmas.Proofs.Tests use eqb_self
 from RattleLemmas.Quantifiers use Contains
 from RattleLemmas.Text use codes
+from RattleMini.Chunks use Datum, contents_of
 from RattleMini.Code use Code, bytes_of, is_valid, size_of
 from RattleMini.Control use routine_named
-from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
+from RattleMini.Data use descriptor_datum, table_datum
+from RattleMini.Item use
+    Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
 from RattleMini.Linker use batches_in, is_placed, pack
 from RattleMini.Linker.Directory use Entry, Hints, places
 from RattleMini.Linker.Slots use definition_at, first_named, named
@@ -69,9 +74,9 @@ from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked, mini_abi
 from RattleMiniArm64Proof.InputBounds use strings
 from RattleMiniArm64Proof.Placed use AtArm64, loaded_code
 from RattleMiniProof.Control.Atomics.Spelling use some_found
-from RattleMiniProof.Data.Loaded use address_in
+from RattleMiniProof.Data.Loaded use address_in, relocated
 from RattleMiniProof.Data.Statics use local_found
-from RattleMiniProof.Host use item_for
+from RattleMiniProof.Host use HasTables, item_for
 from RattleMiniProof.Link.Claim use bytes_in, file_from
 from RattleMiniProof.Link.Directory use placed_is_listed
 from RattleMiniProof.Link.Entries use all_entries, entries_in
@@ -618,6 +623,12 @@ data_end : (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
     → launch.slide + f.data_seg.vmaddr + f.data_seg.vmsize ≤ 2 ^ 47 - darwin_page_size
 data_end _ _ _ valid = grind_qf only valid
 
+-- Only descriptors and tables in Data are exposed as immutable relocated bytes.
+abbrev pub is_table_entry : Item → Bool
+is_table_entry (descriptor_item _) = true
+is_table_entry (table_item _) = true
+is_table_entry _ = false
+
 mod _ (link : Loaded) where
   abbrev pub file : MachOFile
   file = executable link.hints link.dest link.published
@@ -659,12 +670,184 @@ mod _ (link : Loaded) where
             rw ((only_if_found _ _ enabled).0, found)
       ]
 
-  -- Only the sealed segments are immutable. Addresses in __DATA belong to MIR.
+  abbrev pub entry_contents : Entry → Contents
+  entry_contents =
+      contents_at link.hints (runtime_or_nothing link.source link.ids link.hints)
+        (define link.source link.ids (places link.hints))
+
+  abbrev find_table_byte : List Entry → (a : ℕ) → Option ℕ
+  find_table_byte [] _ = none
+  find_table_byte (at ∷ rest) a =
+      let body = entry_contents at in
+      cond (is_table_entry at.item && in_range (range (base + at.offset) (contents_size body)) a)
+        (some (relocated base (offset_of link.hints) at.offset body a)) (find_table_byte rest a)
+
+  unfoldable pub data_table_byte : ℕ → Option ℕ
+  data_table_byte = find_table_byte (entries_in link.hints Data)
+
+  abbrev pub TableEntryShape : Item → Datum → Type 0
+  TableEntryShape (descriptor_item callee) datum = datum ≡ descriptor_datum callee
+  TableEntryShape (table_item ty) datum = table_datum link.source.declarations ty ≡ some datum
+  TableEntryShape _ _ = Unit {0}
+
+  pub table_entry_datum : (at : Entry)
+      → is_table_entry at.item ≡ true
+      → IsLaid link.hints
+          (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids (places link.hints))
+          (macho link.hints)
+          0
+          (bytes_from_pieces link.pieces)
+          at
+      → (datum : Datum) × (datum.is_writable ≡ false)
+        × (contents_of (places link.hints) datum ≡ some (entry_contents at))
+        × TableEntryShape at.item datum
+  unfolding define table_datum descriptor_datum
+  table_entry_datum at tbl laid =
+      let known = places link.hints in
+      let named =
+        origin link.hints (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids known) at _ laid.is_fine.is_defined in
+      elim named [
+        | inl from_rt ↦ absurd (
+            elim at.item
+                as (λ it.
+                  is_table_entry it ≡ true
+                  → RattleMini.Linker.Slots.is_from_runtime it ≡ true
+                  → ⊥) [
+                    | descriptor_item _ ↦ λ _ never. cc only never
+                    | table_item _ ↦ λ _ never. cc only never
+                    | _ ↦ λ never _. cc only never
+                  ]
+              tbl from_rt.0)
+        | inr (_, contents, made, same) ↦
+            let is_c : contents ≡ entry_contents at =
+              ap (λ (d : Definition). d.contents)
+                (same
+                  ∙ RattleMiniProof.Link.Slots.is_it link.hints
+                      (runtime_or_nothing link.source link.ids link.hints)
+                      (define link.source link.ids known) at _ laid.is_fine.is_defined) in
+            elim at.item
+                as (λ it.
+                  is_table_entry it ≡ true
+                  → define link.source link.ids known it at.offset ≡ some contents
+                  → (datum : Datum) × (datum.is_writable ≡ false)
+                    × (contents_of known datum ≡ some (entry_contents at))
+                    × TableEntryShape it datum) [
+                      | descriptor_item callee ↦
+                          λ _ eq. (descriptor_datum callee, refl, eq ∙ ap some is_c, refl)
+                      | table_item ty ↦ λ _ eq.
+                          let (datum, is_d, built) =
+                            bind_found (table_datum link.source.declarations ty) _ eq in
+                          let (_, _, same_d) =
+                            bind_found (RattleMini.Data.table_chunks link.source.declarations ty) _
+                              is_d in
+                          let is_ro : datum.is_writable ≡ false =
+                            ap (λ (d : Datum). d.is_writable) (sym (some-injective _ _ same_d)) in
+                          (datum, is_ro, built ∙ ap some is_c, is_d)
+                      | _ ↦ λ never _. absurd (cc only never)
+                    ]
+              tbl made
+      ]
+
+  pub data_table_byte_some : (a n : ℕ)
+      → data_table_byte a ≡ some n
+      → (k : ℕ) × (d : Entry) × (k < length (entries_in link.hints Data))
+        × let at = get_or (entries_in link.hints Data) k d in
+          (is_table_entry at.item ≡ true)
+          × (in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true)
+          × (n ≡ relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+  unfolding data_table_byte
+  data_table_byte_some a n = go (entries_in link.hints Data)
+    where
+      go : (xs : List Entry)
+          → find_table_byte xs a ≡ some n
+          → (k : ℕ) × (d : Entry) × (k < length xs)
+            × let at = get_or xs k d in
+              (is_table_entry at.item ≡ true)
+              × (in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true)
+              × (n ≡ relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+      go [] never = absurd (cc only never)
+      go (at ∷ rest) found =
+          let hit =
+            is_table_entry at.item
+            && in_range (range (base + at.offset) (contents_size (entry_contents at))) a in
+          by_test hit
+            (λ yes.
+              let same = some-injective _ n (rw yes at found) in
+              (0, at, omega, (grind_qf only yes, grind_qf only yes, sym same)))
+            λ no.
+              let (k, d, lt, (tbl, inside, eq)) = go rest (rw no at found) in
+              (suc k, d, omega only lt, (tbl, inside, eq))
+
+  pub data_table_byte_none : (a : ℕ)
+      → ((k : ℕ) (d : Entry)
+          → k < length (entries_in link.hints Data)
+          → let at = get_or (entries_in link.hints Data) k d in
+            is_table_entry at.item ≡ true
+            → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ false)
+      → data_table_byte a ≡ none
+  unfolding data_table_byte
+  data_table_byte_none a = go (entries_in link.hints Data)
+    where
+      go : (xs : List Entry)
+          → ((k : ℕ) (d : Entry)
+              → k < length xs
+              → let at = get_or xs k d in
+                is_table_entry at.item ≡ true
+                → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ false)
+          → find_table_byte xs a ≡ none
+      go [] _ = refl
+      go (at ∷ rest) clear =
+          let miss : is_table_entry at.item
+                && in_range (range (base + at.offset) (contents_size (entry_contents at))) a
+              ≡ false =
+            by_test (is_table_entry at.item) (λ yes. rw (yes, clear 0 at omega yes)) λ no. rw no in
+          rw miss (go rest λ k d lt tbl. clear (suc k) d (omega only lt) tbl)
+
+  pub data_table_byte_at : (k : ℕ) (d : Entry) (a : ℕ)
+      → k < length (entries_in link.hints Data)
+      → let at = get_or (entries_in link.hints Data) k d in
+        is_table_entry at.item ≡ true
+        → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true
+        → data_table_byte a
+          ≡ some (relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+  unfolding data_table_byte
+  data_table_byte_at k d a inside tbl here =
+      let order = checked.variables.1.in_order.ascend in
+      go (entries_in link.hints Data) k order inside tbl here
+    where
+      go : (xs : List Entry) (idx : ℕ)
+          → ((i j : ℕ) (def : Entry)
+              → i < j
+              → j < length xs
+              → let x = get_or xs i def in
+                let y = get_or xs j def in
+                (x.offset + contents_size (entry_contents x) ≤ y.offset) × (x.offset < y.offset))
+          → idx < length xs
+          → let at = get_or xs idx d in
+            is_table_entry at.item ≡ true
+            → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true
+            → find_table_byte xs a
+              ≡ some (relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+      go [] _ _ never _ _ = absurd (omega only never)
+      go (first ∷ rest) zero _ _ tbl' here' = rw (tbl', here') refl
+      go (first ∷ rest) (suc idx) asc lt tbl' here' =
+          let apart = asc 0 (suc idx) d omega lt in
+          let miss : is_table_entry first.item
+                && in_range (range (base + first.offset) (contents_size (entry_contents first))) a
+              ≡ false =
+            grind_qf only (apart, here') in
+          rw miss (
+            go rest idx (λ i j def ij jl. asc (suc i) (suc j) def (omega only ij) (omega only jl))
+              (omega only lt) tbl' here')
+
+  -- Only sealed segments and table entries in Data are immutable. Statics in Data belong to MIR.
   abbrev pub image : Image
   image = record initial {
     bytes = λ a.
         cond (in_range initial.code a || in_range (slid_range link.launch.slide file.data_const) a)
-          (initial.bytes a) none;
+          (initial.bytes a) (data_table_byte a);
     entry = λ routine.
         bind (item_for routine)
           λ item. bind (places link.hints item) λ offset. some (base + offset);
@@ -677,6 +860,9 @@ mod _ (link : Loaded) where
             | _ ↦ none
           ];
   }
+
+  pub base_pos : 0 < base
+  base_pos = grind_qf only link.valid
 
   pub same_code : code_bytes image ≡ code_bytes initial
   same_code =
@@ -704,6 +890,7 @@ mod _ (link : Loaded) where
       thread_pointer = 0;
     };
     is_for_arm64 = link.arm;
+    is_not_null = base_pos;
     places_fit = places_fit;
   }
 
@@ -786,7 +973,12 @@ mod _ (link : Loaded) where
     routines = some runtime_linked;
     statics = some static_location;
     thread_locals = some local_address;
+    tables = none;
   }
+
+  abbrev pub with_tables :
+      HasTables host.setting.program.declarations image base (places link.hints) → Linkage host
+  with_tables tables = record links { tables = some tables }
 
   abbrev pub core : RuntimeText link.source link.ids link.hints link.dest checked
   core = runtime_text link.source link.ids link.hints link.dest checked link.pieces link.built

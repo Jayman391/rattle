@@ -12,7 +12,7 @@ from RattleArm64.Processor use arm64
 from RattleArm64.Step use Registers
 from RattleDenotation.Context use concrete
 from RattleDenotation.Denotation use Flow, finish_with, or_fault, run_statement
-from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Expressions use Locals, read, read_callee
 from RattleDenotation.Operations use Call, Op, call
 from RattleFunction.Agreement use IsWellFormed, is_private, lies_on, own_part
 from RattleFunction.Frames use call_frame, frames_after
@@ -26,7 +26,7 @@ from RattleFunction.Simulation use
 from RattleInstances.Program use enter
 from RattleInstances.Thread use ThreadStep, calls
 from RattleLanguage.Bytes use end_of, range
-from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Options use bind, is_some, only_if, traverse
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 use RattleLanguage.Syntax as Syntax
 from RattleLanguage.Syntax use GenericArg, Local, Operand, Ty, constant, copy, local_types
@@ -41,19 +41,20 @@ from RattleMini.Objects use object, size
 from RattleMini.Operands use callee_code, item_address, known_callee, write
 from RattleMini.Statements.Calls use
     Laid, Passed, address_at, as_word, is_word, lay, lay_one, or_invalid
-from RattleMini.Words use Command, address_of, below, ◌⨾◌
+from RattleMini.Words use Command, Word, address_of, below, ◌⨾◌
 from RattleMiniArm64.A64 use r_limit, r_sp, r_tp
 from RattleMiniArm64.Code use scratch0
 from RattleMiniArm64.Commands use command_code
 from RattleMiniArm64.Control use call_statement, run_statement as compile_statement
 from RattleMiniArm64.Statements.Calls use after_return, call_code, function_call
+from RattleMiniArm64Proof.Callees use code_found, tables_of
 from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
 from RattleMiniArm64Proof.Host use
     DirectCallsLinked, HasArgumentArm64, HasArgumentsArm64, IsStartArm64, arguments_end_arm64,
     mini_abi, slot_word_arm64
 from RattleMiniArm64Proof.Invariant use
     Activation, At, Described, GoalArm64, Ready, Scope, command_finishes, encoding_in,
-    frame_pointer, is_ordered, is_unreachable, stack_pointer, the_start
+    frame_pointer, is_ordered, is_unreachable, rights_in, stack_pointer, the_frame, the_start
 from RattleMiniArm64Proof.Passing use
     ArgsInPlan, BeforeCall, Filled, before_call, branch_step, called_cpu, can_return, slot,
     word_found
@@ -529,6 +530,51 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
     pub finishes : past (after_return result home) store ≡ end
 
   -- Both kinds of calls need the same registers, argument slots and continuation.
+  pub setup_word :
+      {scope : Scope this} {locals : Locals} {goal : GoalArm64 this} (target : Local) (home : Home)
+      (result : Concrete) (word : Word) (address : ℕ) (args : List Passed) (values : List Value)
+      (pc : ℕ) (cur : State machine)
+      → this.prepared.plan.home target ≡ some home
+      → (is_word result ≡ false → result ≡ home.type)
+      → Ready this scope locals cur.memory cur.cpu
+      → Arguments cur.memory cur.cpu.bytes values args
+      → CanCompute
+          (the_frame this)
+          (rights_in this (record { memory = cur.memory; touched = cur.touched }))
+          cur.cpu.bytes word
+      → word_value (the_frame this) cur.cpu.bytes word ≡ address
+      → let code =
+          call_code this.host.places this.prepared.plan word args home
+          ++ after_return result home in
+        AtArm64 this.host.setting.image code pc
+        → cur.cpu.registers.pc ≡ pc
+        → ((last : State machine)
+            → SameMeta cur last
+            → CallFrame scope locals target home result values address (past code pc) last
+            → Reaches machine this.host.setting goal last)
+        → Reaches machine this.host.setting goal cur
+  setup_word target home result word address args values pc cur listed indirect ready passed can
+        is_addr code at next =
+      let invoke = call_code this.host.places this.prepared.plan word args home in
+      before_call this word args home pc cur ready
+        (arguments_fit cur.memory cur.cpu.bytes values args passed).0
+        (omega only (bounds this target home listed)) can (first_arm64 code) at
+        λ last back meta prepared.
+          let aligned : past invoke pc % 4 ≡ 0 = omega only (prepared.returns.aligned,
+            prepared.continues, size_of_sub_imm_mod4 r_sp r_sp temporary_bytes scratch0) in
+          next last meta (record {
+            args = args;
+            old = cur.cpu.bytes;
+            back = back;
+            store = past invoke pc;
+            listed = listed;
+            indirect = indirect;
+            prepared = rw meta.memory (rw is_addr at prepared);
+            arguments = rw meta.memory passed;
+            result_code = record { placed = rest_of code.placed; aligned = aligned };
+            finishes = sym (past-join invoke _ pc);
+          })
+
   pub setup :
       {scope : Scope this} {locals : Locals} {goal : GoalArm64 this} (target : Local) (home : Home)
       (result : Concrete) (item : Item) (offset : ℕ) (args : List Passed) (values : List Value)
@@ -799,3 +845,157 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
                 bind_assoc (trigger (inr (call callee values home.type))) finish rest)
               (prepare callee offset home operands laid values listed located
                 (linked callee offset located home.type) built found code)
+
+    prepare_word :
+        (linked : DirectCallsLinked this.host) (name : Syntax.FunctionRef) (word : Word)
+        (callee : Callee) (home : Home) (operands : List Operand) (laid : Laid)
+        (values : List Value)
+        → is_some this.links.tables ≡ true
+        → this.prepared.plan.home target ≡ some home
+        → callee_code this.prepared.context this.prepared.plan this.host.places name ≡ some word
+        → read_callee this.prepared.context locals name ≡ some callee
+        → lay this.prepared.context this.prepared.plan this.host.places operands scope.top
+          ≡ some laid
+        → traverse (read this.prepared.context locals) operands ≡ some values
+        → let code =
+            command_code this.host.places laid.command
+            ++ call_code this.host.places this.prepared.plan word laid.passed home
+            ++ after_return home.type home in
+          AtArm64 this.host.setting.image code pc
+          → ToCall code
+              (trigger (inr (call callee values home.type)) >>= caller_for locals target rest)
+    prepare_word linked name word callee home operands laid values has_tbl listed selected is_read
+          built reads placed cur thread mem frames touched current at =
+        let places = this.host.places in
+        let plan = this.prepared.plan in
+        let first = command_code places laid.command in
+        let invoke = call_code places plan word laid.passed home in
+        let keep = after_return home.type home in
+        let code = first ++ invoke ++ keep in
+        let goal = Pending scope locals target rest (past code pc) in
+        let (first_code, later) =
+          split_arm64 first _ (size_of_command_code_mod4 places laid.command) placed in
+        let caller = caller_for locals target rest in
+        let request = call callee values home.type in
+        let called =
+          rw (trigger-bind (inr request) caller, root-node (op (inr request) caller)) at thread in
+        let tables = tables_of this has_tbl in
+        lay_runs {goal = goal} {scope = scope} {locals = locals} h operands scope.top laid values
+          built (omega only) reads pc cur mem touched
+          (subst⁻¹ (Ready this scope locals h.memory) current ready) first_code (rw current at)
+          λ mid m1 next done. assumes λ valid.
+            let h_mid : Heap = record { memory = mid.memory; touched = mid.touched } in
+            let now : Ready this scope locals h_mid.memory mid.cpu =
+              subst⁻¹ (λ m. Ready this scope locals m mid.cpu) (m1.memory ∙ mem) done.ready in
+            let passed =
+              subst⁻¹ (λ m. Arguments m mid.cpu.bytes values laid.passed) (m1.memory ∙ mem)
+                done.arguments in
+            let (address, _, is_word, is_entry) =
+              (code_found this now valid.0 linked tables name word selected).2 callee is_read in
+            setup_word {goal = goal} target home home.type word address laid.passed values _ mid
+              listed (λ _. refl) now passed is_word.can_compute is_word.has_value later next
+              λ last m2 frame. arrives (record {
+                callee = callee;
+                home = home;
+                values = values;
+                address = address;
+                linked = is_entry home.type;
+                thread = m2.thread ∙ m1.thread ∙ called;
+                frames = m2.frames ∙ m1.frames ∙ frames;
+                frame = rw (past-join first (invoke ++ keep) pc) frame;
+              })
+
+    pub call_runs :
+        (name : Syntax.FunctionRef) (operands : List Operand) (exits : List ℕ) (position : ℕ)
+        → DirectCallsLinked this.host
+        → is_some this.links.tables ≡ true
+        → let statement = Syntax.call target name operands in
+          let code =
+            compile_statement this.host.places this.prepared.context this.prepared.plan
+              this.prepared.result statement scope.top exits position in
+          AtArm64 this.host.setting.image code pc
+          → ToCall code (
+              run_statement this.prepared.context (local_types this.prepared.f) statement locals
+              >>= rest)
+    unfolding compile_statement call_statement function_call
+    call_runs name operands exits position linked has_tbl placed cur thread mem frames touched
+          current at =
+        assumes λ valid.
+          let c = this.prepared.context in
+          let plan = this.prepared.plan in
+          let places = this.host.places in
+          let (code, compiled, code_at) =
+            valid_code
+              (call_statement places c plan this.prepared.result target name operands scope.top)
+              placed in
+          let (home, listed, other) = bind_found (plan.home target) _ compiled in
+          let (word, selected, more) = bind_found (callee_code c plan places name) _ other in
+          let (laid, built, final) = bind_found (lay c plan places operands scope.top) _ more in
+          let first = command_code places laid.command in
+          let second = call_code places plan word laid.passed home in
+          let body = first ++ second ++ after_return home.type home in
+          let actual : body ≡ code = some-injective _ code final in
+          let wf_h : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let tables = tables_of this has_tbl in
+          let (_, not_deep, _) =
+            code_found this {h = h} ready wf_h linked tables name word selected in
+          let result_ok : bind (get_elem? (local_types this.prepared.f) target) (concrete c)
+              ≡ some home.type =
+            let (_, _, known, ty, _, _, _, _) =
+              this.prepared.is_planned.is_home target home listed in
+            rw known ty in
+          let finish : Value → Tree (Op ⊕ Call) Flow =
+            finish_with c (local_types this.prepared.f) locals target in
+          let apply_to : Callee → List Value → Concrete → Tree (Op ⊕ Call) Flow =
+            λ who values ty. trigger (inr (call who values ty)) >>= finish in
+          let after_reads : Callee → List Value → Tree (Op ⊕ Call) Flow = λ who values.
+            or_fault (bind (get_elem? (local_types this.prepared.f) target) (concrete c))
+            >>= apply_to who values in
+          let after_callee : Callee → Tree (Op ⊕ Call) Flow =
+            λ who. or_fault (traverse (read c locals) operands) >>= after_reads who in
+          let when_read : (callee : Callee)
+              → read_callee c locals name ≡ some callee
+              → (found : Option (List Value)) → traverse (read c locals) operands ≡ found
+              → ToCall body (or_fault found >>= after_reads callee >>= rest) =
+            λ callee is_read found eq.
+              elim found
+                  as (λ f.
+                    traverse (read c locals) operands ≡ f
+                    → ToCall body (or_fault f >>= after_reads callee >>= rest)) [
+                      | none ↦ λ _.
+                          rw (fault-bind (after_reads callee), fault-bind rest)
+                            (faulted this scope _ h pc cpu)
+                      | some values ↦ λ has_vals.
+                          rw (pure-bind values (after_reads callee), result_ok,
+                              pure-bind home.type (apply_to callee values),
+                              bind_assoc (trigger (inr (call callee values home.type))) finish rest)
+                            (prepare_word linked name word callee home operands laid values has_tbl
+                              listed selected is_read built has_vals (rw (← actual) at code_at))
+                    ]
+                eq in
+          let when_callee : (found : Option Callee)
+              → read_callee c locals name ≡ found
+              → ToCall body (or_fault found >>= after_callee >>= rest) =
+            λ found eq.
+              elim found
+                  as (λ f.
+                    read_callee c locals name ≡ f
+                    → ToCall body (or_fault f >>= after_callee >>= rest)) [
+                      | none ↦ λ _.
+                          rw (fault-bind after_callee, fault-bind rest)
+                            (faulted this scope _ h pc cpu)
+                      | some callee ↦ λ is_read.
+                          rw (pure-bind callee after_callee)
+                            (when_read callee is_read (traverse (read c locals) operands) refl)
+                    ]
+                eq in
+          let run =
+            subst⁻¹
+              (λ b. ToCall b (
+                run_statement c (local_types this.prepared.f) (Syntax.call target name operands)
+                  locals
+                >>= rest))
+              (ap or_invalid compiled ∙ sym actual)
+              (rw not_deep (when_callee (read_callee c locals name) refl)) in
+          run cur thread mem frames touched current at

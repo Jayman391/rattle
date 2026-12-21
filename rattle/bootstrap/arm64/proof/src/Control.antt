@@ -31,10 +31,11 @@ from RattleLanguage.Options use bind, find, is_some
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use
     AbortKind, Arms, Body, FunctionRef, Local, Operand, Rvalue, Statement, Ty, abort, address_of,
-    arm, assign, block, bulk, call, exit, expose_provenance, function, intrinsic, known, label,
-    load, local_types, loop, otherwise, read_constant, return, skip, static_pointer, store, switch,
-    thread_local_pointer, unreachable, user_abort, variant_at, vector, with_exposed_provenance,
-    with_storage, with_witness, ◌⨾◌
+    align_from, arm, assign, block, bulk, call, exit, expose_provenance, function, function_pointer,
+    intrinsic, is_same, known, label, load, local_types, loop, otherwise, read_constant, return,
+    size_from, skip, static_pointer, store, switch, table_pointer, thread_local_pointer,
+    unreachable, user_abort, variant_at, vector, with_exposed_provenance, with_storage,
+    with_witness, ◌⨾◌
 from RattleLanguage.Value use Value, bool
 from RattleMachine.Thread use Computation, at_node
 from RattleMini.Code use Code, given, invalid, nothing, size_of, ◌++◌
@@ -60,7 +61,10 @@ from RattleMiniArm64Proof.Addressing use
     expose_runs, static_runs, thread_local_runs, with_exposed_runs
 from RattleMiniArm64Proof.Aggregates use aggregate_runs, is_aggregate
 from RattleMiniArm64Proof.Bulk use bulk_runs
-from RattleMiniArm64Proof.Calling use Pending, direct_call, enters, site_of
+from RattleMiniArm64Proof.Callees use
+    align_from_runs, function_pointer_runs, is_same_runs, pointer_not_late, size_from_runs,
+    table_pointer_runs
+from RattleMiniArm64Proof.Calling use Pending, call_runs, direct_call, enters, site_of
 from RattleMiniArm64Proof.Commands use
     kept_is_saved, passes, size_of_command_code_mod4, split_branch
 from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked, mini_abi
@@ -75,7 +79,7 @@ from RattleMiniArm64Proof.Returning use Exits, Unwind, finish, return_runs
 from RattleMiniArm64Proof.Routines use routine_runs
 from RattleMiniArm64Proof.Simple use
     after_scratch, assignment_done, faulted, from_operands, is_scalar, on_arm64, reads, scalar_done,
-    scene
+    scene, selection
 from RattleMiniArm64Proof.Step use jump_back_step, jump_runs, step_det
 from RattleMiniArm64Proof.Storage use begin, release
 from RattleMiniArm64Proof.TargetBridge use ctx_as_arm64_eq, ctx_as_x86, read_as_x86
@@ -111,6 +115,11 @@ mod _ {image_base : ℕ} {host : Host image_base} (links : Linkage host) where
   by_command (variant_at _) = true
   by_command (static_pointer _) = is_some links.statics
   by_command (thread_local_pointer _) = is_some links.thread_locals
+  by_command (size_from _) = is_some links.tables
+  by_command (align_from _) = is_some links.tables
+  by_command (is_same _ _) = is_some links.tables
+  by_command (function_pointer _) = is_some links.tables
+  by_command (table_pointer _) = is_some links.tables
   by_command (intrinsic expose_provenance _) = true
   by_command (intrinsic with_exposed_provenance _) = true
   by_command rv = from_operands rv || is_scalar rv || is_aggregate rv
@@ -148,7 +157,11 @@ mod _ {image_base : ℕ} {host : Host image_base} (context : Context) (plan : Pl
         supports_body positive && (supports_body negative && supports_body tail)
     supports_body (call _ (function _ _) _ ⨾ tail) = is_some links.functions && supports_body tail
     supports_body (call target name args ⨾ tail) =
-        is_some (late_method (call target name args)) && is_some links.routines
+        cond (is_some (late_method (call target name args))) (is_some links.routines) (
+          is_some links.functions
+          && is_some links.tables
+          && is_some (Operands.callee_code context plan host.places name)
+          && supports_body tail)
     supports_body (switch _ arms ⨾ tail) = supports_arms arms && supports_body tail
     supports_body (block body ⨾ tail) = supports_body body && supports_body tail
     supports_body (with_storage _ _ body ⨾ tail) = supports_body body && supports_body tail
@@ -720,6 +733,7 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         → simple this.prepared.context this.prepared.plan this.host.places (assign i rhs)
           ≡ some command
         → (late_method (assign i rhs) ≡ none) × IsDoneBy this scope (assign i rhs) command
+    unfolding RattleMini.Simple.evaluate
     by_simple i (address_of name) command _ compiled =
         (refl, address_runs this scope i name command compiled)
     by_simple i (load name) command _ compiled =
@@ -730,41 +744,79 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
         (refl, static_runs this scope i id command ok compiled)
     by_simple i (thread_local_pointer id) command ok compiled =
         (refl, thread_local_runs this scope i id command ok compiled)
+    by_simple i (size_from of) command ok compiled =
+        (refl, size_from_runs this scope i of command ok compiled)
+    by_simple i (align_from of) command ok compiled =
+        (refl, align_from_runs this scope i of command ok compiled)
+    by_simple i (is_same a b) command ok compiled =
+        (refl, is_same_runs this scope i a b command ok compiled)
+    by_simple i (function_pointer name) command ok compiled =
+        let (_, _, code) = selection this i (function_pointer name) command compiled in
+        let (word, has_word, _) =
+          bind_found
+            (Operands.callee_pointer this.prepared.context this.prepared.plan this.host.places name)
+            _ code in
+        (pointer_not_late this i name word has_word,
+          function_pointer_runs this scope i name command ok compiled)
+    by_simple i (table_pointer term) command ok compiled =
+        (refl, table_pointer_runs this scope i term command ok compiled)
     by_simple i (intrinsic expose_provenance operands) command _ compiled =
         (refl, expose_runs this scope i operands command compiled)
     by_simple i (intrinsic with_exposed_provenance operands) command _ compiled =
         (refl, with_exposed_runs this scope i operands command compiled)
     by_simple i rhs command ok compiled =
-        let early : late_method (assign i rhs) ≡ none =
-          elim rhs as (λ r. by_command this.links r ≡ true → late_method (assign i r) ≡ none) [
-            | Rvalue.function_pointer _ ↦ λ never. absurd (cc only never)
-            | _ ↦ λ _. refl
-          ]
-            ok in
-        let done : IsDoneBy this scope (assign i rhs) command =
-          elim (from_operands rhs)
-              as (λ b. from_operands rhs ≡ b → IsDoneBy this scope (assign i rhs) command) [
-                | true ↦ λ yes. assignment_done this scope i rhs command yes compiled
+        elim (from_operands rhs)
+            as (λ b.
+              from_operands rhs ≡ b
+              → (late_method (assign i rhs) ≡ none) × IsDoneBy this scope (assign i rhs) command) [
+                | true ↦ λ yes.
+                    (elim rhs as (λ r. from_operands r ≡ true → late_method (assign i r) ≡ none) [
+                      | function_pointer _ ↦ λ never. absurd (cc only never)
+                      | _ ↦ λ _. refl
+                    ]
+                        yes,
+                      assignment_done this scope i rhs command yes compiled)
                 | false ↦ λ no_op.
                     elim (is_scalar rhs)
-                        as (λ b. is_scalar rhs ≡ b → IsDoneBy this scope (assign i rhs) command) [
-                          | true ↦ λ yes. scalar_done this scope i rhs command yes compiled
-                          | false ↦ λ no_sc.
-                              elim (is_aggregate rhs)
-                                  as (λ b.
-                                    is_aggregate rhs ≡ b
-                                    → IsDoneBy this scope (assign i rhs) command) [
-                                      | true ↦ λ yes.
-                                          aggregate_runs this scope i rhs command yes compiled
-                                      | false ↦
-                                          λ no_ag. absurd (grind_qf only (ok, no_op, no_sc, no_ag))
-                                    ]
-                                refl
-                        ]
+                        as (λ b.
+                          is_scalar rhs ≡ b
+                          → (late_method (assign i rhs) ≡ none)
+                            × IsDoneBy this scope (assign i rhs) command) [
+                              | true ↦ λ yes.
+                                  (elim rhs
+                                        as (λ r.
+                                          is_scalar r ≡ true → late_method (assign i r) ≡ none) [
+                                            | function_pointer _ ↦ λ never. absurd (cc only never)
+                                            | _ ↦ λ _. refl
+                                          ]
+                                      yes,
+                                    scalar_done this scope i rhs command yes compiled)
+                              | false ↦ λ no_sc.
+                                  elim (is_aggregate rhs)
+                                      as (λ b.
+                                        is_aggregate rhs ≡ b
+                                        → (late_method (assign i rhs) ≡ none)
+                                          × IsDoneBy this scope (assign i rhs) command) [
+                                            | true ↦ λ yes.
+                                                (elim rhs
+                                                      as (λ r.
+                                                        is_aggregate r ≡ true
+                                                        → late_method (assign i r) ≡ none) [
+                                                          | function_pointer _ ↦
+                                                            λ never. absurd (cc only never)
+                                                          | _ ↦ λ _. refl
+                                                        ]
+                                                    yes,
+                                                  aggregate_runs this scope i rhs command yes
+                                                    compiled)
+                                            | false ↦ λ no_ag.
+                                                absurd (grind_qf only (ok, no_op, no_sc, no_ag))
+                                          ]
+                                    refl
+                            ]
                       refl
               ]
-            refl in
-        (early, done)
+          refl
 
     simple_statement : (stmt : Statement) (command : Command)
         → simple this.prepared.context this.prepared.plan this.host.places stmt ≡ some command
@@ -1096,9 +1148,41 @@ mod _ {image_base : ℕ} (this : Activation image_base) where
               (omega only) (omega only))
           (grind_qf only ok) (body_correct scope tail)
     body_correct scope (call target name args ⨾ tail) ok =
-        let stmt = call target name args in
-        let (it, is_late) = some_found (late_method stmt) (grind_qf only ok) in
-        late_runs scope stmt tail it is_late (grind_qf only ok)
+        by_late (late_method (call target name args)) refl ok (body_correct scope tail)
+      where
+        by_late : (late : Option FunctionRef)
+            → late_method (call target name args) ≡ late
+            → Supported (call target name args ⨾ tail)
+            → (Supported tail → CorrectBody scope tail)
+            → CorrectBody scope (call target name args ⨾ tail)
+        by_late (some it) is_late supported _ =
+            late_runs scope (call target name args) tail it is_late
+              (grind_qf only (is_late, supported))
+        by_late none is_late supported later =
+            let facts : (is_some this.links.functions ≡ true)
+                × (is_some this.links.tables ≡ true)
+                × Supported tail =
+              grind_qf only (is_late, supported) in
+            let (linked, _) = some_found this.links.functions facts.0 in
+            sequence scope (call target name args) tail is_late
+              (λ exits position rest locals pc placed next h cpu ready cur thread mem frames touched
+                  current at.
+                reaches_then 0 0
+                  (λ now _ _ pending. arrives (inr (inr (record {
+                    scope = scope;
+                    exits = exits;
+                    position = position;
+                    end = past (statement_at scope exits (call target name args) position) pc;
+                    locals = locals;
+                    target = target;
+                    rest = rest;
+                    pending = pending;
+                    tail = next.tail;
+                  }))))
+                  (call_runs this scope locals target rest h pc cpu ready name args exits position
+                    linked facts.1 placed cur thread mem frames touched current at)
+                  (omega only) (omega only))
+              facts.2 later
     body_correct scope (switch a arms ⨾ tail) ok =
         sequence scope (switch a arms) tail refl
           (switch_runs scope a arms (arms_correct scope arms (grind_qf only ok))) (grind_qf only ok)

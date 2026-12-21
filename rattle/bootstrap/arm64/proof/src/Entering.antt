@@ -71,7 +71,7 @@ from RattleMiniArm64Proof.Invariant use
     PreparedFunction, Ready, command_finishes, compiled_body, encoding_in, entry_cpu, frame_pointer,
     initial_scope, is_ordered, is_temporary, stack_pointer, the_start
 from RattleMiniArm64Proof.Linker use
-    Loaded, cpu, function_entry, function_placed, host, links, runtime_linked
+    Loaded, base, cpu, function_entry, function_placed, host, image, runtime_linked, with_tables
 from RattleMiniArm64Proof.Placed use
     AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
     size_of_store_below_mod4, split_arm64, valid_code
@@ -87,7 +87,7 @@ from RattleMiniArm64Proof.TargetBridge use as_x86, size_as_x86
 from RattleMiniProof.Activation.Changes use same_load
 from RattleMiniProof.Control.Entering.Slots use
     argument_at, passing_of, same_count, taken_at, takes_all, typed_at, word_is_small
-from RattleMiniProof.Host use signature_for
+from RattleMiniProof.Host use HasTables, signature_for
 from RattleMiniProof.Invariant use Heap
 from RattleMiniProof.Link.Directory use placed_is_listed
 from RattleMiniProof.Link.Entries use all_entries
@@ -1315,7 +1315,12 @@ implements {image_base} host id overflow_linked at site start same entry =
 
 -- Check the statement restriction for the functions the directory actually names.
 -- If compilation failed, the checked linker emitted the overflow stub instead.
-mod _ (link : Loaded) where
+mod _ (link : Loaded)
+    (tables : HasTables
+      (host link).setting.program.declarations
+      (image link)
+      (base link)
+      (places link.hints)) where
   abbrev accepts : Entry → Bool
   accepts (record { item = function_item callee; offset = offset }) =
       let found = link.source.functions callee.id in
@@ -1323,7 +1328,7 @@ mod _ (link : Loaded) where
       is_some (
         bind found λ f. bind (context_of link.source.declarations f callee.generic_args) λ context.
           bind (plan_for context f)
-            λ plan. only_if (supports_body context plan (links link) f.body) tt)
+            λ plan. only_if (supports_body context plan (with_tables link tables) f.body) tt)
       || not (is_valid code)
   accepts _ = true
 
@@ -1353,5 +1358,5 @@ mod _ (link : Loaded) where
             supported = λ valid prepared planned.
                 let check =
                   rw (valid, prepared.has_function, prepared.has_context, planned) at accepted in
-                (links link, grind_qf only check);
+                (with_tables link tables, grind_qf only check);
           }

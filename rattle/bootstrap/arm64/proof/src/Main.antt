@@ -6,21 +6,22 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
 from RattleArm64.Memory use
-    Arm64Memory, PendingStore, Unbuffered, flush_outside, flush_unordered_preserves_ram_bytes,
-    flush_unordered_preserves_seen_by, seen_by, seen_byte, seen_unbuffered
+    Arm64Memory, PendingStore, Preserves, Unbuffered, flush_outside,
+    flush_unordered_preserves_ram_bytes, flush_unordered_preserves_seen_by, seen_by, seen_byte,
+    seen_unbuffered
 from RattleArm64.Processor use fetch_same_code
 from RattleArm64.Step use MayRun, Registers, Step as ProcessorStep, fetch_word
 from RattleBehavior.Behavior use Shows, exited, has_returned
 from RattleBehavior.Proofs.Behavior use last_step
 from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, IsSafe, StartsIn
 from RattleDarwinProcess.Instructions use
-    Covers, Protected, RunsInstruction, action, cpu_at, instruction_step
+    Covers, Protected, RunsInstruction, action, cpu_at, instruction_step, may_write_at
 from RattleDarwinProcess.MachO use darwin_page_size
 from RattleDarwinProcess.Process use
     DarwinProcess, DarwinStep, DarwinTask, DefinedAt, HasWxFreePerms, Reachable, advancing,
     fetch_exec_word, flush_first, flushing, image_of_process, init_process,
-    init_process_preserves_wx, reachable_unkilled_when_alive, ready, sealed_read_only, set_task,
-    snapshot, stays, step_then
+    init_process_preserves_wx, reachable_unkilled_when_alive, ready, set_task, snapshot, stays,
+    step_then
 from RattleDenotation.Platform use calls_in
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use call_frame
@@ -87,7 +88,7 @@ mod _ (link : Loaded) where
     pub bounded : (a : ℕ) → p.mem.ram a < 256
     pub sealed : (a n : ℕ)
         → (image link).bytes a ≡ some n
-        → (p.mem.ram a ≡ n) × (p.perms a ≡ initial.perms a)
+        → (p.mem.ram a ≡ n) × (p.perms a ≡ initial.perms a) × Unbuffered p.mem a
     pub stack : (p.envs 0).stack ≡ (initial.envs 0).stack
 
   mod _ {p : DarwinProcess} {tid : ThreadId} {before : Cpu Registers}
@@ -96,7 +97,8 @@ mod _ (link : Loaded) where
         (index : ℕ) → 8 * (index + 1) ≤ darwin_page_size → visible (file link) link.launch p index
     slots index fits i inside =
         let a = link.launch.slide + (file link).data_const.vmaddr + 8 * index + i in
-        cur.sealed a (initial.mem.ram a) (grind_qf only (link.valid, fits, inside))
+        let s = cur.sealed a (initial.mem.ram a) (grind_qf only (link.valid, fits, inside)) in
+        (s.0, s.1)
 
     pub valid : (now : State (cpu link))
         → now.cpu ≡ before
@@ -107,8 +109,7 @@ mod _ (link : Loaded) where
         (well_formed (host link).setting p.perms mapped now.cpu.bytes
             (λ a. rw view (seen_byte p.mem tid cur.bounded a))
             λ a n here.
-              let fixed = (mapped.pages.image a (rw here)).2 in
-              rw view (seen_unbuffered p.mem tid a (cur.clean a fixed) ∙ (cur.sealed a n here).0),
+              let s = cur.sealed a n here in rw view (seen_unbuffered p.mem tid a s.2 ∙ s.0),
           no_updates, λ _ never. absurd (grind_qf only never))
 
     pub fetch : (w : ℕ)
@@ -138,13 +139,14 @@ mod _ (link : Loaded) where
             run got)
 
     -- No ordinary instruction or flush changes the bindings, the assigned
-    -- stack or the page permissions. The bytes need a separate argument.
+    -- stack or the page permissions. Image bytes are preserved by `keep_image`.
     keeps_code : (mem : Arm64Memory) (tasks : ThreadId → DarwinTask) (after : Cpu Registers)
         → Protected p.perms p.mem mem
+        → ((a n : ℕ) → (image link).bytes a ≡ some n → Preserves p.mem mem a)
         → tasks tid ≡ ready after.registers
         → after.bytes ≡ seen_by mem tid
         → Executing (record p { mem = mem; tasks = tasks }) tid after
-    keeps_code mem tasks after kept task view =
+    keeps_code mem tasks after kept keep_image task view =
         let unchanged =
           λ (x : ℕ) (ro : (p.perms x).writable ≡ false). kept.1 x ro (cur.clean x ro) in
         record {
@@ -168,15 +170,13 @@ mod _ (link : Loaded) where
           clean = λ x ro. (unchanged x ro).1;
           bounded = kept.0 cur.bounded;
           sealed = λ a n here.
-              let (old, perm) = cur.sealed a n here in
-              let fixed =
-                sealed_read_only link.dest (file link) link.launch link.valid a
-                  (grind_qf only here) in
-              ((unchanged a (rw perm fixed)).0 ∙ old, perm);
+              let (old, perm, clean) = cur.sealed a n here in
+              let (ram, still) = keep_image a n here clean in (ram ∙ old, perm, still);
           stack = cur.stack;
         }
 
     pub after_instruction : {rights : Rights} {q : DarwinProcess}
+        → ((a n : ℕ) → (image link).bytes a ≡ some n → may_write_at rights a ≡ false)
         → RunsInstruction p tid (image link) rights before
         → DarwinStep p (advancing tid) q
         → (after : Cpu Registers) × ProcessorStep (image link) rights before after
@@ -184,11 +184,16 @@ mod _ (link : Loaded) where
           × (q.perms ≡ p.perms)
           × (q.trace ≡ p.trace)
           × (q.ledger ≡ p.ledger)
-    after_instruction runs step =
+    after_instruction forbids runs step =
         let (s, mem, moved, protected, next) = runs.matches step in
         let after = cpu_at mem tid s in
         let tasks = set_task tid (ready s) p.tasks in
-        (after, moved, rw next (keeps_code mem tasks after protected (grind_qf only) refl), rw next,
+        let keep_image : (a n : ℕ) → (image link).bytes a ≡ some n → Preserves p.mem mem a =
+          λ a n here.
+            subst (λ m. Preserves p.mem m a) (ap (λ d. d.mem) next)
+              (runs.unwritable step a (forbids a n here)) in
+        (after, moved,
+          rw next (keeps_code mem tasks after protected keep_image (grind_qf only) refl), rw next,
           rw next, rw next)
 
     pub after_flush : {q : DarwinProcess}
@@ -200,8 +205,10 @@ mod _ (link : Loaded) where
         let kept : Protected p.perms p.mem mem =
           (λ valid. flush_unordered_preserves_ram_bytes p.mem mem tid idx valid flush,
             λ a _. flush_outside a p.mem mem tid idx flush) in
-        (rw next (keeps_code mem p.tasks before kept cur.task (cur.view ∙ sym same)), rw next,
-          rw next, rw next)
+        let keep_image : (a n : ℕ) → (image link).bytes a ≡ some n → Preserves p.mem mem a =
+          λ a _ _. flush_outside a p.mem mem tid idx flush in
+        (rw next (keeps_code mem p.tasks before kept keep_image cur.task (cur.view ∙ sym same)),
+          rw next, rw next, rw next)
 
   -- Draining in order gives one finite path. The step lemmas above
   -- also apply to other orders permitted by flush_unordered.
@@ -227,6 +234,7 @@ mod _ (link : Loaded) where
       (rights : Rights)
       → Executing p tid now.cpu
       → Covers p.perms rights
+      → ((a n : ℕ) → (image link).bytes a ≡ some n → may_write_at rights a ≡ false)
       → Executes (cpu link) (host link).setting rights now Then
       → (q : DarwinProcess) × (steps : Reachable p q) × (advances steps ≡ 1)
         × (after : Cpu Registers) × ProcessorStep (image link) rights now.cpu after
@@ -235,11 +243,11 @@ mod _ (link : Loaded) where
         × (q.perms ≡ p.perms)
         × (q.trace ≡ p.trace)
         × (q.ledger ≡ p.ledger)
-  execute now rights cur covers (may, proceed) =
+  execute now rights cur covers forbids (may, proceed) =
       let (middle, prior, silent, ready_at, empty, perms, trace, ledger) = drain _ cur refl in
       let runs = linked_instruction ready_at rights (rw perms covers) may in
       let (q, step, _) = runs.advances (rw empty) in
-      let (after, moved, done, same, events, used) = after_instruction ready_at runs step in
+      let (after, moved, done, same, events, used) = after_instruction ready_at forbids runs step in
       (q, continue_from prior (step_then step stays),
         omega only (count_from prior (step_then step stays), silent), after, moved,
         proceed after moved, done, same ∙ perms, events ∙ trace, used ∙ ledger)
@@ -318,7 +326,7 @@ mod _ (link : Loaded) where
             wx = init_process_preserves_wx (file link) link.launch;
             clean = λ _ _ _. refl;
             bounded = run.valid.0.has_bytes;
-            sealed = λ a n present. (run.valid.0.has_image a n present, refl);
+            sealed = λ a n present. (run.valid.0.has_image a n present, refl, λ _. refl);
             stack = refl;
           }
 

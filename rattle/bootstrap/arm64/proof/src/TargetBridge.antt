@@ -507,7 +507,7 @@ mod _ (c : Context) (target : c.declarations.target ≡ apple_arm64) (plan : Pla
   unfolding item_address
   item_address_same _ = refl
 
-  table_same : (arg : RattleLanguage.Syntax.GenericArg)
+  pub table_same : (arg : RattleLanguage.Syntax.GenericArg)
       → RattleMini.Operands.table (ctx_as_x86 c) plan places arg
         ≡ RattleMini.Operands.table c plan places arg
   unfolding RattleMini.Operands.table item_address read_word op_read local
@@ -518,7 +518,7 @@ mod _ (c : Context) (target : c.declarations.target ≡ apple_arm64) (plan : Pla
           ≡ RattleMini.Operands.table it plan places arg)
         (ctx_as_arm64_eq c target) refl
 
-  callee_same : (name : RattleLanguage.Syntax.FunctionRef)
+  pub callee_same : (name : RattleLanguage.Syntax.FunctionRef)
       → callee_pointer (ctx_as_x86 c) plan places name ≡ callee_pointer c plan places name
   unfolding callee_pointer item_address RattleMini.Operands.table read_word op_read local
   callee_same name =

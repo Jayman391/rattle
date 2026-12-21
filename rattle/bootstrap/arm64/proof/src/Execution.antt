@@ -44,7 +44,7 @@ from RattleMiniArm64Proof.Local use
 from RattleMiniArm64Proof.Main use
     Executing, Invocation, RunsMain, at_call, drain_for_exit, entry_state, execute, executing,
     fetch, matches_return, valid
-from RattleMiniArm64Proof.MemoryMap use Mapped, covers
+from RattleMiniArm64Proof.MemoryMap use Mapped, covers, forbids_image
 from RattleMiniArm64Proof.RelocationLoop use resume
 from RattleMiniArm64Proof.Relocations use first_world
 from RattleMiniArm64Proof.Stack use overflow_step, panic_step
@@ -352,6 +352,7 @@ mod _ (link : Loaded) where
                 Paired (after_instruction (cpu link) setting now after) → Segment bound}
               now permission pair.current
               (covers setting pair.process.perms (cpu link) now pair.mapped)
+              (forbids_image setting pair.process.perms (cpu link) now pair.mapped)
               (may, λ after step. advance (next after step)) in
           proceed (moved now pair q after steps one current perms trace)
       advance (by_cache {access} _ word _ _ _ _) _ = absurd (no_cache access word)

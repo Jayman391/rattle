@@ -6,7 +6,7 @@
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleDarwinProcess.Dyld use PageProt
-from RattleDarwinProcess.Instructions use Covers
+from RattleDarwinProcess.Instructions use Covers, may_write_at
 from RattleDarwinProcess.MachO use darwin_page_size
 from RattleFunction.Agreement use
     IsWellFormed, block_is, has_byte, is_outside_mir, is_own, is_real, is_visible, lies_on, shadow
@@ -46,12 +46,12 @@ from std.Path use refl, sym, ◌∙◌, ◌≡◌
 abbrev pub InSpace : ℕ → Type 0
 InSpace a = (darwin_page_size ≤ a) × (a + darwin_page_size < 2 ^ 47)
 
-abbrev Writes : (ℕ → PageProt) → List Access → Type 0
-Writes perms touched =
+abbrev Writes : Setting → (ℕ → PageProt) → List Access → Type 0
+Writes setting perms touched =
     (a : ℕ)
     → a < 2 ^ 47
     → any (λ (it : Access). it.writes && in_range it.location.addresses a) touched ≡ true
-    → (perms a).writable ≡ true
+    → ((perms a).writable ≡ true) × (is_outside_mir setting a ≡ false)
 
 mod _ (setting : Setting) (perms : ℕ → PageProt) where
   pub record Pages : Type 0 where
@@ -60,7 +60,7 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
         → InSpace a × ((perms a).readable ≡ true) × ((perms a).writable ≡ true)
     pub image : (a : ℕ)
         → is_outside_mir setting a ≡ true
-        → InSpace a × ((perms a).readable ≡ true) × ((perms a).writable ≡ false)
+        → InSpace a × ((perms a).readable ≡ true) × (in_range setting.stack a ≡ false)
     pub no_cache : (a : ℕ) → in_cache setting.image a ≡ false
 
   pub record Placed (b : Block) : Type 0 where
@@ -68,6 +68,8 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
         → has_byte a b ≡ true
         → InSpace a × ((perms a).readable ≡ true) × (b.writable ≡ true → (perms a).writable ≡ true)
     pub exposed_real : b.exposed ≡ true → is_real b ≡ true
+    pub not_image :
+        b.writable ≡ true → (a : ℕ) → has_byte a b ≡ true → is_outside_mir setting a ≡ false
     pub address : (id : StaticId)
         → holds_static id b ≡ true
         → (is_real b ≡ true) × (b.addresses.start ≡ setting.image.static_address id)
@@ -80,7 +82,7 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
     pub pages : Pages
     pub blocks : (id : ℕ) → Placed (block_at memory id)
     pub apart : Disjoint memory
-    pub writes : Writes perms touched
+    pub writes : Writes setting perms touched
 
   mod _ {memory : Memory} {touched : List Access} (mapped : Mapped memory touched) where
     real_byte : (a : ℕ) → any (has_byte a) memory ≡ true → InSpace a × ((perms a).readable ≡ true)
@@ -107,26 +109,10 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
         by_test (in_range setting.stack a) (λ on_stack. (mapped.pages.stack a on_stack).2)
           λ outside.
             let bounds = (real_byte a (grind_qf only (allowed, outside))).0 in
-            mapped.writes a (omega only bounds) (grind_qf only (allowed, outside))
+            (mapped.writes a (omega only bounds) (grind_qf only (allowed, outside))).0
 
     placed : (id : ℕ) (b : Block) → get_elem? memory id ≡ some b → Placed b
     placed id b found = rw (block_found_at memory id found) at (mapped.blocks id)
-
-    protected : (a : ℕ)
-        → (perms a).writable ≡ false
-        → in_range setting.stack a || any (λ (b : Block). has_byte a b && b.writable) memory ≡ false
-    protected a fixed =
-        let out : in_range setting.stack a ≡ false =
-          by_test (in_range setting.stack a)
-            (λ yes. absurd (cc only (fixed, (mapped.pages.stack a yes).2))) λ no. no in
-        let writes = λ (b : Block). has_byte a b && b.writable in
-        by_test (any writes memory)
-          (λ present.
-            let (id, b, found, here) = any_found writes memory present in
-            let writable =
-              ((placed id b found).access a (grind_qf only here)).2 (grind_qf only here) in
-            absurd (cc only (writable, fixed)))
-          λ missing. rw (out, missing)
 
     pub well_formed : (bytes : ℕ → ℕ)
         → ((a : ℕ) → bytes a < 256)
@@ -142,7 +128,16 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
                 (λ outside. omega only (mapped.pages.image a outside).0)
                 λ other.
                   omega only (mapped.pages.stack a (grind_qf only (active, absent, other))).0;
-      image_is_apart = λ a outside. protected a (mapped.pages.image a outside).2;
+      image_is_apart = λ a outside.
+          let off = (mapped.pages.image a outside).2 in
+          let writes = λ (b : Block). has_byte a b && b.writable in
+          by_test (any writes memory)
+            (λ present.
+              let (id, b, found, here) = any_found writes memory present in
+              let not_img =
+                (placed id b found).not_image (grind_qf only here) a (grind_qf only here) in
+              absurd (cc only (outside, not_img)))
+            λ missing. rw (off, missing);
       cache_is_apart = λ a present. absurd (cc only (present, mapped.pages.no_cache a));
       has_statics = λ id b item found. (placed id b found).address item;
       are_disjoint = λ i j a both.
@@ -174,6 +169,23 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
             λ i inside. writable mapped (address + i) (each i inside),
         λ never. absurd (grind_qf only never))
 
+  pub forbids_image : (processor : Processor) (now : State processor)
+      → Mapped now.memory now.touched
+      → (a n : ℕ) → setting.image.bytes a ≡ some n
+      → may_write_at (plain_rights processor setting now) a ≡ false
+  forbids_image _ now mapped a _ present =
+      let outside : is_outside_mir setting a ≡ true = rw present in
+      let off_stack : in_range setting.stack a ≡ false = (mapped.pages.image a outside).2 in
+      let no_write : is_writable setting now.memory now.touched a ≡ false =
+        by_test (is_writable setting now.memory now.touched a)
+          (λ yes.
+            let bounds = (real_byte mapped a (grind_qf only (yes, off_stack))).0 in
+            absurd (
+              cc only (outside,
+                (mapped.writes a (omega only bounds) (grind_qf only (yes, off_stack))).1)))
+          λ no. no in
+      grind_qf only no_write
+
   mod _ {memory : Memory} {touched : List Access} (mapped : Mapped memory touched) where
     -- A remembered write grants a later machine store. An access in
     -- the shadow can never grant a write at a real address.
@@ -181,8 +193,8 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
         → (write ≡ true
             → (a : ℕ) → a < 2 ^ 47
             → in_range (range p.address n) a ≡ true
-            → (perms a).writable ≡ true)
-        → Writes perms (touched_after (access_at p n write false) touched)
+            → ((perms a).writable ≡ true) × (is_outside_mir setting a ≡ false))
+        → Writes setting perms (touched_after (access_at p n write false) touched)
     remember p n write justified a low allowed =
         by_option (block_id p) (λ missing. mapped.writes a low (rw missing at allowed))
           λ id found.
@@ -193,14 +205,17 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
 
     stack_write : (p : Pointer) (n : ℕ)
         → lies_on setting.stack (range p.address n) ≡ true
-        → Writes perms (touched_after (access_at p n true false) touched)
-    stack_write p n on_stack =
-        remember p n true
-          λ _ a low here. (mapped.pages.stack a (grind_qf only (on_stack, low, here))).2
+        → Writes setting perms (touched_after (access_at p n true false) touched)
+    stack_write p n on_stack = remember p n true λ _ a low here.
+        let in_stack : in_range setting.stack a ≡ true = grind_qf only (on_stack, low, here) in
+        ((mapped.pages.stack a in_stack).2,
+          by_test (is_outside_mir setting a)
+            (λ img. absurd (cc only ((mapped.pages.image a img).2, in_stack))) λ not_img. not_img)
 
     abbrev Updated : Memory → Option Access → Type 0
     Updated after access =
-        ((id : ℕ) → Placed (block_at after id)) × Writes perms (touched_after access touched)
+        ((id : ℕ) → Placed (block_at after id))
+        × Writes setting perms (touched_after access touched)
 
     replacing : {id : ℕ} {after : Memory} {new : Block}
         → Replaces memory id new after
@@ -219,6 +234,7 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
           rw found (
             replacing (set_replaces memory id _ valid) (record {
               access = old.access;
+              not_image = old.not_image;
               address = old.address;
               owned = old.owned;
               exposed_real = λ _. sym (block_is_at is_real memory id refl) ∙ shared id refl;
@@ -249,6 +265,7 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
                 (rw same (
                     replacing (set_replaces memory id new index) (record {
                       access = old.access;
+                      not_image = old.not_image;
                       address = old.address;
                       owned = old.owned;
                       exposed_real = old.exposed_real;
@@ -256,9 +273,15 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
                   remember p n true λ _ a low inside.
                     let here = spans_has memory p n id spans a inside in
                     by_test (is_real b)
-                      (λ real. (old.access a (grind_qf only (real, here))).2 can_write)
+                      (λ real. ((old.access a (grind_qf only (real, here))).2 can_write,
+                        old.not_image can_write a (grind_qf only (real, here))))
                       λ hidden.
-                        (mapped.pages.stack a (grind_qf only (here, low, hidden, visible))).2)
+                        let in_stack : in_range setting.stack a ≡ true =
+                          grind_qf only (here, low, hidden, visible) in
+                        ((mapped.pages.stack a in_stack).2,
+                          by_test (is_outside_mir setting a)
+                            (λ img. absurd (cc only ((mapped.pages.image a img).2, in_stack)))
+                            λ not_img. not_img))
           ]
 
     updated : (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (after : Memory)
@@ -282,6 +305,11 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
               let (fits, read, write) = mapped.pages.stack a (grind_qf only (lies, here)) in
               (fits, read, λ _. write);
           exposed_real = λ never. absurd (cc only never);
+          not_image = λ _ a here.
+              let in_stack : in_range setting.stack a ≡ true = grind_qf only (lies, here) in
+              by_test (is_outside_mir setting a)
+                (λ img. absurd (cc only ((mapped.pages.image a img).2, in_stack)))
+                λ not_img. not_img;
           address = λ _ never. absurd (cc only never);
           owned = λ _ _ _. grind_qf only lies;
         } in
@@ -296,6 +324,7 @@ mod _ (setting : Setting) (perms : ℕ → PageProt) where
         (rw eq (
             replacing (set_replaces memory id _ index) (record {
               access = λ _ never. absurd (grind_qf only never);
+              not_image = λ _ _ never. absurd (grind_qf only never);
               address = (placed mapped id b here.1).address;
               exposed_real = (placed mapped id b here.1).exposed_real;
               owned = λ _ never. absurd (grind_qf only never);

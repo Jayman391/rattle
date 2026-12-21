@@ -26,7 +26,7 @@ from RattleMiniArm64.A64 use r_limit, r_tp
 from RattleMiniArm64.Runtime use reserve
 from RattleMiniArm64.Statements.Calls use r_lr, r_xr
 from RattleMiniArm64Proof.A64.State use WordsWellFormed
-from RattleMiniProof.Host use item_for, no_cache, signature_for
+from RattleMiniProof.Host use HasTables, item_for, no_cache, signature_for
 from std.Bool use Bool, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some
@@ -130,6 +130,7 @@ pub record Host (image_base : ℕ) : Type 1 where
   pub places : Places
   pub setting : Setting
   pub is_for_arm64 : setting.program.declarations.target ≡ apple_arm64
+  pub is_not_null : 0 < image_base
   pub places_fit : (item : Item) (offset : ℕ)
       → places item ≡ some offset
       → offset < 2 ^ 31 × image_base + offset + 8 < 2 ^ 47
@@ -164,3 +165,5 @@ pub record Linkage {image_base : ℕ} (host : Host image_base) : Type 0 where
       → layout_of_local host.setting.program.declarations id ≡ some layout
       → host.setting.image.thread_local_offset id layout.size layout.align
         ≡ some (image_base + offset))
+  pub tables :
+      Option (HasTables host.setting.program.declarations host.setting.image image_base host.places)

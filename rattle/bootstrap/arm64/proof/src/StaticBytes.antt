@@ -26,11 +26,12 @@ from RattleFunction.Agreement use
     Agree, IsWellFormed, block_is, has_byte, is_outside_mir, is_real, shadow
 from RattleFunction.Processor use Setting
 from RattleFunction.Proofs.Blocks use by_test
-from RattleLanguage.Bytes use in_range
+from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use Static
-from RattleLemmas.Proofs.Quantifiers use All-Contains, All-append
+from RattleLemmas.Proofs.Quantifiers use
+    All-Contains, All-append, Contains-append_left, Contains-append_right
 from RattleLemmas.Quantifiers use All, AllZip
 from RattleMachine.Statics use initial_memory, value_of_constant
 from RattleMemory.Memory use Block, Memory, has_address
@@ -39,31 +40,35 @@ from RattleMemory.Result use done
 from RattleMini.Item use static_item
 from RattleMini.Linker.Directory use Entry, Hints
 from RattleMiniArm64.Directory use offset_of, places, start_of
-from RattleMiniArm64.Linker use file_bytes
+from RattleMiniArm64.Linker use bytes_from_pieces, file_bytes, macho
+from RattleMiniArm64.Program use define, runtime_or_nothing
 from RattleMiniArm64Proof.InitialMemory use
     Blocks, Resident, Stored, actual_blocks, address_range, all_real, block_for, encode, initial,
-    launched, off_stack, program, static_at
+    inputs, launched, off_stack, program, static_at
 from RattleMiniArm64Proof.InputBytes use Matches, inputs_match
 from RattleMiniArm64Proof.InputLoop use outside_bounds
 from RattleMiniArm64Proof.LaunchBytes use has_bytes
-from RattleMiniArm64Proof.Linker use Loaded, base, checked, core, file, host, of_static, zero_byte
+from RattleMiniArm64Proof.Linker use
+    Loaded, base, checked, core, data_table_byte, data_table_byte_none, data_table_byte_some, entry,
+    entry_contents, file, host, is_table_entry, of_static, table_entry_datum, zero_byte
 from RattleMiniArm64Proof.MemoryMap use Mapped as MemoryMap, well_formed
 from RattleMiniArm64Proof.Relocations use
     LoadedData, Mapped, at_main, initialized, input_address, made, unchanged, variable
-from RattleMiniArm64Proof.Statics use Emitted, contents, disjoint, place, statics
-from RattleMiniProof.Data.Loaded use relocated
+from RattleMiniArm64Proof.Statics use Emitted, contents, disjoint, ordered, place, statics
+from RattleMiniProof.Data.Loaded use holds_datum, relocated
 from RattleMiniProof.Data.Statics use Stands
 from RattleMiniProof.Host use Describes
 from RattleMiniProof.Link.Directory use placed_is_listed
 from RattleMiniProof.Link.Entries use all_entries, entries_in
+from RattleMiniProof.Link.Items use laid_in
 from RattleThreads.Proofs.Sharing.Blocks use block_at, block_cases, block_is_at
 from RattleThreads.Proofs.Sharing.Start use initially_disjoint
 from native.Bool use eqb
-from native.List use get_elem?, get_or, length, length-eq-zero_iff
+from native.List use get_elem?, get_or, get_or_irrel, length, length-eq-zero_iff
 from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use some, some-injective
+from std.Option use none, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 mod _ (link : Loaded) where
@@ -269,6 +274,184 @@ mod _ (link : Loaded) where
     abbrev memory : Memory
     memory = blocks.globals ++ blocks.arrays
 
+    abbrev setting : Setting
+    setting = (host link).setting
+
+    abbrev NotImage : Block → Type 0
+    NotImage b =
+        b.writable ≡ true → (a : ℕ) → has_byte a b ≡ true → is_outside_mir setting a ≡ false
+
+    abbrev Checked : Block → Type 0
+    Checked b = Matches link blocks b × NotImage b
+
+    -- The image includes sealed segments and relocated descriptor/table entries in __DATA.
+    sealed : (a : ℕ)
+        → in_range (slid_range link.launch.slide (file link).text) a
+            || in_range (slid_range link.launch.slide (file link).data_const) a
+          ≡ true
+        → (darwin_page_size ≤ a)
+          × (a + darwin_page_size < 2 ^ 47)
+          × (a < base link + start_of hints.sizes Data)
+          × ((p.perms a).readable ≡ true)
+          × ((p.perms a).writable ≡ false)
+    sealed a part =
+        let range : (base link ≤ a) × (a < base link + start_of hints.sizes Data) =
+          grind_qf only part in
+        let read : (p.perms a).readable ≡ true = grind_qf only (part, link.valid) in
+        (grind_qf only (range, link.valid), grind_qf only (range, link.valid), range.1, read,
+          sealed_read_only link.dest (file link) link.launch link.valid a part)
+
+    data_byte_bounds : (a : ℕ)
+        → in_range (slid_range link.launch.slide (file link).data_seg) a ≡ true
+        → (darwin_page_size ≤ a)
+          × (a + darwin_page_size < 2 ^ 47)
+          × (in_range setting.stack a ≡ false)
+    data_byte_bounds a in_data =
+        let rng : (link.launch.slide + (file link).data_seg.vmaddr ≤ a)
+            × (a < link.launch.slide + (file link).data_seg.vmaddr + (file link).data_seg.vmsize) =
+          grind_qf only in_data in
+        (grind_qf only (rng, link.valid), grind_qf only (rng, link.valid),
+          grind_qf only (in_data, link.valid))
+
+    image_byte_facts : (loaded : LoadedData link) (a n : ℕ)
+        → setting.image.bytes a ≡ some n
+        → (darwin_page_size ≤ a)
+          × (a + darwin_page_size < 2 ^ 47)
+          × ((p.perms a).readable ≡ true)
+          × (in_range setting.stack a ≡ false)
+          × (at_main link a ≡ n)
+    image_byte_facts loaded a n present =
+        let l = link.launch in
+        let f = file link in
+        let is_sealed =
+          in_range (slid_range l.slide f.text) a || in_range (slid_range l.slide f.data_const) a in
+        by_test is_sealed
+          (λ part.
+            let (low, high, _, read, _) = sealed a part in
+            let below : a < base link + start_of hints.sizes Data = grind_qf only part in
+            let outside =
+              outside_bounds l (input_address link) (initialized link) a
+                (inl (omega only (below, (core link).input_slot))) in
+            let kept = outside ∙ unchanged link a (inl below) ∙ grind_qf only (part, present) in
+            let off_stack : in_range setting.stack a ≡ false = grind_qf only (part, link.valid) in
+            (low, high, read, off_stack, kept))
+          λ not_sealed.
+            let tbl : data_table_byte link a ≡ some n = rw not_sealed at present in
+            let (k, d, inside, (is_tbl, in_rng, same_n)) = data_table_byte_some link a n tbl in
+            let at = get_or (entries_in hints Data) k d in
+            let section = (checked link).variables.1 in
+            let limits = section.in_order.within k d inside in
+            let fine = section.are_fine k d inside in
+            let i = a - (base link + at.offset) in
+            let addr_eq : base link + at.offset + i ≡ a = grind_qf only in_rng in
+            let below : i < size_of (payload at) = grind_qf only in_rng in
+            let in_data : in_range (slid_range l.slide f.data_seg) a ≡ true =
+              grind_qf only (limits, in_rng, link.valid) in
+            let data_laid =
+              laid_in hints (runtime_or_nothing link.source link.ids hints)
+                (define link.source link.ids (places hints)) (macho hints) 0 Data
+                {body = bytes_from_pieces link.pieces} tt section
+                λ _. (Rattle.link.specs.Lemmas.Bytes.HasAt-move (checked link).variables.2 omega,
+                  omega) in
+            let laid_at = data_laid k d inside in
+            let (datum, is_ro, built, _) = table_entry_datum link at is_tbl laid_at in
+            let may : MayHold false (payload at) =
+              let holds =
+                holds_datum (base link) (places hints) (offset_of hints)
+                  (λ it off found. rw (found,
+                    (RattleMiniArm64Proof.Linker.fits link.source link.ids hints link.dest
+                      (checked link) it off found).0))
+                  datum at.offset (entry_contents link at) built in
+              rw is_ro at holds.may_hold in
+            let (init_eq, read, _) = variable_holds loaded k d inside false may i below in
+            let outside =
+              outside_bounds l (input_address link) (initialized link) a
+                (inl (grind_qf only (limits, in_rng, (core link).input_slot))) in
+            let kept = outside ∙ (rw addr_eq at init_eq) ∙ sym same_n in
+            let (low, high, off_stack) = data_byte_bounds a in_data in
+            (low, high, rw addr_eq at read, off_stack, kept)
+
+    arrays_ro : (items : List Static) (arrays : Memory)
+        → AllZip (Stored link (encode link)) items arrays
+        → Each (λ (item : Static). item.writable ≡ false) items
+        → Each NotImage arrays
+    arrays_ro [] [] _ _ = tt
+    arrays_ro (_ ∷ _) [] never _ = absurd never
+    arrays_ro [] (_ ∷ _) never _ = absurd never
+    arrays_ro (item ∷ rest) (b ∷ later) (first, others) (ro, more) =
+        (λ write _ _.
+            absurd (cc only (ro, sym (ap (λ (blk : Block). blk.writable) first.written) ∙ write)),
+          arrays_ro rest later others more)
+
+    global_not_image : (item : Static) (it : Emitted link item)
+        → NotImage (block_for link item it.value.layout it.value.bytes)
+    global_not_image item it write a has =
+        let b = block_for link item it.value.layout it.value.bytes in
+        let l = link.launch in
+        let f = file link in
+        let in_b : in_range (range (base link + it.offset) it.value.layout.size) a ≡ true =
+          grind_qf only (it.address, has) in
+        let sz : it.value.layout.size ≡ size_of (contents link item.id it.offset) =
+          omega only it.value.has_shape.0 in
+        let laid =
+          entry link.source link.ids hints link.dest (checked link) (static_item item.id) it.offset
+            it.found in
+        let may : MayHold true (contents link item.id it.offset) =
+          rw write at it.value.has_shape.2 in
+        let in_data_or_bss : (laid.section ≡ Data) ⊎ (laid.section ≡ Bss) =
+          elim (shape it.offset true (contents link item.id it.offset) may) [
+            | inl (_, inl is_d) ↦ inl (laid.is_fine.in_section ∙ is_d)
+            | inl (_, inr (_, _, bad)) ↦ absurd (cc only bad)
+            | inr (is_b, _, _) ↦ inr (laid.is_fine.in_section ∙ is_b)
+          ] in
+        let from_data : start_of hints.sizes Data ≤ it.offset = elim in_data_or_bss [
+          | inl is_d ↦ omega only (rw is_d at laid.is_within)
+          | inr is_b ↦ omega only (rw is_b at laid.is_within)
+        ] in
+        let not_sealed : in_range (slid_range l.slide f.text) a
+              || in_range (slid_range l.slide f.data_const) a
+            ≡ false =
+          grind_qf only (in_b, sz, from_data, link.valid) in
+        let no_tbl : data_table_byte link a ≡ none =
+          data_table_byte_none link a λ k d inside is_tbl.
+            let e = get_or (entries_in hints Data) k d in
+            let limits = (checked link).variables.1.in_order.within k d inside in
+            let apart : (e.offset + size_of (payload e) ≤ it.offset)
+                ⊎ (it.offset + size_of (contents link item.id it.offset) ≤ e.offset) =
+              elim in_data_or_bss [
+                | inl _ ↦
+                    let entries = all_entries hints in
+                    let e_in = Contains-append_right (entries_in hints Rodata) _ e (
+                      Contains-append_right (entries_in hints Text) _ e (
+                        Contains-append_left (entries_in hints Data) _ e
+                          (k, inside, get_or_irrel (entries_in hints Data) e d inside))) in
+                    let s_entry : Entry = record {
+                      item = static_item item.id;
+                      offset = it.offset;
+                    } in
+                    let s_in = placed_is_listed hints s_entry.item s_entry.offset it.found in
+                    let (i, hi, is_e) = e_in in
+                    let (j, hj, is_s) = s_in in
+                    let is_s' = get_or_irrel entries e s_entry hj ∙ is_s in
+                    let differ : ¬ (e.item ≡ s_entry.item) =
+                      λ eq. absurd (cc only (is_tbl, ap is_table_entry eq)) in
+                    let cmp : (i < j) ⊎ (j < i) ⊎ (i ≡ j) = omega in
+                    elim cmp [
+                      | inl lt ↦
+                          let sep = rw (is_e, is_s') at (ordered link i j e lt hj) in
+                          elim sep [ inl one ↦ inl one.0 | inr two ↦ inr two.0 ]
+                      | inr (inl gt) ↦
+                          let sep = rw (is_s', is_e) at (ordered link j i e gt hi) in
+                          elim sep [ inl one ↦ inr one.0 | inr two ↦ inl two.0 ]
+                      | inr (inr eq) ↦ absurd (differ (
+                            ap (λ (x : Entry). x.item)
+                              (sym is_e ∙ ap (λ idx. get_or entries idx e) eq ∙ is_s')))
+                    ]
+                | inr is_b ↦ inl (omega only (limits, rw is_b at laid.is_within))
+              ] in
+            grind_qf only (in_b, sz, apart) in
+        grind_qf only (not_sealed, no_tbl)
+
     agrees :
         StaticBytes
         → (item : Static) (it : Emitted link item)
@@ -289,11 +472,21 @@ mod _ (link : Loaded) where
         StaticBytes
         → (items : List Static) (globals : Memory) → Each (Emitted link) items
         → AllZip (Stored link (encode link)) items globals
-        → Each (Matches link blocks) (globals ++ blocks.arrays)
-    all_match _ _ [] _ _ = inputs_match link blocks
+        → Each Checked (globals ++ blocks.arrays)
+    all_match _ _ [] _ _ =
+        let each_ro =
+          arrays_ro (RattleMiniArm64Proof.InitialMemory.inputs link) blocks.arrays blocks.arguments
+            (refl, (refl, (refl, tt))) in
+        pair blocks.arrays (inputs_match link blocks) each_ro
+      where
+        pair : (xs : Memory) → Each (Matches link blocks) xs → Each NotImage xs → Each Checked xs
+        pair [] _ _ = tt
+        pair (_ ∷ rest) (m, ms) (n, ns) = ((m, n), pair rest ms ns)
     all_match _ [] (_ ∷ _) _ never = absurd never
     all_match loaded (item ∷ rest) (b ∷ later) (it, emitted) (first, others) =
-        (subst (Matches link blocks) (sym (same_block item b it first)) (agrees loaded item it),
+        let same = sym (same_block item b it first) in
+        ((subst (Matches link blocks) same (agrees loaded item it),
+            subst NotImage same (global_not_image item it)),
           all_match loaded rest later emitted others)
 
     pub record Agreement : Type 0 where
@@ -310,45 +503,12 @@ mod _ (link : Loaded) where
           → let stack = (host link).setting.stack in
             in_range stack a || in_range (shadow stack) a ≡ false
 
-    abbrev setting : Setting
-    setting = (host link).setting
-
-    -- The image includes exactly the sealed segments. In particular, the
-    -- input bounds and the variables needing relocations are in __DATA.
-    sealed : (a : ℕ)
-        → is_outside_mir setting a ≡ true
-        → (darwin_page_size ≤ a)
-          × (a + darwin_page_size < 2 ^ 47)
-          × (a < base link + start_of hints.sizes Data)
-          × ((p.perms a).readable ≡ true)
-          × ((p.perms a).writable ≡ false)
-    sealed a inside =
-        let l = link.launch in
-        let f = file link in
-        let part : in_range (slid_range l.slide f.text) a
-              || in_range (slid_range l.slide f.data_const) a
-            ≡ true =
-          grind_qf only inside in
-        let range : (base link ≤ a) × (a < base link + start_of hints.sizes Data) =
-          grind_qf only part in
-        (grind_qf only (range, link.valid), grind_qf only (range, link.valid), range.1,
-          grind_qf only inside, sealed_read_only link.dest f l link.valid a part)
-
-    image_kept : (a n : ℕ) → setting.image.bytes a ≡ some n → at_main link a ≡ n
-    image_kept a n present =
-        let immutable : is_outside_mir setting a ≡ true = rw present in
-        let low = (sealed a immutable).2 in
-        let outside =
-          outside_bounds link.launch (input_address link) (initialized link) a
-            (inl (omega only (low, (core link).input_slot))) in
-        outside ∙ unchanged link a (inl low) ∙ (grind_qf only present)
-
     verified : (loaded : LoadedData link)
         → initial_memory (program link) (place link) ≡ done memory
         → Agreement
     verified loaded placed =
         let each = all_match (holds loaded) _ _ (statics link) blocks.values in
-        let lookup = each_at (Matches link blocks) memory each in
+        let lookup = each_at Checked memory each in
         let located = each_at (Resident link) memory blocks.locations in
         let away = λ (index : ℕ) (b : Block) (a : ℕ) (found : get_elem? memory index ≡ some b).
           off_stack link b (located index b found) a in
@@ -359,13 +519,32 @@ mod _ (link : Loaded) where
             let real =
               all_real link memory blocks.locations i (grind_qf only (has, block_cases memory i)) in
             grind_qf only (has, real, block_cases memory i) in
+        let img_facts : (a : ℕ)
+            → is_outside_mir setting a ≡ true
+            → (darwin_page_size ≤ a)
+              × (a + darwin_page_size < 2 ^ 47)
+              × ((p.perms a).readable ≡ true)
+              × (in_range setting.stack a ≡ false) =
+          λ a outside.
+            elim (setting.image.bytes a)
+                as (λ o.
+                  setting.image.bytes a ≡ o
+                  → (darwin_page_size ≤ a)
+                    × (a + darwin_page_size < 2 ^ 47)
+                    × ((p.perms a).readable ≡ true)
+                    × (in_range setting.stack a ≡ false)) [
+                      | some n ↦
+                          λ eq. let f = image_byte_facts loaded a n eq in (f.0, f.1, f.2, f.3)
+                      | none ↦ λ eq. absurd (grind_qf only (outside, eq))
+                    ]
+              refl in
         let mapped : MemoryMap setting p.perms memory [] = record {
           pages = record {
             stack = λ a within.
                 let stack : in_range p.loaded.stack a ≡ true = grind_qf only (within, link.valid) in
                 (grind_qf only (within, link.valid), grind_qf only stack, grind_qf only stack);
             image = λ a inside.
-                let (low, high, _, read, sealed) = sealed a inside in ((low, high), read, sealed);
+                let (low, high, read, off) = img_facts a inside in ((low, high), read, off);
             no_cache = λ _. grind_qf only;
           };
           blocks = λ i. elim (block_cases memory i) [
@@ -375,17 +554,19 @@ mod _ (link : Loaded) where
                 record {
                   access = λ a has.
                       let here : has_address b a ≡ true = grind_qf only has in
-                      let (_, read, write) = lookup i b found a here in
+                      let (_, read, write) = (lookup i b found).0 a here in
                       (address_range link b location a here, read, write);
                   exposed_real = λ _.
                       sym (block_is_at is_real memory i refl)
                       ∙ all_real link memory blocks.locations i index;
+                  not_image = (lookup i b found).1;
                   address = static_at link b location;
                   owned = λ a has conflict. absurd (cc only (away i b a found has, conflict));
                 }
             | inr (_, missing, _) ↦ rw missing (record {
               access = λ _ never. absurd (grind_qf only never);
               exposed_real = λ never. absurd (grind_qf only never);
+              not_image = λ _ _ never. absurd (grind_qf only never);
               address = λ _ never. absurd (grind_qf only never);
               owned = λ _ never. absurd (grind_qf only never);
             })
@@ -396,11 +577,13 @@ mod _ (link : Loaded) where
           writes = λ _ _ never. absurd (cc only never);
         } in
         record {
-          bytes = λ id block a found has. (lookup id block found a (grind_qf only has)).0;
+          bytes = λ id block a found has. ((lookup id block found).0 a (grind_qf only has)).0;
           mapped = mapped;
           well_formed =
-              well_formed setting p.perms mapped (at_main link) (has_bytes link) image_kept;
-          permissions = λ index b a found has. let it = lookup index b found a has in (it.1, it.2);
+              well_formed setting p.perms mapped (at_main link) (has_bytes link)
+                λ a n present. (image_byte_facts loaded a n present).4;
+          permissions =
+              λ index b a found has. let it = (lookup index b found).0 a has in (it.1, it.2);
           stack = away;
         }
 

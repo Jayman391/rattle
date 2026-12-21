@@ -20,6 +20,7 @@ from RattleMiniArm64Proof.Main use runs_main
 from RattleMiniArm64Proof.Relocations use
     LoadedData, Relocates, Starts, Table, data_loaded, relocates, same_byte, startup, table_loaded
 from RattleMiniArm64Proof.StaticBytes use MainMemory, main_memory
+from RattleMiniArm64Proof.Tables use has_tables
 from std.Bool use true
 from std.List use List
 from std.Path use refl, ◌≡◌
@@ -50,7 +51,8 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
           (omega only hi);
   }
 
-  covers_bodies : supported program ≡ true
+  covers_bodies : (loaded : LoadedData program)
+      → supported program (has_tables program loaded) ≡ true
   unfolding RattleMini.Control.plan_for RattleMini.Control.size_for RattleMini.Control.storage_at
       RattleMini.Objects.alignment RattleMini.Objects.element RattleMini.Objects.advance
       RattleMini.Objects.field RattleMini.Operands.write RattleMini.Objects.move
@@ -64,7 +66,7 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       RattleMini.Linker.Directory.places RattleMini.Linker.Directory.look_up
       RattleMini.Linker.Directory.hash RattleMini.Linker.Directory.same_item
       RattleMini.Linker.Directory.compare_items Rattle.base.specs.Item.child_id
-  covers_bodies = refl
+  covers_bodies _ = refl
 
   abbrev pub Contract : Type 1
   Contract =
@@ -83,6 +85,7 @@ mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch
       let moved = relocates program listed in
       let started = startup program moved in
       let memory = main_memory program loaded in
-      let implements = linked_implements program covers_bodies in
+      let implements =
+        linked_implements program (has_tables program loaded) (covers_bodies loaded) in
       (loaded, listed, moved, started, memory, implements,
         from_entry program (runs_main program started memory implements))

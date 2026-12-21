@@ -4,6 +4,7 @@
 pub mod TargetBridge
 pub mod Placed
 pub mod Linker
+pub mod Tables
 pub mod RelocationLoop
 pub mod Bindings
 pub mod Startup
@@ -36,6 +37,7 @@ pub mod Bulk
 pub mod Vectors
 pub mod Storage
 pub mod Passing
+pub mod Callees
 pub mod Calling
 pub mod Resuming
 pub mod Routines

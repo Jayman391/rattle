@@ -142,7 +142,7 @@ mod _ (link : Loaded) where
   abbrev Separate : Entry → Entry → Type 0
   Separate a b = let before = Precedes hints runtime make in before a b ⊎ before b a
 
-  ordered : AllPairs Separate (all_entries hints)
+  pub ordered : AllPairs Separate (all_entries hints)
   ordered =
       let sections = checked link in
       let ro = sections.rodata.1.in_order in
@@ -162,17 +162,42 @@ mod _ (link : Loaded) where
             (λ j f valid. inr (omega only (here, text.within j f valid)))
             λ j f valid. inl (omega only (here, payload.within j f valid))
 
-  pub disjoint : (a b x y : ℕ)
-      → known (static_item a) ≡ some x
-      → known (static_item b) ≡ some y
-      → ¬ (a ≡ b)
-      → (x + size_of (contents a x) ≤ y) ⊎ (y + size_of (contents b y) ≤ x)
-  disjoint a b x y first second differ =
-      let left = slot a x in
-      let right = slot b y in
+  pub places_differ :
+      (a b : Item) (offset : ℕ) → known a ≡ some offset → known b ≡ some offset → a ≡ b
+  places_differ a b offset first second =
+      let left : Entry = record { item = a; offset = offset } in
+      let right : Entry = record { item = b; offset = offset } in
       let entries = all_entries hints in
-      let (i, low, is_left) = placed_is_listed hints (static_item a) x first in
-      let (j, high, found) = placed_is_listed hints (static_item b) y second in
+      let (i, low, is_left) = placed_is_listed hints a offset first in
+      let (j, high, found) = placed_is_listed hints b offset second in
+      let is_right = get_or_irrel entries left right high ∙ found in
+      let order : (i < j) ⊎ (j < i) ⊎ (i ≡ j) = omega in
+      elim order [
+        | inl earlier ↦
+            let apart : Separate left right =
+              rw (is_left, is_right) at (ordered i j left earlier high) in
+            absurd (elim apart [ inl one ↦ omega only one.1 | inr two ↦ omega only two.1 ])
+        | inr (inl later) ↦
+            let apart : Separate right left =
+              rw (is_right, is_left) at (ordered j i left later low) in
+            absurd (elim apart [ inl one ↦ omega only one.1 | inr two ↦ omega only two.1 ])
+        | inr (inr same) ↦
+            ap (λ (at : Entry). at.item)
+              (sym is_left ∙ ap (λ k. get_or entries k left) same ∙ is_right)
+      ]
+
+  pub items_disjoint : (a b : Item) (x y : ℕ)
+      → known a ≡ some x
+      → known b ≡ some y
+      → ¬ (a ≡ b)
+      → (x + size_of (contents_at hints runtime make (record { item = a; offset = x })) ≤ y)
+        ⊎ (y + size_of (contents_at hints runtime make (record { item = b; offset = y })) ≤ x)
+  items_disjoint a b x y first second differ =
+      let left : Entry = record { item = a; offset = x } in
+      let right : Entry = record { item = b; offset = y } in
+      let entries = all_entries hints in
+      let (i, low, is_left) = placed_is_listed hints a x first in
+      let (j, high, found) = placed_is_listed hints b y second in
       let is_right = get_or_irrel entries left right high ∙ found in
       let compare : (i < j) ⊎ (j < i) ⊎ (i ≡ j) = omega in
       let apart : Separate left right = elim compare [
@@ -183,9 +208,17 @@ mod _ (link : Loaded) where
             elim rev [ inl one ↦ inr one | inr two ↦ inl two ]
         | inr (inr same) ↦
             let equal = sym is_left ∙ ap (λ k. get_or entries k left) same ∙ is_right in
-            absurd (differ (cc only (ap (λ (at : Entry). at.item) equal)))
+            absurd (differ (ap (λ (at : Entry). at.item) equal))
       ] in
       elim apart [ inl one ↦ inl one.0 | inr two ↦ inr two.0 ]
+
+  pub disjoint : (a b x y : ℕ)
+      → known (static_item a) ≡ some x
+      → known (static_item b) ≡ some y
+      → ¬ (a ≡ b)
+      → (x + size_of (contents a x) ≤ y) ⊎ (y + size_of (contents b y) ≤ x)
+  disjoint a b x y first second differ =
+      items_disjoint (static_item a) (static_item b) x y first second λ eq. differ (cc only eq)
 
   pub in_image : (id offset : ℕ)
       → known (static_item id) ≡ some offset
