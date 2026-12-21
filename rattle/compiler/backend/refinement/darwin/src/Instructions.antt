@@ -7,10 +7,10 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌
 from RattleArm64.Decode use decode
 from RattleArm64.Memory use
-    Arm64Memory, OutsideWrite, Preserves, clear_overlapping, clrex_mem, committed, flush_unordered,
-    is_empty_pending, lse_cas, lse_rmw, pending_empty, plain_store, plain_store_outside,
-    release_store_commits, seen_by, seen_by_cas, seen_by_exclusive_store, seen_by_plain_store,
-    seen_by_rmw, set_monitor, store_exclusive_fail
+    Arm64Memory, KeepsBytes, OutsideWrite, Preserves, clear_overlapping, clrex_mem, committed,
+    flush_unordered, is_empty_pending, lse_cas, lse_rmw, pending_empty, plain_store,
+    plain_store_outside, release_store_commits, seen_by, seen_by_cas, seen_by_exclusive_store,
+    seen_by_plain_store, seen_by_rmw, set_monitor, store_exclusive_fail
 from RattleArm64.Step use
     MayRun, Registers, Step, addr_of_mode, all_read, all_update, all_write, bits_of,
     exclusive_result, exec_instr, fetch_word, is_stxr_fail, pair_addr, read_sp, read_xzr,
@@ -54,27 +54,29 @@ Covers perms rights =
 
 -- A step may neither change a read-only byte nor enqueue a write to it.
 abbrev pub Protected : (ℕ → PageProt) → Arm64Memory → Arm64Memory → Type 0
-Protected perms mem next = (x : ℕ) → (perms x).writable ≡ false → Preserves mem next x
+Protected perms mem next =
+    KeepsBytes mem next × ((x : ℕ) → (perms x).writable ≡ false → Preserves mem next x)
 
 writes_only : (perms : ℕ → PageProt) (mem next : Arm64Memory) {a n : ℕ}
     → all_write (rights_of_perms perms) a n ≡ true
     → OutsideWrite mem next a n
     → Protected perms mem next
-writes_only perms _ _ {a} {n} granted effect x fixed =
-    by_test (in_range (range a n) x)
-      (λ inside.
-        let allowed =
-          of_all_below n (λ i. (perms (a + i)).writable) granted (x - a) (grind_qf only inside) in
-        let same : a + (x - a) ≡ x = grind_qf only inside in
-        absurd (cc only (same, allowed, fixed)))
-      λ apart. effect x (grind_qf only apart)
+writes_only perms _ _ {a} {n} granted (bounded, effect) = (bounded,
+    λ x fixed.
+      by_test (in_range (range a n) x)
+        (λ inside.
+          let allowed =
+            of_all_below n (λ i. (perms (a + i)).writable) granted (x - a) (grind_qf only inside) in
+          let same : a + (x - a) ≡ x = grind_qf only inside in
+          absurd (cc only (same, allowed, fixed)))
+        λ apart. effect x (grind_qf only apart))
 
 buffered : (perms : ℕ → PageProt) (mem : Arm64Memory) (tid : ThreadId) (a n value : ℕ)
     → all_write (rights_of_perms perms) a n ≡ true
     → Protected perms mem (plain_store mem tid a n value)
 buffered perms mem tid a n value allowed =
     writes_only perms mem (plain_store mem tid a n value) allowed
-      λ x. plain_store_outside x mem tid a n value
+      (λ valid. valid, λ x. plain_store_outside x mem tid a n value)
 
 mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
   -- A drained buffer suffices for progress. For the converse take any
@@ -124,7 +126,7 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
   registers_only : {s : Registers}
       → let out : Cpu Registers = record { registers = s; bytes = seen_by mem tid } in
         Consistent (λ _ n. n ≡ mem) (λ _. ⊥) (some out) (some out)
-  registers_only = direct mem refl λ _ _ clean. (refl, clean)
+  registers_only = direct mem refl (λ valid. valid, λ _ _ clean. (refl, clean))
 
   guarded :
       {first second : Bool} {effect : Registers → Arm64Memory → Type 0}
@@ -203,12 +205,13 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
               direct second
                 (seen_by_plain_store first tid b n two
                   ∙ ap (write_le n two b) (seen_by_plain_store mem tid a n one))
-                λ x fixed old.
-                  let (same, clean) =
-                    buffered perms mem tid a n one (grind_qf only ok) x fixed old in
-                  let (also, rest) =
-                    buffered perms first tid b n two (grind_qf only ok) x fixed clean in
-                  (also ∙ same, rest)
+                (λ valid. valid,
+                  λ x fixed old.
+                    let (same, clean) =
+                      (buffered perms mem tid a n one (grind_qf only ok)).1 x fixed old in
+                    let (also, rest) =
+                      (buffered perms first tid b n two (grind_qf only ok)).1 x fixed clean in
+                    (also ∙ same, rest))
 
       acquire : (sz : A64.AtomicSize) (rn rt : ℕ) → Accepts (A64.load_acquire sz rn rt)
       acquire sz rn rt =
@@ -217,7 +220,7 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
           guarded (λ allowed. grind_qf only (allowed, (covers a n).0))
             λ allowed.
               ordinary _ _ (λ drained. (mem, (grind_qf only (allowed, drained), refl)))
-                λ _ step. rw step.1 (refl, λ _ _ clean. (refl, clean))
+                λ _ step. rw step.1 (refl, (λ valid. valid, λ _ _ clean. (refl, clean)))
 
       release : (sz : A64.AtomicSize) (rn rt : ℕ) → Accepts (A64.store_release sz rn rt)
       release sz rn rt =
@@ -255,7 +258,8 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
                   (next, grind_qf only (allowed, drained)))
                 λ next step.
                   let pending : next.pending_stores ≡ mem.pending_stores = grind_qf only step in
-                  (grind_qf only step, λ _ _ clean. (grind_qf only step, λ t. rw pending (clean t)))
+                  (grind_qf only step, (λ valid a. grind_qf only (step, valid a),
+                    λ _ _ clean. (grind_qf only step, λ t. rw pending (clean t))))
 
       -- Ws can be WZR, so the registers alone need not tell us whether
       -- the store committed. The memory step distinguishes both outcomes.
@@ -278,7 +282,7 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
                     (inl (rw (monitor, success, seen) (grind_qf only)),
                       writes_only perms mem next (grind_qf only (allowed, (covers a n).1)) kept)
                 | inr (failure, same) ↦
-                    (inr (rw (failure, same)), rw same λ _ _ clean. (refl, clean))
+                    (inr (rw (failure, same)), rw same (λ valid. valid, λ _ _ clean. (refl, clean)))
               ])
 
       cas : (sz : A64.AtomicSize) (acq rel : Bool) (rs rn rt : ℕ)
@@ -332,7 +336,7 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
               ordinary _ _ (λ empty. (mem, grind_qf only empty))
                 λ next step.
                   let same : next ≡ mem = grind_qf only step in
-                  rw same (refl, λ _ _ clean. (refl, clean))
+                  rw same (refl, (λ valid. valid, λ _ _ clean. (refl, clean)))
 
       consistent : (i : Instr) → Accepts i
       consistent (A64.load_store size kind mode rn rt) = scalar size kind mode rn rt
@@ -343,7 +347,8 @@ mod _ (mem : Arm64Memory) (tid : ThreadId) (perms : ℕ → PageProt) where
       consistent (A64.store_release size rn rt) = release size rn rt
       consistent (A64.load_exclusive size acq rn rt) = reserve size acq rn rt
       consistent (A64.store_exclusive size rel rs rn rt) = exclusive size rel rs rn rt
-      consistent (A64.clrex _) = direct (clrex_mem mem tid) refl λ _ _ clean. (refl, clean)
+      consistent (A64.clrex _) =
+          direct (clrex_mem mem tid) refl (λ valid. valid, λ _ _ clean. (refl, clean))
       consistent (A64.dmb kind) = fence kind
       consistent (A64.atomic_cas sz acq rel rs rn rt) = cas sz acq rel rs rn rt
       consistent (A64.atomic_rmw sz op acq rel rs rn rt) = rmw sz op acq rel rs rn rt

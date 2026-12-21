@@ -5,14 +5,16 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
 from RattleDenotation.Coroutine use inside
+from RattleFunction.Agreement use IsPublic, is_real
 from RattleFunction.Proofs.Blocks use by_test, unknown_block
 from RattleLanguage.Bytes use in_range, is_inside, overlap, range
 from RattleLanguage.Options use any
-from RattleLanguage.Value use BlockId, Pointer
-from RattleMemory.Memory use Block, Memory, access, block_id, find_block, has_address
+from RattleLanguage.Value use BlockId, Pointer, Provenance
+from RattleMemory.Memory use
+    Block, Memory, access, block_id, cast_pointer, exposes, find_block, has_address
 from RattleMemory.Result use done, undefined
 from RattleThreads.Proofs.Sharing.Blocks use
-    block_at, block_cases, block_found_at, block_past, clear_of_holes
+    KeepsReal, block_at, block_cases, block_found_at, block_past, clear_of_holes, real_at
 from native.List use length
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
 from std.List use [], ◌∷◌
@@ -111,3 +113,18 @@ find_cases test fails (head ∷ rest) first =
               | suc index ↦ ap test (at_rest index) ∙ all_fail index
             ])
       ]
+
+-- A cast preserves the numeric address. When the address belongs to
+-- an exposed block, its provenance stays public as real blocks survive.
+pub recovered : (memory : Memory) (address : ℕ) (Describes : Provenance → Type 0)
+    → ((id : BlockId) → (block_at memory id).exposed ≡ true → is_real (block_at memory id) ≡ true)
+    → let p = cast_pointer address (find_block (exposes address) 0 memory) in
+      (p.address ≡ address)
+      × ((after : Memory) → KeepsReal memory after → IsPublic Describes after p.provenance)
+recovered memory address _ exposed = elim (find_cases (exposes address) refl memory 0) [
+  | inr (missing, _) ↦ rw missing (refl, λ _ _. tt)
+  | inl (id, found, passes, _) ↦
+      let index : 0 + id ≡ id = omega only in
+      rw found (refl,
+        λ after keeps. rw index (real_at after id ∙ keeps id (exposed id (grind_qf only passes))))
+]

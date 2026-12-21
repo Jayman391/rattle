@@ -16,8 +16,11 @@ pub mod InitialMemory
 pub mod Relocations
 pub mod LaunchBytes
 pub mod InputBytes
+pub mod MemoryMap
+pub mod Local
 pub mod StaticBytes
 pub mod Main
+pub mod Execution
 pub mod Decode
 pub mod Step
 pub mod A64

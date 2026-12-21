@@ -564,15 +564,45 @@ pub apply_pending_write_le_comm : (ps : List PendingStore) (s : PendingStore) (b
 apply_pending_write_le_comm ps s base x disj =
     sym (apply_pending_comm ps s base x disj) ∙ ap (λ f. f x) (pending_last ps s base)
 
+abbrev pub KeepsBytes : Arm64Memory → Arm64Memory → Type 0
+KeepsBytes mem next = ((x : ℕ) → mem.ram x < 256) → (x : ℕ) → next.ram x < 256
+
+-- Only the issuing thread's pending stores contribute to its view.
+pub seen_byte : (mem : Arm64Memory) (tid : ThreadId)
+    → ((a : ℕ) → mem.ram a < 256)
+    → (a : ℕ) → seen_by mem tid a < 256
+seen_byte mem tid valid a = go (mem.pending_stores tid) mem.ram (valid a)
+  where
+    go : (ps : List PendingStore) (bytes : ℕ → ℕ) → bytes a < 256 → apply_pending ps bytes a < 256
+    go [] _ bounded = bounded
+    go (s ∷ rest) bytes bounded =
+        go rest (write_le s.size s.value s.address bytes)
+          (write_le_lt_256 s.size s.value s.address a bytes bounded)
+
+pub seen_unbuffered :
+    (mem : Arm64Memory) (tid : ThreadId) (a : ℕ) → Unbuffered mem a → seen_by mem tid a ≡ mem.ram a
+seen_unbuffered mem tid a clear = go (mem.pending_stores tid) mem.ram (clear tid)
+  where
+    go : (ps : List PendingStore) (bytes : ℕ → ℕ)
+        → overlaps_pending (range a 1) ps ≡ false
+        → apply_pending ps bytes a ≡ bytes a
+    go [] _ _ = refl
+    go (s ∷ rest) bytes outside =
+        go rest (write_le s.size s.value s.address bytes) (grind_qf only outside)
+        ∙ write_le_outside s.size s.value s.address a bytes (grind_qf only outside)
+
 abbrev pub OutsideWrite : Arm64Memory → Arm64Memory → ℕ → ℕ → Type 0
-OutsideWrite mem next addr size = (a : ℕ) → (a < addr) ⊎ (addr + size ≤ a) → Preserves mem next a
+OutsideWrite mem next addr size =
+    KeepsBytes mem next × ((a : ℕ) → (a < addr) ⊎ (addr + size ≤ a) → Preserves mem next a)
 
 pub committed : (mem next : Arm64Memory) (addr size value : ℕ)
     → next.pending_stores ≡ mem.pending_stores
     → next.ram ≡ write_le size value addr mem.ram
     → OutsideWrite mem next addr size
-committed mem next addr size value same changed a outside clean =
-    (rw changed (write_le_outside size value addr a mem.ram outside), λ t. rw same (clean t))
+committed mem next addr size value same changed =
+    (λ valid a. rw changed (write_le_lt_256 size value addr a mem.ram (valid a)),
+      λ a outside clean.
+        (rw changed (write_le_outside size value addr a mem.ram outside), λ t. rw same (clean t)))
 
 -- A release has drained the buffer. For a relaxed update the remaining
 -- stores are disjoint from this write and can be applied in either order.
@@ -837,7 +867,8 @@ seen_by_cas mem next tid acquire release addr sz expected desired old ok =
           kept))
       λ miss.
         let kept = rw miss at changed in
-        (rw (width, miss, same, kept) refl, λ _ _ clean. (rw kept, λ t. rw same (clean t)))
+        (rw (width, miss, same, kept) refl, (λ valid a. rw kept (valid a),
+          λ _ _ clean. (rw kept, λ t. rw same (clean t))))
 
 -- Sanity theorem: `apple_arm64` target performs `atomic acquire_release` and `atomic seq_cst`
 -- using `RattleMachine.World.perform apple_arm64` with 16 KiB page size.

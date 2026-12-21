@@ -6,15 +6,14 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.object.types use symbol-Runtime as Runtime
 from RattleArm64.Decode use decode, encode
-from RattleArm64.Processor use arm64, code_bytes, fetch_same_code
-from RattleArm64.Step use MayRun, Registers, exec_instr, write_xzr
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use MayRun, Registers, exec_instr, fetch_word, write_xzr
 from RattleArm64.Syntax use
     Instr, add_sub_ext, add_sub_imm, add_sub_shift, adr, br, branch_cond, branch_reg, brk, mov_wide,
     movz, trap, udf
 from RattleArm64.Words use Condition, lsl, sub_with_borrow, uxtx
 from RattleBehavior.Behavior use overflowed, panicked
-from RattleDarwinProcess.Process use
-    DarwinProcess, DarwinStep, advancing, fetch_exec_word, image_of_process, is_exec_pc, ready
+from RattleDarwinProcess.Process use DarwinProcess, DarwinStep, advancing, fetch_exec_word, ready
 from RattleFunction.Processor use Cpu, Image, Rights, overflow, panic
 from RattleFunction.Proofs.Blocks use by_test
 from RattleFunction.Simulation use IsAt, Reaches, State, after_instruction, plain_rights
@@ -37,10 +36,10 @@ from RattleMiniArm64Proof.Decode use rt_add_sub_ext64, rt_add_sub_imm, rt_add_su
 from RattleMiniArm64Proof.Host use Host, mini_abi
 from RattleMiniArm64Proof.Invariant use compiled_body
 from RattleMiniArm64Proof.Linker use
-    Loaded, Present, base, core, function_placed, host, image, in_text, loaded_at, runtime_linked
+    Loaded, Present, base, core, function_placed, host, image, loaded_at, runtime_linked
 from RattleMiniArm64Proof.Placed use
     AtArm64, emit_at, ends_low_arm64, first_arm64, moved_arm64, size_of_emit_mod4,
-    size_of_emit_some, size_of_emit_valid, size_of_join_mod4, size_of_mention, size_of_mov64_fixed,
+    size_of_emit_valid, size_of_join_mod4, size_of_mention, size_of_mov64_fixed,
     size_of_sub_imm_mod4, split_arm64, valid_code
 from RattleMiniArm64Proof.Step use
     Runs, SameMeta, checked_opcode, emit_runs, mov64_fixed_runs, same_meta_trans, step_det,
@@ -423,13 +422,13 @@ mod _ {image_base : ℕ} (host : Host image_base) where
                                   ∙ ap (λ (s : Cpu Registers). s.registers.tpidrro) start;
                             })))))
 
--- A running thread can still fetch the linked trap if it has kept the code
--- and its execute permission. Neither trap is a library trampoline.
+-- The linked traps use the same instruction fetch as ordinary code.
 mod _ (link : Loaded) (process : DarwinProcess) (tid : ThreadId) (regs : Registers)
     (live : process.ended ≡ none) (running : process.tasks tid ≡ ready regs)
-    (table : process.loaded.table ≡ link.launch.table)
-    (unchanged : code_bytes (image_of_process process) ≡ code_bytes (image link))
-    (exec : is_exec_pc process.perms regs.pc ≡ true) where
+    (fetch : (w : ℕ)
+      → fetch_word (image link) regs.pc ≡ some w
+      → (process.loaded.table.resolve regs.pc ≡ none)
+        × (fetch_exec_word process regs.pc ≡ some w)) where
   fetch_trap : (offset : ℕ) (instr : Instr) (word : ℕ)
       → Present link offset (emit instr)
       → encode instr ≡ some word
@@ -438,13 +437,7 @@ mod _ (link : Loaded) (process : DarwinProcess) (tid : ThreadId) (regs : Registe
         × (fetch_exec_word process regs.pc ≡ some (word % 2 ^ 32))
   fetch_trap offset instr word placed encoded pc =
       let (opcode, same, fetched) = emit_at instr (loaded_at link offset _ placed) in
-      let outside =
-        in_text link offset _ placed (omega only (size_of_emit_some instr word encoded)) in
-      let read =
-        fetch_same_code (image link) (image_of_process process) (base link + offset) unchanged
-        ∙ fetched in
-      (rw (pc, table) outside,
-        rw (exec, pc, ← some-injective opcode word (sym same ∙ encoded)) read)
+      fetch _ (rw (pc, ← some-injective opcode word (sym same ∙ encoded)) fetched)
 
   pub overflow_step :
       (image link).entry overflow ≡ some regs.pc

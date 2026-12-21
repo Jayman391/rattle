@@ -51,7 +51,7 @@ misreturn_is_bad : (value : Value)
     → ¬ IsExitCode (halted (returned value) [])
 misreturn_is_bad _ never code = never code.0 code.1
 
-faulted_ending :
+pub faulted_ending :
     (id : ThreadId) (thread : Thread) → HasFaulted thread → ending id thread ≡ some faulted
 faulted_ending _ (at_node fault _) _ = refl
 faulted_ending _ _ never = absurd never

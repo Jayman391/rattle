@@ -3,10 +3,10 @@
 
 -- Casts and futexes, and what follows from an atomic access being free of races.
 
-from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from RattleDenotation.Operations use atomic, plain, wait
 from RattleFunction.Agreement use Encodes, IsPublic, has_byte, is_real
-from RattleFunction.Operations use IsShared, number
+from RattleFunction.Operations use IsShared
 from RattleFunction.Processor use Processor, Setting, atomic, reads
 from RattleFunction.Proofs.Blocks use by_equality, by_test
 from RattleLanguage.Bytes use Bytes, Range, in_range, range
@@ -15,7 +15,7 @@ from RattleLanguage.Value use BlockId, Pointer, Provenance
 use RattleMachine.History
 from RattleMachine.History use after_wake, conflict
 from RattleMachine.World use World
-from RattleMemory.Memory use Block, Memory, ThreadId, cast_pointer, exposes, find_block
+from RattleMemory.Memory use ThreadId, cast_pointer, exposes, find_block
 from RattleThreads.Buffers use Buffered, Covers, Patch, patched
 from RattleThreads.Build use Build, Region, setting_of
 from RattleThreads.Machine use word_at
@@ -28,12 +28,12 @@ from RattleThreads.Proofs.Landing.Ledger use
 from RattleThreads.Proofs.Protocol use Reserve
 from RattleThreads.Proofs.Sharing.Actions use core_rebuffered
 from RattleThreads.Proofs.Sharing.Aside use aside_along
-from RattleThreads.Proofs.Sharing.Blocks use
-    KeepsReal, becomes_real, block_at, block_found_at, real_at, shape_has
+from RattleThreads.Proofs.Sharing.Blocks use becomes_real, block_at, real_at, shape_has
 from RattleThreads.Proofs.Sharing.Effect use
     IsTaken, holds_access, holds_write, is_rewritten, is_untouched, others_stay
 from RattleThreads.Proofs.Sharing.Invariant use
     Global, HasBytes, Shared, ghost_of, global_of, ledger_of, touches, writes_to
+from RattleThreads.Proofs.Sharing.Lookup use recovered
 from RattleThreads.Proofs.Sharing.Rights use
     loader_holds, reads_alone, storer_holds, writable_is_inside, writes_alone
 from RattleThreads.Proofs.Sharing.Space use
@@ -48,33 +48,11 @@ from RattleThreads.Proofs.SharingLaws use
     cache_of
 from RattleThreads.Runs use is_buffered
 from native.List use get_elem?
-from std.Bool use Bool, cond, false, false≢true, true, ◌||◌
+from std.Bool use Bool, false, false≢true, true, ◌||◌
 from std.List use [], ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use Option, none-ne-some, some
 from std.Path use ap, refl, subst, sym, transport, ◌∙◌, ◌≡◌
-
-found_block_passes :
-    (test : Block → Bool) (first : BlockId) (memory : Memory) (id : BlockId) (block : Block)
-    → find_block test first memory ≡ some (id, block)
-    → (index : ℕ) × (id ≡ first + index)
-      × (get_elem? memory index ≡ some block)
-      × (test block ≡ true)
-found_block_passes _ _ [] id block never = absurd (none-ne-some (id, block) never)
-found_block_passes test first (head ∷ rest) id block found =
-    by_test (test head)
-      (λ passes.
-        let same =
-          some-injective (first, head) (id, block)
-            (sym (ap (λ it. cond it (some (first, head)) (find_block test (first + 1) rest)) passes)
-              ∙ found) in
-        let same_id : first ≡ id = λ i. (same i).0 in
-        (0, omega same_id, λ i. some (same i).1, sym (λ i. test (same i).1) ∙ passes))
-      λ fails.
-        let later = found_block_passes test (first + 1) rest id block (
-          sym (ap (λ it. cond it (some (first, head)) (find_block test (first + 1) rest)) fails)
-          ∙ found) in
-        (suc later.0, omega later.1, later.2, later.3)
 
 mod _ {processor : Processor} (build : Build processor) where
   -- The history changes, and perhaps a release store is buffered, but memory doesn't.
@@ -170,29 +148,13 @@ mod _ {processor : Processor} (build : Build processor) where
               λ memory. IsPublic Describes memory pointer.provenance
     shared_on_find_exposed address =
         let pointer = cast_pointer address (find_block (exposes address) 0 g.memory) in
-        let facts = by_block _ refl in
+        let facts =
+          recovered g.memory address Describes
+            λ id here. grind_qf only (here, away.core.space.sane id) in
         (pointer, (tt, refl, λ _ write never. absurd (none-ne-some write never)), facts.0,
           acquire build whole (ghost_of g) id own
             (λ memory. IsPublic Describes memory pointer.provenance) away
             (shared.present id own found).becomes facts.1)
-      where
-        by_block : (result : Option (BlockId × Block))
-            → find_block (exposes address) 0 g.memory ≡ result
-            → ((cast_pointer address result).address ≡ address)
-              × ((memory : Memory)
-                  → KeepsReal g.memory memory
-                  → IsPublic Describes memory (cast_pointer address result).provenance)
-        by_block none _ = (refl, λ _ _. tt)
-        by_block (some (number, block)) is_found = (refl,
-            λ memory keeps.
-              let it = found_block_passes (exposes address) 0 g.memory number block is_found in
-              let same : number ≡ it.0 = omega it.1 in
-              let passes : exposes address (block_at g.memory number) ≡ true =
-                ap (exposes address)
-                  (ap (block_at g.memory) same ∙ block_found_at g.memory it.0 it.2)
-                ∙ it.3 in
-              real_at memory number
-              ∙ keeps number (grind_qf only (passes, away.core.space.sane number)))
 
     pub shared_on_wake : (address : ℕ)
         → (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → whole.real.buffers id ≡ [])

@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Relate a function's local memory operation to a scheduled MIR step.
+-- The world checks for races even though only this thread is scheduled.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleBehavior.Proofs.Behavior use last_step, schedule_count, scheduled
+from RattleDarwinProcess.Behavior use DarwinSource, IsSafe, StartsIn
+from RattleDarwinProcess.Dyld use PageProt
+from RattleDenotation.Operations use
+    Builtin, BuiltinAnswer, abort, find_thread_local, on_memory, on_world, plain, reserve
+from RattleDenotation.Program use Program
+from RattleFunction.Agreement use IsPublic
+from RattleFunction.Operations use
+    Finds, IsAtomic, IsLocal, IsRoutine, at_builtin, calls_system, calls_system_with_six,
+    finds_exposed, finds_thread_local, is_atomic, is_fence, maps, perform_local, remaps, resumed,
+    spawns, touched_after, unmaps, waits, wakes
+from RattleFunction.Processor use Access as MachineAccess, Routine, Setting
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Target use apple_arm64, x86_64
+from RattleLanguage.Value use Pointer, Provenance, Value
+from RattleMachine.History use Access, History
+from RattleMachine.Machine use
+    State, Step, StepBy, Steps, faulted, halted, is_asleep, performs, running, schedules, violates
+from RattleMachine.Thread use Caller, Computation, Thread
+from RattleMachine.World use World, perform_plain, plain_access, refusals
+from RattleMemory.Memory use
+    Memory, MemoryChoice, ThreadId, cast_pointer, exposes, find_block, perform_memory
+from RattleMemory.Result use done, impossible, undefined
+from RattleMiniArm64Proof.MemoryMap use Mapped, after_local
+from RattleThreads.Proofs.Sharing.Lookup use recovered
+from RattleThreads.Proofs.Sharing.Recorded use plain_outcome
+from RattleThreads.Proofs.Steps.Mir use shows_exit_code
+from native.List use get_elem?, set
+from std.Bool use false
+from std.HLevel use ⊥_prop
+from std.List use List, append-nil, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+
+-- The shared function proof uses x86_64 for local operations. Only
+-- allocation inspects the target, and both have a 64-bit address space.
+compatible :
+    (setting : Setting) (w : World) (tid : ThreadId) (o : MemoryOp) (choice : MemoryChoice o)
+    → IsLocal setting w.memory o choice
+    → (perform_local w.memory o choice 0 ≡ perform_memory x86_64 o choice w.memory)
+      × (perform_plain apple_arm64 tid o choice w ≡ perform_plain x86_64 tid o choice w)
+      × ((answer : MemoryAnswer o) → refusals o answer w.trace ≡ w.trace)
+compatible _ _ _ (load _ _ _) _ _ = (refl, refl, λ _. refl)
+compatible _ _ _ (store _ _ _ _) _ _ = (refl, refl, λ _. refl)
+compatible _ w _ (allocate_stack _ _) _ _ = (rw (append-nil w.memory), refl, λ _. refl)
+compatible _ _ _ (free_stack _ _) _ _ = (refl, refl, λ _. refl)
+compatible _ _ _ (expose _) _ _ = (refl, refl, λ _. refl)
+compatible _ _ _ (find_static _) _ _ = (refl, refl, λ _. refl)
+compatible _ _ _ _ _ never = absurd never
+
+mod _ (source : DarwinSource) (safe : IsSafe source) (first : State) (start : StartsIn source first)
+    (threads : List Thread) (w : World)
+    (past : Steps source.program first (running threads w)) where
+  pub no_fault : Step source.program (running threads w) (halted faulted w.trace) → ⊥
+  no_fault fault =
+      ∥∥₁_elim (safe faulted w.trace (first, start, last_step past fault)) ⊥_prop
+        λ (_, _, shown). shows_exit_code shown
+
+  pub local_step :
+      (setting : Setting) (perms : ℕ → PageProt) (touched : List Access) (tid : ThreadId)
+      (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+      (choice : MemoryChoice o)
+      → source.program.declarations.target ≡ apple_arm64
+      → get_elem? threads tid ≡ some (at_builtin (on_memory o) next callers)
+      → is_asleep w tid ≡ false
+      → Mapped setting perms w.memory touched
+      → IsLocal setting w.memory o choice
+      → (perform_local w.memory o choice 0 ≡ impossible → ⊥)
+      → (answer : MemoryAnswer o) × (memory : Memory) × (history : History) × (perform_local
+            w.memory o choice 0
+          ≡ done (answer, memory))
+        × Mapped setting perms memory (touched_after (plain_access o answer) touched)
+        × (step : Step source.program (running threads w) (
+            running
+              (set threads tid (resumed (next answer) callers))
+              (record w { memory = memory; history = history })))
+        × (scheduled step ≡ 1)
+  local_step setting perms touched tid o next callers choice arm found awake mapped local possible =
+      let (same, equal, silent) = compatible setting w tid o choice local in
+      let matches : perform_plain source.program.declarations.target tid o choice w
+          ≡ perform_plain x86_64 tid o choice w =
+        rw arm equal in
+      let defined = λ (bad : perform_plain x86_64 tid o choice w ≡ undefined). no_fault (
+        schedules threads w tid _ found awake
+          (violates (plain o) next callers choice (matches ∙ bad))) in
+      let out = plain_outcome tid o choice w defined λ fail. possible (same ∙ fail) in
+      let later = record w { memory = out.memory; history = out.history } in
+      let moved : perform_plain source.program.declarations.target tid o choice w
+          ≡ done (out.answer, later) =
+        matches ∙ (rw (silent out.answer) at out.is_done) in
+      (out.answer, out.memory, out.history, same ∙ out.on_memory,
+        after_local setting perms mapped o choice out.answer out.memory local out.on_memory,
+        schedules threads w tid _ found awake
+          (performs (plain o) next callers choice out.answer later moved),
+        refl)
+
+-- Resolving an exposed pointer does not change the world. A thread-local
+-- lookup may create a block and needs the separate TLS protocol.
+abbrev pub IsThreadLocal : Thread → Type 0
+IsThreadLocal (at_builtin (on_world (find_thread_local _ _ _)) _ _) = Unit
+IsThreadLocal _ = ⊥
+
+pub resolve :
+    (program : Program) (setting : Setting) (perms : ℕ → PageProt) (describes : Provenance → Type 0)
+    (threads : List Thread) (w : World) (tid : ThreadId) (touched : List Access) {thread : Thread}
+    {address : ℕ} {next : Pointer → Thread}
+    → Mapped setting perms w.memory touched
+    → Finds setting thread address next
+    → IsThreadLocal thread
+      ⊎ ((provenance : Provenance) × IsPublic describes w.memory provenance
+          × StepBy program threads w tid thread (
+              running
+                (set threads tid (next (record { address = address; provenance = provenance })))
+                w))
+resolve _ _ _ _ _ _ _ _ _ (finds_thread_local _) = inl tt
+resolve program setting perms describes threads w tid touched mapped
+      (finds_exposed {address} {next} {callers}) =
+    let p = cast_pointer address (find_block (exposes address) 0 w.memory) in
+    let (at, public) = recovered w.memory address describes λ id. (mapped.blocks id).exposed_real in
+    let exact : p ≡ record { address = address; provenance = p.provenance } =
+      λ j. record p { address = at j } in
+    let o = find_exposed address in
+    let step : StepBy program threads w tid (at_builtin (on_memory o) next callers)
+        (running (set threads tid (resumed (next p) callers)) w) =
+      performs (plain o) next callers tt p w refl in
+    inr (p.provenance, public w.memory λ _ here. here,
+      subst
+        (λ result.
+          StepBy program threads w tid (at_builtin (on_memory o) next callers)
+            (running (set threads tid (resumed (next result) callers)) w))
+        exact step)
+
+-- A source-side bound excludes both an unfinished local run and a
+-- request to the runtime. It counts scheduled steps, not pauses.
+abbrev pub Ordinary : Thread → Type 0
+Ordinary (at_builtin (on_world (plain (map_pages _))) _ _) = ⊥
+Ordinary (at_builtin (on_world (plain (unmap_pages _ _))) _ _) = ⊥
+Ordinary (at_builtin (on_world (plain (free_thread_local _ _))) _ _) = ⊥
+Ordinary (at_builtin (on_world (plain _)) _ _) = Unit
+Ordinary (at_builtin (abort _) _ _) = Unit
+Ordinary (at_builtin (reserve _) _ _) = Unit
+Ordinary (at_builtin _ _ _) = ⊥
+Ordinary _ = Unit
+
+abbrev pub BoundedLocal : DarwinSource → ℕ → Type 0
+BoundedLocal source bound =
+    (first : State)
+    → StartsIn source first
+    → (thread : Thread) (others : List Thread) (w : World)
+      (past : Steps source.program first (running (thread ∷ others) w))
+    → Ordinary thread × (schedule_count past < bound)
+
+pub no_local_tls : (thread : Thread) → IsThreadLocal thread → Ordinary thread → ⊥
+no_local_tls (at_builtin (on_world (find_thread_local _ _ _)) _ _) _ never = never
+no_local_tls _ never _ = never
+
+pub no_local_atomic :
+    {setting : Setting} {memory : Memory} {thread : Thread} {access : MachineAccess}
+    → IsAtomic setting memory thread access
+    → Ordinary thread
+    → ⊥
+no_local_atomic (is_atomic _ _ _) never = never
+no_local_atomic (is_fence _) never = never
+
+pub no_local_call :
+    {o : Builtin} {routine : Routine} {args : List Value} (next : BuiltinAnswer o → Computation)
+    (callers : List Caller)
+    → IsRoutine o routine args
+    → Ordinary (at_builtin o next callers)
+    → ⊥
+no_local_call _ _ maps never = never
+no_local_call _ _ unmaps never = never
+no_local_call _ _ remaps never = never
+no_local_call _ _ spawns never = never
+no_local_call _ _ waits never = never
+no_local_call _ _ wakes never = never
+no_local_call _ _ calls_system never = never
+no_local_call _ _ calls_system_with_six never = never

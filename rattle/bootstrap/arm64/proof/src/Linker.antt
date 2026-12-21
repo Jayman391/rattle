@@ -22,7 +22,7 @@ from RattleDarwinInputs.Inputs use input_bounds_id, input_bytes_id, input_pointe
 from RattleDarwinProcess.Dyld use prot_rw, slid_range
 from RattleDarwinProcess.MachO use Destination, MachOFile, darwin_page_size
 from RattleDarwinProcess.Process use
-    DarwinLaunch, fetch_text_word, image_of_process, init_process, is_valid_launch, zero_filled
+    DarwinLaunch, image_of_process, init_process, is_valid_launch, zero_filled
 from RattleFunction.Function use CallSite
 from RattleFunction.Processor use Image, Processor, function
 from RattleFunction.Proofs.Blocks use by_test
@@ -826,14 +826,6 @@ mod _ (link : Loaded) where
       image.entry (function (Program.main_callee link.source) (scalar (int u8)) 1)
       ≡ some (base + core.main)
   main_address = rw core.has_main
-
-  pub in_text : (offset : ℕ) (body : Code)
-      → Present offset body
-      → 4 ≤ size_of body
-      → link.launch.table.resolve (base + offset) ≡ none
-  in_text offset body present size =
-      (fetch_text_word link.dest file link.launch link.valid offset present.1
-        (omega only (present.3, size))).0
 
   pub function_placed : (callee : Callee) (offset : ℕ)
       → places link.hints (function_item callee) ≡ some offset

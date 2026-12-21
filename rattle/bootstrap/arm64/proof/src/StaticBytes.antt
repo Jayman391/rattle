@@ -14,7 +14,7 @@ from Rattle.object.specs.Types.Contents use Contents
 from Rattle.object.types use Constant, Variable, Zeroed
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use get_or-zeros
 from Rattle.runtime_theory.specs.Lemmas.Memory.Pointers use entries_at, filling_is_pointwise
-from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, MayHold, each_at, each_fails
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, MayHold, each_at
 from RattleBehavior.Proofs.Arrays use same_value
 from RattleDarwinInputs.Inputs use input_bounds_id, input_statics
 from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, IsSafe, darwin_as_loaded
@@ -22,29 +22,32 @@ from RattleDarwinProcess.Dyld use PageProt, prot_ro, prot_rw, slid_range
 from RattleDarwinProcess.MachO use darwin_page_size
 from RattleDarwinProcess.Process use DarwinProcess, init_process, inputs_of_launch, sealed_read_only
 from RattleDenotation.Context use Context
-from RattleFunction.Agreement use Agree, IsWellFormed, has_byte, is_outside_mir, shadow
+from RattleFunction.Agreement use
+    Agree, IsWellFormed, block_is, has_byte, is_outside_mir, is_real, shadow
 from RattleFunction.Processor use Setting
-from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleFunction.Proofs.Blocks use by_test
 from RattleLanguage.Bytes use in_range
-from RattleLanguage.Options use any, bind
+from RattleLanguage.Options use bind
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use Static
 from RattleLemmas.Proofs.Quantifiers use All-Contains, All-append
 from RattleLemmas.Quantifiers use All, AllZip
 from RattleMachine.Statics use initial_memory, value_of_constant
 from RattleMemory.Memory use Block, Memory, has_address
+from RattleMemory.Proofs.Memory use found_has
 from RattleMemory.Result use done
 from RattleMini.Item use static_item
 from RattleMini.Linker.Directory use Entry, Hints
 from RattleMiniArm64.Directory use offset_of, places, start_of
 from RattleMiniArm64.Linker use file_bytes
 from RattleMiniArm64Proof.InitialMemory use
-    Blocks, Resident, Stored, actual_blocks, address_range, block_for, encode, initial, launched,
-    off_stack, program, static_at
+    Blocks, Resident, Stored, actual_blocks, address_range, all_real, block_for, encode, initial,
+    launched, off_stack, program, static_at
 from RattleMiniArm64Proof.InputBytes use Matches, inputs_match
 from RattleMiniArm64Proof.InputLoop use outside_bounds
 from RattleMiniArm64Proof.LaunchBytes use has_bytes
 from RattleMiniArm64Proof.Linker use Loaded, base, checked, core, file, host, of_static, zero_byte
+from RattleMiniArm64Proof.MemoryMap use Mapped as MemoryMap, well_formed
 from RattleMiniArm64Proof.Relocations use
     LoadedData, Mapped, at_main, initialized, input_address, made, unchanged, variable
 from RattleMiniArm64Proof.Statics use Emitted, contents, disjoint, place, statics
@@ -53,10 +56,11 @@ from RattleMiniProof.Data.Statics use Stands
 from RattleMiniProof.Host use Describes
 from RattleMiniProof.Link.Directory use placed_is_listed
 from RattleMiniProof.Link.Entries use all_entries, entries_in
+from RattleThreads.Proofs.Sharing.Blocks use block_at, block_cases, block_is_at
 from RattleThreads.Proofs.Sharing.Start use initially_disjoint
 from native.Bool use eqb
 from native.List use get_elem?, get_or, length, length-eq-zero_iff
-from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some, some-injective
@@ -294,6 +298,7 @@ mod _ (link : Loaded) where
 
     pub record Agreement : Type 0 where
       pub bytes : Agree (Describes (base link) (places hints)) memory (at_main link)
+      pub mapped : MemoryMap (host link).setting p.perms memory []
       pub well_formed : IsWellFormed (host link).setting memory (at_main link)
       pub permissions : (index : ℕ) (b : Block) (a : ℕ)
           → get_elem? memory index ≡ some b
@@ -315,7 +320,7 @@ mod _ (link : Loaded) where
         → (darwin_page_size ≤ a)
           × (a + darwin_page_size < 2 ^ 47)
           × (a < base link + start_of hints.sizes Data)
-          × (in_range setting.stack a ≡ false)
+          × ((p.perms a).readable ≡ true)
           × ((p.perms a).writable ≡ false)
     sealed a inside =
         let l = link.launch in
@@ -327,7 +332,7 @@ mod _ (link : Loaded) where
         let range : (base link ≤ a) × (a < base link + start_of hints.sizes Data) =
           grind_qf only part in
         (grind_qf only (range, link.valid), grind_qf only (range, link.valid), range.1,
-          grind_qf only (range, link.valid), sealed_read_only link.dest f l link.valid a part)
+          grind_qf only inside, sealed_read_only link.dest f l link.valid a part)
 
     image_kept : (a n : ℕ) → setting.image.bytes a ≡ some n → at_main link a ≡ n
     image_kept a n present =
@@ -347,37 +352,54 @@ mod _ (link : Loaded) where
         let located = each_at (Resident link) memory blocks.locations in
         let away = λ (index : ℕ) (b : Block) (a : ℕ) (found : get_elem? memory index ≡ some b).
           off_stack link b (located index b found) a in
+        let have : (i a : ℕ)
+            → found_has (get_elem? memory i) a ≡ true
+            → block_is (has_byte a) memory i ≡ true =
+          λ i a has.
+            let real =
+              all_real link memory blocks.locations i (grind_qf only (has, block_cases memory i)) in
+            grind_qf only (has, real, block_cases memory i) in
+        let mapped : MemoryMap setting p.perms memory [] = record {
+          pages = record {
+            stack = λ a within.
+                let stack : in_range p.loaded.stack a ≡ true = grind_qf only (within, link.valid) in
+                (grind_qf only (within, link.valid), grind_qf only stack, grind_qf only stack);
+            image = λ a inside.
+                let (low, high, _, read, sealed) = sealed a inside in ((low, high), read, sealed);
+            no_cache = λ _. grind_qf only;
+          };
+          blocks = λ i. elim (block_cases memory i) [
+            | inl (found, index) ↦
+                let b = block_at memory i in
+                let location = located i b found in
+                record {
+                  access = λ a has.
+                      let here : has_address b a ≡ true = grind_qf only has in
+                      let (_, read, write) = lookup i b found a here in
+                      (address_range link b location a here, read, write);
+                  exposed_real = λ _.
+                      sym (block_is_at is_real memory i refl)
+                      ∙ all_real link memory blocks.locations i index;
+                  address = static_at link b location;
+                  owned = λ a has conflict. absurd (cc only (away i b a found has, conflict));
+                }
+            | inr (_, missing, _) ↦ rw missing (record {
+              access = λ _ never. absurd (grind_qf only never);
+              exposed_real = λ never. absurd (grind_qf only never);
+              address = λ _ never. absurd (grind_qf only never);
+              owned = λ _ never. absurd (grind_qf only never);
+            })
+          ];
+          apart = λ i j a one two.
+              initially_disjoint (program link) (place link) memory placed i j a
+                (grind_qf only (have i a one, have j a two));
+          writes = λ _ _ never. absurd (cc only never);
+        } in
         record {
           bytes = λ id block a found has. (lookup id block found a (grind_qf only has)).0;
-          well_formed = record {
-            has_bytes = has_bytes link;
-            has_image = image_kept;
-            is_mapped = λ a active.
-                by_test (any (has_byte a) memory)
-                  (λ present.
-                    let (i, b, found, here) = any_found (has_byte a) memory present in
-                    omega only (address_range link b (located i b found) a (grind_qf only here)))
-                  λ absent.
-                    by_test (is_outside_mir setting a) (λ outside. omega only (sealed a outside))
-                      λ other.
-                        let on_stack : in_range setting.stack a ≡ true =
-                          grind_qf only (active, absent, other) in
-                        grind_qf only (on_stack, link.valid);
-            image_is_apart = λ a outside.
-                let fixed = sealed a outside in
-                let off =
-                  each_fails (Matches link blocks) (λ b. has_byte a b && b.writable)
-                    (λ b agree.
-                      by_test (has_address b a) (λ here. grind_qf only ((agree a here).2, fixed.4))
-                        λ absent. grind_qf only absent)
-                    memory each in
-                rw (fixed.3, off);
-            cache_is_apart = λ _ impossible. absurd (grind_qf only impossible);
-            has_statics = λ id b item found. static_at link b (located id b found) item;
-            are_disjoint = initially_disjoint (program link) (place link) memory placed;
-            owns_stack =
-                λ id b a found has conflict. absurd (cc only (away id b a found has, conflict));
-          };
+          mapped = mapped;
+          well_formed =
+              well_formed setting p.perms mapped (at_main link) (has_bytes link) image_kept;
           permissions = λ index b a found has. let it = lookup index b found a has in (it.1, it.2);
           stack = away;
         }

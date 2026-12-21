@@ -81,6 +81,19 @@ pub continue_from : {a b c : DarwinProcess} → Reachable a b → Reachable b c 
 continue_from stays after = after
 continue_from (step_then step more) after = step_then step (continue_from more after)
 
+-- A flush is a Darwin step, but it retires no instruction.
+abbrev pub advances : {a b : DarwinProcess} → Reachable a b → ℕ
+advances stays = 0
+advances (step_then {lbl = advancing _} _ more) = 1 + advances more
+advances (step_then _ more) = advances more
+
+pub count_from : {a b c : DarwinProcess} (first : Reachable a b) (rest : Reachable b c)
+    → advances (continue_from first rest) ≡ advances first + advances rest
+unfolding continue_from
+count_from stays _ = omega only
+count_from (step_then {lbl = advancing _} _ more) rest = omega only (count_from more rest)
+count_from (step_then _ more) rest = count_from more rest
+
 pub save_arguments : (dest : Destination) (file : MachOFile)
     → file.entryoff + 12 ≤ file.text.filesize
     → word file.bytes file.entryoff ≡ 0xaa0003f3
