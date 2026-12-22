@@ -39,13 +39,14 @@ try {
         foreach ($file in Get-Item "$root/$pattern") { Add-KitFile $file.FullName }
     }
     foreach ($dir in @(
-        'arm64-model/arm64','antt/lib/src','antt/lib/native/src',"$win/examples","$win/model","$win/control",
+        'arm64-model/arm64','arm64-model/arm64-user','arm64-model/arm64-run','arm64-model/hardware',
+        'antt/lib/src','antt/lib/native/src',"$win/examples","$win/model","$win/control",
         "$win/zlib/llvm","$win/zlib/proof",'rattle/examples/zlib/format/specs',
         'rattle/examples/zlib/format/src','rattle/examples/zlib/lemmas/specs','rattle/third_party/adler2/checksum',
         'rattle/third_party/lean-zip','rattle/examples/zlib/variants/faster/src',
         'rattle/examples/zlib/variants/lean_zip/src'
     ) + @('bytes','common','blocks','deflate','inflate','zip' | ForEach-Object { "rattle/examples/zlib/$_/src" })) {
-        Get-ChildItem "$root/$dir" -File -Recurse -Include *.rt,*.antt,antt-project.json,*.c,*.h,*.s,Image.ps1 |
+        Get-ChildItem "$root/$dir" -File -Recurse -Include *.rt,*.antt,antt-project.json,*.c,*.h,*.s,Image.ps1,Run.ps1,Test.ps1 |
             ForEach-Object { Add-KitFile $_.FullName }
     }
 } finally { $zip.Dispose() }

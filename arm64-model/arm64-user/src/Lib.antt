@@ -1,0 +1,105 @@
+-- Single-threaded Windows user-mode subset for the small compiler.
+-- The loader supplies section contents and resolved KERNEL32 import slots.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from std.List use List
+from std.Bool use Bool, false, true, cond, ◌&&◌, ◌||◌, not
+from native.Bool use eqb, leb
+from native.List use get_or
+from arm64.Integer use put, word
+from arm64.Machine use CPU, Memory, write
+from arm64.Program use entry, stack, tick, caller
+
+pub record Image : Type 0 where
+    pub base : ℕ
+    pub code : List ℕ
+    pub rdata : ℕ
+    pub size : ℕ
+    pub contents : List ℕ
+    pub handle : ℕ
+    pub write_slot : ℕ
+    pub exit : ℕ
+
+-- Distinct, aligned stand-ins for kernel32 entry points outside the PE.
+abbrev handle_pc : ℕ
+handle_pc = 0xffffffffffffff00
+
+abbrev write_pc : ℕ
+write_pc = handle_pc + 4
+
+abbrev exit_pc : ℕ
+exit_pc = handle_pc + 8
+
+abbrev section : Image → Memory
+section image p =
+    let i = p - image.rdata in
+    cond (leb image.rdata p && leb (i + 1) image.size)
+        (get_or image.contents (i / 8) 0 / 256 ^ (i % 8) % 256) 0
+
+abbrev pub load_image : Image → Memory
+load_image image =
+    let m = section image in
+    cond (eqb image.handle 0) m
+      (write (write (write m image.handle 8 handle_pc) image.write_slot 8 write_pc) image.exit 8 exit_pc)
+
+pub record Process : Type 0 where
+    pub cpu : CPU
+    pub output : ℕ
+    pub exited : Bool
+
+-- A high sentinel byte preserves leading zeroes in captured stdout.
+abbrev pub append : Memory → ℕ → ℕ → ℕ → ℕ
+append m p zero log = log
+append m p (suc n) log = append m p n log * 256 + m (p + n)
+
+abbrev fail : Process → Process
+fail p = record p { cpu = record p.cpu { fault = true } }
+
+abbrev reply : CPU → ℕ → CPU
+reply s v = record s { pc = s.x 30; x = put s.x 0 v }
+
+-- Synchronous writes only. Mode 0 succeeds, 1 fails, 2 writes one byte short.
+abbrev pub send : Image → ℕ → Process → Process
+send image mode p =
+    let s = p.cpu in
+    let src = s.x 1 in
+    let n = s.x 2 % word in
+    let dst = s.x 3 in
+    let ok = eqb (s.x 0) 1 && eqb (s.x 4) 0 && leb n 255 &&
+        leb image.rdata src && leb (src + n) (image.rdata + image.size) &&
+        leb (s.x 31) dst && leb (dst + 4) stack in
+    let k = cond (eqb mode 1) 0 (cond (eqb mode 2) (n - 1) n) in
+    let after = reply s (cond (eqb mode 1) 0 1) in
+    cond ok (record p { cpu = record after { mem = write s.mem dst 4 k };
+                         output = append s.mem src k p.output }) (fail p)
+
+abbrev pub dispatch : Image → ℕ → Process → Process
+dispatch image mode p =
+    let s = p.cpu in
+    let imports = not (eqb image.handle 0) in
+    let aligned = eqb (s.x 31 % 16) 0 in
+    cond (imports && eqb s.pc handle_pc)
+      (cond (aligned && eqb (s.x 0 % word) 0xfffffff5) (record p { cpu = reply s 1 }) (fail p))
+    (cond (imports && eqb s.pc write_pc)
+      (cond aligned (send image mode p) (fail p))
+    (cond (imports && eqb s.pc exit_pc)
+      (cond aligned (record p { exited = true }) (fail p))
+      (record p { cpu = tick image.base image.code s })))
+
+abbrev pub run : ℕ → Image → ℕ → Process → Process
+run zero image mode p = p
+run (suc fuel) image mode p =
+    cond (p.cpu.fault || p.cpu.returned || p.exited) p
+      (run fuel image mode (dispatch image mode p))
+
+abbrev pub Report : Type 0
+Report = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub execute : ℕ → Image → ℕ → Report
+execute fuel image mode =
+    let s = entry image.base (load_image image) in
+    let p = run fuel image mode (record { cpu = s; output = 1; exited = false }) in
+    let t = p.cpu in
+    let restored = eqb (t.x 31) stack && eqb (t.x 29) 0 && eqb (t.x 30) caller in
+    let status = cond t.fault 1
+        (cond p.exited 0 (cond t.returned (cond restored 0 3) 2)) in
+    (status, t.pc, t.x 0 % word, t.x 31, t.x 29, t.x 30, p.output)

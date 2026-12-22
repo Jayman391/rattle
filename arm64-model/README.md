@@ -57,6 +57,34 @@ AnTT runs those words on each pair at a synthetic address and checks
 the result and restored model frame. This tests one function on a
 finite input set. It does not prove the hardware implements the model.
 
+## Windows user processes
+
+After `Test.ps1` and `TestControl.ps1` in `rattle/windows-arm64` have built
+the small examples, run from the repository root
+
+```powershell
+./arm64-model/arm64-run/Run.ps1 -PE rattle/windows-arm64/build/count/count.exe
+./arm64-model/arm64-user/Test.ps1
+```
+
+[Image.ps1](arm64-run/Image.ps1) is a trusted extractor for the small
+compiler's [PE32+](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+layout. It requires the entry point at the beginning of .text. It reads
+.rdata and the three named KERNEL32 import slots when present. The
+[AnTT model](arm64-user/src/Lib.antt) installs synthetic addresses there
+and follows the actual linked instructions through the console adapter
+and import thunks. It models [GetStdHandle](https://learn.microsoft.com/en-us/windows/console/getstdhandle)
+for stdout, synchronous [WriteFile](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile)
+from the message table and ExitProcess. Use `-WriteMode Short` or
+`-WriteMode Fail` to exercise the adapter's error returns.
+
+This checks the modeled SP alignment at API calls and restores SP, FP
+and LR on normal return. The initial register state is fixed, API calls
+preserve other registers, and output is captured as bytes. This is one
+execution under explicit assumptions. It omits arbitrary DLLs, relocation,
+page protections, unwinding and OS internals. The zlib filters require
+a C runtime and remain outside this loader's supported programs.
+
 ## Scope
 
 This models selected instruction forms and operand combinations from

@@ -34,3 +34,13 @@ libdeflate, run `./zlib/Benchmark.ps1 -LLVM -Level 6`. This needs llvm-ar,
 Windows tar and the pinned downloads. Results go to
 `build/llvm/canterbury-6-summary.csv`. The legacy rustc dialect, adapter
 and compiler bootstrap are separate developer workflows.
+
+After building the count example, run the linked Windows program on the
+AnTT model and inspect its output and exit status using
+
+```powershell
+../../arm64-model/arm64-run/Run.ps1 -PE ./build/count/count.exe
+```
+
+The PE runner covers the small compiler's examples and their console
+adapter. The zlib filters use separate function-level proofs.
