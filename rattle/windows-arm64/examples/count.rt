@@ -1,0 +1,25 @@
+fn add(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+fn sum(n: u8) -> u8 {
+    let mut total: u8 = 0;
+    let mut i: u8 = 1;
+    while i <= n {
+        total = add(total, i);
+        i += 1;
+    }
+    total
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let result: u8 = sum(6);
+    if result == 21 {
+        println!("Hello from ARM64 Windows!");
+        result * 2
+    } else {
+        println!("Unexpected sum");
+        1
+    }
+}

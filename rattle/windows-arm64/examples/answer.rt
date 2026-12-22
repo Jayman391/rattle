@@ -1,0 +1,6 @@
+// The return value becomes the Windows process exit code.
+fn main() -> u8 {
+    let a: u8 = 2 + 4;
+    let b: u8 = 10 - 3;
+    a * b
+}
