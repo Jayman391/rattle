@@ -99,14 +99,16 @@ fn with_exit(runtime: &Object, exit: &Code) -> Object {
     Object::new(definitions, imports)
 }
 
-/// Like `link_program`, for ARM64. No theorem covers it.
+/// Like `link_program`, for ARM64. No theorem covers it. With `keeps_untranslated` the second file is the same program before
+/// its translation, which no processor runs: a proof about the first one starts from it.
 pub fn link_arm64_program(
     mut objects: Vec<Object>,
     start: Start,
     limits: CompilationConfig,
     config: RuntimeConfig,
+    keeps_untranslated: bool,
     pool: &Pool,
-) -> Result<Rope, Error> {
+) -> Result<(Rope, Option<Rope>), Error> {
     let Start { main, fills } = start;
     let reserve = tables::stack_reserve();
     let calls = in_objects(&objects, pool);
@@ -116,7 +118,13 @@ pub fn link_arm64_program(
     objects.push(byte_routines());
 
     let mut translated = translated_all(&objects, false)?;
-    let linked = link_arm64(&mut translated, pool);
+    let mut linked = link_arm64(&mut translated, pool).map(|it| (it, None));
+    if keeps_untranslated && let Ok((_, untranslated)) = &mut linked {
+        match link_arm64(&mut objects, pool) {
+            Ok(it) => *untranslated = Some(it),
+            Err(error) => return Err(Error::Build(BuildError::Link(error))),
+        }
+    }
     let mut batches = Vec::new();
     for object in objects {
         batches.append(&mut object.into_batches());

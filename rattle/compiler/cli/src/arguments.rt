@@ -149,6 +149,11 @@ option of bodies, object, build and verdict:
                  aarch64-linux, which is also for Android, takes crates for x86_64-linux
   --unchecked-targets  build crates that don't list it too
 
+option of compile for aarch64-linux:
+  --x86-64-output FILE  write the x86-64 Linux executable too whose code was translated. If `verdict`
+                        wrote the MIR, its proof covers that file, and the two can be compared.
+                        FILE.whole is what was translated, with ARM64's runtime; nothing runs it
+
 option of theorem, and of verdict with no --image:
   --processor NAME  x86-64-v3 (default) or x86-64-v4+vbmi2+vnni+vpopcntdq, which needs VBMI
                     too. A theorem has the code of each `asm fn` that runs on it, and a verdict
@@ -209,6 +214,8 @@ pub struct Arguments<'a> {
     pub export_output: Option<&'a str>,
     pub image: Option<&'a str>,
     pub imports_output: Option<&'a str>,
+    /// Where `compile` puts the proved x86-64 Linux executable whose code it translates to ARM64.
+    pub x86_64_output: Option<&'a str>,
     pub dlls: Vec<&'a str>,
     pub axioms: Vec<&'a str>,
     /// Their names have dots, unlike a foreign function's path.
@@ -273,6 +280,7 @@ impl<'a> Arguments<'a> {
             export_output: None,
             image: None,
             imports_output: None,
+            x86_64_output: None,
             dlls: Vec::new(),
             axioms: Vec::new(),
             logic_axioms: Vec::new(),
@@ -538,6 +546,9 @@ impl<'a> Arguments<'a> {
         if self.imports_output.is_some() && !matches!(self.step, Step::Build) {
             return Err(String::from("error: only `build` takes `--imports-output`"));
         }
+        if self.x86_64_output.is_some() && !(self.is_arm64 && matches!(self.step, Step::Compile)) {
+            return Err(String::from("error: only `compile` for `--target aarch64-linux` takes `--x86-64-output`"));
+        }
         let takes_dlls = self.target_os == TargetOs::Windows && matches!(self.step, Step::Build | Step::Link);
         if !self.dlls.is_empty() && !takes_dlls {
             return Err(String::from("error: only `build` and `link` for `--target x86_64-windows` take a `--dll`"));
@@ -651,6 +662,7 @@ impl<'a> Arguments<'a> {
             "--codegen-output" => return Err(format!("error: {value} doesn't end in `.rtc`")),
             "--if-io-tests" => self.if_io_tests.push(value),
             "--image" => self.image = Some(value),
+            "--x86-64-output" => self.x86_64_output = Some(value),
             "--imports-output" => self.imports_output = Some(value),
             "--dll" => self.dlls.push(value),
             "--axiom" if value.contains(".") => self.logic_axioms.push(value),

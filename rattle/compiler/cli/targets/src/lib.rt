@@ -105,7 +105,11 @@ pub fn link_proved(arguments: &Arguments<'_>, unlinked: Unlinked, pool: &Pool) -
 fn link_started(arguments: &Arguments<'_>, needed: Vec<Object>, start: Start, pool: &Pool) -> Result<(), String> {
     let (limits, config) = (arguments.limits, arguments.runtime());
     let linked = if arguments.is_arm64 {
-        other_targets::link_arm64_program(needed, start, limits, config, pool)
+        let both = other_targets::link_arm64_program(needed, start, limits, config, arguments.x86_64_output.is_some(), pool);
+        if let (Ok((_, Some(untranslated))), Some(path)) = (&both, arguments.x86_64_output) {
+            disk::write_executable(&format!("{path}.whole"), untranslated)?;
+        }
+        both.map(|it| it.0)
     } else {
         other_targets::link_windows_program(needed, start, &[], None, limits, config, pool)
     };
