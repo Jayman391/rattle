@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 /// Foreign code and the tables' runtime share the room below each stack's limit.
 #[total]
-fn hosted_reserve(foreign_stack: u64) -> Result<u32, BuildError>
+pub fn hosted_reserve(foreign_stack: u64) -> Result<u32, BuildError>
     ensures fits { IfOk result (λ it. it < 2 ^ 31) }
     ensures suffices { IfOk result (λ it. foreign_stack ≤ it) }
 {
@@ -159,7 +159,7 @@ pub(crate) fn link_with_libc(
 
 /// A library has no `main`, so nothing would fill its statics. Its copies just go unused.
 #[never_panics]
-fn hosted_fills(objects: &[Object], has_main: bool) -> Result<Fills, BuildError>
+pub fn hosted_fills(objects: &[Object], has_main: bool) -> Result<Fills, BuildError>
     ensures { IfOk result λ it. AreFew it.ids it.holes }
 {
     if has_main {
@@ -318,7 +318,7 @@ fn unproved_runtime(
 
 /// The link fails unless `main` is a `fn() -> u8`.
 #[never_panics]
-fn declare_main(main_crate: &str) -> Declaration {
+pub fn declare_main(main_crate: &str) -> Declaration {
     let symbol = Symbol::Function(ItemId::root(main_crate).child("main"));
     Declaration::new(
         symbol,
@@ -349,7 +349,7 @@ fn declare_routine(routine: Runtime, name: &str) -> Declaration {
 }
 
 #[never_panics]
-pub(crate) fn byte_routines() -> Object
+pub fn byte_routines() -> Object
     ensures { HasByteRoutines result.definitions }
 {
     let mut definitions = Vec::new();
