@@ -1,0 +1,24 @@
+from Rattle.format.specs.Adler32 use adler32
+from Rattle.format.specs.Bits use msb, from_lsb, number
+from Rattle.format.specs.Deflate use
+    copy_back, match_length, match_distance, next_symbol, stored, fixed_lengths, fixed_distances,
+    place, length_code, run, next_run, header, block, next_block, inflate
+from Rattle.format.specs.Huffman use count, bl_count, next_code, code_of, word, symbol_from, symbol, used
+from Rattle.format.specs.Parser use if◌then◌else◌, ◌leaving◌, ◌<|>◌, and_then, next, times, expect, at_most
+from Rattle.format.specs.Tables use
+    length_bases, length_extras, distance_bases, distance_extras, length_base, length_extra,
+    distance_base, distance_extra, length_code_order
+from Rattle.format.specs.Zlib use decode
+from std.List use [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+mod _ where
+  unfolding native.List.replicate decode adler32 msb from_lsb number copy_back match_length
+      match_distance next_symbol stored fixed_lengths fixed_distances place length_code run
+      next_run header block next_block inflate count bl_count next_code code_of word symbol_from symbol used if◌then◌else◌
+      ◌leaving◌ ◌<|>◌ and_then next times expect at_most length_bases length_extras distance_bases
+      distance_extras length_base length_extra distance_base distance_extra length_code_order
+
+  pub truncated : decode [ 120, 156 ] ≡ none
+  truncated = refl

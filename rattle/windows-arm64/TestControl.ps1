@@ -1,7 +1,8 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$checker = (Resolve-Path "$PSScriptRoot/../../antt/target/debug/antt.exe").Path
+. "$PSScriptRoot/Tools.ps1"
+$checker = Get-AnTTChecker
 & $checker check -j 1 --no-cache "$PSScriptRoot/control/src"
 if ($LASTEXITCODE) { throw 'Control-flow model failed.' }
 $tests = Join-Path $PSScriptRoot 'build/tests'
@@ -62,6 +63,8 @@ fn main() -> u8 {
 Test-NativeCase "$tests/early.rt" 60 ''
 
 # Invalid inputs must fail before assembly, including calls in dead branches.
+$frontend = Get-PackagedTool frontend
+if (!$frontend) { $frontend = "$PSScriptRoot/build/frontend.exe" }
 $invalid = @{
     'fn main() -> u8 { let x: u8 = 1; x += 2; x }' = 'immutable binding'
     'fn main() -> u8 { if 1 == 2 { return missing(); } 0 }' = 'unknown function'
@@ -74,7 +77,7 @@ $invalid = @{
 }
 foreach ($case in $invalid.GetEnumerator()) {
     $case.Key | Set-Content -LiteralPath "$tests/bad.rt" -Encoding utf8NoBOM
-    $errorText = & "$PSScriptRoot/build/frontend.exe" "$tests/bad.rt" $tests 2>&1
+    $errorText = & $frontend "$tests/bad.rt" $tests 2>&1
     if ($LASTEXITCODE -ne 1 -or "$errorText" -notmatch $case.Value) {
         throw "Unexpected result for $($case.Key) -- $errorText"
     }

@@ -1,11 +1,14 @@
 function Invoke-ControlBuild([string] $SourcePath, [string] $Dir, [string] $Name,
                              [string] $CheckerPath, [bool] $Execute) {
-    $frontend = "$PSScriptRoot/build/frontend.exe"
-    $files = Get-ChildItem -LiteralPath "$PSScriptRoot/frontend" -File
-    if (!(Test-Path -LiteralPath $frontend) -or
-        ($files | Where-Object LastWriteTimeUtc -gt (Get-Item -LiteralPath $frontend).LastWriteTimeUtc)) {
-        & rustc +stable-aarch64-pc-windows-gnullvm --edition 2024 "$PSScriptRoot/frontend/main.rs" -o $frontend
-        if ($LASTEXITCODE) { throw 'Failed to build ARM64 front end.' }
+    $frontend = Get-PackagedTool frontend
+    if (!$frontend) {
+        $frontend = "$PSScriptRoot/build/frontend.exe"
+        $files = Get-ChildItem -LiteralPath "$PSScriptRoot/frontend" -File
+        if (!(Test-Path -LiteralPath $frontend) -or
+            ($files | Where-Object LastWriteTimeUtc -gt (Get-Item -LiteralPath $frontend).LastWriteTimeUtc)) {
+            & rustc +stable-aarch64-pc-windows-gnullvm --edition 2024 "$PSScriptRoot/frontend/main.rs" -o $frontend
+            if ($LASTEXITCODE) { throw 'Failed to build ARM64 front end.' }
+        }
     }
     & $frontend $SourcePath $Dir
     if ($LASTEXITCODE) { throw 'Invalid program or unsupported control flow.' }

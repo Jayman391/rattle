@@ -2,8 +2,9 @@
 [CmdletBinding()]
 param(
     [string] $Source = "$PSScriptRoot/examples/answer.rt",
-    [string] $Checker = "$PSScriptRoot/../../antt/target/debug/antt.exe",
+    [string] $Checker,
     [switch] $ControlFlow,
+    [switch] $UnverifiedDialect,
     [switch] $Run
 )
 $ErrorActionPreference = 'Stop'
@@ -95,9 +96,27 @@ function Get-EntryCode([string] $exe) {
 
 $sourcePath = (Resolve-Path -LiteralPath $Source).Path
 $text = [IO.File]::ReadAllText($sourcePath)
-$checkerPath = (Resolve-Path -LiteralPath $Checker).Path
 $name = [IO.Path]::GetFileNameWithoutExtension($sourcePath)
 if ($name -cnotmatch '^[a-zA-Z0-9_-]+$') { throw 'Use an alphanumeric source basename.' }
+if ($UnverifiedDialect) {
+    if ($ControlFlow) { throw 'Choose one compiler mode.' }
+    $PSNativeCommandUseErrorActionPreference = $true
+    . "$PSScriptRoot/Dialect.ps1"
+    $dir = "$PSScriptRoot/build/dialect/$name"
+    $crate = $name.Replace('-', '_')
+    Initialize-Dialect $dir
+    Build-DialectCrate $dir $crate $sourcePath @() -Program
+    Write-Host "Built $dir/$crate.exe (unverified dialect)"
+    if ($Run) {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & "$dir/$crate.exe"
+        Write-Host "Exit code $LASTEXITCODE"
+    }
+    return
+}
+. "$PSScriptRoot/Tools.ps1"
+if (!$Checker) { $Checker = Get-AnTTChecker }
+$checkerPath = (Resolve-Path -LiteralPath $Checker).Path
 $dir = Join-Path $PSScriptRoot "build/$name"
 [void][IO.Directory]::CreateDirectory("$dir/src")
 if ($ControlFlow -or ($text -replace '//[^\r\n]*','') -cmatch '#|\b(fn\s+(?!main\b)|if\b|while\b|mut\b|return\b|print(ln)?\s*!)') {

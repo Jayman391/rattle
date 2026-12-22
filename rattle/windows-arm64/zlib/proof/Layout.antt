@@ -1,0 +1,97 @@
+-- Complete linked kernel_adler32 layout. PC and target offsets are in
+-- bytes from the symbol. Only the six constant addresses vary by link.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.List use drop, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from zlibarm use divisor, encode, movz_w, pack, regs, update_words
+use Rattle.Address as Address
+use Rattle.Frame as Frame
+use Rattle.Simd as Simd
+use Rattle.Scalar as Scalar
+
+abbrev pub jump : ℕ → ℕ → ℕ
+jump pc target = 335544320 + ((target + 268435456 - pc) / 4) % 67108864
+
+abbrev pub branch : ℕ → ℕ → ℕ → ℕ
+branch pc target cc = 1409286144 + ((target + 2097152 - pc) / 4) % 524288 * 32 + cc
+
+abbrev pub cbz : ℕ → ℕ → ℕ → ℕ
+cbz pc target n = 3019898880 + ((target + 2097152 - pc) / 4) % 524288 * 32 + n
+
+abbrev pub page : ℕ → ℕ → ℕ
+page pc target =
+    let pages = (target / 4096 + 2097152 - pc / 4096) % 2097152 in
+    2415919116 + pages % 4 * 536870912 + pages / 4 * 32
+
+abbrev pub load_q : ℕ → ℕ → ℕ
+load_q d target = 1035993472 + target % 4096 / 16 * 1024 + d
+
+-- The two Q0 constants are spilled into the bottom 32 bytes of the frame.
+abbrev pub entry : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+entry pc a b c d e f =
+    Frame.prologue ++ [
+      cbz 44 1176 1,
+      page (pc + 48) a, load_q 0 a, page (pc + 56) b, 2854159339, encode (movz_w 8 1)
+    ] ++ take 1 Simd.setup ++ [
+      load_q 0 b, page (pc + 76) c, load_q 2 c, page (pc + 84) d, load_q 3 d,
+      page (pc + 92) e, load_q 4 e, page (pc + 100) f, load_q 5 f
+    ] ++ take 2 (drop 1 Simd.setup) ++ [ encode divisor ] ++
+    drop 3 Simd.setup ++ [ jump 124 216 ]
+
+-- CMP and CSEL LO. Each extension saturates the remaining length
+-- at zero, then takes the minimum with the running limit in X7.
+abbrev pub cmp : ℕ → ℕ → ℕ
+cmp n m = 3942645791 + regs 0 n m
+
+abbrev pub lo : ℕ → ℕ → ℕ → ℕ
+lo d n m = 2592092160 + regs d n m
+
+abbrev pub subtract : ℕ → ℕ → ℕ
+subtract d m = 3942645760 + regs d 1 m
+
+abbrev pub extend : ℕ → ℕ → List ℕ
+extend d m = [ subtract d m, lo d 31 d, cmp 7 d, lo 7 7 d ]
+
+abbrev pub ccmp : ℕ → ℕ
+ccmp n = 4198961156 + 32 * n
+
+abbrev pub address_ops : List ℕ
+address_ops = Address.words Address.body
+
+-- +0xd8 through +0x19c. Both conditional traps target +0x4cc.
+abbrev pub guards : List ℕ
+guards =
+    [ 4047504447, encode (movz_w 9 4096), lo 13 1 9 ] ++ take 1 address_ops ++
+    [ cbz 232 472 14 ] ++ take 3 (drop 1 address_ops) ++ [ 3506439640 ] ++
+    take 1 (drop 4 address_ops) ++ [ subtract 15 14, lo 15 31 15, subtract 6 16 ] ++
+    take 3 (drop 5 address_ops) ++ [ lo 6 31 6, cmp 15 6, lo 7 15 6 ] ++
+    extend 19 17 ++ extend 20 2 ++ extend 21 3 ++ extend 22 4 ++ extend 23 5 ++ [
+      cmp 7 24, lo 7 7 24, cmp 23 7, ccmp 22, ccmp 21, ccmp 20, ccmp 19,
+      ccmp 6, ccmp 1, ccmp 15, branch 412 1228 0
+    ]
+
+-- +0x1a0 through +0x1ec. B.HS selects SIMD for at least 64 bytes.
+abbrev pub paths : List ℕ
+paths = take 2 (drop 8 address_ops) ++ [ 4043374655 ] ++ drop 10 address_ops ++ [
+    branch 448 496 2, 706675700, 706675699, 706675687, 2854159334, jump 468 840,
+    2854159343, 453935086, 2457675184, cmp 16 13, branch 488 128 0, jump 492 1016
+  ]
+
+-- AND, SUBS, ORR, CSEL, CMP, MVN, CSINC and ADD implement the
+-- tail guard. The two loops and their back edges are in Scalar.
+abbrev pub tail : List ℕ
+tail = drop 3 Scalar.setup ++ [
+    2457675184, cmp 16 13, branch 1012 128 0, subtract 9 16, 2990539274, lo 9 31 9,
+    cmp 13 10, 2855273450, 2593162673, 2332688930, cmp 9 2, branch 1048 1228 9,
+    4064282147, branch 1056 1084 0
+  ] ++ Scalar.tail_words Scalar.singles ++ [
+    4043312223, branch 1088 128 3, 2333081609, 3406889489, 2432697648
+  ] ++ Scalar.tail_words Scalar.four
+
+abbrev pub image : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → List ℕ
+image pc a b c d e f =
+    entry pc a b c d e f ++ update_words ++ guards ++ paths ++
+    Simd.init_words ++ Simd.words Simd.body ++ Simd.fold_words ++
+    take 3 Scalar.setup ++ Scalar.words Scalar.body ++ tail ++
+    [ encode pack, jump 1172 1180, encode (movz_w 0 1) ] ++
+    Frame.epilogue ++ [ 3558866976 ]

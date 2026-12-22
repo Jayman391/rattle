@@ -1,0 +1,51 @@
+-- Additional effect check on the closed instruction sequences in Layout.
+-- This is specific to those sequences, not a decoder for arbitrary A64.
+-- Exclude the frame allocation, paired saves and paired restores. Inspect
+-- +0x2c through +0x498, including the empty-input path.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌
+from native.Bool use eqb
+from native.List use drop, take
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Path use refl, ◌≡◌
+from std.List use List, [], ◌∷◌
+
+abbrev pub destination : ℕ → Bool
+destination d = cond (eqb d 18 || eqb d 29 || eqb d 31) false true
+
+-- The only stores are STR Q0,[SP] and STR Q0,[SP,#16]. Other memory
+-- forms are loads with no base writeback. LDR Q uses X12 and an imm12.
+abbrev pub memory : ℕ → Bool
+memory w =
+    eqb w 1031799776 || eqb w 1031800800 || eqb w 2906678263 ||
+    (eqb (w / 4194304) 247 && eqb (w / 32 % 32) 12) ||
+    eqb (w / 1024) 4135386 ||
+    ((eqb (w / 1024) 924058 || eqb w 946890761 || eqb w 945811977 ||
+      eqb w 960496142 || eqb w 960497166 || eqb w 960498190) && destination (w % 32))
+
+-- B and B.cond, CBZ, CCMP, CMP and the vector-only operations in
+-- Layout have no general-register destination. FMOV to Wd does.
+abbrev pub no_gpr : ℕ → Bool
+no_gpr w =
+    let tag = w / 16777216 in
+    eqb (w / 67108864) 5 || eqb tag 84 || eqb tag 180 || eqb tag 250 ||
+    ((eqb tag 241 || eqb tag 235) && eqb (w % 32) 31) ||
+    eqb tag 46 || eqb tag 47 || eqb tag 78 || eqb tag 110 || eqb tag 111
+
+-- In A64 bits [28:25] = x1x0 select loads and stores.
+abbrev pub allowed : ℕ → Bool
+allowed w =
+    cond (eqb (w / 134217728 % 2) 1 && eqb (w / 33554432 % 2) 0)
+      (memory w) (no_gpr w || destination (w % 32))
+
+abbrev pub check : List ℕ → Bool
+check [] = true
+check (w ∷ rest) = allowed w && check rest
+
+abbrev pub body_safe : List ℕ → Bool
+body_safe code = check (take 284 (drop 11 code))
+
+-- STR X0,[X1], ADD SP,SP,#16, MOV X18,X0 and MOV X29,X0.
+pub forbidden :
+    (allowed 4177526816 ≡ false) × (allowed 2432713727 ≡ false) ×
+    (allowed 2852127730 ≡ false) × (allowed 2852127741 ≡ false)
+forbidden = (refl, refl, refl, refl)

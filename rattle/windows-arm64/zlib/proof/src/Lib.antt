@@ -1,0 +1,219 @@
+-- A64 integer basic blocks, in program order. Registers used here are all
+-- X0..X30. A W write zero-extends its result. The only flag read is Z.
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use mul-two-pow-bit_or
+from native.Bool use eqb
+from native.Nat use mul-le-mul_right
+from std.Bool use Bool, cond
+from std.List use List, [], foldl, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev pub modulus : ℕ
+modulus = 18446744073709551616
+
+abbrev pub word : ℕ
+word = 4294967296
+
+-- LLVM's reciprocal for 65535 is ceil(2^79 / 65535).
+pub quotient : (n : ℕ) → n < modulus →
+    n * 9223512776490647553 / modulus / 32768 ≡ n / 65535
+quotient n h = omega
+
+-- The second reciprocal uses the average of n and its high product.
+abbrev pub reduce : ℕ → ℕ
+reduce n =
+    let hi = n * 4223091239536077 / modulus in
+    let q = ((hi + (n + modulus - hi) % modulus / 2) % modulus) / 32768 in
+    (n + modulus - (q * 65521) % modulus) % modulus
+
+pub remainder : (n : ℕ) → n < modulus → reduce n ≡ n % 65521
+remainder n h = omega
+
+-- Only the concrete operations below are certified. All explicit register
+-- operands are X0..X30, and the shifts and immediate fields fit.
+pub data Op : Type 0 where
+  mask16 : ℕ → Op
+  orr_w : ℕ → ℕ → ℕ → ℕ → Op
+  movz_w : ℕ → ℕ → Op
+  movz : ℕ → ℕ → Op
+  movk : ℕ → ℕ → ℕ → Op
+  movw : ℕ → ℕ → Op
+  umulh : ℕ → ℕ → ℕ → Op
+  lsr : ℕ → ℕ → ℕ → Op
+  add_left : ℕ → ℕ → ℕ → ℕ → Op
+  add_right : ℕ → ℕ → ℕ → ℕ → Op
+  add_word : ℕ → ℕ → ℕ → Op
+  add_imm : ℕ → ℕ → ℕ → Op
+  sub : ℕ → ℕ → ℕ → Op
+  subs : ℕ → ℕ → ℕ → Op
+  madd : ℕ → ℕ → ℕ → ℕ → Op
+  msub : ℕ → ℕ → ℕ → ℕ → Op
+
+abbrev pub regs : ℕ → ℕ → ℕ → ℕ
+regs d n m = d + 32 * n + 65536 * m
+
+abbrev pub encode : Op → ℕ
+encode (mask16 d) = 2986443744 + d
+encode (orr_w d n m k) = 704643072 + regs d n m + 1024 * k
+encode (movz_w d k) = 1384120320 + d + 32 * k
+encode (movz d k) = 3531603968 + d + 32 * k
+encode (movk d k h) = 4068474880 + d + 32 * k + 2097152 * h
+encode (movw d m) = 704644064 + d + 65536 * m
+encode (umulh d n m) = 2613083136 + regs d n m
+encode (lsr d n k) = 3544251392 + regs d n k
+encode (add_left d n m k) = 2332033024 + regs d n m + 1024 * k
+encode (add_right d n m k) = 2336227328 + regs d n m + 1024 * k
+encode (add_word d n m) = 2334146560 + regs d n m
+encode (add_imm d n k) = 2432696320 + d + 32 * n + 1024 * k
+encode (sub d n m) = 3405774848 + regs d n m
+encode (subs d n m) = 3942645760 + regs d n m
+encode (madd d n m a) = 2600468480 + regs d n m + 1024 * a
+encode (msub d n m a) = 2600501248 + regs d n m + 1024 * a
+
+abbrev pub words : List Op → List ℕ → List ℕ
+words [] tail = tail
+words (op ∷ ops) tail = encode op ∷ words ops tail
+
+abbrev pub Registers : Type 0
+Registers = ℕ → ℕ
+
+abbrev pub put : Registers → ℕ → ℕ → Registers
+put r d x i = cond (eqb i d) x (r i)
+
+abbrev pub diff : ℕ → ℕ → ℕ
+diff a b = (a + modulus - b) % modulus
+
+abbrev pub step : Registers → Op → Registers
+-- ORR Xd,XZR,#0x8000800080008000 replicates bit 15 in each halfword.
+step r (mask16 d) = put r d (32768 * (1 + 65536 + word + word * 65536))
+step r (orr_w d n m k) = put r d (bit_or ((r m * 2 ^ k) % word) (r n % word))
+step r (movz_w d k) = put r d k
+step r (movz d k) = put r d k
+step r (movk d k h) =
+    let scale = 65536 ^ h in
+    put r d (r d % scale + scale * (k + 65536 * (r d / (scale * 65536))))
+step r (movw d m) = put r d (r m % word)
+step r (umulh d n m) = put r d (r n * r m / modulus)
+step r (lsr d n k) = put r d (r n / 2 ^ k)
+step r (add_left d n m k) = put r d ((r n + r m * 2 ^ k) % modulus)
+step r (add_right d n m k) = put r d ((r n + r m / 2 ^ k) % modulus)
+step r (add_word d n m) = put r d ((r n + r m % word) % modulus)
+step r (add_imm d n k) = put r d ((r n + k) % modulus)
+step r (sub d n m) = put r d (diff (r n) (r m))
+step r (subs d n m) = put r d (diff (r n) (r m))
+step r (madd d n m a) = put r d ((r n * r m + r a) % modulus)
+step r (msub d n m a) = put r d (diff (r a) ((r n * r m) % modulus))
+
+-- The leaf ends with RET X30. It touches only X8 and X0.
+abbrev pub bound : List Op
+bound = [
+    mask16 8, movk 8 32769 0, umulh 8 0 8, lsr 8 8 15,
+    add_left 8 8 8 2, add_left 8 0 8 0, add_imm 0 8 11
+  ]
+
+abbrev pub bound_words : List ℕ
+bound_words = words bound [ 3596551104 ]
+
+abbrev pub result : Registers → ℕ
+result r = foldl step r bound 0
+
+pub bound_correct : (r : Registers) → 2 * r 0 < modulus →
+    result r ≡ 6 + r 0 + 5 * (r 0 / 65535 + 1)
+bound_correct r h = omega (quotient (r 0) omega)
+
+-- The constant load at +0x74 precedes the loop. Its preservation up
+-- to the update is an entry condition, not a control-flow result.
+abbrev pub divisor : Op
+divisor = movz_w 12 65521
+
+pub loaded : (r : Registers) → step r divisor 12 ≡ 65521
+loaded r = refl
+
+-- At kernel_adler32 + 0x80, X13 is the chunk length, X8 and X11 are
+-- the incoming Adler sums, X15 and X14 hold the two block accumulators.
+abbrev pub update : List Op
+update = [
+    add_right 10 14 15 32, madd 9 13 8 11, movz 14 50637, add_word 8 8 15,
+    movk 14 3375 1, add_left 0 0 13 0, movk 14 225 2, movw 10 10,
+    subs 1 1 13, movk 14 15 3, add_left 9 9 10 0,
+    umulh 10 9 14, sub 11 9 10, add_right 10 10 11 1, lsr 10 10 15, msub 11 10 12 9,
+    umulh 9 8 14, sub 10 8 9, add_right 9 9 10 1, lsr 9 9 15, msub 8 9 12 8
+  ]
+
+-- B.EQ at +0xd4 goes forward 239 words to +0x490.
+abbrev pub distance : ℕ
+distance = 239
+
+abbrev pub update_words : List ℕ
+update_words = words update [ 1409286144 + 32 * distance ]
+
+abbrev pub updated : Registers → Registers
+updated r = foldl step r update
+
+small : (n : ℕ) → n < modulus → n % modulus ≡ n
+small n h = omega
+
+pub update_a : (r : Registers) → r 8 < 65521 → r 12 ≡ 65521 →
+    updated r 8 ≡ (r 8 + r 15 % word) % 65521
+update_a r ha hm =
+    rw (hm, small (r 8 + r 15 % word) omega) (remainder _ omega)
+
+-- The high 32 bits of the packed block include any carry from X15.
+abbrev pub high : Registers → ℕ
+high r = (r 14 + r 15 / word) % word
+
+pub update_b : (r : Registers) → r 8 < 65521 → r 11 < 65521 →
+    r 12 ≡ 65521 → r 13 ≤ 4096 →
+    updated r 11 ≡ (r 11 + r 13 * r 8 + high r) % 65521
+update_b r ha hb hm hn =
+    let v = ((r 13 * r 8 + r 11) % modulus + (r 14 + r 15 / word) % modulus % word) % modulus in
+    rw hm (omega (remainder v omega, mul-le-mul_right (r 8) hn))
+
+pub advance_pointer : (r : Registers) → r 0 + r 13 < modulus →
+    updated r 0 ≡ r 0 + r 13
+advance_pointer r h = omega
+
+pub advance_length : (r : Registers) → r 13 ≤ r 1 → r 1 < modulus →
+    updated r 1 ≡ r 1 - r 13
+advance_length r hn h = omega
+
+abbrev pub with_z : Registers × Bool → Op → Registers × Bool
+with_z s (subs d n m) =
+    let r = step s.0 (subs d n m) in (r, eqb (r d) 0)
+with_z s op = (step s.0 op, s.1)
+
+pub same_registers : (r : Registers) (z : Bool) →
+    (foldl with_z (r, z) update).0 ≡ updated r
+same_registers r z = refl
+
+abbrev pub destination : Registers → Bool → ℕ
+destination r z = cond (foldl with_z (r, z) update).1 (212 + 4 * distance) 216
+
+pub final : (r : Registers) (z : Bool) → r 1 ≡ r 13 → r 1 < modulus →
+    destination r z ≡ 1168
+final r z h small_len = grind_qf
+
+pub more : (r : Registers) (z : Bool) → r 13 < r 1 → r 1 < modulus →
+    destination r z ≡ 216
+more r z h small_len = grind_qf
+
+-- ORR W0,W8,W11,LSL #16 at +0x490.
+abbrev pub pack : Op
+pack = orr_w 0 8 11 16
+
+abbrev pub checksum : Registers → ℕ
+checksum r = step (updated r) pack 0
+
+pack_fields : (a b : ℕ) → a < 65521 → b < 65521 →
+    bit_or ((b * 2 ^ 16) % word) (a % word) ≡ b * 65536 + a
+pack_fields a b ha hb =
+    let low : a % word ≡ a = omega in
+    let upper : (b * 2 ^ 16) % word ≡ b * 2 ^ 16 = omega in
+    rw (low, upper) (mul-two-pow-bit_or 16 b a omega)
+
+pub packed : (r : Registers) → r 8 < 65521 → r 11 < 65521 →
+    r 12 ≡ 65521 → r 13 ≤ 4096 →
+    checksum r ≡ updated r 11 * 65536 + updated r 8
+packed r ha hb hm hn =
+    pack_fields (updated r 8) (updated r 11)
+      (omega (update_a r ha hm)) (omega (update_b r ha hb hm hn))

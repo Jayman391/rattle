@@ -1,0 +1,213 @@
+-- Entry-to-exit checksum in the block model, over byte-addressed memory.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.checksum.specs use byte
+from Rattle.format.specs.Adler32 use adler32, step
+from Rattle.Bridge use adler_chunk, loaded
+from Rattle.Dispatch use batch, boundary, cap, count, done, extra, row_trap, rows_safe, tail_count, tail_safe, tail_trap
+from Rattle.Rows use Bytes, Memory, finish_rows
+from Rattle.Scalar use last, remainder
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.List use length
+from std.Bool use Bool, cond, false, ◌||◌
+from std.List use List, [], foldl, foldl-append, ◌++◌, ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from zlibarm use Registers, advance_length, advance_pointer, checksum, destination, divisor,
+    final, modulus, more, packed, put, update_a, update_b, updated
+use zlibarm as A64
+
+-- The memory contract concerns only the readable slice. Its end pointer
+-- must be representable, including for the final post-increment.
+abbrev pub valid : Memory → ℕ → ℕ → Type 0
+valid m p n = (i : ℕ) → i < n → m (p + i) < 256
+
+abbrev pub view : Memory → ℕ → ℕ → List ℕ
+view m p zero = []
+view m p (suc n) = m p ∷ view m (suc p) n
+
+pub size : (m : Memory) (p n : ℕ) → length (view m p n) ≡ n
+size m p zero = refl
+size m p (suc n) = ap suc (size m (suc p) n)
+
+pub read : (m : Memory) (p n i : ℕ) → i < n → byte (view m p n) i ≡ m (p + i)
+read m p zero i h = absurd omega
+read m p (suc n) zero h = ap m omega
+read m p (suc n) (suc i) h = read m (suc p) n i omega ∙ ap m omega
+
+pub bytes : (m : Memory) (p n : ℕ) → valid m p n → Bytes (byte (view m p n)) (length (view m p n))
+bytes m p n v i h =
+    let hi : i < n = omega (size m p n) in
+    rw (read m p n i hi) (v i hi)
+
+pub split : (m : Memory) (p k n : ℕ) → k ≤ n →
+    view m p n ≡ view m p k ++ view m (p + k) (n - k)
+split m p zero n h =
+    let e : (p + 0 ≡ p) × (n - 0 ≡ n) = omega in rw (e.0, e.1) refl
+split m p (suc k) zero h = absurd omega
+split m p (suc k) (suc n) h =
+    let e : (p + suc k ≡ suc p + k) × (suc n - suc k ≡ n - k) = omega in
+    rw (e.0, e.1) (ap (λ xs. m p ∷ xs) (split m (suc p) k n omega))
+
+-- Execute the selected vector, residual-column and tail iteration counts.
+abbrev pub chunk : Memory → ℕ → ℕ → ℕ × ℕ
+chunk x n c =
+    let w = c / 8 in
+    let k = done n w in
+    last x (boundary c) (finish_rows (remainder x w (k / 8) (w - k)) w) (extra c)
+
+abbrev pub prepare : Memory → Registers → Registers
+prepare m r =
+    let c = count (r 1) in
+    let x = byte (view m (r 0) c) in
+    let a = chunk x (r 1) c in
+    put (put (put r 13 c) 15 a.0) 14 a.1
+
+pub prepared : (m : Memory) (r : Registers) →
+    prepare m r ≡ loaded (put r 13 (count (r 1))) (view m (r 0) (count (r 1)))
+prepared m r =
+    let n = r 1 in
+    let c = count n in
+    let w = c / 8 in
+    let h : c ≤ 4096 = omega (cap n) in
+    let e : (done n w / 8 ≡ w / 8) × (w - done n w ≡ w % 8) × (boundary c ≡ 8 * w) =
+        omega (batch n) in
+    rw (size m (r 0) c, tail_count c h, e.0, e.1, e.2) refl
+
+pub data Outcome : Type 0 where
+  exhausted : Outcome
+  trap : Outcome
+  ok : ℕ → Outcome
+
+abbrev pub guarded : ℕ → Bool
+guarded n = row_trap n (count n / 8) || tail_trap n (count n)
+
+pub safe : (n : ℕ) → guarded n ≡ false
+safe n =
+    let e = cap n in
+    rw (rows_safe n (count n / 8) omega, tail_safe n (count n) omega omega) refl
+
+-- +0xd8 starts a chunk. A failed check transfers to BRK at +0x4cc.
+-- After SUBS, +0xd4 goes to +0x490 for the last chunk or back to +0xd8.
+abbrev pub loop : ℕ → Memory → Registers → Outcome
+loop zero m r = exhausted
+loop (suc fuel) m r =
+    let s = prepare m r in
+    cond (guarded (r 1)) trap
+      (cond (eqb (destination s false) 1168) (ok (checksum s))
+        (loop fuel m (updated s)))
+
+abbrev pub pair : Registers → ℕ × ℕ
+pair r = (r 8, r 11)
+
+abbrev pub join : ℕ × ℕ → ℕ
+join ab = ab.1 * 65536 + ab.0
+
+abbrev pub expected : Memory → Registers → Outcome
+expected m r = ok (join (foldl step (pair r) (view m (r 0) (r 1))))
+
+pub record Inv (m : Memory) (r : Registers) : Type 0 where
+  pub nonempty : 0 < r 1
+  pub address : r 0 + r 1 < modulus
+  pub readable : valid m (r 0) (r 1)
+  pub a : r 8 < 65521
+  pub b : r 11 < 65521
+  pub prime : r 12 ≡ 65521
+
+pub sums : (m : Memory) (r : Registers) → Inv m r →
+    pair (updated (prepare m r)) ≡ foldl step (pair r) (view m (r 0) (count (r 1)))
+sums m r inv =
+    let c = count (r 1) in
+    let h = cap (r 1) in
+    let xs = view m (r 0) c in
+    let valid_chunk : valid m (r 0) c = λ i hi. inv.readable i omega in
+    ap (λ t. pair (updated t)) (prepared m r) ∙
+      (adler_chunk (put r 13 c) xs inv.a inv.b inv.prime omega
+        (sym (size m (r 0) c)) (bytes m (r 0) c valid_chunk))
+
+pub advance : (m : Memory) (r : Registers) → Inv m r →
+    (updated (prepare m r) 0 ≡ r 0 + count (r 1)) ×
+    (updated (prepare m r) 1 ≡ r 1 - count (r 1))
+advance m r inv =
+    let h = cap (r 1) in
+    (advance_pointer (prepare m r) omega, advance_length (prepare m r) omega omega)
+
+pub progress : (m : Memory) (r : Registers) → Inv m r → count (r 1) < r 1 →
+    Inv m (updated (prepare m r))
+progress m r inv h =
+    let s = prepare m r in
+    let u = updated s in
+    let d = advance m r inv in
+    let c = count (r 1) in
+    let lim = cap (r 1) in
+    let readable : valid m (u 0) (u 1) = λ i hi.
+          let e : u 0 + i ≡ r 0 + (c + i) = omega in
+          rw e (inv.readable (c + i) omega) in
+    record {
+      nonempty = omega; address = omega; readable = readable;
+      a = omega (update_a s inv.a inv.prime);
+      b = omega (update_b s inv.a inv.b inv.prime omega);
+      prime = inv.prime
+    }
+
+pub rest : (m : Memory) (r : Registers) → Inv m r →
+    expected m (updated (prepare m r)) ≡ expected m r
+rest m r inv =
+    let c = count (r 1) in
+    let h = cap (r 1) in
+    let u = updated (prepare m r) in
+    let d = advance m r inv in
+    let ys = view m (r 0 + c) (r 1 - c) in
+    let xs = view m (r 0) c in
+    let t : view m (u 0) (u 1) ≡ ys = λ i. view m (d.0 i) (d.1 i) in
+    ap (λ ab. ok (join ab))
+      ((λ i. foldl step (sums m r inv i) (t i)) ∙
+       sym (foldl-append step (pair r) xs ys) ∙
+       ap (foldl step (pair r)) (sym (split m (r 0) c (r 1) omega)))
+
+finish : (m : Memory) (r : Registers) → Inv m r → count (r 1) ≡ r 1 →
+    ok (checksum (prepare m r)) ≡ expected m r
+finish m r inv h =
+    let s = prepare m r in
+    let limit = cap (r 1) in
+    ap ok (packed s inv.a inv.b inv.prime omega) ∙
+    ap (λ ab. ok (join ab)) (sums m r inv ∙ ap (λ k. foldl step (pair r) (view m (r 0) k)) h)
+
+-- One fuel unit per 4096 bytes. No recursive call on an empty suffix.
+pub loop_correct : (fuel : ℕ) (m : Memory) (r : Registers) →
+    Inv m r → r 1 ≤ 4096 * fuel → loop fuel m r ≡ expected m r
+loop_correct zero m r inv enough = absurd omega
+loop_correct (suc fuel) m r inv enough =
+    let limit = cap (r 1) in
+    let s = prepare m r in
+    let u = updated s in
+    let d = advance m r inv in
+    let cont : count (r 1) < r 1 → loop (suc fuel) m r ≡ expected m r = λ h.
+          rw (safe (r 1), more s false h omega)
+             (loop_correct fuel m u (progress m r inv h) omega ∙ rest m r inv) in
+    let stop : count (r 1) ≡ r 1 → loop (suc fuel) m r ≡ expected m r = λ h.
+          rw (safe (r 1), final s false (sym h) omega) (finish m r inv h) in
+    elim (dec_lt (count (r 1)) (r 1)) [ yes h ↦ cont h | no h ↦ stop omega ]
+
+abbrev pub start : Registers → Registers
+start r = A64.step (put (put r 11 0) 8 1) divisor
+
+abbrev pub execute : Memory → Registers → Outcome
+execute m r =
+    cond (eqb (r 1) 0) (ok 1) (loop ((r 1 + 4095) / 4096) m (start r))
+
+pub correct : (m : Memory) (r : Registers) →
+    r 0 + r 1 < modulus → valid m (r 0) (r 1) →
+    execute m r ≡ ok (adler32 (view m (r 0) (r 1)))
+unfolding adler32
+correct m r addr v =
+    let positive : 0 < r 1 → execute m r ≡ expected m (start r) = λ h.
+          let inv : Inv m (start r) = record {
+                nonempty = h; address = addr; readable = v;
+                a = omega; b = omega; prime = refl
+              } in
+          let e : eqb (r 1) 0 ≡ false = grind_qf in
+          rw e (loop_correct ((r 1 + 4095) / 4096) m (start r) inv omega) in
+    elim (dec_lt 0 (r 1)) [
+      yes h ↦ positive h |
+      no h ↦ let e : r 1 ≡ 0 = omega in rw e refl
+    ]

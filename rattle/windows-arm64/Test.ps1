@@ -1,7 +1,8 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$checker = (Resolve-Path "$PSScriptRoot/../../antt/target/debug/antt.exe").Path
+. "$PSScriptRoot/Tools.ps1"
+$checker = Get-AnTTChecker
 & $checker check -j 1 --no-cache "$PSScriptRoot/model/src"
 if ($LASTEXITCODE) { throw 'Model failed to check.' }
 & "$PSScriptRoot/Build.ps1" -Run

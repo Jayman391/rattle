@@ -5,6 +5,59 @@ instructions and execution result for each submitted program. The PowerShell
 driver uses LLVM MinGW to assemble and link an ARM64 Windows console executable.
 The regular Rattle compiler, Bazel rules, library and x86 Linux proofs are unchanged.
 
+For a larger **unverified** dialect, see [compiling zlib](zlib/README.md).
+The [independent backend](zlib/LLVM.ps1) reads the original encoder, decoder
+and checksum modules and emits LLVM IR for ARM64. The host compiler is written
+in Rust. Once built, it can compile the codecs without a Rust toolchain.
+For these zlib filters, [optional AnTT checks](zlib/README.md#antt-checks-on-the-linked-filters)
+connect decoded ARM64 arithmetic to the Adler-32 block proof and check
+the whole checksum routine for arbitrary bytes at 134 selected lengths.
+They also cover the buffer bound, stored-block lengths, canonical Huffman
+construction, selected decoder paths and padded backreferences.
+The earlier rustc extension remains available for standalone programs.
+The checked compiler remains the default.
+
+```powershell
+./rattle/windows-arm64/Build.ps1 -Source ./rattle/windows-arm64/examples/count.rt -UnverifiedDialect -Run
+```
+
+See the [frontend notes](frontend/dialect/README.md) for the scope of each path.
+
+## Build without a Rust installation
+
+Use the [portable kit](Portable.md) with PowerShell 7.4 or newer and ARM64
+LLVM MinGW. Extract the archive and run these commands from its root.
+
+```powershell
+Set-Location rattle/windows-arm64
+./Build.ps1 -Source examples/count.rt -Run
+./zlib/LLVM.ps1 -Verify
+./zlib/Test.ps1 -LLVM
+./zlib/Benchmark.ps1 -LLVM -Level 6  # Optional, downloads Canterbury and both C baselines
+```
+
+The archive contains native ARM64 executables for the checked front end,
+LLVM front end and AnTT, plus the example sources and proof dependencies.
+Both build paths compile the supplied `.rt` files on the destination machine.
+The archive contains no LLVM IR, object files or prebuilt filters. The
+`tools` directory selects packaged mode. A missing packaged tool is an
+error. The older `-UnverifiedDialect` path and Rust adapter require rustc
+and are excluded.
+
+To create the kit on a development machine with the toolchain below,
+run these commands from the repository root.
+
+```powershell
+./rattle/windows-arm64/New-Portable.ps1
+./rattle/windows-arm64/TestPortable.ps1
+```
+
+The build produces `rattle/windows-arm64/build/rattle-windows-arm64.zip`
+and prints its SHA-256. The test extracts a clean copy into a new directory
+under `build`, hides Rust in a child process and runs both compiler suites,
+the LLVM build, round trips, linked proofs, mutation tests and native probes.
+It leaves the extracted programs available for inspection.
+
 ## Build and run
 
 Use PowerShell 7 on Windows ARM64 with Rust's native
@@ -49,8 +102,8 @@ $LASTEXITCODE
 ```
 
 The driver selects the [Rust front end](frontend/main.rs) when it sees control
-flow, extra functions or printing. It builds the front end with the installed
-ARM64 Rust toolchain on first use. Pass `-ControlFlow` to use this path for
+flow, extra functions or printing. In a source checkout it builds the front
+end with the installed ARM64 Rust toolchain on first use. Pass `-ControlFlow` to use this path for
 an arithmetic-only file too.
 
 - Each function returns `u8` and takes zero, one or two named `u8` parameters.

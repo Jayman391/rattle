@@ -1,0 +1,205 @@
+-- Register projection of the scalar column loop, kernel_adler32 + 0x354.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.Rows use Acc, Memory, byte_step, column, columns, finish_rows, one, tail, block
+from Rattle.Simd use collect, collected, index, vector_loop, vectors
+from Rattle.Sums use row
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], foldl, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from zlibarm use Registers, modulus, put, regs, word
+
+pub data Op : Type 0 where
+  read : ℕ → ℕ → Op
+  inc : ℕ → Op
+  add : ℕ → ℕ → ℕ → Op
+  weight : Op
+  dec : Op
+  compare : Op
+  madd : Op
+  again : Op
+
+abbrev pub encode : Op → ℕ
+encode (read d n) = 945842176 + regs d n 6
+encode (inc n) = 2432697344 + 33 * n
+encode (add d n m) = 184549376 + regs d n m
+encode weight = 186057385
+encode dec = 3506439927
+encode compare = 3944153311
+encode madd = 453582151
+encode again = 1409286145 + 32 * (524288 - 35)
+
+abbrev pub body : List Op
+body = [
+    read 24 22, read 25 15, read 26 16, read 27 17, read 28 2, read 30 3, read 9 4, read 10 5,
+    inc 5, inc 4, inc 3, inc 2, inc 17, inc 16, inc 15, inc 22,
+    add 25 25 24, add 19 19 24, add 26 25 26, add 19 19 25,
+    add 27 26 27, add 19 19 26, add 28 27 28, add 19 19 27,
+    add 30 28 30, add 19 19 28, add 9 30 9, add 19 19 30,
+    add 10 9 10, add 19 19 9, weight, dec, compare, madd, add 20 10 20, again
+  ]
+
+abbrev pub words : List Op → List ℕ
+words [] = []
+words (op ∷ ops) = encode op ∷ words ops
+
+-- X6 = k columns already processed in vectors. X23 starts at w.
+-- X21 holds -k modulo 2^32. The row pointers advance once per column.
+abbrev pub step : Memory → ℕ → ℕ → Registers → Op → Registers
+step x w i r (read d n) = put r d (row x w (cond (eqb n 22) 0 (index n)) i)
+step x w i r (inc n) = put r n (r n + 1)
+step x w i r (add d n m) = put r d (r n + r m)
+step x w i r weight = put r 9 ((r 21 + r 23) % word)
+step x w i r dec = put r 23 (r 23 - 1)
+step x w i r madd = put r 7 (r 7 + r 10 * r 9)
+step _ _ _ r compare = r
+step _ _ _ r again = r
+
+abbrev pub execute : Memory → ℕ → ℕ → ℕ → Acc → Registers
+execute x w k i a =
+    let r = put (put (put (λ _. 0) 20 a.all) 19 a.above) 7 a.left in
+    let r = put (put r 21 ((word - k) % word)) 23 (w + k - i) in
+    foldl (step x w i) r body
+
+abbrev pub next : Memory → ℕ → ℕ → ℕ → Acc → Acc
+next x w k i a =
+    let r = execute x w k i a in
+    record { all = r 20; above = r 19; left = r 7 }
+
+pub scalar : (x : Memory) (w k i : ℕ) (a : Acc) → k ≤ i → i < w → w ≤ 512 →
+    next x w k i a ≡ column x w i a
+scalar x w k i a start within small =
+    let e : ((word - k) % word + (w + k - i)) % word ≡ w - i = omega in
+    rw e (one x w i a)
+
+abbrev pub remainder : Memory → ℕ → ℕ → ℕ → Acc
+remainder x w k zero = collect (vectors x w k)
+remainder x w k (suc j) = next x w (8 * k) (8 * k + j) (remainder x w k j)
+
+pub remaining : (x : Memory) (w k j : ℕ) → 8 * k + j ≤ w → w ≤ 512 →
+    remainder x w k j ≡ columns x w (8 * k + j)
+remaining x w k zero h hw =
+    let e : 8 * k + 0 ≡ 8 * k = omega in
+    rw e (collected (vectors x w k) ∙ vector_loop x w k)
+remaining x w k (suc j) h hw =
+    let e : 8 * k + suc j ≡ suc (8 * k + j) = omega in
+    rw (e, scalar x w (8 * k) (8 * k + j) (remainder x w k j) omega omega hw,
+        remaining x w k j omega hw) refl
+
+abbrev pub rows : Memory → ℕ → Acc
+rows x w = remainder x w (w / 8) (w % 8)
+
+pub complete : (x : Memory) (w : ℕ) → w ≤ 512 → rows x w ≡ columns x w w
+complete x w hw =
+    let e : 8 * (w / 8) + w % 8 ≡ w = omega in
+    remaining x w (w / 8) (w % 8) omega hw ∙ ap (columns x w) e
+
+-- Remaining bytes: zero to three single steps at +0x424 and at most
+-- one unrolled group at +0x450. X16 in the latter points one byte past i.
+pub data TailOp : Type 0 where
+  single : TailOp
+  before : TailOp
+  at : ℕ → ℕ → TailOp
+  add64 : ℕ → ℕ → ℕ → TailOp
+  control : ℕ → TailOp
+
+abbrev pub tail_encode : TailOp → ℕ
+tail_encode single = 946890761
+tail_encode before = 945811977
+tail_encode (at d j) = 960496128 + 1024 * j + d
+tail_encode (add64 d n m) = 2332033024 + regs d n m
+tail_encode (control op) = op
+
+abbrev pub tail_words : List TailOp → List ℕ
+tail_words [] = []
+tail_words (op ∷ ops) = tail_encode op ∷ tail_words ops
+
+abbrev pub singles : List TailOp
+singles = [ single, control 2432697872, control 4043310179, add64 15 15 9, add64 14 15 14, control 1426063201 ]
+
+abbrev pub four : List TailOp
+four = [
+    before, control 2969571889, add64 9 15 9, add64 10 9 14,
+    at 14 0, add64 9 9 14, at 14 1, add64 10 9 10,
+    add64 9 9 14, at 14 2, control 2432700944, add64 10 9 10,
+    add64 15 9 14, add64 14 15 10, control 1426062913, control 402652925
+  ]
+
+abbrev pub tail_step : Memory → ℕ → Registers → TailOp → Registers
+tail_step x i r single = put r 9 (x i)
+tail_step x i r before = put r 9 (x i)
+tail_step x i r (at d j) = put r d (x (suc i + j))
+tail_step x i r (add64 d n m) = put r d ((r n + r m) % modulus)
+tail_step _ _ r (control _) = r
+
+abbrev pub run : List TailOp → Memory → ℕ → ℕ × ℕ → ℕ × ℕ
+run ops x i a =
+    let r = foldl (tail_step x i) (put (put (λ _. 0) 15 a.0) 14 a.1) ops in
+    (r 15, r 14)
+
+pub single_ok : (x : Memory) (i : ℕ) (a : ℕ × ℕ) →
+    run singles x i a ≡ byte_step a (x i)
+single_ok x i a = refl
+
+pub four_ok : (x : Memory) (i : ℕ) (a : ℕ × ℕ) →
+    run four x i a ≡ tail x i a 4
+four_ok x i a =
+    let e : (suc i + 0 ≡ suc i) × (suc i + 1 ≡ suc (suc i)) ×
+        (suc i + 2 ≡ suc (suc (suc i))) = omega in
+    rw (e.0, e.1, e.2) refl
+
+abbrev pub last : Memory → ℕ → ℕ × ℕ → ℕ → ℕ × ℕ
+last x i a zero = a
+last x i a (suc zero) = run singles x i a
+last x i a (suc (suc zero)) = run singles x (suc i) (run singles x i a)
+last x i a (suc (suc (suc zero))) = run singles x (suc (suc i)) (run singles x (suc i) (run singles x i a))
+last x i a (suc (suc (suc (suc zero)))) = run four x i a
+last x i a (suc (suc (suc (suc (suc k))))) =
+    last x (suc i) (run singles x i a) (suc (suc (suc (suc k))))
+
+pub last_ok : (x : Memory) (i : ℕ) (a : ℕ × ℕ) (k : ℕ) → last x i a k ≡ tail x i a k
+last_ok x i a zero = refl
+last_ok x i a (suc zero) = refl
+last_ok x i a (suc (suc zero)) = refl
+last_ok x i a (suc (suc (suc zero))) = refl
+last_ok x i a (suc (suc (suc (suc zero)))) = four_ok x i a
+last_ok x i a (suc (suc (suc (suc (suc k))))) =
+    last_ok x (suc i) (run singles x i a) (suc (suc (suc (suc k))))
+
+abbrev pub chunk : Memory → ℕ → ℕ × ℕ
+chunk x n =
+    let w = n / 8 in
+    last x (8 * w) (finish_rows (rows x w) w) (n % 8)
+
+pub chunk_ok : (x : Memory) (n : ℕ) → n ≤ 4096 → chunk x n ≡ block x n
+chunk_ok x n hn =
+    let w = n / 8 in
+    rw (complete x w omega) (last_ok x (8 * w) (finish_rows (columns x w w) w) (n % 8))
+
+-- NEG W21,W6, MOV X22,X0, MOV X23,X14. The two instructions
+-- after the column loop move the first sum and form width*above+left.
+abbrev pub setup : List ℕ
+setup = [ 1258685429, 2852127734, 2853045239, 705954799, 453910126 ]
+
+abbrev pub reads : List Op → List ℕ
+reads [] = []
+reads (read _ n ∷ ops) = cond (eqb n 22) 0 (index n) ∷ reads ops
+reads (_ ∷ ops) = reads ops
+
+pub footprint : reads body ≡ [ 0, 1, 2, 3, 4, 5, 6, 7 ]
+footprint = refl
+
+-- X23 is decremented before the comparison with X6. The exit is taken
+-- precisely on the last column. X22 and the seven row pointers advance.
+pub scalar_counter : (x : Memory) (w k i : ℕ) (a : Acc) → k ≤ i → i < w →
+    (execute x w k i a 23 ≡ w + k - suc i) ×
+    (execute x w k i a 23 ≡ k → suc i ≡ w) ×
+    (suc i ≡ w → execute x w k i a 23 ≡ k)
+scalar_counter x w k i a start within = (omega, λ h. omega, λ h. omega)
+
+pub pointers : (x : Memory) (w k i : ℕ) (a : Acc) →
+    (execute x w k i a 22 ≡ 1) × (execute x w k i a 15 ≡ 1) ×
+    (execute x w k i a 16 ≡ 1) × (execute x w k i a 17 ≡ 1) ×
+    (execute x w k i a 2 ≡ 1) × (execute x w k i a 3 ≡ 1) ×
+    (execute x w k i a 4 ≡ 1) × (execute x w k i a 5 ≡ 1)
+pointers x w k i a = (refl, refl, refl, refl, refl, refl, refl, refl)
