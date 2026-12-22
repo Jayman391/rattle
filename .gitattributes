@@ -1,0 +1,6 @@
+# AnTT rejects carriage returns, including in its embedded prelude and project files.
+*.antt text eol=lf
+antt-project.json text eol=lf
+*.rt text eol=lf
+# Intentional control characters in this parser fixture.
+rattle/tests/errors/tests/erased_control.rt -text

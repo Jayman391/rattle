@@ -7,11 +7,20 @@ use crate::globals::Globals;
 use crate::limit::{Limit, Meter, limit, stack_address};
 use crate::machine::{Machine, Memory};
 use std::cell::Cell;
+#[cfg(windows)]
+#[path = "../../../windows/evaluator.rs"]
+mod windows;
+#[cfg(not(windows))]
+use libc::munmap;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::atomic::Ordering::{Relaxed, Release};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+pub use windows::address_space;
+#[cfg(windows)]
+use windows::{map, munmap};
 
 #[cfg(test)]
 mod tests;
@@ -44,6 +53,7 @@ mod libc {
 }
 
 /// The bytes that the process may map, or those that it may write if they are fewer.
+#[cfg(not(windows))]
 pub fn address_space() -> usize {
     let [all, written] = [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
         let mut limit = libc::rlimit {
@@ -78,8 +88,10 @@ mod os {
 
 #[cfg(not(all(target_os = "linux", not(antt_any_unix))))]
 mod os {
+    #[cfg(not(windows))]
     pub const THERE: i32 = 0;
     pub const ZEROED: Option<i32> = None;
+    #[cfg(not(windows))]
     pub const AHEAD: Option<i32> = None;
 }
 
@@ -89,6 +101,7 @@ fn reserve<T>(len: usize) -> Option<*mut T> {
 }
 
 /// The same in bytes, at the address `at` and nowhere else, unless that is 0.
+#[cfg(not(windows))]
 fn map(at: usize, bytes: usize) -> Option<*mut u8> {
     let there = if at == 0 { 0 } else { os::THERE };
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE | there;
@@ -114,7 +127,14 @@ fn map(at: usize, bytes: usize) -> Option<*mut u8> {
 
 fn page() -> usize {
     // SAFETY: it reads a number.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    #[cfg(windows)]
+    {
+        4096
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        libc::sysconf(libc::_SC_PAGESIZE) as usize
+    }
 }
 
 /// What threads write, on cache lines of its own.
@@ -379,7 +399,7 @@ impl Words {
 impl Drop for Words {
     fn drop(&mut self) {
         // SAFETY: the mapping is this value's own, and no borrow of it is left.
-        unsafe { libc::munmap(self.base.cast(), mapped(self.mask() + 1)) };
+        unsafe { munmap(self.base.cast(), mapped(self.mask() + 1)) };
     }
 }
 
@@ -457,6 +477,7 @@ fn pages(from: usize, to: usize) -> Range<usize> {
 
 /// Whether they were given back, of the memory to which `among` points. On Linux they then read as zero; elsewhere
 /// only if they were zero before.
+#[cfg(not(windows))]
 fn give_back<T>(among: *const T, pages: Range<usize>) -> bool {
     let (from, how) = (
         among.with_addr(pages.start).cast_mut().cast(),
@@ -467,6 +488,7 @@ fn give_back<T>(among: *const T, pages: Range<usize>) -> bool {
 }
 
 /// Asks for the pages at once, which are about to be written. (An older system refuses, and nothing is lost.)
+#[cfg(not(windows))]
 pub fn commit(words: &[Cell<u64>]) {
     let all = words.as_ptr_range();
     let whole = pages(all.start.addr(), all.end.addr());
@@ -476,6 +498,15 @@ pub fn commit(words: &[Cell<u64>]) {
         unsafe { libc::madvise(from, whole.len(), how) };
     }
 }
+
+// Windows keeps committed pages until drop. Let release zero each word once.
+#[cfg(windows)]
+fn give_back<T>(_: *const T, _: Range<usize>) -> bool {
+    true
+}
+
+#[cfg(windows)]
+pub fn commit(_: &[Cell<u64>]) {}
 
 /// Sets the words to zero, and gives their whole pages back.
 pub fn release(words: &[Cell<u64>]) {
@@ -499,7 +530,7 @@ pub fn release(words: &[Cell<u64>]) {
 impl Drop for Cells {
     fn drop(&mut self) {
         // SAFETY: the mapping is this value's own, and no borrow of it is left.
-        unsafe { libc::munmap(self.0.cast(), self.1 * 8 + size_of::<Window>()) };
+        unsafe { munmap(self.0.cast(), self.1 * 8 + size_of::<Window>()) };
     }
 }
 
@@ -533,7 +564,7 @@ impl<T: Atomic> std::ops::Deref for Table<T> {
 impl<T> Drop for Table<T> {
     fn drop(&mut self) {
         // SAFETY: the mapping is this value's own, and no borrow of it is left.
-        unsafe { libc::munmap(self.0.cast(), self.1 * size_of::<T>()) };
+        unsafe { munmap(self.0.cast(), self.1 * size_of::<T>()) };
     }
 }
 

@@ -150,6 +150,14 @@ fn main() {
             watched.push(root.join(part));
         }
     }
+    // The Windows arena implementation is shared by three workspace crates.
+    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        for name in ["memory.rs", "evaluator.rs"] {
+            let path = root.join("windows").join(name);
+            watched.push(path.clone());
+            files.push(path);
+        }
+    }
     let mut h = hash::Sha256::new();
     for f in &files {
         let rel = f.strip_prefix(&root).expect("under the workspace root");

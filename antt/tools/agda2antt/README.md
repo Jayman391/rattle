@@ -206,6 +206,8 @@ declaration (signature and body, plus private helpers), spliced as written (its 
 lifted out, the blank line after them dropped) in place of the
 generated declaration. The folder and the `use` lines name modules as other files write them, `F.S` and `F`, never `F.Defs`.
 So `x` of a named module is `F.S/x.antt`, or `F/S-x.antt` if the module keeps its dashes; in the other place it is reported as stale.
+For Windows compatibility, spell `%` as `%25` and `*` as `%2A` in override filenames.
+For example, the declaration `pushout_iso*` lives in `pushout_iso%2A.antt`.
 An override in `F.S` has a `use` line for what it takes from `F`, and one in `F` has `use L.F.S` if it writes `S.x`.
 
 **What is committed, and what is not**: the committed tree holds only what AnTT admits. `regen.sh` generates every module in
