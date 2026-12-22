@@ -40,8 +40,8 @@ body = [
 abbrev fetch : ℕ → CPU → CPU
 fetch n = run n origin body
 
-abbrev entry : ℕ → Registers → Memory → Bool → Bool → CPU
-entry off r m z c = record (start (origin + off) r m) { z = z; c = c }
+abbrev entry : ℕ → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+entry off r m z c neg ov = record (start (origin + off) r m) { z = z; c = c; negative = neg; overflow = ov }
 
 abbrev pub Result : Type 0
 Result = Memory × ℕ × Bool × Bool
@@ -61,18 +61,18 @@ answer r m i len =
       (output r m (load m (((r 1 + i * 2) % modulus + 394) % modulus) 2) len)
       (trap m)
 
-abbrev finish : Registers → Memory → Bool → Bool → CPU
-finish r m z c = fetch 8 (entry 0x15c r m z c)
+abbrev finish : Registers → Memory → Bool → Bool → Bool → Bool → CPU
+finish r m z c neg ov = fetch 8 (entry 0x15c r m z c neg ov)
 
 abbrev four : ℕ → ℕ
 four n = suc (suc (suc (suc n)))
 
-pub tail : (r : Registers) (m : Memory) (z c : Bool) (n : ℕ) →
+pub tail : (r : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
     r 9 ≤ r 8 → r 8 < 32768 → r 10 < 16 →
-    observe (fetch (four (suc n)) (finish r m z c)) ≡
+    observe (fetch (four (suc n)) (finish r m z c neg ov)) ≡
       answer r m (index r m % modulus) (r 10)
-tail r m z c n h k l =
-    let s = finish r m z c in
+tail r m z c neg ov n h k l =
+    let s = finish r m z c neg ov in
     let i = index r m % modulus in
     let e : diff (r 8) (r 9) % word % word ≡ r 8 - r 9 = omega in
     let a : s.x 8 ≡ i = rw (e, invert (r 10) l) omega in
@@ -108,15 +108,15 @@ abbrev pub spec : ℕ → Registers → Memory → Result
 spec i r m = scan i (r 8) (used r m) (ranked r m) (trap m)
 
 abbrev Stage : ℕ → ℕ → ℕ → Type 0
-Stage i pc fuel = (r : Registers) (m : Memory) (z c : Bool) → r 8 < 32768 →
-    observe (fetch fuel (entry pc r m z c)) ≡ spec i r m
+Stage i pc fuel = (r : Registers) (m : Memory) (z c neg ov : Bool) → r 8 < 32768 →
+    observe (fetch fuel (entry pc r m z c neg ov)) ≡ spec i r m
 
 -- The last comparison branches to BRK on failure. Length one uses
 -- a MOV and a jump. Length two below will use fall-through instead.
 one : Stage 1 0xd4 18
-one r m z c h =
+one r m z c neg ov h =
     let u = used r m 0 in
-    let s = fetch 3 (entry 0xd4 r m z c) in
+    let s = fetch 3 (entry 0xd4 r m z c neg ov) in
     elim (dec_lt (r 8) u) [
       yes small ↦
         let p : s.pc ≡ origin + 0x18c = grind_qf in
@@ -127,7 +127,7 @@ one r m z c h =
         let b : leb u (r 8) ≡ true = grind_qf in
         let a = put (put r 9 u) 10 1 in
         ap (λ t. observe (fetch 15 t)) (λ j. record s { pc = p j }) ∙
-        tail a m s.z s.c 0 omega h omega ∙ rw b refl ]
+        tail a m s.z s.c s.negative s.overflow 0 omega h omega ∙ rw b refl ]
 
 -- These two equations reduce by instruction fetch for each concrete
 -- triple and its target. The argument about data is shared by all 14.
@@ -136,83 +136,84 @@ branch i target next r m =
     let u = used r m i in
     let x = r 8 % word in
     let c = leb (u % word) x in
-    record (entry next (put r 9 u) m (eqb x (u % word)) c) {
+    let f = arm64.Machine.flags (start 0 r m) word x (u % word) in
+    record (entry next (put r 9 u) m f.z f.c f.negative f.overflow) {
         pc = cond c (origin + target) (origin + next) }
 
 abbrev Dispatch : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
 Dispatch i pc target next fuel =
-    (r : Registers) (m : Memory) (z c : Bool) →
-    fetch (suc (suc (suc fuel))) (entry pc r m z c) ≡
+    (r : Registers) (m : Memory) (z c neg ov : Bool) →
+    fetch (suc (suc (suc fuel))) (entry pc r m z c neg ov) ≡
       fetch fuel (branch i target next r m)
 
 abbrev Hit : ℕ → ℕ → ℕ → ℕ → Type 0
 Hit i target fuel extra =
-    (r : Registers) (m : Memory) (z c : Bool) →
-    fetch fuel (entry target r m z c) ≡
-      fetch (four (suc extra)) (finish (put r 10 (suc i)) m z c)
+    (r : Registers) (m : Memory) (z c neg ov : Bool) →
+    fetch fuel (entry target r m z c neg ov) ≡
+      fetch (four (suc extra)) (finish (put r 10 (suc i)) m z c neg ov)
 
 advance : (i pc target next fuel extra : ℕ) → suc i < 16 →
     Dispatch i pc target next fuel → Hit i target fuel extra →
     Stage i next fuel → Stage (suc i) pc (suc (suc (suc fuel)))
-advance i pc target next fuel extra fits dispatch hit prev r m z c h =
+advance i pc target next fuel extra fits dispatch hit prev r m z c neg ov h =
     let u = used r m i in
     let s = branch i target next r m in
     let t = put r 9 u in
-    let e = ap observe (dispatch r m z c) in
+    let e = ap observe (dispatch r m z c neg ov) in
     elim (dec_lt (r 8) u) [
       yes small ↦
         let p : s.pc ≡ origin + next = grind_qf in
         let b : leb u (r 8) ≡ false = grind_qf in
         e ∙ ap (λ a. observe (fetch fuel a)) (λ j. record s { pc = p j }) ∙
-        prev t m s.z s.c h ∙ rw b refl |
+        prev t m s.z s.c s.negative s.overflow h ∙ rw b refl |
       no big ↦
         let p : s.pc ≡ origin + target = grind_qf in
         let b : leb u (r 8) ≡ true = grind_qf in
         e ∙ ap (λ a. observe (fetch fuel a)) (λ j. record s { pc = p j }) ∙
-        ap observe (hit t m s.z s.c) ∙
-        tail (put t 10 (suc i)) m s.z s.c extra omega h fits ∙ rw b refl ]
+        ap observe (hit t m s.z s.c s.negative s.overflow) ∙
+        tail (put t 10 (suc i)) m s.z s.c s.negative s.overflow extra omega h fits ∙ rw b refl ]
 
 stage2 : Stage 2 0xc8 21
-stage2 = advance 1 0xc8 0x158 0xd4 18 4 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) one
+stage2 = advance 1 0xc8 0x158 0xd4 18 4 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) one
 
 stage3 : Stage 3 0xbc 24
-stage3 = advance 2 0xbc 0x150 0xc8 21 6 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage2
+stage3 = advance 2 0xbc 0x150 0xc8 21 6 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage2
 
 stage4 : Stage 4 0xb0 27
-stage4 = advance 3 0xb0 0x148 0xbc 24 9 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage3
+stage4 = advance 3 0xb0 0x148 0xbc 24 9 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage3
 
 stage5 : Stage 5 0xa4 30
-stage5 = advance 4 0xa4 0x140 0xb0 27 12 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage4
+stage5 = advance 4 0xa4 0x140 0xb0 27 12 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage4
 
 stage6 : Stage 6 0x98 33
-stage6 = advance 5 0x98 0x138 0xa4 30 15 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage5
+stage6 = advance 5 0x98 0x138 0xa4 30 15 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage5
 
 stage7 : Stage 7 0x8c 36
-stage7 = advance 6 0x8c 0x130 0x98 33 18 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage6
+stage7 = advance 6 0x8c 0x130 0x98 33 18 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage6
 
 stage8 : Stage 8 0x80 39
-stage8 = advance 7 0x80 0x128 0x8c 36 21 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage7
+stage8 = advance 7 0x80 0x128 0x8c 36 21 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage7
 
 stage9 : Stage 9 0x74 42
-stage9 = advance 8 0x74 0x120 0x80 39 24 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage8
+stage9 = advance 8 0x74 0x120 0x80 39 24 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage8
 
 stage10 : Stage 10 0x68 45
-stage10 = advance 9 0x68 0x118 0x74 42 27 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage9
+stage10 = advance 9 0x68 0x118 0x74 42 27 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage9
 
 stage11 : Stage 11 0x5c 48
-stage11 = advance 10 0x5c 0x110 0x68 45 30 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage10
+stage11 = advance 10 0x5c 0x110 0x68 45 30 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage10
 
 stage12 : Stage 12 0x50 51
-stage12 = advance 11 0x50 0x108 0x5c 48 33 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage11
+stage12 = advance 11 0x50 0x108 0x5c 48 33 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage11
 
 stage13 : Stage 13 0x44 54
-stage13 = advance 12 0x44 0x100 0x50 51 36 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage12
+stage13 = advance 12 0x44 0x100 0x50 51 36 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage12
 
 stage14 : Stage 14 0x38 57
-stage14 = advance 13 0x38 0xf8 0x44 54 39 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage13
+stage14 = advance 13 0x38 0xf8 0x44 54 39 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage13
 
 stage15 : Stage 15 0x2c 60
-stage15 = advance 14 0x2c 0xf0 0x38 57 42 omega (λ _ _ _ _. refl) (λ _ _ _ _. refl) stage14
+stage15 = advance 14 0x2c 0xf0 0x38 57 42 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage14
 
 -- A code at or above the top threshold returns (0,0), without a
 -- sorted-symbol lookup. This is distinct from either bounds trap.
@@ -220,16 +221,16 @@ abbrev pub decode : Registers → Memory → Result
 decode r m = cond (leb (used r m 15) (r 8)) (output r m 0 0) (spec 15 r m)
 
 highest : (r : Registers) (m : Memory) → r 8 < 32768 →
-    observe (fetch 63 (entry 0x20 r m false false)) ≡ decode r m
+    observe (fetch 63 (entry 0x20 r m false false false false)) ≡ decode r m
 highest r m h =
-    let s = fetch 3 (entry 0x20 r m false false) in
+    let s = fetch 3 (entry 0x20 r m false false false false) in
     let u = used r m 15 in
     elim (dec_lt (r 8) u) [
       yes small ↦
         let p : s.pc ≡ origin + 0x2c = grind_qf in
         let b : leb u (r 8) ≡ false = grind_qf in
         ap (λ a. observe (fetch 60 a)) (λ j. record s { pc = p j }) ∙
-        stage15 s.x m s.z s.c h ∙ rw b refl |
+        stage15 s.x m s.z s.c s.negative s.overflow h ∙ rw b refl |
       no big ↦
         let p : s.pc ≡ origin + 0xe8 = grind_qf in
         let b : leb u (r 8) ≡ true = grind_qf in

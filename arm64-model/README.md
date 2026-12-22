@@ -14,7 +14,7 @@ has no Rattle, zlib or OS imports. From the repository root, with the
   words and 32-bit arithmetic. Branch fixups here use word offsets.
 - [Decode](arm64/src/Decode.antt) extracts instruction fields independently.
   [Machine](arm64/src/Machine.antt) executes them at absolute byte PCs, with
-  little-endian memory, X and packed SIMD registers, and carry and zero flags.
+  little-endian memory, X and packed SIMD registers, and NZCV flags.
   Its function runner stops at the first RET. Always check the return and
   fault fields. Running out of fuel does not establish a normal return.
 - [Consistency](arm64/src/Consistency.antt) connects the compiler's three
@@ -25,6 +25,10 @@ The [arithmetic](../rattle/windows-arm64/model/src/Lib.antt) and
 their specialized stack and initialization checks. The
 [zlib proofs](../rattle/windows-arm64/zlib/README.md) import the decoder and
 machine directly. The portable kit includes the shared sources.
+
+[Examples](arm64/src/Examples.antt) checks signed overflow in a branch,
+FP/LR stack writeback, byte addressing, indirect branches and 16-lane
+byte addition and exclusive OR. The conditional forms cover EQ through LE.
 
 ## Scope
 

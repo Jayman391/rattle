@@ -41,9 +41,9 @@ region = words body ++ fold_words
 abbrev pub fetch : ℕ → CPU → CPU
 fetch n s = run n 0x220 region s
 
-abbrev pub enter : Registers → Registers → Memory → Bank → Bool → Bool → CPU
-enter r v m a z c =
-    record (start 0x220 r m) { v = initial v (r 14) (r 7) a; z = z; c = c }
+abbrev pub enter : Registers → Registers → Memory → Bank → Bool → Bool → Bool → Bool → CPU
+enter r v m a z c neg ov =
+    record (start 0x220 r m) { v = initial v (r 14) (r 7) a; z = z; c = c; negative = neg; overflow = ov }
 
 abbrev seven : ℕ → ℕ
 seven n = suc (suc (suc (suc (suc (suc (suc n))))))
@@ -52,9 +52,9 @@ abbrev eight : ℕ → ℕ
 eight n = suc (seven n)
 
 -- A nonzero loop iteration overwrites flags before the conditional branch.
-pub split : (r v : Registers) (m : Memory) (a : Bank) (z c : Bool) (n : ℕ) →
-    fetch (63 + n) (enter r v m a z c) ≡ fetch n (execute r v m (r 14) a)
-split r v m a z c n =
+pub split : (r v : Registers) (m : Memory) (a : Bank) (z c neg ov : Bool) (n : ℕ) →
+    fetch (63 + n) (enter r v m a z c neg ov) ≡ fetch n (execute r v m (r 14) a)
+split r v m a z c neg ov n =
     let e : 63 + n ≡ seven (eight (eight (eight (eight (eight (eight (eight n))))))) = omega in
     rw e refl
 
@@ -80,7 +80,7 @@ pub back : (r v : Registers) (m : Memory) (a : Bank) →
     valid m (r 0) (8 * r 14) → r 0 + 8 * r 14 < modulus →
     let s = execute r v m (r 14) a in
     let x : Memory = λ j. m (r 0 + j) in
-    s ≡ record (enter (advance r) s.v m (next x (r 14) (r 7) a) s.z s.c) {
+    s ≡ record (enter (advance r) s.v m (next x (r 14) (r 7) a) s.z s.c s.negative s.overflow) {
         pc = target r }
 back r v m a h k small ptr ok addr =
     let s = execute r v m (r 14) a in
@@ -98,19 +98,19 @@ Done r m n s =
     (s.x 7 ≡ a.left % word) × (s.fault ≡ false) ×
     (s.pc ≡ cond (eqb (r 14) (r 6)) 0x3e4 0x348)
 
-finish : (r v : Registers) (m : Memory) (z c : Bool) (n : ℕ) →
+finish : (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
     let a = vectors (λ j. m (r 0 + j)) (r 14) n in
-    Done r m n (fetch 11 (record (enter r v m a z c) { pc = 0x31c }))
-finish r v m z c n = horizontal r v m (vectors (λ j. m (r 0 + j)) (r 14) n)
+    Done r m n (fetch 11 (record (enter r v m a z c neg ov) { pc = 0x31c }))
+finish r v m z c neg ov n = horizontal r v m (vectors (λ j. m (r 0 + j)) (r 14) n)
 
 -- i batches completed, n+1 still to execute. The only possible exit
 -- is the final B.NE falling through into the horizontal reduction.
-pub loop : (n i : ℕ) (r v : Registers) (m : Memory) (z c : Bool) →
+pub loop : (n i : ℕ) (r v : Registers) (m : Memory) (z c neg ov : Bool) →
     r 7 ≡ 8 * i → r 6 ≡ 8 * (i + suc n) → r 6 ≤ r 14 → r 14 ≤ 512 →
     Bases r (r 14) → valid m (r 0) (8 * r 14) → r 0 + 8 * r 14 < modulus →
     let a = vectors (λ j. m (r 0 + j)) (r 14) i in
-    Done r m (i + suc n) (fetch (63 * suc n + 11) (enter r v m a z c))
-loop zero i r v m z c index limit end small ptr ok addr =
+    Done r m (i + suc n) (fetch (63 * suc n + 11) (enter r v m a z c neg ov))
+loop zero i r v m z c neg ov index limit end small ptr ok addr =
     let x : Memory = λ j. m (r 0 + j) in
     let a = vectors x (r 14) i in
     let s = execute r v m (r 14) a in
@@ -118,11 +118,11 @@ loop zero i r v m z c index limit end small ptr ok addr =
     let bank : next x (r 14) (r 7) a ≡ vectors x (r 14) (suc i) = ap (λ j. next x (r 14) j a) index in
     let pc : target r ≡ 0x31c = grind_qf only (index, limit) in
     let count : i + suc zero ≡ suc i = omega in
-    let path = split r v m a z c 11 ∙ ap (fetch 11) (body_done ∙
-          (λ y. record (enter (advance r) s.v m (bank y) s.z s.c) { pc = pc y })) in
+    let path = split r v m a z c neg ov 11 ∙ ap (fetch 11) (body_done ∙
+          (λ y. record (enter (advance r) s.v m (bank y) s.z s.c s.negative s.overflow) { pc = pc y })) in
     rw count (subst⁻¹ (λ state. Done r m (suc i) state) path
-      (finish (advance r) s.v m s.z s.c (suc i)))
-loop (suc n) i r v m z c index limit end small ptr ok addr =
+      (finish (advance r) s.v m s.z s.c s.negative s.overflow (suc i)))
+loop (suc n) i r v m z c neg ov index limit end small ptr ok addr =
     let x : Memory = λ j. m (r 0 + j) in
     let a = vectors x (r 14) i in
     let s = execute r v m (r 14) a in
@@ -131,10 +131,10 @@ loop (suc n) i r v m z c index limit end small ptr ok addr =
     let pc : target r ≡ 0x220 = grind_qf only (index, limit) in
     let count : i + suc (suc n) ≡ suc i + suc n = omega in
     let fuel : 63 * suc (suc n) + 11 ≡ 63 + (63 * suc n + 11) = omega in
-    let path = split r v m a z c (63 * suc n + 11) ∙ ap (fetch (63 * suc n + 11)) (body_done ∙
-          (λ y. record (enter (advance r) s.v m (bank y) s.z s.c) { pc = pc y })) in
+    let path = split r v m a z c neg ov (63 * suc n + 11) ∙ ap (fetch (63 * suc n + 11)) (body_done ∙
+          (λ y. record (enter (advance r) s.v m (bank y) s.z s.c s.negative s.overflow) { pc = pc y })) in
     rw (fuel, count) (subst⁻¹ (Done r m (suc i + suc n)) path
-      (loop n (suc i) (advance r) s.v m s.z s.c omega omega end small (bases r ptr) ok addr))
+      (loop n (suc i) (advance r) s.v m s.z s.c s.negative s.overflow omega omega end small (bases r ptr) ok addr))
 
 -- On entry Q2..Q5 contain pool data, Q6 is DUP #8, and the two
 -- scratch vectors contain the column offsets 4..7.
@@ -148,7 +148,7 @@ init r v m = run 12 0x1f0 init_words (record (start 0x1f0 r m) { v = v })
 
 pub initialized : (r v : Registers) (m : Memory) → Ready r v m →
     let s = init r v m in
-    s ≡ enter s.x s.v m (vectors (λ j. m (r 0 + j)) (r 14) 0) false false
+    s ≡ enter s.x s.v m (vectors (λ j. m (r 0 + j)) (r 14) 0) false false false false
 initialized r v m h =
     let u = (init r v m).v in
     let p = push u (push u (push u refl 4 h.2) 5 h.3) 6 h.4 in
@@ -179,7 +179,7 @@ vector_path r v m ready min small ptr ok addr =
     let n = r 14 / 8 - 1 in
     let e : r 14 / 8 ≡ suc n = omega in
     let q : 0 + suc n ≡ suc n = omega in
-    let proof = loop n 0 s.x s.v m false false refl omega omega small (init_bases r v m ptr) ok addr in
+    let proof = loop n 0 s.x s.v m false false false false refl omega omega small (init_bases r v m ptr) ok addr in
     subst⁻¹ (λ k. Done s.x m k (fetch (63 * k + 11) s)) e
       (subst⁻¹ (λ t. Done s.x m (suc n) (fetch (63 * suc n + 11) t))
             (initialized r v m ready) (rw q at proof))

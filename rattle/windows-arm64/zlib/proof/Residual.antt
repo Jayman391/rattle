@@ -26,8 +26,8 @@ pub record Live (r : Registers) (w n j : ℕ) (a : Acc) : Type 0 where
     pub count : r 23 ≡ w + 8 * n - (8 * n + j)
     pub sums : accumulators r ≡ a
 
-abbrev enter : Registers → Memory → Bool → Bool → CPU
-enter r x z c = record (start 0x354 r x) { z = z; c = c }
+abbrev enter : Registers → Memory → Bool → Bool → Bool → Bool → CPU
+enter r x z c neg ov = record (start 0x354 r x) { z = z; c = c; negative = neg; overflow = ov }
 
 abbrev fetch : ℕ → CPU → CPU
 fetch n = run n 0x354 (S.words S.body)
@@ -35,9 +35,9 @@ fetch n = run n 0x354 (S.words S.body)
 abbrev eight : ℕ → ℕ
 eight n = suc (suc (suc (suc (suc (suc (suc (suc n)))))))
 
-split : (r : Registers) (x : Memory) (z c : Bool) (k : ℕ) →
-    fetch (36 * suc k) (enter r x z c) ≡ fetch (36 * k) (iteration r x)
-split r x z c k =
+split : (r : Registers) (x : Memory) (z c neg ov : Bool) (k : ℕ) →
+    fetch (36 * suc k) (enter r x z c neg ov) ≡ fetch (36 * k) (iteration r x)
+split r x z c neg ov k =
     let e : 36 * suc k ≡ suc (suc (suc (suc (eight (eight (eight (eight (36 * k)))))))) = omega in
     rw e refl
 
@@ -64,22 +64,22 @@ abbrev Done : Memory → ℕ → ℕ → CPU → Type 0
 Done x w n s = (s.pc ≡ 0x3e4) × (s.fault ≡ false) × (s.mem ≡ x) ×
     (accumulators s.x ≡ columns x w n (w - 8 * n))
 
-pub loop : (k : ℕ) (r : Registers) (x : Memory) (z c : Bool) (w n j : ℕ) →
+pub loop : (k : ℕ) (r : Registers) (x : Memory) (z c neg ov : Bool) (w n j : ℕ) →
     8 * n + j + suc k ≡ w → w ≤ 512 → Live r w n j (columns x w n j) →
-    Done x w n (fetch (36 * suc k) (enter r x z c))
-loop zero r x z c w n j end small live =
+    Done x w n (fetch (36 * suc k) (enter r x z c neg ov))
+loop zero r x z c neg ov w n j end small live =
     let e = scalar r x w (8 * n) (8 * n + j) omega omega small live.offset live.weight live.count in
     let p : (iteration r x).pc ≡ 0x3e4 = grind_qf only (e.4, end) in
     let a = advance r x w n j omega small live in
     (p, refl, refl, a.sums ∙ ap (columns x w n) {x = suc j} {y = w - 8 * n} omega)
-loop (suc k) r x z c w n j end small live =
+loop (suc k) r x z c neg ov w n j end small live =
     let e = scalar r x w (8 * n) (8 * n + j) omega omega small live.offset live.weight live.count in
     let s = iteration r x in
     let p : s.pc ≡ 0x354 = grind_qf only (e.4, end) in
     let a = advance r x w n j omega small live in
-    let q : s ≡ enter s.x x s.z s.c = λ i. record s { pc = p i } in
-    subst⁻¹ (Done x w n) (split r x z c (suc k) ∙ ap (fetch (36 * suc k)) q)
-      (loop k s.x x s.z s.c w n (suc j) omega small a)
+    let q : s ≡ enter s.x x s.z s.c s.negative s.overflow = λ i. record s { pc = p i } in
+    subst⁻¹ (Done x w n) (split r x z c neg ov (suc k) ∙ ap (fetch (36 * suc k)) q)
+      (loop k s.x x s.z s.c s.negative s.overflow w n (suc j) omega small a)
 
 abbrev pub residual : Memory → ℕ → ℕ → ℕ → Acc
 residual x w n zero = batch x w n
@@ -95,7 +95,7 @@ equivalent x w n (suc k) end small =
     let live : Live r w n 0 (columns x w n 0) = record {
         p0 = refl; p1 = refl; p2 = refl; p3 = refl; p4 = refl; p5 = refl; p6 = refl; p7 = refl;
         offset = refl; weight = refl; count = refl; sums = refl } in
-    (loop k r x false false w n 0 omega small live).3 ∙ ap (columns x w n) {x = w - 8 * n} {y = suc k} omega
+    (loop k r x false false false false w n 0 omega small live).3 ∙ ap (columns x w n) {x = w - 8 * n} {y = suc k} omega
 
 abbrev pub result : Memory → ℕ → ℕ × ℕ
 result x w = finish_rows (residual x w (w / 8) (w % 8)) w

@@ -15,8 +15,8 @@ from Rattle.Gates use check_tail
 abbrev fetch : ℕ → CPU → CPU
 fetch n = run n 0x3e4 body
 
-abbrev enter : ℕ → Registers → Memory → Bool → Bool → CPU
-enter pc r x z c = record (start pc r x) { z = z; c = c }
+abbrev enter : ℕ → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+enter pc r x z c neg ov = record (start pc r x) { z = z; c = c; negative = neg; overflow = ov }
 
 abbrev sums : Registers → ℕ × ℕ
 sums r = (r 15, r 14)
@@ -30,11 +30,11 @@ extra r = cond (ltb (r 2) 3) 0 4
 abbrev cost : Registers → ℕ
 cost r = cond (ltb (r 2) 3) 2 21
 
-finish : (r : Registers) (x : Memory) (z c : Bool) →
+finish : (r : Registers) (x : Memory) (z c neg ov : Bool) →
     r 0 ≡ 0 → r 17 ≡ r 16 + extra r → r 17 < modulus →
-    Done x (tail x (r 16) (sums r) (extra r)) (fetch (cost r) (enter 0x43c r x z c))
-finish r x z c base end space =
-    let s = fetch 2 (enter 0x43c r x z c) in
+    Done x (tail x (r 16) (sums r) (extra r)) (fetch (cost r) (enter 0x43c r x z c neg ov))
+finish r x z c neg ov base end space =
+    let s = fetch 2 (enter 0x43c r x z c neg ov) in
     elim (dec_lt (r 2) 3) [
       yes small ↦
         let p : s.pc ≡ 0x80 = grind_qf in
@@ -60,25 +60,25 @@ pc n = cond (eqb n 0) 0x43c 0x424
 abbrev six : ℕ → ℕ
 six n = suc (suc (suc (suc (suc (suc n)))))
 
-singles : (j : ℕ) (r : Registers) (x : Memory) (z c : Bool) →
+singles : (j : ℕ) (r : Registers) (x : Memory) (z c neg ov : Bool) →
     r 0 ≡ 0 → r 3 ≡ j → r 17 ≡ r 16 + j + extra r → r 17 < modulus →
     Done x (tail x (r 16) (sums r) (j + extra r))
-      (fetch (6 * j + cost r) (enter (pc j) r x z c))
-singles zero r x z c base count end space =
+      (fetch (6 * j + cost r) (enter (pc j) r x z c neg ov))
+singles zero r x z c neg ov base count end space =
     let a : 0 + extra r ≡ extra r = omega in
     let b : 6 * 0 + cost r ≡ cost r = omega in
-    rw (a, b) (finish r x z c base omega space)
-singles (suc j) r x z c base count end space =
-    let s = fetch 6 (enter 0x424 r x z c) in
+    rw (a, b) (finish r x z c neg ov base omega space)
+singles (suc j) r x z c neg ov base count end space =
+    let s = fetch 6 (enter 0x424 r x z c neg ov) in
     let e = R.single r x omega omega omega in
     let p : s.pc ≡ pc j = grind_qf only (e.3, count) in
     let a : s.x 16 ≡ suc (r 16) = omega in
     let b : sums s.x ≡ byte_step (sums r) (x (r 16)) =
         e.0 ∙ ap (λ i. byte_step (sums r) (x i)) {x = r 0 + r 16} omega in
-    let h = singles j s.x x s.z s.c base (omega e.2) omega space in
+    let h = singles j s.x x s.z s.c s.negative s.overflow base (omega e.2) omega space in
     let k : 6 * suc j + cost r ≡ six (6 * j + cost r) = omega in
     let n : suc j + extra r ≡ suc (j + extra r) = omega in
-    let q : s ≡ enter (pc j) s.x x s.z s.c = λ i. record s { pc = p i } in
+    let q : s ≡ enter (pc j) s.x x s.z s.c s.negative s.overflow = λ i. record s { pc = p i } in
     let entry : pc (suc j) ≡ 0x424 = grind_qf in
     let t = tail x (r 16) (sums r) (suc (j + extra r)) in
     rw (k, n, entry) (subst⁻¹ (Done x t) (ap (fetch (6 * j + cost r)) q)
@@ -127,8 +127,8 @@ correct r x base small fits space =
         let y : j + extra v.x ≡ n % 8 = grind_qf only (z, some) in
         let f : rest n ≡ 6 * j + cost v.x = rw z refl in
         let l : v.x 17 ≡ n = e.0 in
-        let k = singles j v.x x v.z v.c base h (omega (l, p, y)) (omega l) in
-        let d : Done x t (fetch (6 * j + cost v.x) (enter (pc j) v.x x v.z v.c)) =
+        let k = singles j v.x x v.z v.c v.negative v.overflow base h (omega (l, p, y)) (omega l) in
+        let d : Done x t (fetch (6 * j + cost v.x) (enter (pc j) v.x x v.z v.c v.negative v.overflow)) =
             (k.0 ∙ (λ i. tail x (p i) (sums r) (y i)), k.1, k.2, k.3) in
         rw b (subst⁻¹ (Done x t)
             (ap (fetch (eleven (rest n))) (λ i. record s { pc = q i }) ∙

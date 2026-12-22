@@ -236,26 +236,26 @@ region = [ 0xeb030049, 0xfa5f2920, 0x54000169 ] ++ body
 abbrev pub fetch : ℕ → CPU → CPU
 fetch n s = run n 0x124 region s
 
-abbrev pub entry : Registers → Registers → Memory → Bool → Bool → CPU
-entry r v m z c = record (start 0x124 r m) { v = v; z = z; c = c }
+abbrev pub entry : Registers → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+entry r v m z c neg ov = record (start 0x124 r m) { v = v; z = z; c = c; negative = neg; overflow = ov }
 
 abbrev body_end : Registers → Registers → Memory → CPU
 body_end r v m =
-    let s = fetch 3 (entry r v m false false) in
+    let s = fetch 3 (entry r v m false false false false) in
     fetch 9 (record s { pc = 0x130 })
 
 abbrev nine : ℕ → ℕ
 nine n = suc (suc (suc (suc (suc (suc (suc (suc (suc n))))))))
 
-dispatch : (r v : Registers) (m : Memory) (z c : Bool) (n : ℕ) →
+dispatch : (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
     r 3 + 32 ≤ r 2 → r 2 < modulus →
-    fetch (12 + n) (entry r v m z c) ≡ fetch n (body_end r v m)
-dispatch r v m z c n room top =
-    let t = fetch 3 (entry r v m false false) in
+    fetch (12 + n) (entry r v m z c neg ov) ≡ fetch n (body_end r v m)
+dispatch r v m z c neg ov n room top =
+    let t = fetch 3 (entry r v m false false false false) in
     let e : t.pc ≡ 0x130 = grind_qf in
     let q : 12 + n ≡ suc (suc (suc (nine n))) = omega in
     let path : t ≡ record t { pc = 0x130 } = λ i. record t { pc = e i } in
-    ap (λ k. fetch k (entry r v m z c)) q ∙ ap (fetch (nine n)) path
+    ap (λ k. fetch k (entry r v m z c neg ov)) q ∙ ap (fetch (nine n)) path
 
 effect : (r v : Registers) (m : Memory) →
     r 1 + r 3 < modulus → r 3 + r 5 < modulus → r 5 ≤ 32 →
@@ -268,32 +268,32 @@ effect r v m h k d = instruction r m h k d
 abbrev post : Memory → CPU → Type 0
 post m s = (s.mem ≡ m) × (s.pc ≡ 0x154) × (s.fault ≡ false)
 
-simulate : (fuel : ℕ) (r v : Registers) (m : Memory) (z c : Bool) (n : ℕ) →
+simulate : (fuel : ℕ) (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
     0 < n → n ≤ fuel → r 3 + n ≡ r 19 → r 19 + 32 ≤ r 2 → r 1 + r 2 < modulus →
     0 < r 5 → r 5 ≤ 32 →
     let k = stop fuel n (r 5) in
-    post (loop k m (r 1) (r 8) (r 3) (r 5)) (fetch (12 * k) (entry r v m z c))
-simulate zero r v m z c n more budget end room top pos fits = absurd omega
-simulate (suc fuel) r v m z c zero more budget end room top pos fits = absurd omega
-simulate (suc fuel) r v m z c (suc n) more budget end room top pos fits =
+    post (loop k m (r 1) (r 8) (r 3) (r 5)) (fetch (12 * k) (entry r v m z c neg ov))
+simulate zero r v m z c neg ov n more budget end room top pos fits = absurd omega
+simulate (suc fuel) r v m z c neg ov zero more budget end room top pos fits = absurd omega
+simulate (suc fuel) r v m z c neg ov (suc n) more budget end room top pos fits =
     let s = body_end r v m in
     let e = effect r v m omega omega fits in
     let left = suc n - r 5 in
     let count = stop fuel left (stride (r 5)) in
     let out = loop count (copy m (r 8) (r 1 + r 3)) (r 1) (r 8) (r 3 + r 5) (stride (r 5)) in
     let a : 12 * suc count ≡ 12 + 12 * count = omega in
-    let path = ap (λ k. fetch k (entry r v m z c)) a ∙ dispatch r v m z c (12 * count) omega omega in
+    let path = ap (λ k. fetch k (entry r v m z c neg ov)) a ∙ dispatch r v m z c neg ov (12 * count) omega omega in
     subst⁻¹ (post out) path (elim (dec_lt (r 5) (suc n)) [
       yes long ↦
         let pc : s.pc ≡ 0x124 = e.3 ∙ grind_qf in
-        let next = simulate fuel s.x s.v s.mem s.z s.c left omega omega
+        let next = simulate fuel s.x s.v s.mem s.z s.c s.negative s.overflow left omega omega
               (omega (e.1)) room top (grind_qf (e.2)) (grind_qf (e.2)) in
-        let move : s ≡ entry s.x s.v s.mem s.z s.c = λ i. record s { pc = pc i } in
+        let move : s ≡ entry s.x s.v s.mem s.z s.c s.negative s.overflow = λ i. record s { pc = pc i } in
         let j = stop fuel left (s.x 5) in
         let target = loop j s.mem (r 1) (r 8) (s.x 3) (s.x 5) in
         let p : target ≡ out = λ i. loop (stop fuel left (e.2 i)) (e.0 i)
                (r 1) (r 8) (e.1 i) (e.2 i) in
-        let q : fetch (12 * count) s ≡ fetch (12 * j) (entry s.x s.v s.mem s.z s.c) =
+        let q : fetch (12 * count) s ≡ fetch (12 * j) (entry s.x s.v s.mem s.z s.c s.negative s.overflow) =
               λ i. fetch (12 * stop fuel left (sym e.2 i)) (move i) in
         subst⁻¹ (post out) q (next.0 ∙ p, next.1, next.2) |
       no short ↦
@@ -305,11 +305,11 @@ simulate (suc fuel) r v m z c (suc n) more budget end room top pos fits =
 pub decoded_overlap : (r v : Registers) (m : Memory) (n : ℕ) →
     Bytes m → 1 < r 5 → r 5 ≤ r 3 → r 5 < 32 → r 8 ≡ r 1 + r 3 - r 5 →
     0 < n → r 3 + n ≡ r 19 → r 19 + 32 ≤ r 2 → r 1 + r 2 < modulus →
-    let s = fetch (12 * stop n n (r 5)) (entry r v m false false) in
+    let s = fetch (12 * stop n n (r 5)) (entry r v m false false false false) in
     (view s.mem (r 1) (r 19) ≡ copy_back n (r 5) (view m (r 1) (r 3))) ×
     (s.pc ≡ 0x154) × (s.fault ≡ false)
 decoded_overlap r v m n ok near within small src more end room top =
-    let e = simulate n r v m false false n more omega end room top omega omega in
+    let e = simulate n r v m false false false false n more omega end room top omega omega in
     let q = ap (λ p. loop (stop n n (r 5)) m (r 1) p (r 3) (r 5)) src in
     let a = e.0 ∙ q in
     ((λ i. view (a i) (r 1) (sym end i)) ∙ overlap m (r 1) (r 3) n (r 5) ok omega within small, e.1, e.2)

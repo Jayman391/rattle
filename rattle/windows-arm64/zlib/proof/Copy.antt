@@ -49,7 +49,7 @@ pub record Window (r : Registers) : Type 0 where
 abbrev pub far : Registers → Memory → Memory
 far r m =
     let s = run 3 0x64 far_setup (start 0x64 r m) in
-    (F.fetch (33 * ((r 4 + 63) / 64)) (F.entry s.x s.v m false false)).mem
+    (F.fetch (33 * ((r 4 + 63) / 64)) (F.entry s.x s.v m false false false false)).mem
 
 abbrev pub Correct : Registers → Memory → Memory → Type 0
 Correct r m t = view t (r 1) (r 19) ≡ copy_back (r 4) (r 5) (view m (r 1) (r 3))
@@ -68,7 +68,7 @@ setup r m = run 8 0x104 near_setup (start 0x104 r m)
 abbrev pub near : Registers → Memory → Memory
 near r m =
     let s = setup r m in
-    (M.fetch (12 * M.stop (r 4) (r 4) (r 5)) (M.entry s.x s.v m false false)).mem
+    (M.fetch (12 * M.stop (r 4) (r 4) (r 5)) (M.entry s.x s.v m false false false false)).mem
 
 pub close : (r : Registers) (m : Memory) → Window r → Bytes m →
     1 < r 5 → r 5 < 32 → Correct r m (near r m)

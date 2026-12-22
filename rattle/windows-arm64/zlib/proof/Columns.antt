@@ -40,7 +40,7 @@ bases w n (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) hn = absurd omega
 abbrev pub batch : Memory → ℕ → ℕ → Acc
 batch x w zero = empty
 batch x w (suc n) =
-    let s = F.enter (setup w (suc n)) (λ _. 0) x (λ _. empty) false false in
+    let s = F.enter (setup w (suc n)) (λ _. 0) x (λ _. empty) false false false false in
     accumulators (F.fetch (63 * suc n + 11) s).x
 
 pub batches : (x : Memory) (w n : ℕ) → 8 * n ≤ w → w ≤ 512 → valid x 0 (8 * w) →
@@ -48,7 +48,7 @@ pub batches : (x : Memory) (w n : ℕ) → 8 * n ≤ w → w ≤ 512 → valid x
 batches x w zero fits small ok = refl
 batches x w (suc n) fits small ok =
     let r = setup w (suc n) in
-    let e = F.loop n 0 r (λ _. 0) x false false refl omega fits small (bases w (suc n)) ok omega in
+    let e = F.loop n 0 r (λ _. 0) x false false false false refl omega fits small (bases w (suc n)) ok omega in
     let count : suc n ≡ 0 + suc n = omega in
     let mem : x ≡ (λ j. x (0 + j)) = λ i j. x (sym (zero-add j) i) in
     let eq = ap (λ a. narrow (collect a)) (λ i. vectors (mem i) w (count i)) in

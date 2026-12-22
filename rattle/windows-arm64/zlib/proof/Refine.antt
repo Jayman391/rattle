@@ -19,7 +19,7 @@ use Rattle.Simd as V
 from zlibarm use Registers, bound_words, bound_correct, modulus, put, word
 use zlibarm as A
 
-pub unsupported_condition : decode 0x5400000c ≡ unknown
+pub unsupported_condition : decode 0x5400000e ≡ unknown
 unsupported_condition = refl
 
 pub rejected : decode 0 ≡ unknown

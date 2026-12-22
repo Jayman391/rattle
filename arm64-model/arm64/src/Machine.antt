@@ -1,6 +1,6 @@
 -- A64 small steps for the decoded subset. Little-endian byte memory,
 -- absolute byte PCs, X31 as SP where permitted, and packed Q registers.
--- Only C and Z are consumed by these instruction streams.
+-- Track NZCV for comparisons and the supported flag-setting operations.
 from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
 from native.List use get_or
@@ -20,6 +20,8 @@ pub record CPU : Type 0 where
   pub x : Registers
   pub v : Registers
   pub mem : Memory
+  pub negative : Bool
+  pub overflow : Bool
   pub z : Bool
   pub c : Bool
   pub fault : Bool
@@ -27,7 +29,7 @@ pub record CPU : Type 0 where
 
 abbrev pub start : ℕ → Registers → Memory → CPU
 start pc x m = record { pc = pc; x = x; mem = m; v = λ _. 0;
-    z = false; c = false; fault = false; returned = false }
+    negative = false; overflow = false; z = false; c = false; fault = false; returned = false }
 
 abbrev pub load : Memory → ℕ → ℕ → ℕ
 load m p zero = 0
@@ -46,20 +48,35 @@ dest s d value = record (next s) { x = put s.x d value }
 abbrev pub zr : CPU → ℕ → ℕ
 zr s n = cond (eqb n 31) 0 (s.x n)
 
-abbrev pub flags : CPU → ℕ → ℕ → CPU
-flags s a b = record s { z = eqb a b; c = leb b a }
+abbrev different : Bool → Bool → Bool
+different a b = cond a (not b) b
+
+-- Subtraction overflows when the signs of the operands differ and
+-- the result has a different sign from the first operand.
+abbrev pub flags : CPU → ℕ → ℕ → ℕ → CPU
+flags s size a b =
+    let sign = leb (size / 2) in
+    let neg = sign ((a + size - b) % size) in
+    record s { z = eqb a b; c = leb b a; negative = neg;
+        overflow = different (sign a) (sign b) && different (sign a) neg }
 
 abbrev pub test : CPU → ℕ → Bool
 test s cc =
-    cond (eqb cc 0) s.z (cond (eqb cc 1) (not s.z)
-      (cond (eqb cc 2) s.c (cond (eqb cc 3) (not s.c)
-        (cond (eqb cc 8) (s.c && not s.z) (not s.c || s.z)))))
+    let lt = different s.negative s.overflow in
+    let yes = cond (eqb (cc / 2) 0) s.z (cond (eqb (cc / 2) 1) s.c
+        (cond (eqb (cc / 2) 2) s.negative (cond (eqb (cc / 2) 3) s.overflow
+          (cond (eqb (cc / 2) 4) (s.c && not s.z)
+            (cond (eqb (cc / 2) 5) (not lt) (not lt && not s.z)))))) in
+    cond (eqb (cc % 2) 0) yes (not yes)
 
 abbrev pub conditional : CPU → ℕ → ℕ → ℕ → ℕ → CPU
 conditional s a b cc nzcv =
+    let t = flags (next s) modulus a b in
     record (next s) {
-        z = cond (test s cc) (eqb a b) (eqb (nzcv / 4 % 2) 1);
-        c = cond (test s cc) (leb b a) (eqb (nzcv / 2 % 2) 1) }
+        negative = cond (test s cc) t.negative (eqb (nzcv / 8 % 2) 1);
+        overflow = cond (test s cc) t.overflow (eqb (nzcv % 2) 1);
+        z = cond (test s cc) t.z (eqb (nzcv / 4 % 2) 1);
+        c = cond (test s cc) t.c (eqb (nzcv / 2 % 2) 1) }
 
 -- Branch offsets sign-extend before scaling. PC is the current instruction.
 abbrev pub relative : ℕ → ℕ → ℕ → ℕ → ℕ
@@ -71,7 +88,7 @@ transfer s take target = record s { pc = cond take target (s.pc + 4) }
 
 abbrev pub difference : CPU → ℕ → ℕ → ℕ → CPU
 difference s d a b =
-    let t = flags (next s) a b in
+    let t = flags (next s) modulus a b in
     cond (eqb d 31) t (record t { x = put s.x d (diff a b) })
 
 -- Register 31 in SUBS denotes CMP for the destination.
@@ -139,12 +156,12 @@ step s (D.invert16 d n) = dest s d (bit_xor (s.x n) 65535)
 step s (D.clear d n k) = dest s d (s.x n / 8 % k * 8)
 step s (D.set_bit d n) = dest s d (bit_or (s.x n) 1)
 step s (D.low_two d n) =
-    let a = s.x n % 4 in record (dest s d a) { z = eqb a 0; c = false }
+    let a = s.x n % 4 in record (dest s d a) { z = eqb a 0; c = false; negative = false; overflow = false }
 step s (D.move d n) = dest s d (zr s n)
 step s (D.scale d n k) = dest s d (s.x n * 2 ^ k % modulus)
 step s (D.adrp d k) = dest s d (relative (s.pc / 4096 * 4096) k 2097152 4096)
 step s (D.madd_w d n m a) = dest s d ((zr s n * zr s m + zr s a) % word)
-step s (D.plus_w d n m) = dest s d ((s.x n + s.x m) % word)
+step s (D.plus_w d n m) = dest s d ((zr s n + zr s m) % word)
 step s (D.minus_w d n m) = dest s d (diff (zr s n) (zr s m) % word)
 step s (D.invert d m) = dest s d (modulus - 1 - s.x m)
 step s (D.union d n m) = dest s d (bit_or (s.x n) (s.x m))
@@ -152,7 +169,11 @@ step s (D.variable_lsl d n m) = dest s d (s.x n * 2 ^ (s.x m % 64) % modulus)
 step s (D.minus d n k) = dest s d (diff (s.x n) k)
 step s (D.adds d n k) =
     let a = s.x n + k in
-    record (dest s d (a % modulus)) { z = eqb (a % modulus) 0; c = leb modulus a }
+    let lo = a % modulus in
+    let out = cond (eqb d 31) (next s) (dest s d lo) in
+    let neg = leb (modulus / 2) lo in
+    record out { z = eqb lo 0; c = leb modulus a; negative = neg;
+        overflow = neg && ltb (s.x n) (modulus / 2) }
 step s (D.subs d n k) = difference s d (s.x n) k
 step s (D.select d n m cc inc) =
     dest s d (cond (test s cc) (zr s n) ((zr s m + inc) % modulus))
@@ -165,7 +186,21 @@ step s (D.check_w is_zero d k) =
 step s (D.bit_one d k) = transfer s (eqb (zr s d % 2) 1) (relative s.pc k 16384 4)
 step s (D.right_imm d n k) = dest s d (zr s n % word / 2 ^ k)
 step s (D.right_x d n m) = dest s d (zr s n / 2 ^ (zr s m % 64))
-step s (D.sub512 d n) = dest s d (diff (s.x n) 512 % word)
+step s (D.sub_imm_w d n k) = dest s d (diff (s.x n) k % word)
+step s (D.movn_w d k) = dest s d (word - 1 - k)
+step s (D.next_byte d n) =
+    record (next s) { x = put (put s.x d (s.mem (s.x n))) n ((s.x n + 1) % modulus) }
+step s (D.indirect n) = record s { pc = s.x n }
+step s (D.xor_v d n m) = vector s d (bit_xor (s.v n) (s.v m))
+step s (D.add_b d n m) =
+    vector s d (build 256 16 (λ j. field (s.v n) 256 j + field (s.v m) 256 j))
+step s (D.frame_push size) =
+    let p = diff (s.x 31) size in
+    record (dest s 31 p) { mem = write (write s.mem p 8 (s.x 29)) (p + 8) 8 (s.x 30) }
+step s (D.frame_pop size) =
+    let p = s.x 31 in
+    let x = put (put s.x 29 (load s.mem p 8)) 30 (load s.mem (p + 8) 8) in
+    record (next s) { x = put x 31 ((p + size) % modulus) }
 step s (D.bits_11_14 d n) = dest s d (zr s n / 2048 % 16)
 step s (D.cbz d k) = transfer s (eqb (zr s d) 0) (relative s.pc k 524288 4)
 step s (D.jump k) = transfer s true (relative s.pc k 67108864 4)
@@ -205,13 +240,13 @@ step s (D.indexed_h d n m) = dest s d (load s.mem ((s.x n + 2 * zr s m) % modulu
 step s (D.inc_w d n) = dest s d ((zr s n + 1) % word)
 step s (D.left14 d n) = dest s d (zr s n * 16384 % word)
 step s (D.add_shift_w d n m k) = dest s d ((zr s n + zr s m * 2 ^ k) % word)
-step s (D.cmp_reg_w n m) = flags (next s) (zr s n % word) (zr s m % word)
+step s (D.cmp_reg_w n m) = flags (next s) word (zr s n % word) (zr s m % word)
 step s (D.ldr_w d n k) = dest s d (load s.mem ((s.x n + k) % modulus) 4 % word)
 step s (D.bits_8_14 d n) = dest s d (zr s n / 256 % 128)
 step s (D.store_pair d a n) =
     let p = s.x n in
     record (next s) { mem = write (write s.mem p 8 (zr s d)) (p + 8) 8 (zr s a) }
-step s (D.cmp_w n k) = flags (next s) (s.x n % word) k
+step s (D.cmp_w n k) = flags (next s) word (s.x n % word) k
 step s (D.read_w d n m) = dest s d (load s.mem ((s.x n + 4 * s.x m) % modulus) 4)
 step s (D.store_h d n m) = store s ((s.x n + 2 * s.x m) % modulus) 2 (s.x d)
 step s (D.dup d n) = vector s d (build modulus 2 (λ _. s.x n))

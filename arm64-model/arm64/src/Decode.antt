@@ -2,7 +2,7 @@
 -- consumes little-endian 32-bit words. It never consults the encoders.
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 use arm64.Integer as A
 use arm64.Vector as V
@@ -12,6 +12,14 @@ pub data Instruction : Type 0 where
   core : A.Op → Instruction
   lane : V.Op → Instruction
   pair : Bool → ℕ → ℕ → ℕ → Instruction
+  frame_push : ℕ → Instruction
+  frame_pop : ℕ → Instruction
+  sub_imm_w : ℕ → ℕ → ℕ → Instruction
+  movn_w : ℕ → ℕ → Instruction
+  next_byte : ℕ → ℕ → Instruction
+  indirect : ℕ → Instruction
+  xor_v : ℕ → ℕ → ℕ → Instruction
+  add_b : ℕ → ℕ → ℕ → Instruction
   ret : Instruction
   brk : Instruction
   invert16 : ℕ → ℕ → Instruction
@@ -38,7 +46,6 @@ pub data Instruction : Type 0 where
   bit_one : ℕ → ℕ → Instruction
   right_imm : ℕ → ℕ → ℕ → Instruction
   right_x : ℕ → ℕ → ℕ → Instruction
-  sub512 : ℕ → ℕ → Instruction
   bits_11_14 : ℕ → ℕ → Instruction
   cbz : ℕ → ℕ → Instruction
   jump : ℕ → Instruction
@@ -92,9 +99,9 @@ shift w = w / 1024 % 64
 abbrev pub cc : ℕ → ℕ
 cc w = w / 4096 % 16
 
--- Only unsigned comparisons and equality are modeled (C and Z).
+-- Conditional encodings through LE. AL and NV are outside this subset.
 abbrev pub supported : ℕ → Bool
-supported k = cond (ltb k 4) true (cond (eqb k 8) true (eqb k 9))
+supported k = ltb k 14
 
 abbrev pub slot : ℕ → ℕ
 slot w = w / 32768 % 128
@@ -114,6 +121,8 @@ vector w =
     let d = w % 32 in
     let n = w / 32 % 32 in
     let m = w / 65536 % 32 in
+    if matches w 0xffe0fc00 0x6e201c00 then xor_v d n m else
+    if matches w 0xffe0fc00 0x4e208400 then add_b d n m else
     if matches w 0xfffffc00 0xfc676800 then lane (V.load d n) else
     if matches w 0xffe0fc00 0x4e000000 then lane (V.tbl d n m) else
     if matches w 0xfffffc00 0x2f08a400 then lane (V.widen d n) else
@@ -136,6 +145,9 @@ access w =
     let n = w / 32 % 32 in
     let m = w / 65536 % 32 in
     let a = w / 1024 % 32 in
+    if matches w 0xffc07fff 0xa9807bfd && ltb 63 (slot w) then frame_push (8 * (128 - slot w)) else
+    if matches w 0xffc07fff 0xa8c07bfd && ltb (slot w) 64 then frame_pop (8 * slot w) else
+    if matches w 0xfffffc00 0x38401400 && ltb d 31 && ltb n 31 && not (eqb d n) then next_byte d n else
     if matches w 0xffffffff 0xa9bd53f3 then push19 else
     if matches w 0xffffffff 0xa8c353f3 then pop19 else
     if matches w 0xffc00000 0xb9000000 then save_w d n (4 * imm12 w) else
@@ -180,6 +192,7 @@ control w =
     if matches w 0xff000000 0x35000000 then check_w false d (w / 32 % 524288) else
     if matches w 0xfff80000 0x37000000 then bit_one d (w / 32 % 16384) else
     if matches w 0xff000000 0xb4000000 then cbz d (w / 32 % 524288) else
+    if matches w 0xfffffc1f 0xd61f0000 && ltb n 31 then indirect n else
     if matches w 0xfc000000 0x94000000 then call (w % 67108864) else
     if matches w 0xfc000000 0x14000000 then jump (w % 67108864) else
     access w
@@ -228,7 +241,8 @@ single w =
     if matches w 0xfffffc00 0x53017c00 then right_w d n else
     if matches w 0xffe0fc00 0x53007c00 then right_imm d n (k % 32) else
     if matches w 0xffe0fc00 0x9ac02400 then right_x d n (k % 32) else
-    if matches w 0xfffffc00 0x51080000 then sub512 d n else
+    if matches w 0xffc00000 0x51000000 then sub_imm_w d n (imm12 w) else
+    if matches w 0xffe00000 0x12800000 && ltb d 31 then movn_w d (imm16 w) else
     if matches w 0xfffffc00 0xd34b3800 then bits_11_14 d n else
     if matches w 0xfffffc00 0x92403c00 then low d n 65536 else
     if matches w 0xfffffc00 0x12001c00 then low d n 256 else

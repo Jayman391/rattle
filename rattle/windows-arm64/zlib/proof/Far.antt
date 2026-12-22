@@ -28,8 +28,8 @@ region = [
 abbrev pub fetch : ℕ → CPU → CPU
 fetch n s = run n 0x70 region s
 
-abbrev pub entry : Registers → Registers → Memory → Bool → Bool → CPU
-entry r v m z c = record (start 0x70 r m) { v = v; z = z; c = c }
+abbrev pub entry : Registers → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+entry r v m z c neg ov = record (start 0x70 r m) { v = v; z = z; c = c; negative = neg; overflow = ov }
 
 pub record Room (r : Registers) : Type 0 where
     pub space : r 3 + 64 ≤ r 2
@@ -65,11 +65,11 @@ part7 s = fetch 8 (record (part6 s) { pc = 0xd4 })
 abbrev eight : ℕ → ℕ
 eight n = suc (suc (suc (suc (suc (suc (suc (suc n)))))))
 
-dispatch : (r v : Registers) (m : Memory) (z c : Bool) (n : ℕ) → Room r →
-    let s = entry r v m z c in
+dispatch : (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) → Room r →
+    let s = entry r v m z c neg ov in
     fetch (33 + n) s ≡ fetch n (part7 s)
-dispatch r v m z c n room =
-    let s = entry r v m z c in
+dispatch r v m z c neg ov n room =
+    let s = entry r v m z c neg ov in
     let p1 : (part1 s).pc ≡ 0x7c = grind_qf only (room) in
     let p2 : (part2 s).pc ≡ 0x90 = grind_qf only (room) in
     let p3 : (part3 s).pc ≡ 0xb0 = grind_qf only (room) in
@@ -91,12 +91,12 @@ half m p pos d = copy m (p + (pos - d)) (p + pos)
 abbrev batch : Memory → ℕ → ℕ → ℕ → Memory
 batch m p pos d = half (half m p pos d) p (pos + 32) d
 
-effect : (r v : Registers) (m : Memory) (z c : Bool) → Room r →
-    let s = part7 (entry r v m z c) in
+effect : (r v : Registers) (m : Memory) (z c neg ov : Bool) → Room r →
+    let s = part7 (entry r v m z c neg ov) in
     (s.mem ≡ batch m (r 1) (r 3) (r 5)) × (s.x 3 ≡ r 3 + 64) ×
     (s.x 9 ≡ r 2 - (r 3 + 64)) ×
     (s.pc ≡ cond (ltb (r 3 + 64) (r 19)) 0x70 0xf4) × (s.fault ≡ false)
-effect r v m z c room =
+effect r v m z c neg ov room =
     let a : (r 10 + r 3 * 1) % modulus + 0 ≡ r 1 + (r 3 - r 5) = omega in
     let b : (r 1 + r 3 * 1) % modulus + 0 ≡ r 1 + r 3 = omega in
     let e : (r 10 + r 3 * 1) % modulus + 32 ≡ r 1 + (r 3 + 32 - r 5) = omega in
@@ -131,33 +131,33 @@ Done r m n s =
     (view s.mem (r 1) (r 19) ≡ copy_back n (r 5) (view m (r 1) (r 3))) ×
     (s.pc ≡ 0xf4) × (s.fault ≡ false)
 
-loop : (k : ℕ) (r v : Registers) (m : Memory) (z c : Bool) (n : ℕ) →
+loop : (k : ℕ) (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
     Room r → Bytes m → r 3 + n ≡ r 19 → r 19 + 64 ≤ r 2 →
     64 * k < n → n ≤ 64 * suc k →
-    Done r m n (fetch (33 * suc k) (entry r v m z c))
-loop zero r v m z c n space ok end room lo hi =
-    let s = part7 (entry r v m z c) in
-    let e = effect r v m z c space in
+    Done r m n (fetch (33 * suc k) (entry r v m z c neg ov))
+loop zero r v m z c neg ov n space ok end room lo hi =
+    let s = part7 (entry r v m z c neg ov) in
+    let e = effect r v m z c neg ov space in
     let pc : s.pc ≡ 0xf4 = e.3 ∙ grind_qf in
     let result = chunk m (r 1) (r 3) (r 5) n ok space.distance space.prior omega in
-    subst⁻¹ (Done r m n) (dispatch r v m z c 0 space)
+    subst⁻¹ (Done r m n) (dispatch r v m z c neg ov 0 space)
       ((λ i. view (e.0 i) (r 1) (sym end i)) ∙ result, pc, e.4)
-loop (suc k) r v m z c n space ok end room lo hi =
-    let s = part7 (entry r v m z c) in
+loop (suc k) r v m z c neg ov n space ok end room lo hi =
+    let s = part7 (entry r v m z c neg ov) in
     let p = r 1 in let d = r 5 in let pos = r 3 in
-    let e = effect r v m z c space in
+    let e = effect r v m z c neg ov space in
     let pc : s.pc ≡ 0x70 = e.3 ∙ grind_qf in
-    let move : s ≡ entry s.x s.v s.mem s.z s.c = λ i. record s { pc = pc i } in
+    let move : s ≡ entry s.x s.v s.mem s.z s.c s.negative s.overflow = λ i. record s { pc = pc i } in
     let fuel : 33 * suc (suc k) ≡ 33 + 33 * suc k = omega in
-    let path = ap (λ j. fetch j (entry r v m z c)) fuel ∙
-          dispatch r v m z c (33 * suc k) space ∙ ap (fetch (33 * suc k)) move in
+    let path = ap (λ j. fetch j (entry r v m z c neg ov)) fuel ∙
+          dispatch r v m z c neg ov (33 * suc k) space ∙ ap (fetch (33 * suc k)) move in
     let a = preserves m (p + (pos - d)) (p + pos) ok in
     let b : Bytes s.mem = subst⁻¹ Bytes e.0
           (preserves (half m p pos d) (p + (pos + 32 - d)) (p + (pos + 32)) a) in
     let next : Room s.x = record {
           space = omega (e.1); address = space.address; distance = space.distance;
           prior = omega (e.1); neg = space.neg; room = omega (e.1, e.2); src = space.src } in
-    let result = loop k s.x s.v s.mem s.z s.c (n - 64) next b (omega (e.1)) room omega omega in
+    let result = loop k s.x s.v s.mem s.z s.c s.negative s.overflow (n - 64) next b (omega (e.1)) room omega omega in
     let q = chunk m p pos d 64 ok space.distance space.prior omega in
     let first64 : view s.mem p (s.x 3) ≡ copy_back 64 d (view m p pos) =
           (λ i. view (e.0 i) p (e.1 i)) ∙ q in
@@ -166,8 +166,8 @@ loop (suc k) r v m z c n space ok end room lo hi =
 
 pub decoded_far : (r v : Registers) (m : Memory) (n : ℕ) →
     Room r → Bytes m → r 3 + n ≡ r 19 → r 19 + 64 ≤ r 2 → 0 < n →
-    Done r m n (fetch (33 * ((n + 63) / 64)) (entry r v m false false))
+    Done r m n (fetch (33 * ((n + 63) / 64)) (entry r v m false false false false))
 decoded_far r v m n space ok end room positive =
     let k = (n - 1) / 64 in
     let e : (n + 63) / 64 ≡ suc k = omega in
-    rw e (loop k r v m false false n space ok end room omega omega)
+    rw e (loop k r v m false false false false n space ok end room omega omega)
