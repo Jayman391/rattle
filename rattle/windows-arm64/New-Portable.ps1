@@ -39,7 +39,7 @@ try {
         foreach ($file in Get-Item "$root/$pattern") { Add-KitFile $file.FullName }
     }
     foreach ($dir in @(
-        'antt/lib/src','antt/lib/native/src',"$win/examples","$win/model","$win/control",
+        'arm64-model/arm64','antt/lib/src','antt/lib/native/src',"$win/examples","$win/model","$win/control",
         "$win/zlib/llvm","$win/zlib/proof",'rattle/examples/zlib/format/specs',
         'rattle/examples/zlib/format/src','rattle/examples/zlib/lemmas/specs','rattle/third_party/adler2/checksum',
         'rattle/third_party/lean-zip','rattle/examples/zlib/variants/faster/src',

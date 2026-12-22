@@ -7,7 +7,7 @@ from native.Bool use eqb
 from native.List use take, drop
 from std.List use List
 from Rattle.Rows use Memory
-from Rattle.Machine use CPU, run, start, write, load
+from arm64.Machine use CPU, run, start, write, load
 from Rattle.SetCode use body
 from Rattle.Codes use generate, stored, code, turn, Table
 from zlibarm use Registers, modulus, word

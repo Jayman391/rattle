@@ -6,12 +6,14 @@ from native.Bool use eqb, leb, ltb
 from native.List use get_or
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List
-from Rattle.Rows use Memory
-from Rattle.Decode use Instruction, decode
-from zlibarm use Registers, diff, modulus, put, word
-use Rattle.Decode as D
-use Rattle.Simd as V
-use zlibarm as A
+from arm64.Decode use Instruction, decode
+from arm64.Integer use Registers, diff, modulus, put, word
+use arm64.Decode as D
+use arm64.Vector as V
+use arm64.Integer as A
+
+abbrev pub Memory : Type 0
+Memory = ℕ → ℕ
 
 pub record CPU : Type 0 where
   pub pc : ℕ

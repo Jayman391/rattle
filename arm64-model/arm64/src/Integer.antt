@@ -1,0 +1,86 @@
+-- Register arithmetic for the supported A64 integer instructions.
+from Prim.Native.Nat use bit_or, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub modulus : ℕ
+modulus = 18446744073709551616
+
+abbrev pub word : ℕ
+word = 4294967296
+
+-- Only the concrete operations below are certified. All explicit register
+-- operands are X0..X30, and the shifts and immediate fields fit.
+pub data Op : Type 0 where
+  mask16 : ℕ → Op
+  orr_w : ℕ → ℕ → ℕ → ℕ → Op
+  movz_w : ℕ → ℕ → Op
+  movz : ℕ → ℕ → Op
+  movk : ℕ → ℕ → ℕ → Op
+  movw : ℕ → ℕ → Op
+  umulh : ℕ → ℕ → ℕ → Op
+  lsr : ℕ → ℕ → ℕ → Op
+  add_left : ℕ → ℕ → ℕ → ℕ → Op
+  add_right : ℕ → ℕ → ℕ → ℕ → Op
+  add_word : ℕ → ℕ → ℕ → Op
+  add_imm : ℕ → ℕ → ℕ → Op
+  sub : ℕ → ℕ → ℕ → Op
+  subs : ℕ → ℕ → ℕ → Op
+  madd : ℕ → ℕ → ℕ → ℕ → Op
+  msub : ℕ → ℕ → ℕ → ℕ → Op
+
+abbrev pub regs : ℕ → ℕ → ℕ → ℕ
+regs d n m = d + 32 * n + 65536 * m
+
+abbrev pub encode : Op → ℕ
+encode (mask16 d) = 2986443744 + d
+encode (orr_w d n m k) = 704643072 + regs d n m + 1024 * k
+encode (movz_w d k) = 1384120320 + d + 32 * k
+encode (movz d k) = 3531603968 + d + 32 * k
+encode (movk d k h) = 4068474880 + d + 32 * k + 2097152 * h
+encode (movw d m) = 704644064 + d + 65536 * m
+encode (umulh d n m) = 2613083136 + regs d n m
+encode (lsr d n k) = 3544251392 + regs d n k
+encode (add_left d n m k) = 2332033024 + regs d n m + 1024 * k
+encode (add_right d n m k) = 2336227328 + regs d n m + 1024 * k
+encode (add_word d n m) = 2334146560 + regs d n m
+encode (add_imm d n k) = 2432696320 + d + 32 * n + 1024 * k
+encode (sub d n m) = 3405774848 + regs d n m
+encode (subs d n m) = 3942645760 + regs d n m
+encode (madd d n m a) = 2600468480 + regs d n m + 1024 * a
+encode (msub d n m a) = 2600501248 + regs d n m + 1024 * a
+
+abbrev pub words : List Op → List ℕ → List ℕ
+words [] tail = tail
+words (op ∷ ops) tail = encode op ∷ words ops tail
+
+abbrev pub Registers : Type 0
+Registers = ℕ → ℕ
+
+abbrev pub put : Registers → ℕ → ℕ → Registers
+put r d x i = cond (eqb i d) x (r i)
+
+abbrev pub diff : ℕ → ℕ → ℕ
+diff a b = (a + modulus - b) % modulus
+
+abbrev pub step : Registers → Op → Registers
+-- ORR Xd,XZR,#0x8000800080008000 replicates bit 15 in each halfword.
+step r (mask16 d) = put r d (32768 * (1 + 65536 + word + word * 65536))
+step r (orr_w d n m k) = put r d (bit_or ((r m * 2 ^ k) % word) (r n % word))
+step r (movz_w d k) = put r d k
+step r (movz d k) = put r d k
+step r (movk d k h) =
+    let scale = 65536 ^ h in
+    put r d (r d % scale + scale * (k + 65536 * (r d / (scale * 65536))))
+step r (movw d m) = put r d (r m % word)
+step r (umulh d n m) = put r d (r n * r m / modulus)
+step r (lsr d n k) = put r d (r n / 2 ^ k)
+step r (add_left d n m k) = put r d ((r n + r m * 2 ^ k) % modulus)
+step r (add_right d n m k) = put r d ((r n + r m / 2 ^ k) % modulus)
+step r (add_word d n m) = put r d ((r n + r m % word) % modulus)
+step r (add_imm d n k) = put r d ((r n + k) % modulus)
+step r (sub d n m) = put r d (diff (r n) (r m))
+step r (subs d n m) = put r d (diff (r n) (r m))
+step r (madd d n m a) = put r d ((r n * r m + r a) % modulus)
+step r (msub d n m a) = put r d (diff (r a) ((r n * r m) % modulus))

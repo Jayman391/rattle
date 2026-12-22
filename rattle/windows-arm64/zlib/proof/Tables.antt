@@ -11,9 +11,9 @@ from Rattle.Canonical use Canonical, sorted, first, find_symbol
 from Rattle.Find use used, origin, body, lookup, observe, output
 from Rattle.Rows use Memory
 from Rattle.Codes use Table
-from Rattle.Machine use run, load
+from arm64.Machine use run, load
 from zlibarm use Registers, word, modulus
-use Rattle.Machine as M
+use arm64.Machine as M
 
 abbrev bytes : Registers → ℕ → ℕ → ℕ
 bytes f width j = f (j / width) / 256 ^ (j % width) % 256

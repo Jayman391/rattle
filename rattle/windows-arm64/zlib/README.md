@@ -107,8 +107,8 @@ It applies only to the instruction forms in this layout.
 
 ### Instruction-level checks
 
-[Decode](proof/Decode.antt) reads bit fields from ARM64 words.
-[Machine](proof/Machine.antt) fetches an instruction at the current PC,
+[Decode](../../../arm64-model/arm64/src/Decode.antt) reads bit fields from ARM64 words.
+[Machine](../../../arm64-model/arm64/src/Machine.antt) fetches an instruction at the current PC,
 updates registers, C and Z flags and little-endian byte memory, and follows
 the resulting PC. It models packed 128-bit SIMD registers and the instruction
 forms used here. Every linked Adler-32 word must decode.

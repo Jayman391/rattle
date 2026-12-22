@@ -6,7 +6,7 @@ from std.Bool use Bool, cond, false, true
 from native.Bool use eqb, ltb
 from native.Decide use dec_lt
 from Rattle.Rows use Memory, tail, byte_step
-from Rattle.Machine use CPU, run, start
+from arm64.Machine use CPU, run, start
 from Rattle.Layout use tail as body
 from zlibarm use Registers, put, modulus
 use Rattle.Refine as R

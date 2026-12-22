@@ -5,7 +5,7 @@ from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
 from std.Bool use Bool, false
 from Rattle.Rows use Acc, Memory, finish_rows
 from Rattle.Columns use regs, batch, columns, column
-from Rattle.Machine use CPU, run, start
+from arm64.Machine use CPU, run, start
 from Rattle.Refine use iteration, accumulators, scalar
 from Rattle.Kernel use valid
 from zlibarm use Registers, word

@@ -11,8 +11,8 @@ from Rattle.format.specs.Adler32 use adler32
 from Rattle.Rows use Memory
 from Rattle.Dispatch use cap, count
 from Rattle.Kernel use Inv, valid, view, Outcome, ok, trap, exhausted
-from Rattle.Machine use run, start, step
-from Rattle.Decode use decode
+from arm64.Machine use run, start, step
+from arm64.Decode use decode
 from zlibarm use Registers, modulus, put, update_words, encode, pack
 use Rattle.Kernel as K
 use Rattle.Scalar as S

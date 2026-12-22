@@ -7,7 +7,7 @@ from std.Bool use cond, false, true
 from native.Bool use eqb, ltb
 from native.Decide use dec_lt
 from Rattle.Rows use Memory
-from Rattle.Machine use CPU, run, start, load, write
+from arm64.Machine use CPU, run, start, load, write
 from zlibarm use Registers, word, modulus
 
 abbrev pub follow : List ℕ

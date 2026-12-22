@@ -7,10 +7,10 @@ from native.List use get_or
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use refl, ◌≡◌
-from Rattle.Decode use decode, unknown
+from arm64.Decode use decode, unknown
 from Rattle.Kernel use view
 from Rattle.format.specs.Adler32 use adler32
-from Rattle.Machine use CPU, field, load, run, step, start
+from arm64.Machine use CPU, field, load, run, step, start
 from Rattle.Rows use Acc, Memory, accumulate, byte_step, tail
 use Rattle.Frame as F
 use Rattle.Scalar as S

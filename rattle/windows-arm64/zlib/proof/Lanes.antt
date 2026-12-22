@@ -8,7 +8,7 @@ from std.Bool use cond, false
 from std.List use [], ◌∷◌
 from Rattle.Rows use Memory
 from Rattle.Kernel use valid
-from Rattle.Machine use build, field, load, run, start
+from arm64.Machine use build, field, load, run, start
 from Rattle.Packed use unpack
 from Rattle.Simd use Bank, fold_words, collect
 from Rattle.Vector use initial, Reads, inputs

@@ -4,8 +4,8 @@ from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/�
 from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, true, false, ◌&&◌
 from std.List use List, [], ◌∷◌
-use zlibarm as A
-use Rattle.Simd as V
+use arm64.Integer as A
+use arm64.Vector as V
 
 pub data Instruction : Type 0 where
   unknown : Instruction

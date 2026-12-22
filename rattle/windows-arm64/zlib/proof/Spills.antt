@@ -5,7 +5,7 @@ from native.Bool use ltb
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 from Rattle.Rows use Memory
-from Rattle.Machine use CPU, load, run, start, write
+from arm64.Machine use CPU, load, run, start, write
 from zlibarm use Registers, diff, modulus, put
 use Rattle.Frame as F
 

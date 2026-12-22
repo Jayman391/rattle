@@ -5,8 +5,8 @@ from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Path use refl, ◌≡◌
 
-abbrev pub radix : ℕ
-radix = 4294967296
+pub from arm64.Encoding use radix, Op, plus, minus, times, arithmetic, instruction, emit
+from arm64.Encoding use constant, spill, reload, return_lr
 
 -- A byte-addressed stack. Outside the allocated frame there is no permission
 -- to touch memory. Reading a byte before its first store is rejected.
@@ -58,11 +58,6 @@ pub data Result : Type 0 where
   running : Cpu → Result
   returned : ℕ → Result
 
-pub data Op : Type 0 where
-  plus : Op
-  minus : Op
-  times : Op
-
 pub data Instruction : Type 0 where
   invalid : Instruction
   enter : Instruction
@@ -87,11 +82,6 @@ decode w = cond (eqb w 3506455551) enter (
         cond (eqb w 184549408) (alu plus) (
           cond (eqb w 1258291232) (alu minus)
             (cond (eqb w 453016608) (alu times) (decode_data w))))))
-
-abbrev pub arithmetic : Op → ℕ → ℕ → ℕ
-arithmetic plus x y = (x + y) % radix
-arithmetic minus x y = (x + radix - y) % radix
-arithmetic times x y = (x * y) % radix
 
 abbrev pub next : Cpu → Result
 next s = running (record s { pc = s.pc + 4 })
@@ -169,22 +159,14 @@ underflow_rejected = refl
 pub overflow_rejected : valid (bin plus (lit 255) (lit 1)) 0 ≡ false
 overflow_rejected = refl
 
-abbrev pub instruction : Op → ℕ
-instruction plus = 184549408
-instruction minus = 1258291232
-instruction times = 453016608
-
-abbrev pub emit : ℕ → ℕ → ℕ
-emit w rest = w + radix * rest
-
 abbrev pub compile : Expr → ℕ → ℕ → ℕ
-compile (lit n) _ tail = emit (1384120320 + 32 * n) tail
+compile (lit n) _ tail = emit (constant n) tail
 compile (bin op x y) i tail = compile x i (
-    emit (3103785952 + 1024 * i)
-      (compile y (suc i) (emit (3107980257 + 1024 * i) (emit (instruction op) tail))))
+    emit (spill 0 i)
+      (compile y (suc i) (emit (reload 1 i) (emit (instruction op) tail))))
 
 abbrev pub image : Expr → ℕ
-image e = emit 3506455551 (compile e 0 (emit 2432713727 3596551104))
+image e = emit 3506455551 (compile e 0 (emit 2432713727 return_lr))
 
 abbrev pub execute_from : ℕ → ℕ → ℕ → Result
 execute_from code a b = run 256 code (running (record initial { w0 = a; w1 = b }))

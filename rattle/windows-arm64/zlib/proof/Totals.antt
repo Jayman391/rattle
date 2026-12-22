@@ -3,7 +3,7 @@
 from Rattle.lemmas.specs.Base use List, ap, cond, eqb, false, length, ltb, refl, suc, true, zero,
     ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≤◌
 from native.List use take, drop
-from Rattle.Machine use run, start as enter, load, write
+from arm64.Machine use run, start as enter, load, write
 from Rattle.SetCode use body
 from Rattle.Rows use Memory
 from Rattle.Construction use freq, upper, start, offset

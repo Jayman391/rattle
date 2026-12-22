@@ -9,7 +9,7 @@ from native.Decide use dec_lt
 from std.List use List, [], ◌∷◌
 from Rattle.Kernel use view, size, read
 from Rattle.Matches use Bytes, copy, first, before, preserves, join
-from Rattle.Machine use CPU, start, run
+from arm64.Machine use CPU, start, run
 from Rattle.Rows use Memory
 from Rattle.format.specs.Deflate use copy_back
 from zlibarm use Registers, diff, modulus

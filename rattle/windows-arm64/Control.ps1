@@ -15,6 +15,7 @@ function Invoke-ControlBuild([string] $SourcePath, [string] $Dir, [string] $Name
     $program = Get-Content -Raw -LiteralPath "$Dir/program.json" | ConvertFrom-Json
     $project = Get-Content -Raw -LiteralPath "$PSScriptRoot/control/antt-project.json" | ConvertFrom-Json
     $project.mounts.std = '../../../../antt/lib'
+    $project.mounts.arm64 = '../../../../arm64-model/arm64'
     $project.mounts.native = '../../../../antt/lib/native'
     $project.mounts.winarm = '../../model'
     [IO.File]::WriteAllText("$Dir/antt-project.json", ($project | ConvertTo-Json).Replace("`r`n", "`n"))

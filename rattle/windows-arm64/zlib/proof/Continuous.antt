@@ -7,7 +7,7 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.Bool use cond, true, false
 from native.Bool use ltb
 from Rattle.Rows use Memory, Bytes
-from Rattle.Machine use run, start
+from arm64.Machine use run, start
 from Rattle.Refine use seed, saved, memory
 from Rattle.Kernel use valid
 from native.List use length

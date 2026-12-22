@@ -7,7 +7,7 @@ from Rattle.lemmas.specs.Limits use limit, limit-zero, seen, nothing-at
 from Rattle.lemmas.specs.Look use At
 from Rattle.lemmas.specs.Counts use below, place, place-lt
 from Rattle.lemmas.specs.Turn use turn, turn-mod
-from Rattle.Machine use run, start, load
+from arm64.Machine use run, start, load
 from Rattle.Rows use Memory
 from Rattle.Codes use Table
 from Rattle.Find use origin, body, lookup, observe, used, ranked, spec, prefix, output, correct

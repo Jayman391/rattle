@@ -6,9 +6,9 @@ from std.Bool use Bool, cond, true, false, ◌&&◌, not
 from std.Path use refl, ◌≡◌
 from native.Bool use eqb, leb, ltb
 from native.List use length, get_or
-from Rattle.Machine use CPU, run, start, load
+from arm64.Machine use CPU, run, start, load
 from Rattle.Rows use Memory
-from Rattle.Decode use known, instructions
+from arm64.Decode use known, instructions
 from Rattle.Codes use turn
 from Rattle.Construction use upper, start as first, slot, reversed
 from Rattle.format.specs.Deflate use fixed_distances

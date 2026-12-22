@@ -1,0 +1,27 @@
+-- Check compatibility of the small compiler's arithmetic with decoded A64.
+from Prim.Native.Nat use ◌%◌, ◌<◌
+from native.Numerals use unary_clauses
+from std.Path use refl, ◌≡◌
+from std.Bool use true
+from arm64.Integer use word
+from arm64.Encoding use Op, plus, minus, times, arithmetic, instruction, return_lr, compare_regs, set_fp
+from arm64.Machine use CPU, step, dest
+use arm64.Decode as D
+use arm64.Integer as I
+
+pub alu : (op : Op) (s : CPU) → s.x 1 < word → s.x 0 < word →
+    step s (D.decode (instruction op)) ≡ dest s 0 (arithmetic op (s.x 1) (s.x 0))
+alu plus s a b = refl
+alu minus s a b =
+    let e : I.diff (s.x 1) (s.x 0) % word ≡ arithmetic minus (s.x 1) (s.x 0) = omega in
+    λ t. dest s 0 (e t)
+alu times s a b = simp unary_clauses refl
+
+pub frame : D.decode set_fp ≡ D.core (I.add_imm 29 31 0)
+frame = refl
+
+pub compare : D.decode compare_regs ≡ D.cmp_reg_w 1 0
+compare = refl
+
+pub returns : (s : CPU) → step s (D.decode return_lr) ≡ record s { pc = s.x 30; returned = true }
+returns s = refl

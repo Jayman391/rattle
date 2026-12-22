@@ -7,7 +7,7 @@ from std.Bool use cond, false
 from native.Bool use ltb
 from std.List use List, [], ◌∷◌
 from Rattle.format.specs.Bits use msb, from_lsb
-from Rattle.Machine use run, start, load, write
+from arm64.Machine use run, start, load, write
 from Rattle.Rows use Memory
 from zlibarm use Registers, word, modulus, diff
 

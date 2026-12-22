@@ -7,7 +7,7 @@ from native.Bool use leb
 from std.Bool use Bool, cond, false, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
-from Rattle.Machine use load, run, start, write
+from arm64.Machine use load, run, start, write
 from Rattle.Rows use Memory
 from Rattle.format.specs.Parser use ◌==◌
 from zlibarm use Registers, modulus, put

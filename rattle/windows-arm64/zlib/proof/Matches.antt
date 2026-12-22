@@ -8,7 +8,7 @@ from native.List use ext_get_or
 from native.Decide use dec_lt
 from native.Nat use div-div-eq-div-mul, pow-succ'
 from Rattle.Kernel use size, read, view, split
-from Rattle.Machine use field, load, write, CPU, start, run
+from arm64.Machine use field, load, write, CPU, start, run
 from Rattle.Rows use Memory
 from Rattle.format.specs.Deflate use copy_back
 from zlibarm use Registers, modulus

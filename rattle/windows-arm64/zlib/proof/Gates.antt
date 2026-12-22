@@ -13,7 +13,7 @@ from Rattle.Layout use cbz, jump
 from zlibarm use encode, movz_w, pack
 from Rattle.Dispatch use boundary, count
 from Rattle.Layout use guards, paths, tail
-from Rattle.Machine use CPU, load, write, run, start
+from arm64.Machine use CPU, load, write, run, start
 from Rattle.Rows use Memory
 from zlibarm use Registers, modulus, word
 

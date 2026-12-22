@@ -7,8 +7,7 @@ from Rattle.Sums use Totals, eight, eight_rows, next_column, no_column, row
 from std.Path use refl, ◌≡◌
 from zlibarm use modulus, word
 
-abbrev pub Memory : Type 0
-Memory = ℕ → ℕ
+pub from arm64.Machine use Memory
 
 abbrev pub Bytes : Memory → ℕ → Type 0
 Bytes x n = (i : ℕ) → i < n → x i < 256

@@ -15,6 +15,12 @@ $Checker = (Resolve-Path -LiteralPath $Checker).Path
 $Directory = (Resolve-Path -LiteralPath $Directory).Path
 $project = (New-Item -ItemType Directory -Force "$PSScriptRoot/../build/llvm-proof").FullName
 
+# Older builds generated local copies before these modules moved into arm64.
+foreach ($old in 'Decode.antt','Machine.antt') {
+    $generated = Join-Path $project "src/$old"
+    if (Test-Path -LiteralPath $generated -PathType Leaf) { Remove-Item -LiteralPath $generated }
+}
+
 function Write-Source([string]$Path, [string]$Source) {
     [IO.File]::WriteAllText("$project/$Path", $Source.Replace("`r`n", "`n") + "`n")
 }
@@ -30,13 +36,14 @@ Write-Source 'antt-project.json' @'
   "mounts": {
     "std": "../../../../antt/lib",
     "native": "../../../../antt/lib/native",
+    "arm64": "../../../../arm64-model/arm64",
     "zlibarm": "../../zlib/proof"
   },
   "native-extensions": ["nat"]
 }
 '@
 $proofs = 'Address','Rows','Simd','Scalar','Bridge','Dispatch','Kernel','Frame','Layout','Audit',
-    'Decode','Machine','Stored','Refine','Spills','Packed','Vector','Lanes','Flow','Gates','Columns','Residual','Suffix','Native',
+    'Stored','Refine','Spills','Packed','Vector','Lanes','Flow','Gates','Columns','Residual','Suffix','Native',
     'Matches','Far','Copy','Codes','Find','Canonical','Construction','Tables','SetCode','SetLoops','Totals','Lean','Continuous'
 $modules = @('format','checksum','lemmas','Sums') + $proofs + @('Evidence','Samples')
 Write-Source 'src/Lib.antt' (($modules | ForEach-Object { "pub mod $_" }) -join "`n")
@@ -96,7 +103,7 @@ from Rattle.Continuous use Check
 from Rattle.format.specs.Bits use msb, from_lsb
 from Rattle.format.specs.Deflate use fixed_lengths, fixed_distances
 from Rattle.format.specs.Tables use length_bases, length_extras, distance_bases, distance_extras, length_code_order
-from Rattle.Decode use instructions, known
+from arm64.Decode use instructions, known
 from Rattle.Audit use body_safe
 from std.Bool use false, true
 from Rattle.Simd use constants

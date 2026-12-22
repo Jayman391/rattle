@@ -127,6 +127,7 @@ if ($ControlFlow -or ($text -replace '//[^\r\n]*','') -cmatch '#|\b(fn\s+(?!main
 $program = Read-Program $text
 $project = Get-Content -Raw -LiteralPath "$PSScriptRoot/model/antt-project.json" | ConvertFrom-Json
 $project.mounts.std = '../../../../antt/lib'
+$project.mounts.arm64 = '../../../../arm64-model/arm64'
 $project.mounts.native = '../../../../antt/lib/native'
 [IO.File]::WriteAllText("$dir/antt-project.json", ($project | ConvertTo-Json).Replace("`r`n", "`n"))
 $proof = "$dir/src/Lib.antt"

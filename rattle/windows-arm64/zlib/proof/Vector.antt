@@ -6,12 +6,12 @@ from native.Bool use eqb
 from std.Bool use cond
 from native.List use get_or
 from Rattle.Rows use Acc, Memory, one
-from Rattle.Machine use CPU, field, load, run, start
+from arm64.Machine use CPU, field, load, run, start
 from Rattle.Packed use Pack, pack, add, mla, expand, wide, factors, offsets, duplicate, mask
 from Rattle.Simd use Bank, body, words, lane, next
 from Rattle.Sums use row
 from Rattle.Packed use normalize_add, normalize_mla, advanced
-from Rattle.Machine use build
+from arm64.Machine use build
 from zlibarm use Registers, modulus, put, word
 
 pub record Group : Type 0 where

@@ -10,7 +10,7 @@ from Rattle.Kernel use valid
 from Rattle.Lanes use Bases, reads, horizontal
 from Rattle.Vector use initial, iteration, execute
 from Rattle.Simd use Bank, body, init_words, words, next, vectors, fold_words, collect
-from Rattle.Machine use CPU, load, run, start
+from arm64.Machine use CPU, load, run, start
 from Rattle.Packed use duplicate, offsets, mask
 from zlibarm use Registers, modulus, put, word
 

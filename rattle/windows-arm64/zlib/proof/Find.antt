@@ -7,7 +7,7 @@ from native.Bool use leb, ltb, eqb
 from native.Decide use dec_lt
 from std.List use List, [], ◌∷◌, ◌++◌
 from Rattle.Rows use Memory
-from Rattle.Machine use CPU, run, start, write, load
+from arm64.Machine use CPU, run, start, write, load
 from Rattle.Codes use index, invert, find, Table, turn, reversed, merge, byte
 from zlibarm use Registers, put, word, modulus, diff
 
