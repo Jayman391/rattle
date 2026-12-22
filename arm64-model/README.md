@@ -47,6 +47,16 @@ is never executed natively. The generated project remains in
 `arm64-model/build/run`. Use a separate `-Directory` for concurrent runs.
 Pass `-Checker` for an alternate AnTT executable.
 
+## Compare with hardware
+
+Run `./arm64-model/hardware/Test.ps1` on Windows ARM64 with LLVM MinGW.
+The [probe](hardware/probe.s) exercises a stack frame, signed compare,
+branches, W arithmetic and NEON. Its C driver prints the linked words
+and 209 native results (81 boundary pairs and 128 deterministic pairs).
+AnTT runs those words on each pair at a synthetic address and checks
+the result and restored model frame. This tests one function on a
+finite input set. It does not prove the hardware implements the model.
+
 ## Scope
 
 This models selected instruction forms and operand combinations from
