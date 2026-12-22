@@ -38,8 +38,21 @@ try {
     )) {
         foreach ($file in Get-Item "$root/$pattern") { Add-KitFile $file.FullName }
     }
+    # The source checkout has a rattle/antt/lib symlink. In the archive
+    # point the language libraries at the same AnTT sources as the model.
+    foreach ($library in 'language','integers','ieee') {
+        $name = "rattle/logic/semantics/$library/antt-project.json"
+        $project = Get-Content -Raw -LiteralPath "$root/$name" | ConvertFrom-Json
+        $project.mounts.std = '../../../../antt/lib'
+        $project.mounts.native = '../../../../antt/lib/native'
+        $writer = [IO.StreamWriter]::new($zip.CreateEntry($name).Open())
+        try { $writer.Write(($project | ConvertTo-Json).ReplaceLineEndings("`n") + "`n") }
+        finally { $writer.Dispose() }
+    }
     foreach ($dir in @(
         'arm64-model/arm64','arm64-model/arm64-user','arm64-model/arm64-run','arm64-model/hardware',
+        'arm64-model/arm64-mir','rattle/logic/semantics/language/src',
+        'rattle/logic/semantics/integers/src','rattle/logic/semantics/ieee/src',
         'antt/lib/src','antt/lib/native/src',"$win/examples","$win/model","$win/control",
         "$win/zlib/llvm","$win/zlib/proof",'rattle/examples/zlib/format/specs',
         'rattle/examples/zlib/format/src','rattle/examples/zlib/lemmas/specs','rattle/third_party/adler2/checksum',

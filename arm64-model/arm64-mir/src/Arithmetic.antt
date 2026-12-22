@@ -1,0 +1,150 @@
+-- Instruction selection for a strict u8 MIR assignment. Local 1 lives
+-- in W1, local 0 lives in W0 and receives the result.
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌+◌, ◌*◌, ◌<◌
+from native.Bool use ltb
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from RattleLanguage.Options use bind, traverse
+from std.Option use Option, some, none
+from std.Path use ap, sym, ◌∙◌, refl, ◌≡◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Value, int
+from RattleLanguage.Operators use binary_value, exact
+from RattleIntegers.Integer use pos, difference, ◌-ℤ◌
+from arm64.Encoding use Op, plus, minus, times, instruction, arithmetic
+from arm64.Integer use word
+from arm64.Machine use CPU, step, dest
+from arm64.Consistency use alu
+from arm64.Decode use decode
+from winarm use fits
+
+abbrev pub source : Op → M.BinaryOp
+source plus = M.add M.strict
+source minus = M.sub M.strict
+source times = M.mul M.strict
+
+abbrev pub shape : Op → M.Statement
+shape op = M.assign 0 (M.binary (source op) (M.int M.u8) (M.copy 1) (M.copy 0))
+
+abbrev pub select : M.BinaryOp → Option ℕ
+select (M.add M.strict) = some (instruction plus)
+select (M.sub M.strict) = some (instruction minus)
+select (M.mul M.strict) = some (instruction times)
+select _ = none
+
+abbrev pub lower : M.Statement → Option ℕ
+lower (M.assign zero (M.binary op (M.int M.u8) (M.copy (suc zero)) (M.copy zero))) = select op
+lower _ = none
+
+pub emitted : (op : Op) → lower (shape op) ≡ some (instruction op)
+emitted plus = refl
+emitted minus = refl
+emitted times = refl
+
+abbrev pub byte : ℕ → Value
+byte n = int M.u8 (pos n)
+
+pub bounded : (n : ℕ) → exact M.u8 (pos n) ≡ cond (ltb n 256) (some (byte (n % word))) none
+bounded n = grind_qf
+
+abbrev pub semantics : Op → ℕ → ℕ → Option Value
+semantics op x y = binary_value (source op) (byte x) (byte y)
+
+pub subtract : (x y : ℕ) → pos x -ℤ pos y ≡ difference x y
+subtract x zero = grind_qf
+subtract x (suc y) = refl
+
+pub checked_sub : (x y : ℕ) → x < 256 →
+    exact M.u8 (difference x y) ≡ cond (fits minus x y) (some (byte (arithmetic minus x y))) none
+checked_sub x y a = grind_qf
+
+pub agreement : (op : Op) (x y : ℕ) → x < 256 → y < 256 →
+    semantics op x y ≡ cond (fits op x y) (some (byte (arithmetic op x y))) none
+agreement plus x y a b = bounded (x + y)
+agreement minus x y a b = ap (exact M.u8) (subtract x y) ∙ checked_sub x y a
+agreement times x y a b = bounded (x * y)
+
+-- A block repeatedly updates local 0, keeping local 1 unchanged.
+abbrev pub block : List Op → List M.Statement
+block [] = []
+block (op ∷ tail) = shape op ∷ block tail
+
+abbrev pub code : List Op → List ℕ
+code [] = []
+code (op ∷ tail) = instruction op ∷ code tail
+
+pub compiled : (ops : List Op) → traverse lower (block ops) ≡ some (code ops)
+compiled [] = refl
+compiled (op ∷ tail) = λ i. bind (emitted op i) λ w. bind (compiled tail i) λ ws. some (w ∷ ws)
+
+-- Only the fixed, two-local layout above is interpreted here. Delegate
+-- the meaning of each binary operation to Rattle's language semantics.
+abbrev pub evaluate : List M.Statement → Value → Value → Option Value
+evaluate [] x y = some y
+evaluate (M.assign zero (M.binary op (M.int M.u8) (M.copy (suc zero)) (M.copy zero)) ∷ tail) x y =
+    bind (binary_value op x y) (evaluate tail x)
+evaluate _ _ _ = none
+
+abbrev pub safe : List Op → ℕ → ℕ → Bool
+safe [] x y = true
+safe (op ∷ tail) x y = fits op x y && safe tail x (arithmetic op x y)
+
+abbrev pub execute : List ℕ → CPU → CPU
+execute [] s = s
+execute (w ∷ ws) s = execute ws (step s (decode w))
+
+pub closed : (op : Op) (x y : ℕ) → x < 256 → y < 256 → fits op x y ≡ true →
+    arithmetic op x y < 256
+closed plus x y a b h = grind_qf
+closed minus x y a b h = grind_qf
+closed times x y a b h = grind_qf
+
+pub chain : (p q : Bool) (v r : Value) (f : Value → Option Value) →
+    (p ≡ true → f v ≡ cond q (some r) none) →
+    bind (cond p (some v) none) f ≡ cond (p && q) (some r) none
+chain true q v r f h = h refl
+chain false q v r f h = refl
+
+pub preserves : (ops : List Op) (s : CPU) → s.x 1 < 256 → s.x 0 < 256 →
+    evaluate (block ops) (byte (s.x 1)) (byte (s.x 0)) ≡
+      cond (safe ops (s.x 1) (s.x 0)) (some (byte ((execute (code ops) s).x 0))) none
+preserves [] s a b = refl
+preserves (op ∷ tail) s a b =
+    let x = s.x 1 in
+    let y = s.x 0 in
+    let n = arithmetic op x y in
+    let t = dest s 0 n in
+    let f = evaluate (block tail) (byte x) in
+    let ax : s.x 1 < word = omega in
+    let ay : s.x 0 < word = omega in
+    let e = alu op s ax ay in
+    ap (λ m. bind m f) (agreement op x y a b) ∙
+      chain (fits op x y) (safe tail x n) (byte n) (byte ((execute (code tail) t).x 0)) f
+        (λ h. preserves tail t a (closed op x y a b h)) ∙
+      ap (λ u. cond (safe (op ∷ tail) x y) (some (byte ((execute (code tail) u).x 0))) none) (sym e)
+
+-- With the range checks discharged, executing the selected words
+-- gives exactly the MIR value in the result register.
+pub correct : (ops : List Op) (s : CPU) → s.x 1 < 256 → s.x 0 < 256 →
+    safe ops (s.x 1) (s.x 0) ≡ true →
+    evaluate (block ops) (byte (s.x 1)) (byte (s.x 0)) ≡
+      bind (traverse lower (block ops)) (λ ws. some (byte ((execute ws s).x 0)))
+correct ops s a b h =
+    preserves ops s a b ∙
+      (λ i. cond (h i) (some (byte ((execute (code ops) s).x 0))) none) ∙
+      ap (λ m. bind m (λ ws. some (byte ((execute ws s).x 0)))) (sym (compiled ops))
+
+pub answer : evaluate (block [ plus, times ]) (byte 6) (byte 1) ≡ some (byte 42)
+answer = refl
+
+pub overflow : evaluate (block [ plus, minus ]) (byte 255) (byte 1) ≡ none
+overflow = refl
+
+pub underflow : evaluate (block [ minus ]) (byte 1) (byte 2) ≡ none
+underflow = refl
+
+pub reject_mode : lower (M.assign 0 (M.binary (M.add M.wrapping) (M.int M.u8) (M.copy 1) (M.copy 0))) ≡ none
+reject_mode = refl
+
+pub reject_order : lower (M.assign 0 (M.binary (M.sub M.strict) (M.int M.u8) (M.copy 0) (M.copy 1))) ≡ none
+reject_order = refl

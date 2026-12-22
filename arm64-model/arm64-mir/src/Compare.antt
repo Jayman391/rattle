@@ -1,0 +1,82 @@
+-- Unsigned comparison branches, with the same register assignment as Arithmetic.
+from Prim.Native.Nat use ℕ, ◌<◌
+from std.Option use some
+from std.Path use ap, sym, refl, ◌∙◌, ◌≡◌
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Value use bool
+use RattleLanguage.Syntax as M
+from arm64.Encoding use compare_regs, branch
+from arm64.Machine use CPU, step, test, transfer, relative
+from arm64.Decode use decode
+use arm64.Decode as D
+from arm64mir.Arithmetic use byte
+from control use taken
+
+pub data Comparison : Type 0 where
+  eq ne ge lt gt le : Comparison
+
+abbrev pub op : Comparison → M.BinaryOp
+op eq = M.eq
+op ne = M.ne
+op ge = M.ge
+op lt = M.lt
+op gt = M.gt
+op le = M.le
+
+abbrev pub cc : Comparison → ℕ
+cc eq = 0
+cc ne = 1
+cc ge = 2
+cc lt = 3
+cc gt = 8
+cc le = 9
+
+pub decision : (k : Comparison) (x y : ℕ) →
+    binary_value (op k) (byte x) (byte y) ≡ some (bool (taken (cc k) x y))
+decision eq x y = grind_qf
+decision ne x y = grind_qf
+decision ge x y = grind_qf
+decision lt x y = grind_qf
+decision gt x y = grind_qf
+decision le x y = grind_qf
+
+pub flags : (k : Comparison) (s : CPU) → s.x 1 < 256 → s.x 0 < 256 →
+    taken (cc k) (s.x 1) (s.x 0) ≡ test (step s (decode compare_regs)) (cc k)
+flags eq s a b = grind_qf
+flags ne s a b = grind_qf
+flags ge s a b = grind_qf
+flags lt s a b = grind_qf
+flags gt s a b = grind_qf
+flags le s a b = grind_qf
+
+pub agrees : (k : Comparison) (s : CPU) → s.x 1 < 256 → s.x 0 < 256 →
+    binary_value (op k) (byte (s.x 1)) (byte (s.x 0)) ≡
+      some (bool (test (step s (decode compare_regs)) (cc k)))
+agrees k s a b = decision k (s.x 1) (s.x 0) ∙ ap (λ p. some (bool p)) (flags k s a b)
+
+-- The destination is PC-relative to the second instruction. The decision
+-- applies at any displacement once the decoder has checked the branch.
+pub transfer_correct : (k : Comparison) (s : CPU) (w offset : ℕ) →
+    s.x 1 < 256 → s.x 0 < 256 → decode w ≡ D.branch (cc k) offset →
+    let t = step s (decode compare_regs) in
+    step t (decode w) ≡ transfer t (taken (cc k) (s.x 1) (s.x 0)) (relative t.pc offset 524288 4)
+transfer_correct k s w offset a b h =
+    let t = step s (decode compare_regs) in
+    ap (step t) h ∙
+      ap (λ p. transfer t p (relative t.pc offset 524288 4)) (sym (flags k s a b))
+
+pub skip_one : (k : Comparison) → decode (branch (cc k) 1 3) ≡ D.branch (cc k) 2
+skip_one eq = refl
+skip_one ne = refl
+skip_one ge = refl
+skip_one lt = refl
+skip_one gt = refl
+skip_one le = refl
+
+pub back_edge : (k : Comparison) → decode (branch (cc k) 1 0) ≡ D.branch (cc k) 524287
+back_edge eq = refl
+back_edge ne = refl
+back_edge ge = refl
+back_edge lt = refl
+back_edge gt = refl
+back_edge le = refl

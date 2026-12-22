@@ -36,7 +36,8 @@ $reject = "$PSScriptRoot/build/reject"
 Copy-Item -LiteralPath "$PSScriptRoot/build/answer/antt-project.json" -Destination $reject
 foreach ($bad in @(
     $original.Replace('≡ returned (eval source)', '≡ returned 43')
-    $original.Replace('emitted_bytes : machine_code ≡', 'emitted_bytes : machine_code + 1 ≡')
+    $original.Replace('≡ some (byte (eval source))', '≡ some (byte 43)')
+    ($original -creplace 'emitted_bytes : machine_code ≡ [0-9]+', 'emitted_bytes : machine_code ≡ 0')
 )) {
     if ($original -ceq $bad) { throw 'Negative proof test did not change the statement.' }
     [IO.File]::WriteAllText("$reject/src/Lib.antt", $bad)

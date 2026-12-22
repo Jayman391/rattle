@@ -29,6 +29,8 @@ foreach ($name in 'antt','frontend','rt-kernel') {
 $checker = "$PWD/tools/antt.exe"
 & $checker check -j 1 --no-cache ../../arm64-model/arm64/src
 if ($LASTEXITCODE) { throw 'ARM64 core failed to check.' }
+& $checker check -j 1 --no-cache ../../arm64-model/arm64-mir/src
+if ($LASTEXITCODE) { throw 'ARM64 MIR proofs failed to check.' }
 ../../arm64-model/arm64-run/Test.ps1 -Checker $checker
 ../../arm64-model/hardware/Test.ps1 -Checker $checker
 ../../arm64-model/arm64-user/Test.ps1 -Checker $checker

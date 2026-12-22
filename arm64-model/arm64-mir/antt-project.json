@@ -1,0 +1,17 @@
+{
+  "name": "arm64mir",
+  "mounts": {
+    "arm64": "../arm64",
+    "winarm": "../../rattle/windows-arm64/model",
+    "RattleLanguage": "../../rattle/logic/semantics/language",
+    "RattleIntegers": "../../rattle/logic/semantics/integers",
+    "native": "../../antt/lib/native",
+    "std": "../../antt/lib",
+    "control": "../../rattle/windows-arm64/control"
+  },
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
+}

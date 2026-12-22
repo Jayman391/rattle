@@ -1,0 +1,41 @@
+-- Check the expanded expression tree used in arithmetic PE certificates.
+from Prim.Native.Nat use ℕ, suc, ◌<◌
+from std.Bool use true
+from std.Option use Option, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+from RattleLanguage.Value use Value
+from RattleLanguage.Operators use binary_value
+from RattleLanguage.Options use bind
+from winarm use Expr, lit, bin, valid, eval, fits
+from arm64.Encoding use Op, plus, minus, times
+from arm64mir.Arithmetic use source, byte, semantics, agreement
+
+abbrev pub interpret : Expr → Option Value
+interpret (lit n) = some (byte n)
+interpret (bin op l r) =
+    bind (interpret l) λ x. bind (interpret r) λ y. binary_value (source op) x y
+
+pub bounded : (e : Expr) (i : ℕ) → valid e i ≡ true → eval e < 256
+bounded (lit n) i h = grind_qf
+bounded (bin plus l r) i h = grind_qf
+bounded (bin minus l r) i h =
+    let a : valid l i ≡ true = grind_qf in
+    let b = bounded l i a in
+    grind_qf
+bounded (bin times l r) i h = grind_qf
+
+pub value : (op : Op) (l r : Expr) → eval l < 256 → eval r < 256 →
+    fits op (eval l) (eval r) ≡ true →
+    semantics op (eval l) (eval r) ≡ some (byte (eval (bin op l r)))
+value plus l r a b h = agreement plus (eval l) (eval r) a b ∙ grind_qf
+value minus l r a b h = agreement minus (eval l) (eval r) a b ∙ grind_qf
+value times l r a b h = agreement times (eval l) (eval r) a b ∙ grind_qf
+
+pub correct : (e : Expr) (i : ℕ) → valid e i ≡ true → interpret e ≡ some (byte (eval e))
+correct (lit n) i h = refl
+correct (bin op l r) i h =
+    let a : valid l i ≡ true = grind_qf in
+    let b : valid r (suc i) ≡ true = grind_qf in
+    let c : fits op (eval l) (eval r) ≡ true = grind_qf in
+    (λ t. bind (correct l i a t) λ x. bind (correct r (suc i) b t) λ y. binary_value (source op) x y) ∙
+      value op l r (bounded l i a) (bounded r (suc i) b) c

@@ -44,3 +44,14 @@ AnTT model and inspect its output and exit status using
 
 The PE runner covers the small compiler's examples and their console
 adapter. The zlib filters use separate function-level proofs.
+
+Check the proofs for strict byte arithmetic and unsigned comparisons
+against Rattle's MIR operators from the same directory with
+
+```powershell
+./tools/antt.exe check -j 1 --no-cache ../../arm64-model/arm64-mir/src
+```
+
+The instruction-selection proofs assume a fixed assignment of two locals
+to W1 and W0. Arithmetic-only builds also check the expanded expression
+tree against Rattle's strict byte operators using the expression theorem.

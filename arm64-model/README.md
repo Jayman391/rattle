@@ -85,6 +85,45 @@ execution under explicit assumptions. It omits arbitrary DLLs, relocation,
 page protections, unwinding and OS internals. The zlib filters require
 a C runtime and remain outside this loader's supported programs.
 
+## Rattle MIR proofs
+
+Run the instruction-selection proofs from the repository root with
+
+```powershell
+./antt/target/release/antt.exe check -j 1 --no-cache arm64-model/arm64-mir/src
+```
+
+[Arithmetic](arm64-mir/src/Arithmetic.antt) constructs Rattle MIR
+statements of the form `local0 = local1 op local0` for strict `u8`
+addition, subtraction and multiplication. It uses the upstream
+[binary_value](../rattle/logic/semantics/language/src/Operators.antt)
+to evaluate the operators. Local 1 lives in W1 and local 0 in W0.
+Both X registers must initially contain byte values.
+
+- `compiled` proves that selecting instructions for any sequence of
+  these assignments produces the expected words.
+- `preserves` proves that the MIR result is undefined exactly when
+  an intermediate range check fails. The hardware instructions
+  themselves wrap at 32 bits and do not enforce the byte range.
+- `correct` proves that when all checks pass, decoding and executing
+  the selected words leaves the MIR result in register 0.
+
+[Compare](arm64-mir/src/Compare.antt) connects the six unsigned
+comparisons to the Windows control checker's branch decisions and the
+flags after `CMP W1, W0`. It proves the PC update given a decoded
+conditional branch, with concrete forward and backward encoding checks.
+
+[Expressions](arm64-mir/src/Expressions.antt) connects the arithmetic
+compiler's expanded expression trees to the same strict MIR operators.
+For every tree accepted by `winarm.valid` it proves that the two evaluators
+agree. [Build.ps1](../rattle/windows-arm64/Build.ps1) applies this theorem
+to each arithmetic-only program in the generated `mir_value` certificate.
+This covers trees that require spills as well as single operations.
+
+The statement evaluator and selector here are specific to this layout.
+The proofs leave register allocation, control-flow graphs, instruction
+fetch, parsing and the LLVM compilation of zlib outside their scope.
+
 ## Scope
 
 This models selected instruction forms and operand combinations from

@@ -139,13 +139,19 @@ Only a passing candidate is
 promoted to the named executable. The model tracks relative PC, LR, stack frames,
 initialized slots, W0 and W1. It checks the executed path of this program.
 
-The [Windows output adapter](frontend/write.s) is trusted. Its instructions,
+The certificate trusts the [Windows output adapter](frontend/write.s). Its instructions,
 message data, import thunks and Windows itself are outside the certificate.
 The model assumes each adapter call writes the requested message. The adapter
 uses `GetStdHandle` and `WriteFile`, and calls `ExitProcess(256)` on failure
 or a short write. With `-Run` the driver captures stdout and compares the raw
 bytes and exit status with the reference result. The test suite also checks
 the imports and deliberately corrupts two certificate claims.
+
+The separate [ARM64 model](../../arm64-model/README.md#windows-user-processes)
+can execute the linked examples including the adapter and import thunks
+under modeled Windows calls. Its [MIR proofs](../../arm64-model/README.md#rattle-mir-proofs)
+relate strict byte arithmetic and unsigned branch conditions to Rattle's
+operator semantics under a fixed two-register assignment.
 
 ## Arithmetic-only path
 
@@ -188,6 +194,11 @@ that it fits the byte and frame bounds, evaluates to the expected value, and
 that executing the encoded instructions in the model returns that value
 for any incoming W0 and W1. A separate equality checks the exact packed
 integer printed by AnTT against the encoder definition.
+The `mir_value` equality uses the [expression theorem](../../arm64-model/arm64-mir/src/Expressions.antt)
+to check that Rattle's strict `u8` operators give the same value.
+The generated project imports the language semantics, enabling AnTT's
+`nat`, `char` and `string` extensions. This starts at the expanded expression
+tree and assumes the parser and binding substitution produced that tree correctly.
 The driver checks the PE32+ machine type, entry point and every byte of the
 linked `.text` section. With `-Run` it compares the observed Windows exit code
 against the expected value.

@@ -30,7 +30,7 @@ function Read-Program([string] $Text) {
             $left = Read-Expression 0 ($Depth + 1)
             Expect-Token ')'
         } elseif ($token -cmatch '^(0|[1-9][0-9]{0,2})$' -and [int]$token -le 255) {
-            $left = @{ Tree = "(lit $token)"; Value = [int]$token; Slots = 0; Ops = 0 }
+            $left = @{ Tree = "(W.lit $token)"; Value = [int]$token; Slots = 0; Ops = 0 }
         } elseif ($vars.ContainsKey($token)) {
             $left = $vars[$token]
         } else { throw "Expected a u8 literal, bound variable or '(', got '$token'." }
@@ -48,7 +48,7 @@ function Read-Program([string] $Text) {
             $slots = [Math]::Max($left.Slots, 1 + $right.Slots)
             $ops = 1 + $left.Ops + $right.Ops
             if ($slots -gt 4 -or $ops -gt 48) { throw 'Expression exceeds four spill slots or 48 binary operations.' }
-            $left = @{ Tree = "(bin $name $($left.Tree) $($right.Tree))"; Value = $value; Slots = $slots; Ops = $ops }
+            $left = @{ Tree = "(W.bin W.$name $($left.Tree) $($right.Tree))"; Value = $value; Slots = $slots; Ops = $ops }
         }
         return $left
     }
@@ -125,15 +125,26 @@ if ($ControlFlow -or ($text -replace '//[^\r\n]*','') -cmatch '#|\b(fn\s+(?!main
     return
 }
 $program = Read-Program $text
-$project = Get-Content -Raw -LiteralPath "$PSScriptRoot/model/antt-project.json" | ConvertFrom-Json
-$project.mounts.std = '../../../../antt/lib'
-$project.mounts.arm64 = '../../../../arm64-model/arm64'
-$project.mounts.native = '../../../../antt/lib/native'
+$project = @{
+    name = 'ArithmeticCertificate'
+    mounts = @{
+        std = '../../../../antt/lib'
+        winarm = '../../model'
+        arm64mir = '../../../../arm64-model/arm64-mir'
+    }
+    'native-extensions' = @('nat','char','string')
+}
 [IO.File]::WriteAllText("$dir/antt-project.json", ($project | ConvertTo-Json).Replace("`r`n", "`n"))
 $proof = "$dir/src/Lib.antt"
-$model = [IO.File]::ReadAllText("$PSScriptRoot/model/src/Lib.antt")
 $certificate = @"
-$model
+from Prim.Native.Nat use ℕ
+from std.Path use refl, ◌≡◌
+from std.Bool use true
+from std.Option use some
+use winarm as W
+from winarm use Expr, image, valid, eval, execute_from, returned
+from arm64mir.Arithmetic use byte
+from arm64mir.Expressions use correct, interpret
 
 abbrev pub source : Expr
 source = $($program.Tree)
@@ -146,6 +157,9 @@ source_valid = refl
 
 pub source_value : eval source ≡ $($program.Value)
 source_value = refl
+
+pub mir_value : interpret source ≡ some (byte (eval source))
+mir_value = correct source 0 source_valid
 
 pub checked_return : (a b : ℕ) → execute_from machine_code a b ≡ returned (eval source)
 checked_return a b = refl
