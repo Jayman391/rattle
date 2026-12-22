@@ -80,7 +80,7 @@ def pe_relocations():
 moved = {at for at, _ in elf_relocations()}; variables = [(s[0], s[0] + s[1], s[2]) for s in symbols if s[0] >= DATA]
 bss = next((x["sh_addr"] for x in linux.iter_sections() if x.name == ".bss"), DATA_END)
 ends = [(DATA, DATA, "")] + sorted(variables + [(DATA_END, bss, "")]) + [(max(v[1] for v in variables),) * 2 + ("",)]
-variables = sorted(variables + [(p[1], q[0], f"(no name, at {p[1]:#x})") for p, q in zip(ends, ends[1:]) if p[1] < q[0]]); forth = {}
+variables = sorted(variables + [(p[1], q[0], f"(no name, at {p[1]:#x})") for p, q in zip(ends, ends[1:]) if p[1] < q[0]]); forth, constants = {}, {}
 def variable(a, b):
     """The same place in the same variable, which has to have the same value at the start, but for its addresses, which are compared below."""
     found = next((v for v in variables if v[0] <= a < v[1]), None)
@@ -94,14 +94,15 @@ def variable(a, b):
         if start + k in moved: p[k:k + 8] = q[k:k + 8] = bytes(8)
     if p != q or size < end - start and any(pe_bytes(there + max(size, 0), min(end - start - max(size, 0), 1 << 16))): return False
     forth[start] = there; return True
+RODATA = next(((x["sh_addr"], x["sh_addr"] + x["sh_size"]) for x in linux.iter_sections() if x.name == ".rodata"), (0, 0))
 def matches(a, b):
     """Equal constants, or the same variable."""
     if a >= DATA: return variable(a, b)
-    # A constant without a name goes up to the next one that something leads to.
-    k = bisect.bisect_right(reached, a); end = min([x["sh_addr"] + x["sh_size"] for x in linux.iter_sections() if x["sh_addr"] <= a < x["sh_addr"] + x["sh_size"]] + reached[k:k + 1])
-    return elf_bytes(a, end - a) == pe_bytes(b, end - a)
+    # How far it goes is known when all of them are.
+    if a in constants: return constants[a] == b
+    if not RODATA[0] <= a < RODATA[1] or not sections[".rdata"][0] <= b < sections[".rdata"][1] or elf_bytes(a, 1) != pe_bytes(b, 1): return False
+    constants[a] = b; return True
 starts = [f[0] for f in functions]
-reached = sorted({at + end + struct.unpack_from("<i", code, h)[0] for at, (code, answers) in codes.items() for holes in answers for h, end in holes})
 def owner(a): k = bisect.bisect_right(starts, a) - 1; return functions[k] if k >= 0 and a < functions[k][0] + functions[k][1] else None
 def leads(a, b):
     """Whether two addresses are of the same item, or None if that has other code in the system layer."""
@@ -139,15 +140,20 @@ for at, size, name, _ in named + between:
     why = "differs"
     for holes in answers(at):
         if not alike(codes[at][0], pe_bytes(place[at], size), holes): continue
-        before = forth.copy(); why = called(at, size, holes)
+        before = forth.copy(), constants.copy(); why = called(at, size, holes)
         if why is None or why.startswith("calls"): break
-        forth = before
+        forth, constants = before
     if name.startswith("(no name") and why and not why.startswith("calls"): k = table(at, size); why = None if k is None else f"differs at {k}"
     (same if why is None else layer if why.startswith("calls") else other).append((name, why))
 ours, theirs = elf_relocations(), pe_relocations()
 if len(ours) != len(theirs): other.append(("the addresses in variables", f"{len(ours)} and {len(theirs)}"))
 for (a, to), (b, there) in zip(ours, theirs):
     if not variable(a, b) or leads(to, there) is False: other.append((f"the address at {a:#x}", f"{to:#x} and {there:#x}"))
+# A constant goes up to the next one that something leads to, or to the end of its section.
+reached = sorted(constants)
+for a, n in zip(reached, reached[1:] + [None]):
+    end = min([x["sh_addr"] + x["sh_size"] for x in linux.iter_sections() if x["sh_addr"] <= a < x["sh_addr"] + x["sh_size"]] + ([n] if n else []))
+    if elf_bytes(a, end - a) != pe_bytes(constants[a], end - a): other.append((f"the constant at {a:#x}", "differs"))
 # The runtime's own have the size that it gives them.
 its = [n for start, _, n in variables if start in forth and n.startswith("_") and "::" not in n and "." not in n]
 used = sorted((there, there + (1 if n in its else end - start)) for start, end, n in variables if start in forth for there in [forth[start]])
