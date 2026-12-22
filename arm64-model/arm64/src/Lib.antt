@@ -5,3 +5,4 @@ pub mod Decode
 pub mod Machine
 pub mod Consistency
 pub mod Examples
+pub mod Program

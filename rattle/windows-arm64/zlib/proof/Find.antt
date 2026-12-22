@@ -3,7 +3,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 from std.Bool use Bool, cond, false, true
-from native.Bool use leb, ltb, eqb
+from native.Bool use leb, ltb
 from native.Decide use dec_lt
 from std.List use List, [], ◌∷◌, ◌++◌
 from Rattle.Rows use Memory

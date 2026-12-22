@@ -30,6 +30,23 @@ machine directly. The portable kit includes the shared sources.
 FP/LR stack writeback, byte addressing, indirect branches and 16-lane
 byte addition and exclusive OR. The conditional forms cover EQ through LE.
 
+## Execute a flat binary
+
+```powershell
+./arm64-model/arm64-run/Run.ps1 ./program.bin -Base 4096 -Fuel 4096
+./arm64-model/arm64-run/Test.ps1
+```
+
+[Run.ps1](arm64-run/Run.ps1) reads little-endian 32-bit instruction words
+and asks AnTT to normalize [Program.execute](arm64/src/Program.antt).
+Code starts at the aligned base. Initial data and registers are zero
+except for SP (1 MiB) and a sentinel link register. Nested returns
+resume execution. A return to the sentinel reports W0, SP, FP and LR.
+A bad fetch, unsupported word, BRK or timeout is an error. The input
+is never executed natively. The generated project remains in
+`arm64-model/build/run`. Use a separate `-Directory` for concurrent runs.
+Pass `-Checker` for an alternate AnTT executable.
+
 ## Scope
 
 This models selected instruction forms and operand combinations from
