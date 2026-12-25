@@ -169,6 +169,7 @@ cargo_build_script(
                 "ide",
                 "judge",
                 "matches",
+                "process-sys",
                 "refiner",
                 "tactics",
                 "terms",
