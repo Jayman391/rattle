@@ -1,0 +1,76 @@
+-- Continuous fetch from the linked image with arbitrary input bytes.
+-- Input, stack, incoming registers and the constant pool have the same
+-- placement as Refine.replay. No intermediate states are supplied.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from std.List use List, []
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Bool use cond, true, false
+from native.Bool use ltb
+from Rattle.Rows use Memory, Bytes
+from arm64.Machine use run, start
+from Rattle.Refine use seed, saved, memory
+from Rattle.Kernel use valid
+from native.List use length
+from Rattle.Frame use preserved
+from Rattle.Native use chunk, chunk_ok
+from Rattle.Residual use residual
+from Rattle.Suffix use last
+from native.Nat use mul_comm
+from Rattle.Bridge use loaded, adler_finish
+from Rattle.checksum.specs use byte
+from Rattle.format.specs.Adler32 use adler32
+from zlibarm use Registers, checksum, put, word
+
+abbrev regs : ℕ → Registers
+regs n = put (put (put (put seed 0 65536) 1 n) 30 88) 31 131072
+
+abbrev input : ℕ → Memory → Memory
+input table m p = cond (ltb p table) (m (p - 65536)) (memory table p)
+
+abbrev pub returned : ℕ → ℕ → List ℕ → ℕ → Memory → ℕ → Type 0
+returned pc table code n m value =
+    let s = run 10000 pc code (record (start pc (regs n) (input table m)) { v = λ i. seed (32 + i) }) in
+    (s.x 0 ≡ value) × (s.returned ≡ true) × (s.fault ≡ false) ×
+    (s.pc ≡ 88) × (s.x 31 ≡ 131072) × (saved s ≡ preserved seed)
+
+-- Match MADD's operand order so the full machine run and the region
+-- proof can share the same arithmetic for arbitrary byte values.
+abbrev initial : ℕ → Registers
+initial n = put (put (put (put (put (regs n) 8 1) 11 0) 12 65521) 13 n) 1 n
+
+abbrev pair : ℕ → ℕ × ℕ → Registers
+pair n a = put (put (initial n) 15 a.0) 14 a.1
+
+abbrev mixed : Memory → ℕ → ℕ × ℕ
+mixed x n =
+    let w = n / 8 in
+    let a = residual x w (w / 8) (w % 8) in
+    last x n (a.all % word, (a.above * w + a.left) % word)
+
+mix : (x : Memory) (n : ℕ) → mixed x n ≡ chunk x n
+mix x n =
+    let w = n / 8 in
+    let a = residual x w (w / 8) (w % 8) in
+    ap (last x n) (λ i. (a.all % word, (mul_comm a.above w i + a.left) % word))
+
+abbrev pub expected : ℕ → Memory → ℕ
+expected n m = checksum (pair n (mixed m n))
+
+pub exact : (xs : List ℕ) (n : ℕ) → Bytes (byte xs) (length xs) → length xs ≡ n → n ≤ 4096 →
+    expected n (byte xs) ≡ adler32 xs
+exact xs n a e h =
+    let b = adler_finish (initial n) false [] xs omega omega refl h refl (sym e) refl a in
+    let k : valid (byte xs) 0 n = λ i hi. a (0 + i) (omega e) in
+    let q : pair n (chunk (byte xs) n) ≡ loaded (initial n) xs =
+        ap (pair n) (chunk_ok (byte xs) n h k) ∙
+        ap (λ j. pair n (Rattle.Scalar.chunk (byte xs) j)) (sym e) in
+    ap (λ v. checksum (pair n v)) (mix (byte xs) n) ∙ ap checksum q ∙ b.1
+
+abbrev pub Check : ℕ → ℕ → List ℕ → ℕ → Type 0
+Check pc table code n = (m : Memory) → returned pc table code n m (expected n m)
+
+pub result : (pc table : ℕ) (code : List ℕ) (n : ℕ) → Check pc table code n →
+    (xs : List ℕ) → Bytes (byte xs) (length xs) → length xs ≡ n → n ≤ 4096 →
+    returned pc table code n (byte xs) (adler32 xs)
+result pc table code n proof xs ok size limit =
+    let h = proof (byte xs) in (h.0 ∙ exact xs n ok size limit, h.1, h.2, h.3, h.4, h.5)

@@ -1,0 +1,172 @@
+-- Instruction-level results for the A64 words. Entry offsets in this
+-- module are byte offsets, including when a block starts in mid-function.
+from Prim.Native.Nat use suc, ℕ, ◌≤◌, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.Nat use mul-mod
+from native.List use get_or
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from arm64.Decode use decode, unknown
+from Rattle.Kernel use view
+from Rattle.format.specs.Adler32 use adler32
+from arm64.Machine use CPU, field, load, run, step, start
+from Rattle.Rows use Acc, Memory, accumulate, byte_step, tail
+use Rattle.Frame as F
+use Rattle.Scalar as S
+from Rattle.Simd use constants
+use Rattle.Simd as V
+from zlibarm use Registers, bound_words, bound_correct, modulus, put, word
+use zlibarm as A
+
+pub unsupported_condition : decode 0x5400000e ≡ unknown
+unsupported_condition = refl
+
+pub rejected : decode 0 ≡ unknown
+rejected = refl
+
+-- Fetch by PC, including RET X30, for any incoming register state.
+abbrev pub leaf : Registers → CPU
+leaf r = run 8 0 bound_words (start 0 r (λ _. 0))
+
+pub bound : (r : Registers) → 2 * r 0 < modulus →
+    ((leaf r).x 0 ≡ 6 + r 0 + 5 * (r 0 / 65535 + 1)) ×
+    ((leaf r).pc ≡ r 30) × ((leaf r).returned ≡ true) × ((leaf r).fault ≡ false)
+bound r h = (bound_correct r h, refl, refl, refl)
+
+-- Decode and execute +0x80 through B.EQ at +0xd4. The destination
+-- comparison relates the CPU's Z flag to the block model's result test.
+pub update : (r : Registers) (m : Memory) → r 1 < modulus → r 13 < modulus →
+    let s = run 22 128 A.update_words (start 128 r m) in
+    (s.x ≡ A.updated r) × (s.mem ≡ m) × (s.fault ≡ false) ×
+    (s.pc ≡ A.destination r false)
+update r m h k = (refl, refl, refl, grind_qf)
+
+pub pack : (r : Registers) (m : Memory) →
+    let s = run 22 128 A.update_words (start 128 r m) in
+    (step s (decode (A.encode A.pack))).x 0 ≡ A.checksum r
+pack r m = refl
+
+-- One complete 36-instruction scalar column, including eight LDRBs
+-- and the post-decrement B.NE. X6 counts columns already vectorized.
+abbrev pub reads : Registers → Memory → Memory
+reads r m j = m ((r (get_or [ 22, 15, 16, 17, 2, 3, 4, 5 ] j 0) + r 6) % modulus)
+
+abbrev pub accumulators : Registers → Acc
+accumulators r = record { all = r 20; above = r 19; left = r 7 }
+
+abbrev pub iteration : Registers → Memory → CPU
+iteration r m = run 36 0x354 (S.words S.body) (start 0x354 r m)
+
+pub pointers : (r : Registers) (m : Memory) →
+    let s = iteration r m in
+    (s.x 22 ≡ (r 22 + 1) % modulus) × (s.x 15 ≡ (r 15 + 1) % modulus) ×
+    (s.x 16 ≡ (r 16 + 1) % modulus) × (s.x 17 ≡ (r 17 + 1) % modulus) ×
+    (s.x 2 ≡ (r 2 + 1) % modulus) × (s.x 3 ≡ (r 3 + 1) % modulus) ×
+    (s.x 4 ≡ (r 4 + 1) % modulus) × (s.x 5 ≡ (r 5 + 1) % modulus)
+pointers r m = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub scalar : (r : Registers) (m : Memory) (w k i : ℕ) →
+    k ≤ i → i < w → w ≤ 512 →
+    r 6 ≡ k → r 21 ≡ (word - k) % word → r 23 ≡ w + k - i →
+    let s = iteration r m in
+    let a = accumulate (reads r m) (accumulators r) (w - i) in
+    (s.x 20 ≡ a.all % word) × (s.x 19 ≡ a.above % word) ×
+    (s.x 7 ≡ a.left % word) × (s.x 23 ≡ w + k - suc i) ×
+    (s.pc ≡ cond (eqb (suc i) w) 0x3e4 0x354) × (s.fault ≡ false)
+scalar r m w k i start_at within small offset weight count =
+    let b = reads r m in
+    let total = b 1 + b 0 + b 2 + b 3 + b 4 + b 5 + b 6 + b 7 in
+    let d : (r 21 + r 23) % word ≡ w - i = omega in
+    let sum : (iteration r m).x 10 ≡ total % word = omega in
+    let narrow : total % word * (w - i) % word ≡ total * (w - i) % word =
+          grind_qf (mul-mod total (w - i) word) in
+    (omega, omega, rw (d, sum) omega, omega, grind_qf, refl)
+
+both : (a b : ℕ × ℕ) → a.0 ≡ b.0 → a.1 ≡ b.1 → a ≡ b
+both a b x y = λ i. (x i, y i)
+
+abbrev sums : Registers → ℕ × ℕ
+sums r = (r 15, r 14)
+
+-- The single-byte tail counts down in X3. X16 is an offset.
+pub single : (r : Registers) (m : Memory) → r 0 + r 16 < modulus → 0 < r 3 → r 3 < modulus →
+    let s = run 6 0x424 (S.tail_words S.singles) (start 0x424 r m) in
+    (sums s.x ≡ byte_step (sums r) (m (r 0 + r 16))) ×
+    (s.x 16 ≡ (r 16 + 1) % modulus) × (s.x 3 ≡ r 3 - 1) ×
+    (s.pc ≡ cond (eqb (r 3) 1) 0x43c 0x424) × (s.fault ≡ false)
+single r m h k l =
+    let e : (r 0 + r 16) % modulus ≡ r 0 + r 16 = omega in
+    (rw e (both _ _ omega omega), refl, omega, grind_qf, refl)
+
+-- X16 points at the second byte. End at the conditional back edge.
+-- The following unconditional jump is a separate basic block.
+pub four : (r : Registers) (m : Memory) (p : ℕ) → r 16 ≡ suc p → p + 3 < modulus →
+    let s = run 15 0x450 (S.tail_words S.four) (start 0x450 r m) in
+    (sums s.x ≡ tail m p (sums r) 4) ×
+    (s.x 16 ≡ (r 16 + 4) % modulus) ×
+    (s.pc ≡ cond (eqb ((r 17 + 4) % modulus) 0) 0x48c 0x450) × (s.fault ≡ false)
+four r m p h k =
+    let a : A.diff (r 16) 1 ≡ p = omega in
+    let b : (r 16 + 0) % modulus ≡ suc p = omega in
+    let c : (r 16 + 1) % modulus ≡ suc (suc p) = omega in
+    let d : (r 16 + 2) % modulus ≡ suc (suc (suc p)) = omega in
+    (rw (a, b, c, d) (both _ _ omega omega), refl, grind_qf, refl)
+
+-- Use the PE virtual addresses for both instruction fetch and ADRP/LDR.
+-- The input and private stack are synthetic, disjoint from the PE.
+abbrev pub memory : ℕ → Memory
+memory table p = cond (ltb p table) ((p - 65536 + 65) % 256)
+    (get_or constants ((p - table) / 4) 0 / 256 ^ (p % 4) % 256)
+
+-- Distinct nonzero values exercise every byte of the saved registers.
+abbrev pub seed : Registers
+seed i = 0x1122334455667700 + i
+
+abbrev pub replay : ℕ → ℕ → List ℕ → ℕ → CPU
+replay pc table code n =
+    let r = put (put (put (put seed 0 65536) 1 n) 30 88) 31 131072 in
+    run 10000 pc code (record (start pc r (memory table)) { v = λ i. seed (32 + i) })
+
+abbrev pub saved : CPU → List ℕ
+saved s = F.preserved (λ i. cond (ltb i 32) (s.x i) (s.v (i - 32) % modulus))
+
+abbrev pub matches : List ℕ → List ℕ → Bool
+matches [] [] = true
+matches (a ∷ xs) (b ∷ ys) = eqb a b && matches xs ys
+matches _ _ = false
+
+abbrev pub agrees : ℕ → ℕ → List ℕ → ℕ → Bool
+agrees pc table code n =
+    let s = replay pc table code n in
+    s.returned && not s.fault && eqb (s.x 31) 131072 && eqb s.pc 88 &&
+      matches (saved s) (F.preserved seed) &&
+      eqb (s.x 0) (adler32 (view (memory table) 65536 n))
+
+-- SIMD loop control uses the compare after X7 advances. The vector
+-- operations through MLA and ADD preserve those flags.
+pub vector_branch : (r v : Registers) (m : Memory) →
+    let s = run 63 0x220 (V.words V.body) (record (start 0x220 r m) { v = v }) in
+    (s.x 7 ≡ (r 7 + 8) % modulus) × (s.mem ≡ m) × (s.fault ≡ false) ×
+    (s.pc ≡ cond (eqb (r 6) ((r 7 + 8) % modulus)) 0x31c 0x220)
+vector_branch r v m = (refl, refl, refl, grind_qf)
+
+-- The first LDR D and the two TBL instructions expand its low
+-- and high halves with the constant masks at pool offsets 80 and 64.
+abbrev pub shuffled : Registers → Memory → Registers
+shuffled r m =
+    let v = put (put (λ _. 0) 4 (load (memory 0) 64 16)) 5 (load (memory 0) 80 16) in
+    (run 6 0x220 (V.words V.body) (record (start 0x220 r m) { v = v })).v
+
+pub shuffle : (r : Registers) (m : Memory) →
+    let v = shuffled r m in
+    let x = load m ((r 0 + r 7) % modulus) 8 in
+    (field (v 26) word 0 ≡ field x 256 0) ×
+    (field (v 26) word 1 ≡ field x 256 1) ×
+    (field (v 26) word 2 ≡ field x 256 2) ×
+    (field (v 26) word 3 ≡ field x 256 3) ×
+    (field (v 27) word 0 ≡ field x 256 4) ×
+    (field (v 27) word 1 ≡ field x 256 5) ×
+    (field (v 27) word 2 ≡ field x 256 6) ×
+    (field (v 27) word 3 ≡ field x 256 7)
+shuffle r m = omega

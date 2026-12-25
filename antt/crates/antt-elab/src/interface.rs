@@ -17,7 +17,27 @@ pub use antt_formats::archive::listed;
 use antt_formats::archive::{AGAIN, places, summed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::FileExt as _;
+#[cfg(windows)]
+trait ReadAt {
+    fn read_exact_at(&self, buf: &mut [u8], at: u64) -> std::io::Result<()>;
+}
+#[cfg(windows)]
+impl ReadAt for std::fs::File {
+    fn read_exact_at(&self, mut buf: &mut [u8], mut at: u64) -> std::io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        while !buf.is_empty() {
+            let n = self.seek_read(buf, at)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            at += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+}
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 

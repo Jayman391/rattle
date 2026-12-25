@@ -1,0 +1,209 @@
+-- The 63-word AdvSIMD loop at kernel_adler32 + 0x220.
+-- Lanes are unsigned naturals. For S-lane adds and MLA we keep exact
+-- representatives until reduction modulo 2^32 (see Rows.finish_rows).
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.Rows use Acc, Memory, acc_eq, column, columns, empty, one
+from Rattle.Sums use row
+from native.Bool use eqb, ltb
+from std.Bool use cond
+from std.List use List, [], foldl, ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+pub from arm64.Vector use Op, load, tbl, widen, plus, plus_d, minus_d, unzip, wide, mla, bump, compare, again, encode
+
+abbrev pub body : List Op
+body = [
+    load 26 0, load 28 15, load 30 16, load 8 17,
+    tbl 27 26 4, tbl 26 26 5, tbl 29 28 4, tbl 28 28 5,
+    widen 30 30, load 10 2, widen 8 8, load 12 3, widen 10 10, load 14 4,
+    widen 12 12, load 0 5, widen 14 14, widen 0 0, bump, compare,
+    plus 28 28 26, plus 29 29 27, plus 25 25 27, plus 22 22 26,
+    minus_d 26 16 20, minus_d 27 16 21, plus_d 21 21 6, plus_d 20 20 6,
+    wide 31 29 30 1, wide 30 28 30 0, plus 22 22 28, plus 25 25 29,
+    minus_d 28 16 23, minus_d 29 16 24, unzip 26 26 27, plus_d 23 23 6, plus_d 24 24 6,
+    wide 9 30 8 0, wide 8 31 8 1, plus 25 25 31, plus 22 22 30, unzip 28 28 29,
+    wide 11 8 10 1, wide 10 9 10 0, plus 22 22 9, plus 25 25 8,
+    wide 13 10 12 0, wide 12 11 12 1, plus 25 25 11, plus 22 22 10,
+    wide 15 12 14 1, wide 14 13 14 0, plus 22 22 13, plus 25 25 12,
+    wide 1 14 0 0, wide 0 15 0 1, plus 25 25 15, plus 22 22 14,
+    mla 7 0 28, mla 19 1 26, plus 18 0 18, plus 17 1 17, again
+  ]
+
+abbrev pub words : List Op → List ℕ
+words [] = []
+words (op ∷ ops) = encode op ∷ words ops
+
+-- Row bases held by X0,X15,X16,X17,X2..X5. X7 is the column index.
+abbrev pub index : ℕ → ℕ
+index n = cond (eqb n 0) 0 (cond (ltb n 6) (n + 2) (n - 14))
+
+abbrev pub Vectors : Type 0
+Vectors = ℕ → ℕ → ℕ
+
+abbrev pub put : Vectors → ℕ → Memory → Vectors
+put v d f k = cond (eqb k d) f (v k)
+
+-- The first four constants are pairs of 64-bit lane numbers (Q24,
+-- Q23, Q2 and Q3). A TBL mask word has three out-of-range indices
+-- (255) and one index into the 8-byte load, in little endian order.
+abbrev pub mask : ℕ → ℕ → ℕ
+mask m j = 4294967040 + cond (eqb m 4) 4 0 + j
+
+abbrev pub constants : List ℕ
+constants = [
+    6, 0, 7, 0, 4, 0, 5, 0, 2, 0, 3, 0, 0, 0, 1, 0,
+    mask 4 0, mask 4 1, mask 4 2, mask 4 3, mask 5 0, mask 5 1, mask 5 2, mask 5 3
+  ]
+
+-- STR Q0,[SP,#16], MOV W12,#8, DUP V6.2D,X12, STR Q0,[SP].
+abbrev pub setup : List ℕ
+setup = [ 1031800800, 1384120588, 1309150598, 1031799776 ]
+
+-- LDP, DUP, zero accumulators, round down width and copy Q3,Q2.
+abbrev pub init_words : List ℕ
+init_words = [
+    2906678263, 1309150672, 2854159335, 1862329351, 1862329361, 1862329362,
+    2457672134, 1862329366, 1319312500, 1319246933, 1862329369, 1862329363
+  ]
+
+-- TBL with the two verified masks picks bytes 4..7 or 0..3, inserting
+-- three zero bytes after each. USHLL #0 changes only the lane width.
+-- UZP1 takes the low words of differences in 1..512.
+abbrev pub step : Memory → ℕ → ℕ → Vectors → Op → Vectors
+step x w i v (load d n) = put v d (λ j. row x w (index n) (i + j))
+step x w i v (tbl d n m) = put v d (λ j. v n (mask m j % 256))
+step x w i v (widen d n) = put v d (v n)
+step x w i v (plus d n m) = put v d (λ j. v n j + v m j)
+step x w i v (plus_d d n m) = put v d (λ j. v n j + v m j)
+step x w i v (minus_d d n m) = put v d (λ j. v n j - v m j)
+step x w i v (unzip d n m) = put v d (λ j. v (cond (ltb j 2) n m) (j % 2))
+step x w i v (wide d n m hi) = put v d (λ j. v n j + v m (4 * hi + j))
+step x w i v (mla d n m) = put v d (λ j. v d j + v n j * v m j)
+step _ _ _ v bump = v
+step _ _ _ v compare = v
+step _ _ _ v again = v
+
+abbrev pub Bank : Type 0
+Bank = ℕ → Acc
+
+abbrev pub initial : Bank → ℕ → ℕ → Vectors
+initial a w i =
+    let v = put (λ _ _. 0) 6 (λ _. 8) in
+    let v = put v 16 (λ _. w) in
+    let v = put v 20 (λ j. i + j) in
+    let v = put v 21 (λ j. i + (2 + j)) in
+    let v = put v 23 (λ j. i + (4 + j)) in
+    let v = put v 24 (λ j. i + (6 + j)) in
+    let v = put v 17 (λ j. (a j).all) in
+    let v = put v 18 (λ j. (a (4 + j)).all) in
+    let v = put v 22 (λ j. (a j).above) in
+    let v = put v 25 (λ j. (a (4 + j)).above) in
+    let v = put v 19 (λ j. (a j).left) in
+    put v 7 (λ j. (a (4 + j)).left)
+
+abbrev pub read : Vectors → Bank
+read v j =
+    let k = j % 4 in
+    let lo = ltb j 4 in
+    record { all = v (cond lo 17 18) k; above = v (cond lo 22 25) k; left = v (cond lo 19 7) k }
+
+abbrev pub execute : Memory → ℕ → ℕ → Bank → Vectors
+execute x w i a = foldl (step x w i) (initial a w i) body
+
+abbrev pub next : Memory → ℕ → ℕ → Bank → Bank
+next x w i a = read (execute x w i a)
+
+-- Each case reduces the actual operation list on symbolic memory and
+-- arbitrary incoming lane sums. No input bytes are enumerated.
+pub lane : (x : Memory) (w i : ℕ) (a : Bank) (j : ℕ) → j < 8 →
+    next x w i a j ≡ column x w (i + j) (a j)
+lane x w i a zero h = one x w (i + 0) (a 0)
+lane x w i a (suc zero) h = one x w (i + 1) (a 1)
+lane x w i a (suc (suc zero)) h = one x w (i + 2) (a 2)
+lane x w i a (suc (suc (suc zero))) h = one x w (i + 3) (a 3)
+lane x w i a (suc (suc (suc (suc zero)))) h = one x w (i + 4) (a 4)
+lane x w i a (suc (suc (suc (suc (suc zero))))) h = one x w (i + 5) (a 5)
+lane x w i a (suc (suc (suc (suc (suc (suc zero)))))) h = one x w (i + 6) (a 6)
+lane x w i a (suc (suc (suc (suc (suc (suc (suc zero))))))) h = one x w (i + 7) (a 7)
+lane x w i a (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) h = absurd omega
+
+abbrev pub merge : Acc → Acc → Acc
+merge a b = record { all = a.all + b.all; above = a.above + b.above; left = a.left + b.left }
+
+abbrev pub sum : Bank → ℕ → Acc
+sum a zero = empty
+sum a (suc j) = merge (sum a j) (a j)
+
+-- Induct over the lanes already consumed. The old partial sums occur
+-- on both sides so that only nonnegative arithmetic is needed.
+balance : (x : Memory) (w i : ℕ) (a b : Bank) →
+    ((j : ℕ) → j < 8 → b j ≡ column x w (i + j) (a j)) →
+    (j : ℕ) → j ≤ 8 →
+    merge (sum b j) (columns x w i) ≡ merge (columns x w (i + j)) (sum a j)
+balance x w i a b h zero hj =
+    let e : i + 0 ≡ i = omega in rw e (acc_eq _ _ omega omega omega)
+balance x w i a b h (suc j) hj =
+    let e : i + suc j ≡ suc (i + j) = omega in
+    let ih = balance x w i a b h j omega in
+    rw (e, h j hj) (acc_eq _ _ (omega (ap Acc.all ih)) (omega (ap Acc.above ih)) (omega (ap Acc.left ih)))
+
+abbrev pub vectors : Memory → ℕ → ℕ → Bank
+vectors x w zero = λ _. empty
+vectors x w (suc k) = next x w (8 * k) (vectors x w k)
+
+cancel : (a b c : Acc) → merge a c ≡ merge b c → a ≡ b
+cancel a b c e = acc_eq _ _ (omega (ap Acc.all e)) (omega (ap Acc.above e)) (omega (ap Acc.left e))
+
+pub vector_loop : (x : Memory) (w k : ℕ) → sum (vectors x w k) 8 ≡ columns x w (8 * k)
+vector_loop x w zero = refl
+vector_loop x w (suc k) =
+    let a = vectors x w k in
+    let b = vectors x w (suc k) in
+    let e : 8 * suc k ≡ 8 * k + 8 = omega in
+    let h = balance x w (8 * k) a b (lane x w (8 * k) a) 8 omega in
+    rw e (cancel _ _ (sum a 8) (ap (merge (sum b 8)) (vector_loop x w k) ∙ h))
+
+-- Pairwise S-lane adds followed by ADDV and FMOV (0x31c..0x344).
+abbrev pub horizontal : Memory → ℕ
+horizontal f = (f 0 + f 4) + (f 1 + f 5) + (f 2 + f 6) + (f 3 + f 7)
+
+abbrev pub collect : Bank → Acc
+collect a = record {
+    all = horizontal (λ j. (a j).all);
+    above = horizontal (λ j. (a j).above);
+    left = horizontal (λ j. (a j).left)
+  }
+
+pub collected : (a : Bank) → collect a ≡ sum a 8
+collected a = acc_eq _ _ omega omega omega
+
+abbrev pub fold_words : List ℕ
+fold_words = [
+    encode (plus 0 17 18), 3943039455, 1320269824, 505806868,
+    encode (plus 0 22 25), 1320269824, 505806867,
+    encode (plus 0 19 7), 1320269824, 505806855, 1409287424
+  ]
+
+-- Record the row and current X7 displacement of each LDR. In particular
+-- all eight loads occur before the bump. Check the live 64-bit lane
+-- indices as well as the S-lane sums at the loop back edge.
+abbrev pub reads : List Op → ℕ → List ℕ
+reads [] delta = []
+reads (load _ n ∷ ops) delta = (8 * delta + index n) ∷ reads ops delta
+reads (bump ∷ ops) delta = reads ops (delta + 8)
+reads (_ ∷ ops) delta = reads ops delta
+
+pub footprint : reads body 0 ≡ [ 0, 1, 2, 3, 4, 5, 6, 7 ]
+footprint = refl
+
+pub offsets : (x : Memory) (w i : ℕ) (a : Bank) (j : ℕ) → j < 2 →
+    (execute x w i a 20 j ≡ i + 8 + j) ×
+    (execute x w i a 21 j ≡ i + 8 + (2 + j)) ×
+    (execute x w i a 23 j ≡ i + 8 + (4 + j)) ×
+    (execute x w i a 24 j ≡ i + 8 + (6 + j))
+offsets x w i a j h = omega
+
+pub vector_counter : (w k : ℕ) → w ≤ 512 → k < w / 8 →
+    (8 * k + 8 ≤ w) × (8 * k + 8 ≡ 8 * suc k) ×
+    (8 * k + 8 ≡ 8 * (w / 8) → suc k ≡ w / 8) ×
+    (suc k ≡ w / 8 → 8 * k + 8 ≡ 8 * (w / 8))
+vector_counter w k hw hk = (omega, omega, λ h. omega, λ h. omega)

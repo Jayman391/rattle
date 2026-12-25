@@ -366,6 +366,13 @@ impl Lower {
 
     /// Whether each of `folders` is still the one at its path. A step replaces its folder by a rename ([`put_the_parts`]), and a new folder cannot take the inode of one that is held open, so
     /// one that was replaced and made again is seen. `unheld`: the answer for one that could not be held open.
+    #[cfg(windows)]
+    pub(crate) fn folders_have_stayed(&self, unheld: bool) -> bool {
+        // No Unix inode identity. Treat directory dependencies as unheld.
+        unheld || self.folders.iter().all(Option::is_none)
+    }
+
+    #[cfg(unix)]
     pub(crate) fn folders_have_stayed(&self, unheld: bool) -> bool {
         use std::os::unix::fs::MetadataExt as _;
         let number = |it: std::fs::Metadata| (it.dev(), it.ino());

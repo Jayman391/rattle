@@ -1,0 +1,129 @@
+-- Relate byte-addressed stack memory to the frame model's word slots.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌%◌, ◌*◌, ◌+◌, ◌≤◌, ◌<◌
+from std.Bool use cond, false, true
+from native.Bool use ltb
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from Rattle.Rows use Memory
+from arm64.Machine use CPU, load, run, start, write
+from zlibarm use Registers, diff, modulus, put
+use Rattle.Frame as F
+
+abbrev slots : ℕ → Memory → Registers
+slots sp m k = load m (sp + 8 * k) 8
+
+slot : (sp k x : ℕ) (m : Memory) (j : ℕ) →
+    slots sp (write m (sp + 8 * k) 8 x) j ≡ put (slots sp m) k (x % modulus) j
+slot sp k x m j = grind_qf
+
+store : (sp k x : ℕ) (m : Memory) →
+    slots sp (write m (sp + 8 * k) 8 x) ≡ put (slots sp m) k (x % modulus)
+store sp k x m i j = slot sp k x m j i
+
+-- Writes to the two scratch vectors cannot affect any saved slot.
+scratch : (sp a b k : ℕ) (m : Memory) → 4 ≤ k →
+    slots sp (write (write m sp 16 a) (sp + 16) 16 b) k ≡ slots sp m k
+scratch sp a b k m h = grind_qf
+
+abbrev spill : ℕ → ℕ → ℕ → Memory → Memory
+spill sp k x m = write m (sp + 8 * k) 8 x
+
+record Stack (sp : ℕ) : Type 0 where
+    mem : Memory
+    values : Registers
+    same : slots sp mem ≡ values
+
+abbrev initial : (sp : ℕ) → Memory → Stack sp
+initial sp m = record { mem = m; values = slots sp m; same = refl }
+
+abbrev extend : {sp : ℕ} → Stack sp → ℕ → ℕ → Stack sp
+extend {sp} t k x = record {
+    mem = spill sp k x t.mem;
+    values = put t.values k (x % modulus);
+    same = store sp k x t.mem ∙ ap (λ s. put s k (x % modulus)) t.same }
+
+abbrev link : {sp : ℕ} → Stack sp → ℕ → sp + 112 < modulus → Stack sp
+link {sp} t x small =
+    let e : (sp + 112) % modulus ≡ sp + 112 = omega in
+    record {
+      mem = write t.mem ((sp + 112) % modulus) 8 x;
+      values = put t.values 14 (x % modulus);
+      same = rw e (extend t 14 x).same }
+
+abbrev enter : Registers → Registers → Memory → CPU
+enter r v m = run 11 0 F.prologue (record (start 0 r m) { v = v })
+
+abbrev incoming : Registers → Registers → Registers
+incoming r v i = cond (ltb i 32) (r i % modulus) (v (i - 32) % modulus % modulus)
+
+-- Decode all eleven instructions. The nine pairs and X30 write exactly
+-- the slot values used by Frame.stack. The low D halves are truncated.
+pub prologue : (r v : Registers) (m : Memory) → 192 ≤ r 31 → r 31 < modulus →
+    let s = enter r v m in
+    (s.x 31 ≡ diff (r 31) 192) × (s.pc ≡ 44) × (s.fault ≡ false) ×
+    (slots (s.x 31) s.mem ≡ F.stack (incoming r v) (slots (s.x 31) m))
+prologue r v m space top =
+    let sp = diff (r 31) 192 in
+    let a = initial sp m in
+    let b = extend (extend a 4 (r 19)) 5 (r 20) in
+    let c = extend (extend b 6 (r 21)) 7 (r 22) in
+    let d = extend (extend c 8 (r 23)) 9 (r 24) in
+    let e = extend (extend d 10 (r 25)) 11 (r 26) in
+    let f = extend (extend e 12 (r 27)) 13 (r 28) in
+    let g = link f (r 30) omega in
+    let h = extend (extend g 15 (v 8 % modulus)) 16 (v 9 % modulus) in
+    let j = extend (extend h 17 (v 10 % modulus)) 18 (v 11 % modulus) in
+    let k = extend (extend j 19 (v 12 % modulus)) 20 (v 13 % modulus) in
+    let l = extend (extend k 21 (v 14 % modulus)) 22 (v 15 % modulus) in
+    (refl, refl, refl, l.same)
+
+-- Project the ten X registers and eight D registers that have spill
+-- slots. X18 and X29 pass straight through the epilogue.
+abbrev saved : CPU → List ℕ
+saved s = [ s.x 19, s.x 20, s.x 21, s.x 22, s.x 23, s.x 24, s.x 25, s.x 26, s.x 27, s.x 28,
+            s.v 8, s.v 9, s.v 10, s.v 11, s.v 12, s.v 13, s.v 14, s.v 15 ]
+
+abbrev fields : Registers → List ℕ
+fields x = [ x 4, x 5, x 6, x 7, x 8, x 9, x 10, x 11, x 12, x 13,
+             x 15, x 16, x 17, x 18, x 19, x 20, x 21, x 22 ]
+
+abbrev temp : ℕ → Registers → Memory → Memory
+temp sp u m = write (write m sp 16 (u 0)) (sp + 16) 16 (u 1)
+
+untouched : (sp : ℕ) (u : Registers) (m : Memory) →
+    fields (slots sp (temp sp u m)) ≡ fields (slots sp m)
+untouched sp u m i =
+    let f = scratch sp (u 0) (u 1) in
+    [ f 4 m omega i, f 5 m omega i, f 6 m omega i, f 7 m omega i,
+      f 8 m omega i, f 9 m omega i, f 10 m omega i, f 11 m omega i,
+      f 12 m omega i, f 13 m omega i, f 15 m omega i, f 16 m omega i,
+      f 17 m omega i, f 18 m omega i, f 19 m omega i, f 20 m omega i,
+      f 21 m omega i, f 22 m omega i ]
+
+abbrev leave : ℕ → Registers → Registers → Memory → CPU
+leave sp t u m = run 12 0x49c F.epilogue
+    (record (start 0x49c (put t 31 sp) (temp sp u m)) { v = u })
+
+pub epilogue : (sp : ℕ) (t u : Registers) (m : Memory) → sp + 192 < modulus →
+    let s = leave sp t u m in
+    (s.x 31 ≡ sp + 192) × (s.pc ≡ slots sp m 14) × (s.returned ≡ true) ×
+    (s.fault ≡ false) × (s.x 18 ≡ t 18) × (s.x 29 ≡ t 29) × (saved s ≡ fields (slots sp m))
+epilogue sp t u m h =
+    let e : (sp + 112) % modulus ≡ sp + 112 = omega in
+    (omega, rw e (scratch sp (u 0) (u 1) 14 m omega), refl, refl, refl, refl, untouched sp u m)
+
+-- Compose both runs, assuming a body that preserves the adjusted SP,
+-- X18 and X29 and only writes the two scratch vectors in this frame.
+pub restored : (r v t u : Registers) (m : Memory) →
+    192 ≤ r 31 → r 31 < modulus → r 30 < modulus →
+    let a = enter r v m in
+    let s = leave (a.x 31) (put (put t 18 (r 18)) 29 (r 29)) u a.mem in
+    (s.x 31 ≡ r 31) × (s.pc ≡ r 30) × (s.returned ≡ true) ×
+    (s.fault ≡ false) × (s.x 18 ≡ r 18) × (s.x 29 ≡ r 29) ×
+    (saved s ≡ fields (F.stack (incoming r v) (slots (a.x 31) m)))
+restored r v t u m space top small =
+    let a = enter r v m in
+    let p = prologue r v m space top in
+    let e = epilogue (a.x 31) (put (put t 18 (r 18)) 29 (r 29)) u a.mem omega in
+    let addr : r 30 % modulus ≡ r 30 = omega in
+    (e.0 ∙ omega, e.1 ∙ ap (λ s. s 14) p.3 ∙ addr, e.2, e.3, e.4, e.5, e.6 ∙ ap fields p.3)

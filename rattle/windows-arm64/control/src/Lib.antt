@@ -1,0 +1,143 @@
+-- Straight-line arithmetic is shared with the leaf model. PC and LR here
+-- count four-byte instruction words relative to the beginning of .text.
+from Prim.Native.Nat use shift_right, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+from winarm use
+    Op, Value, absent, arithmetic, emit, fits, instruction, minus, plus, radix, times, value
+
+pub from arm64.Encoding use push_pair, set_fp, pop_pair, return_lr, compare_regs, constant, spill, reload, jump, call, branch
+
+-- The generated code only accesses aligned 32-bit slots. A 64-byte frame
+-- starts with the saved FP and LR pair. The other twelve words are private.
+abbrev pub Slots : Type 0
+Slots = ℕ → Value
+
+pub data Stack : Type 0 where
+  empty : Stack
+  frame : ℕ → Slots → Stack → Stack
+
+pub record State : Type 0 where
+  pub pc : ℕ
+  pub lr : ℕ
+  pub sp : ℕ
+  pub w0 : ℕ
+  pub w1 : ℕ
+  pub stack : Stack
+  pub log : ℕ
+
+pub data Outcome : Type 0 where
+  failed : Outcome
+  more : State → Outcome
+  done : ℕ → ℕ → Outcome
+
+abbrev pub advance : State → Outcome
+advance s = more (record s { pc = suc s.pc })
+
+abbrev pub push : State → Outcome
+push s =
+    cond (ltb s.sp 64) failed
+      (advance (record s { sp = s.sp - 64; stack = frame s.lr (λ _. absent) s.stack }))
+
+abbrev pub pop : State → Stack → Outcome
+pop _ empty = failed
+pop s (frame lr _ rest) = advance (record s { lr = lr; sp = s.sp + 64; stack = rest })
+
+abbrev pub write_slot : State → Stack → ℕ → ℕ → Outcome
+write_slot _ empty _ _ = failed
+write_slot s (frame lr slots rest) i v =
+    advance (record s { stack = frame lr (λ j. cond (eqb i j) (value v) (slots j)) rest })
+
+abbrev pub assign : State → ℕ → Value → Outcome
+assign _ _ absent = failed
+assign s r (value v) =
+    cond (eqb r 0) (advance (record s { w0 = v })) (advance (record s { w1 = v }))
+
+abbrev pub read_slot : State → Stack → ℕ → ℕ → Outcome
+read_slot _ empty _ _ = failed
+read_slot s (frame _ slots _) i r = assign s r (slots i)
+
+abbrev pub access_word : State → ℕ → ℕ → ℕ → Outcome
+access_word s w i r = cond (ltb i 4) failed (
+    cond (eqb w (spill r i)) (write_slot s s.stack i (cond (eqb r 0) s.w0 s.w1))
+      (cond (eqb w (reload r i)) (read_slot s s.stack i r) failed))
+
+abbrev pub operate : State → Op → Outcome
+operate s op = cond (fits op s.w1 s.w0) (advance (record s { w0 = arithmetic op s.w1 s.w0 })) failed
+
+-- CMP W1,W0 immediately followed by B.cond. Consume the pair as one step,
+-- so no other instruction can interpose a change to the condition flags.
+abbrev pub taken : ℕ → ℕ → ℕ → Bool
+taken cc x y = cond (eqb cc 0) (eqb x y) (
+    cond (eqb cc 1) (cond (eqb x y) false true) (
+      cond (eqb cc 2) (ltb y (suc x))
+        (cond (eqb cc 3) (ltb x y) (cond (eqb cc 8) (ltb y x) (ltb x (suc y))))))
+
+abbrev pub conditional : State → ℕ → ℕ → Outcome
+conditional s w cc =
+    let offset = (w / 32) % 524288 in
+    let target = (s.pc + 1 + offset) % 524288 in
+    let ok = cond (ltb cc 4) true (eqb (cc / 2) 4) in
+    cond (ok && eqb w (branch cc (suc s.pc) target))
+      (more (record s { pc = cond (taken cc s.w1 s.w0) target (s.pc + 2) })) failed
+
+-- An external call is one synchronous successful write of a fixed message.
+-- Log its nonzero message index. Caller-saved registers are dead after it.
+abbrev pub invoke : State → ℕ → ℕ → ℕ → Outcome
+invoke s target size messages =
+    cond (eqb target size)
+      (cond (ltb 0 s.w0 && ltb s.w0 (suc messages))
+        (advance (record s { log = s.log * 256 + s.w0; w0 = 0; w1 = 0; lr = suc s.pc })) failed)
+      (more (record s { lr = suc s.pc; pc = target }))
+
+abbrev pub transfer : State → ℕ → ℕ → ℕ → Outcome
+transfer s w size messages =
+    let target = (s.pc + w) % 67108864 in
+    cond (eqb (w / 67108864) 5) (more (record s { pc = target })) (
+      cond (eqb (w / 67108864) 37) (invoke s target size messages) (
+        cond (eqb w return_lr)
+          (cond (eqb s.lr 65536) (cond (eqb s.sp 4096) (done s.w0 s.log) failed)
+            (more (record s { pc = s.lr })))
+          failed))
+
+abbrev pub dispatch : State → ℕ → ℕ → ℕ → ℕ → Outcome
+dispatch s w following size messages = cond (eqb w push_pair) (push s) (
+    cond (eqb w set_fp) (advance s) (
+      cond (eqb w pop_pair) (pop s s.stack) (
+        cond (eqb w compare_regs) (conditional s following (following % 16)) (
+          cond (eqb w (instruction plus)) (operate s plus) (
+            cond (eqb w (instruction minus)) (operate s minus) (
+              cond (eqb w (instruction times)) (operate s times) (
+                cond (eqb w (constant ((w / 32) % 256))) (assign s 0 (value ((w / 32) % 256))) (
+                  cond (eqb (w / 8388608) 370) (access_word s w ((w / 1024) % 16) (w % 2))
+                    (transfer s w size messages)))))))))
+
+abbrev pub run : ℕ → ℕ → ℕ → ℕ → Outcome → Outcome
+run _ _ _ _ failed = failed
+run _ _ _ _ (done v log) = done v log
+run zero _ _ _ (more _) = failed
+run (suc n) code size messages (more s) =
+    let words = shift_right code (32 * s.pc) in
+    cond (ltb s.pc size)
+      (run n code size messages
+        (dispatch s (words % radix) ((words / radix) % radix) size messages))
+      failed
+
+abbrev pub start : State
+start = record { pc = 0; lr = 65536; sp = 4096; w0 = 0; w1 = 0; stack = empty; log = 0 }
+
+pub back_edge :
+    transfer (record start { pc = 12 }) (jump 12 3) 20 0 ≡ more (record start { pc = 3 })
+back_edge = refl
+
+pub missing_frame : dispatch start (reload 0 4) 0 2 0 ≡ failed
+missing_frame = refl
+
+pub balanced :
+    run 5
+      (emit push_pair (emit set_fp (emit (constant 7) (emit pop_pair return_lr))))
+      5 0
+      (more start)
+    ≡ done 7 0
+balanced = refl

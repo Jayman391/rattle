@@ -1,0 +1,142 @@
+-- One decoded vector iteration, with two four-lane accumulator banks.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.List use List, [], ◌∷◌
+from native.Bool use eqb
+from std.Bool use cond
+from native.List use get_or
+from Rattle.Rows use Acc, Memory, one
+from arm64.Machine use CPU, field, load, run, start
+from Rattle.Packed use Pack, pack, add, mla, expand, wide, factors, offsets, duplicate, mask
+from Rattle.Simd use Bank, body, words, lane, next
+from Rattle.Sums use row
+from Rattle.Packed use normalize_add, normalize_mla, advanced
+from arm64.Machine use build
+from zlibarm use Registers, modulus, put, word
+
+pub record Group : Type 0 where
+    pub all : Pack
+    pub above : Pack
+    pub left : Pack
+
+abbrev pub group : Bank → ℕ → Group
+group a k = record {
+    all = pack (λ j. (a (k + j)).all);
+    above = pack (λ j. (a (k + j)).above);
+    left = pack (λ j. (a (k + j)).left) }
+
+abbrev pub inputs : Registers → Memory → Memory
+inputs r m n = load m ((r (get_or [ 0, 15, 16, 17, 2, 3, 4, 5 ] n 0) + r 7) % modulus) 8
+
+abbrev pub initial : Registers → ℕ → ℕ → Bank → Registers
+initial v w i a =
+    let l = group a 0 in let h = group a 4 in
+    let v = put (put (put v 4 (mask 1)) 5 (mask 0)) 6 (duplicate 8) in
+    let v = put (put (put v 16 (duplicate w)) 20 (offsets i)) 21 (offsets (i + 2)) in
+    let v = put (put v 23 (offsets (i + 4))) 24 (offsets (i + 4 + 2)) in
+    let v = put (put (put v 17 l.all.bits) 22 l.above.bits) 19 l.left.bits in
+    put (put (put v 18 h.all.bits) 25 h.above.bits) 7 h.left.bits
+
+abbrev pub execute : Registers → Registers → Memory → ℕ → Bank → CPU
+execute r v m w a =
+    run 63 0x220 (words body) (record (start 0x220 r m) { v = initial v w (r 7) a })
+
+-- The same prefix sums feed the column total and the sum of prefixes.
+pub record Prefix : Type 0 where
+    pub total : Pack
+    pub sixth : Pack
+    pub above : Pack
+
+abbrev pub prefix : Memory → (hi : ℕ) → hi < 2 → Group → Prefix
+prefix x hi k a =
+    let s0 = expand (x 0) hi k in
+    let s1 = add (expand (x 1) hi k) s0 in
+    let s2 = wide s1 (x 2) hi k in
+    let s3 = wide s2 (x 3) hi k in
+    let s4 = wide s3 (x 4) hi k in
+    let s5 = wide s4 (x 5) hi k in
+    let s6 = wide s5 (x 6) hi k in
+    record { sixth = s6; total = wide s6 (x 7) hi k;
+        above = add (add (add (add (add (add a.above s0) s1) s2) s3) s4) s5 }
+
+abbrev pub advance : Memory → (hi : ℕ) → hi < 2 → Group → Pack → Group
+advance x hi k a d =
+    let p = prefix x hi k a in
+    record { all = add p.total a.all; above = add p.above p.sixth;
+       left = mla a.left p.total d }
+
+abbrev pub out : Registers → ℕ → ℕ → ℕ → List ℕ
+out v a b c = [ v a, v b, v c ]
+
+abbrev pub values : Group → List ℕ
+values g = [ g.all.bits, g.above.bits, g.left.bits ]
+
+pub low : (r v : Registers) (m : Memory) (w : ℕ) (a : Bank) →
+    (h : r 7 + 8 ≤ w) (k : w ≤ 512) →
+    out (execute r v m w a).v 17 22 19 ≡
+      values (advance (inputs r m) 0 omega (group a 0) (factors w (r 7) omega k))
+low r v m w a h k = refl
+
+pub high : (r v : Registers) (m : Memory) (w : ℕ) (a : Bank) →
+    (h : r 7 + 8 ≤ w) (k : w ≤ 512) →
+    out (execute r v m w a).v 18 25 7 ≡
+      values (advance (inputs r m) 1 omega (group a 4) (factors w (r 7 + 4) omega k))
+high r v m w a h k = refl
+
+abbrev pub base : ℕ → ℕ → ℕ
+base i hi = cond (eqb hi 0) i (i + 4)
+
+pub fits : (i hi w : ℕ) → i + 8 ≤ w → base i hi + 4 ≤ w
+fits i hi w h = grind_qf
+
+abbrev pub Reads : Memory → Memory → ℕ → ℕ → Type 0
+Reads b x w i = (n j : ℕ) → n < 8 → j < 8 → field (b n) 256 j ≡ row x w n (i + j)
+
+abbrev pub lanes : Group → Bank
+lanes a j = record { all = a.all.lane j; above = a.above.lane j; left = a.left.lane j }
+
+-- Reconcile all eight LDRs with the scalar definition of a column.
+pub column : (b x : Memory) (w i : ℕ) (a : Bank) (hi j : ℕ) →
+    (h : i + 8 ≤ w) (k : w ≤ 512) (t : hi < 2) → j < 4 → Reads b x w i →
+    let d = factors w (base i hi) (fits i hi w h) k in
+    lanes (advance b hi t (group a (4 * hi)) d) j ≡ next x w i a (4 * hi + j)
+column b x w i a hi j h k t u read =
+    let l = 4 * hi + j in
+    let q : base i hi + j ≡ i + l = grind_qf in
+    let e = λ (n : ℕ) (hn : n < 8). read n l hn omega in
+    rw (q, e 0 omega, e 1 omega, e 2 omega, e 3 omega, e 4 omega, e 5 omega, e 6 omega, e 7 omega)
+      (one x w (i + l) (a l) ∙ sym (lane x w i a l omega))
+
+same : (f g : Memory) → ((j : ℕ) → j < 4 → f j ≡ g j) →
+    build word 4 f ≡ build word 4 g
+same f g h = rw (h 0 omega, h 1 omega, h 2 omega, h 3 omega) refl
+
+pub bank : (b x : Memory) (w i : ℕ) (a : Bank) (hi : ℕ) →
+    (h : i + 8 ≤ w) (k : w ≤ 512) (t : hi < 2) → Reads b x w i →
+    let d = factors w (base i hi) (fits i hi w h) k in
+    values (advance b hi t (group a (4 * hi)) d) ≡ values (group (next x w i a) (4 * hi))
+bank b x w i a hi h k t read =
+    let g = group a (4 * hi) in
+    let p = prefix b hi t g in
+    let d = factors w (base i hi) (fits i hi w h) k in
+    let v = advance b hi t g d in
+    let z = group (next x w i a) (4 * hi) in
+    let e = λ (j : ℕ) (u : j < 4). column b x w i a hi j h k t u read in
+    let s = normalize_add p.total g.all ∙ same v.all.lane z.all.lane (λ j u. ap Acc.all (e j u)) in
+    let m = normalize_add p.above p.sixth ∙ same v.above.lane z.above.lane (λ j u. ap Acc.above (e j u)) in
+    let l = normalize_mla g.left p.total d ∙ same v.left.lane z.left.lane (λ j u. ap Acc.left (e j u)) in
+    λ y. [ s y, m y, l y ]
+
+pub iteration : (r v : Registers) (m x : Memory) (w : ℕ) (a : Bank) →
+    r 7 + 8 ≤ w → w ≤ 512 → Reads (inputs r m) x w (r 7) →
+    let s = execute r v m w a in
+    let b = next x w (r 7) a in
+    (out s.v 17 22 19 ≡ values (group b 0)) × (out s.v 18 25 7 ≡ values (group b 4)) ×
+    (s.v 20 ≡ offsets (r 7 + 8)) × (s.v 21 ≡ offsets (r 7 + 8 + 2)) ×
+    (s.v 23 ≡ offsets (r 7 + 8 + 4)) × (s.v 24 ≡ offsets (r 7 + 8 + 4 + 2))
+iteration r v m x w a h k read =
+    let l = bank (inputs r m) x w (r 7) a 0 h k omega read in
+    let u = bank (inputs r m) x w (r 7) a 1 h k omega read in
+    (low r v m w a h k ∙ l, high r v m w a h k ∙ u,
+     advanced (r 7), advanced (r 7 + 2) ∙ ap offsets omega,
+     advanced (r 7 + 4) ∙ ap offsets omega, advanced (r 7 + 4 + 2) ∙ ap offsets omega)

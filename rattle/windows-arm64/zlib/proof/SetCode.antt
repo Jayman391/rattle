@@ -1,0 +1,166 @@
+-- Linked Code.set on concrete length lists. Four instructions vary with
+-- the link layout (two calls and the reversal-table address).
+from Prim.Native.Nat use zero, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, cond, true, false, ◌&&◌, not
+from std.Path use refl, ◌≡◌
+from native.Bool use eqb, leb, ltb
+from native.List use length, get_or
+from arm64.Machine use CPU, run, start, load
+from Rattle.Rows use Memory
+from arm64.Decode use known, instructions
+from Rattle.Codes use turn
+from Rattle.Construction use upper, start as first, slot, reversed
+from Rattle.format.specs.Deflate use fixed_distances
+from Rattle.format.specs.Bits use msb, from_lsb
+from zlibarm use Registers, put
+
+abbrev image : ℕ → ℕ → ℕ → ℕ → List ℕ
+image move clear page off = [
+    0xa9bd53f3, 0xa9015bf5, 0xa9027bfc, 0xd109c3ff, 0xf104845f, 0x54001862,
+    0xaa0203f3, 0xaa0103f4, 0xaa0003f5, move, 0x2a1f03e1, 0x910083e0,
+    0x52804842, 0xf90092b3, 0x910083f6, clear, 0xaa1f03e8, 0xb4000473,
+    0xaa1f03e9, 0xf104811f, 0x54001688, 0x38696a8b, 0xaa0803ea, 0x78287ac9,
+    0x91000529, 0x7100017f, 0x9a880508, 0xeb09027f, 0x54fffee1, 0x6f00e400,
+    0xad0003e0, 0xb40002e8, 0xaa1f03e9, 0x7100017f, 0x910083eb, 0x910003ec,
+    0x9a8a054a, 0xf104853f, 0x54001440, 0x7869796d, 0xeb0d027f, 0x540013e9,
+    0x386d6a8d, 0xf1003dbf, 0x54001388, 0x786d798e, 0x91000529, 0xeb09015f,
+    0x110005ce, 0x782d798e, 0x54fffe61, 0x14000003, 0x6f00e400, 0xad0003e0,
+    0x794007ea, 0x4b080269, 0xb9012abf, 0x7902d6a9, 0x790007e9, 0x5312454b,
+    0x0b090149, 0x79400bea, 0xb9012eab, 0x7902daa9, 0x79000be9, 0x0b0a356b,
+    0x0b090149, 0x79400fea, 0xb90132ab, 0x7902dea9, 0x79000fe9, 0x0b0a316b,
+    0x0b090149, 0x794013ea, 0xb90136ab, 0x7902e2a9, 0x790013e9, 0x0b0a2d6b,
+    0x0b090149, 0x794017ea, 0xb9013aab, 0x7902e6a9, 0x790017e9, 0x0b0a296b,
+    0x0b090149, 0x79401bea, 0xb9013eab, 0x7902eaa9, 0x79001be9, 0x0b0a256b,
+    0x0b090149, 0x79401fea, 0xb90142ab, 0x7902eea9, 0x79001fe9, 0x0b0a216b,
+    0x0b090149, 0x794023ea, 0xb90146ab, 0x7902f2a9, 0x790023e9, 0x0b0a1d6b,
+    0x0b090149, 0x794027ea, 0xb9014aab, 0x7902f6a9, 0x790027e9, 0x0b0a196b,
+    0x0b090149, 0x79402bea, 0xb9014eab, 0x7902faa9, 0x79002be9, 0x0b0a156b,
+    0x0b090149, 0x79402fea, 0xb90152ab, 0x7902fea9, 0x79002fe9, 0x0b0a116b,
+    0x0b090149, 0x794033ea, 0xb90156ab, 0x790302a9, 0x790033e9, 0x0b0a0d6b,
+    0x0b090149, 0x794037ea, 0xb9015aab, 0x790306a9, 0x790037e9, 0x0b0a096b,
+    0x0b090149, 0x79403bea, 0xb9015eab, 0x79030aa9, 0x79003be9, 0x0b0a056b,
+    0x0b090149, 0x79403fea, 0xb90162ab, 0x79030ea9, 0x79003fe9, 0x0b0a016b,
+    0x0b090149, 0x7140217f, 0xb90166ab, 0x790312a9, 0xfa409904, 0x540005c0,
+    0xaa1f03e9, 0x9104a2aa, 0x9105a2ab, 0x91062aac, 0x910f2aad, 0x910083ee,
+    page, off, 0x910003f0, 0xf104853f, 0x54000500, 0x786979c1,
+    0xeb01027f, 0x540004a9, 0x38616a91, 0x71003e3f, 0x54000448, 0x78717a00,
+    0xf1047c1f, 0x540003e8, 0x78717962, 0x78207981, 0xd1000621, 0xf1003c3f,
+    0x54000348, 0x4b020002, 0xb8617941, 0x52000e23, 0x12003c42, 0x1ac32042,
+    0x0b020021, 0x7140403f, 0x54000242, 0xd348fc22, 0x92401c21, 0x91000529,
+    0x386269e2, 0x386169e1, 0xeb09011f, 0x53017c42, 0x2a011c41, 0x782079a1,
+    0x11000400, 0x78317a00, 0x54fffba1, 0x9109c3ff, 0xa9427bfc, 0xa9415bf5,
+    0xa8c353f3, 0xd65f03c0, 0xd4200020
+  ]
+
+abbrev pub base : Bool → ℕ
+base lean = cond lean 0x1400031b0 0x140003ef0
+
+abbrev pub rom : Bool → ℕ
+rom lean = cond lean 0x14000e600 0x1400157f0
+
+abbrev pub body : Bool → List ℕ
+body lean = cond lean
+    (image 0x94002864 0x94002861 0xf000004f 0x911801ef)
+    (image 0x9400407c 0x94004079 0xb000008f 0x911fc1ef)
+
+pub decoded : (known (instructions (body false)) ≡ true) ×
+    (known (instructions (body true)) ≡ true)
+decoded = (refl, refl)
+
+-- Object at 0, input at 2048 and stack descending from 4096.
+abbrev memory : Bool → List ℕ → Memory
+memory lean ls p =
+    cond (ltb p 2048) 0 (cond (ltb p 2336) (get_or ls (p - 2048) 0)
+      (cond (leb (rom lean) p && ltb p (rom lean + 256)) (turn 8 (p - rom lean)) 0))
+
+abbrev args : List ℕ → Registers
+args ls = put (put (put (put (λ i. cond (eqb i 0) 0 (4294967296 + i)) 1 2048) 2 (length ls)) 30 1234) 31 4096
+
+abbrev exec : Bool → ℕ → CPU → CPU
+exec lean fuel = run fuel (base lean) (body lean)
+
+abbrev copy : CPU → CPU
+copy s =
+    let p = s.x 0 in
+    record s { pc = s.x 30;
+        mem = λ i. cond (leb p i && ltb i (p + s.x 2)) (s.mem (s.x 1 + (i - p))) (s.mem i) }
+
+abbrev fill : CPU → CPU
+fill s =
+    let p = s.x 0 in
+    record s { pc = s.x 30;
+        mem = λ i. cond (leb p i && ltb i (p + s.x 2)) (s.x 1 % 256) (s.mem i) }
+
+abbrev pub move_target : Bool → ℕ
+move_target lean = cond lean 0x14000d364 0x140014104
+
+abbrev pub fill_target : Bool → ℕ
+fill_target lean = cond lean 0x14000d370 0x140014110
+
+-- Substitute the two CRT calls only at the expected linked targets.
+abbrev pub execute : Bool → List ℕ → ℕ → CPU
+execute lean ls fuel =
+    let a = exec lean 10 (start (base lean) (args ls) (memory lean ls)) in
+    let b = exec lean 6 (copy a) in
+    cond (eqb a.pc (move_target lean) && eqb b.pc (fill_target lean))
+      (exec lean fuel (fill b)) (record b { fault = true })
+
+abbrev pub restored : CPU → Bool
+restored s = s.returned && not s.fault && eqb s.pc 1234 && eqb (s.x 31) 4096 &&
+    eqb (s.x 19) (4294967296 + 19) && eqb (s.x 20) (4294967296 + 20) &&
+    eqb (s.x 21) (4294967296 + 21) && eqb (s.x 22) (4294967296 + 22) &&
+    eqb (s.x 28) (4294967296 + 28)
+
+abbrev every : ℕ → (ℕ → Bool) → Bool
+every zero f = true
+every (suc n) f = f n && every n f
+
+-- Check every used/first entry, and the slots filled by the stable sort.
+-- A code with too much space consumed must leave the sorted area alone.
+abbrev pub agrees : Bool → List ℕ → Bool
+agrees lean ls =
+    let n = length ls in
+    let s = execute lean ls (140 + 60 * n) in
+    let m = s.mem in
+    restored s && eqb (load m 288 8) n &&
+      every n (λ i. eqb (m i) (get_or ls i 0)) &&
+      every 16 (λ i. eqb (load m (296 + 4 * i) 4) (upper ls i) &&
+        eqb (load m (362 + 2 * i) 2) (first ls (suc i))) &&
+      every n (λ i.
+        cond (ltb 32768 (upper ls 15))
+          (eqb (load m (394 + 2 * i) 2) 0 && eqb (load m (970 + 2 * i) 2) 0)
+          (cond (eqb (get_or ls i 0) 0) true
+            (eqb (load m (394 + 2 * slot ls i) 2) i &&
+             eqb (load m (970 + 2 * slot ls i) 2) (reversed ls i))))
+
+-- These cases cover both link layouts, tie order, skipped symbols,
+-- the top length, and the early exits before sorting.
+pub empty : (agrees false [] ≡ true) ×
+    (agrees true [] ≡ true)
+unfolding msb from_lsb Rattle.lemmas.specs.Turn.turn
+empty = (refl, refl)
+
+pub zeroed : (agrees false [ 0, 0, 0 ] ≡ true) ×
+    (agrees true [ 0, 0, 0 ] ≡ true)
+unfolding msb from_lsb Rattle.lemmas.specs.Turn.turn
+zeroed = (refl, refl)
+
+pub sparse : (agrees false [ 2, 0, 1, 2 ] ≡ true) ×
+    (agrees true [ 2, 0, 1, 2 ] ≡ true)
+unfolding msb from_lsb Rattle.lemmas.specs.Turn.turn
+sparse = (refl, refl)
+
+pub longest : (agrees false [ 15, 3, 0, 3, 15, 2, 15 ] ≡ true) ×
+    (agrees true [ 15, 3, 0, 3, 15, 2, 15 ] ≡ true)
+unfolding msb from_lsb Rattle.lemmas.specs.Turn.turn
+longest = (refl, refl)
+
+pub oversubscribed : (agrees false [ 1, 1, 1 ] ≡ true) ×
+    (agrees true [ 1, 1, 1 ] ≡ true)
+unfolding msb from_lsb Rattle.lemmas.specs.Turn.turn
+oversubscribed = (refl, refl)
+
+pub distances : (agrees false fixed_distances ≡ true) × (agrees true fixed_distances ≡ true)
+unfolding msb from_lsb Rattle.lemmas.specs.Turn.turn native.List.replicate fixed_distances
+distances = (refl, refl)

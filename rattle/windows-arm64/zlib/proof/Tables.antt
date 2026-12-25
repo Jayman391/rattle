@@ -1,0 +1,158 @@
+-- Serialize the constructed tables at the offsets used in the linked
+-- ARM64 Code object. The initial memory supplies the reversal table.
+from Rattle.lemmas.specs.Base use List, ap, cond, get_or, length, ltb, sym, suc, zero, pow_mono, mul-le-mul, ℕ, ◌%◌, ◌*◌, ◌+◌,
+    ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.lemmas.specs.HuffmanLaws use Code
+from Rattle.lemmas.specs.Counts use count-le-length, below, place, place-lt, below_most
+from Rattle.lemmas.specs.Limits use limit
+from Rattle.lemmas.specs.Look use At
+from Rattle.Construction use freq, frequency, upper, start, reversed, scatter, stable, has, threshold, offset, encoded, fits
+from Rattle.Canonical use Canonical, sorted, first, find_symbol
+from Rattle.Find use used, origin, body, lookup, observe, output
+from Rattle.Rows use Memory
+from Rattle.Codes use Table
+from arm64.Machine use run, load
+from zlibarm use Registers, word, modulus
+use arm64.Machine as M
+
+abbrev bytes : Registers → ℕ → ℕ → ℕ
+bytes f width j = f (j / width) / 256 ^ (j % width) % 256
+
+abbrev pub symbols : List ℕ → Registers
+symbols ls = scatter ls (λ i. i) (length ls)
+
+abbrev pub words : List ℕ → Registers
+words ls = scatter ls (reversed ls) (length ls)
+
+abbrev pub fields : List ℕ → ℕ → ℕ
+fields ls j =
+    cond (ltb j 360) (bytes (upper ls) 4 (j - 296))
+      (cond (ltb j 394) (bytes (start ls) 2 (j - 360))
+        (cond (ltb j 970) (bytes (symbols ls) 2 (j - 394))
+          (bytes (words ls) 2 (j - 970))))
+
+abbrev pub build : List ℕ → ℕ → Memory → Memory
+build ls p m a =
+    cond (ltb a (p + 296)) (m a) (cond (ltb a (p + 1546)) (fields ls (a - p)) (m a))
+
+pub record Space (p : ℕ) : Type 0 where
+    pub fits : p + 1546 ≤ modulus
+    pub apart : (i : ℕ) → i < 256 → p + 296 ≤ lookup + i → p + 1546 ≤ lookup + i
+
+pub intact : (ls : List ℕ) (p : ℕ) (m : Memory) → Space p → Table m lookup →
+    Table (build ls p m) lookup
+intact ls p m space t i h =
+    let e : (lookup + i) % modulus ≡ lookup + i = omega in
+    let a : build ls p m (lookup + i) ≡ m (lookup + i) = grind_qf only (space.apart i h) in
+    ap (build ls p m) e ∙ a ∙ ap m (sym e) ∙ t i h
+
+abbrev Slice : Memory → ℕ → ℕ → ℕ → Registers → Type 0
+Slice m p w size f = (i k : ℕ) → i < size → k < w →
+    m (p + w * i + k) ≡ f i / 256 ^ k % 256
+
+half : (m : Memory) (p size : ℕ) (f : Registers) → Slice m p 2 size f →
+    (i : ℕ) → i < size → f i < 65536 → load m (p + 2 * i) 2 ≡ f i
+half m p size f part i h k =
+    grind_qf only (part i 0 h omega, part i 1 h omega, k)
+
+full : (m : Memory) (p size : ℕ) (f : Registers) → Slice m p 4 size f →
+    (i : ℕ) → i < size → f i < word → load m (p + 4 * i) 4 ≡ f i
+full m p size f part i h k =
+    let a0 = part i 0 h omega in
+    let a1 = part i 1 h omega in
+    let a2 = part i 2 h omega in
+    let a3 = part i 3 h omega in
+    grind_qf only (a0, a1, a2, a3, k)
+
+mod _ (ls : List ℕ) (p : ℕ) (m : Memory) where
+  thresholds : Slice (build ls p m) (p + 296) 4 16 (upper ls)
+  thresholds i k h j =
+      let a = p + 296 + 4 * i + k in
+      let e : build ls p m a ≡ bytes (upper ls) 4 (a - p - 296) = grind_qf in
+      let q : (a - p - 296) / 4 ≡ i = omega in
+      let r : (a - p - 296) % 4 ≡ k = omega in
+      e ∙ (λ t. upper ls (q t) / 256 ^ (r t) % 256)
+
+  starts : Slice (build ls p m) (p + 360) 2 17 (start ls)
+  starts i k h j =
+      let a = p + 360 + 2 * i + k in
+      let e : build ls p m a ≡ bytes (start ls) 2 (a - p - 360) = grind_qf in
+      let q : (a - p - 360) / 2 ≡ i = omega in
+      let r : (a - p - 360) % 2 ≡ k = omega in
+      e ∙ (λ t. start ls (q t) / 256 ^ (r t) % 256)
+
+  order : Slice (build ls p m) (p + 394) 2 288 (symbols ls)
+  order i k h j =
+      let a = p + 394 + 2 * i + k in
+      let e : build ls p m a ≡ bytes (symbols ls) 2 (a - p - 394) = grind_qf in
+      let q : (a - p - 394) / 2 ≡ i = omega in
+      let r : (a - p - 394) % 2 ≡ k = omega in
+      e ∙ (λ t. symbols ls (q t) / 256 ^ (r t) % 256)
+
+  codes : Slice (build ls p m) (p + 970) 2 288 (words ls)
+  codes i k h j =
+      let a = p + 970 + 2 * i + k in
+      let e : build ls p m a ≡ bytes (words ls) 2 (a - p - 970) = grind_qf in
+      let q : (a - p - 970) / 2 ≡ i = omega in
+      let r : (a - p - 970) % 2 ≡ k = omega in
+      e ∙ (λ t. words ls (q t) / 256 ^ (r t) % 256)
+
+-- Even oversubscribed inputs fit in the constructor's 32-bit accumulator.
+pub bound : (ls : List ℕ) (i : ℕ) → i ≤ 15 → length ls ≤ 288 → upper ls i ≤ i * (288 * 16384)
+bound ls zero h few = omega
+bound ls (suc i) h few =
+    let f : freq ls (suc i) ≤ 288 = omega (frequency ls (suc i), count-le-length ls (suc i)) in
+    let a : 2 ^ (15 - suc i) ≤ 16384 = pow_mono {i = 15 - suc i} {j = 14} omega in
+    omega (bound ls i omega few, mul-le-mul f a)
+
+mod _ (r : Registers) (m : Memory) (ls : List ℕ) (few : length ls ≤ 288) (space : Space (r 1)) where
+  pub measured : (i : ℕ) → i ≤ 15 → used r (build ls (r 1) m) i ≡ limit ls i
+  measured i h =
+      let p = r 1 in
+      let addr : (p + (296 + 4 * i)) % modulus ≡ p + 296 + 4 * i = omega space.fits in
+      let e = threshold ls i h in
+      let size : upper ls i < word =
+            omega (e, bound ls i h few) in
+      let t = full (build ls p m) (p + 296) 16 (upper ls) (thresholds ls p m) i omega size in
+      rw addr (omega (e, t))
+
+  begin : (l : ℕ) → 1 ≤ l → l ≤ 15 → first r (build ls (r 1) m) l ≡ below ls l
+  begin l lo hi =
+      let p = r 1 in
+      let addr : ((p + l * 2) % modulus + 360) % modulus ≡ p + 360 + 2 * l = omega space.fits in
+      let k : start ls l < 65536 = omega (offset ls l, below_most ls l) in
+      rw addr (half (build ls p m) (p + 360) 17 (start ls) (starts ls p m) l omega k ∙ offset ls l)
+
+  placed : (v : ℕ) → 1 ≤ get_or ls v 0 → sorted r (build ls (r 1) m) (place ls v) ≡ v
+  placed v positive =
+      let p = r 1 in
+      let k = place ls v in
+      let h = has ls v positive in
+      let inside = place-lt ls v h in
+      let addr : ((p + k * 2) % modulus + 394) % modulus ≡ p + 394 + 2 * k = omega space.fits in
+      let e = stable ls (λ i. i) (length ls) v h omega positive in
+      rw addr (half (build ls p m) (p + 394) 288 (symbols ls) (order ls p m) k omega (omega e) ∙ e)
+
+  pub canonical : Code ls → Canonical r (build ls (r 1) m) ls
+  canonical code = record { code = code; few = few; measured = measured; starts = begin; placed = placed }
+
+  pub written : Code ls → (v : ℕ) → 1 ≤ get_or ls v 0 →
+      let w = load (build ls (r 1) m) (r 1 + 970 + 2 * place ls v) 2 in
+      At ls v (get_or ls v 0) w × (w < 2 ^ get_or ls v 0)
+  written code v positive =
+      let a = has ls v positive in
+      let h = place-lt ls v a in
+      let e = stable ls (reversed ls) (length ls) v a omega positive in
+      let t = encoded ls v code positive in
+      let bound : reversed ls v < 65536 = omega (Rattle.lemmas.specs.Turn.turn-lt 15 (Rattle.Construction.aligned ls v)) in
+      let q = half (build ls (r 1) m) (r 1 + 970) 288 (words ls) (codes ls (r 1) m) (place ls v) omega (omega e) ∙ e in
+      rw q (t.0, t.1)
+
+  -- No canonical-table assumption. Start with lengths and the ROM.
+  pub decode : ((v : ℕ) → get_or ls v 0 ≤ 15) → upper ls 15 ≤ 32768 → Table m lookup →
+      let mem = build ls (r 1) m in
+      (v l : ℕ) × (observe (run 71 origin body (M.start origin r mem)) ≡ output r mem v l) ×
+      (l ≡ 0 → (w n : ℕ) → ¬ (At ls w n (r 2))) ×
+      (l ≢ 0 → At ls v l (r 2))
+  decode short ok table =
+      find_symbol r (build ls (r 1) m) ls (canonical (fits ls short ok)) (intact ls (r 1) m space table)

@@ -1,0 +1,122 @@
+-- Entry-to-return refinement with a block scheduler. The data paths
+-- execute decoded words. The scheduler supplies each region's live-ins,
+-- isolates the chunk at address zero and budgets fuel for each loop.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from native.Bool use eqb
+from native.Decide use dec_lt
+from std.Bool use cond, false
+from Rattle.checksum.specs use byte
+from Rattle.format.specs.Adler32 use adler32
+from Rattle.Rows use Memory
+from Rattle.Dispatch use cap, count
+from Rattle.Kernel use Inv, valid, view, Outcome, ok, trap, exhausted
+from arm64.Machine use run, start, step
+from arm64.Decode use decode
+from zlibarm use Registers, modulus, put, update_words, encode, pack
+use Rattle.Kernel as K
+use Rattle.Scalar as S
+use Rattle.Refine as R
+use Rattle.Residual as C
+use Rattle.Frame as F
+use zlibarm as A
+
+from Rattle.Suffix use last, last_ok
+
+abbrev pub chunk : Memory → ℕ → ℕ × ℕ
+chunk x n = last x n (C.result x (n / 8))
+
+pub chunk_ok : (x : Memory) (n : ℕ) → n ≤ 4096 → valid x 0 n → chunk x n ≡ S.chunk x n
+chunk_ok x n h readable =
+    let w = n / 8 in
+    let v : valid x 0 (8 * w) = λ i hi. readable i omega in
+    ap (last x n) (C.reduced x w omega v) ∙ last_ok x n _ h ∙ sym (S.last_ok x (8 * w) _ (n % 8))
+
+abbrev pub prepare : Memory → Registers → Registers
+prepare m r =
+    let c = count (r 1) in
+    let a = chunk (byte (view m (r 0) c)) c in
+    put (put (put r 13 c) 15 a.0) 14 a.1
+
+pub prepared : (m : Memory) (r : Registers) → Inv m r → prepare m r ≡ K.prepare m r
+prepared m r inv =
+    let c = count (r 1) in
+    let xs = view m (r 0) c in
+    let limit = cap (r 1) in
+    let v : valid m (r 0) c = λ i h. inv.readable i omega in
+    let z = K.size m (r 0) c in
+    let good : valid (byte xs) 0 c = λ i h. K.bytes m (r 0) c v (0 + i) omega in
+    let put_sums = λ (a : ℕ × ℕ). put (put (put r 13 c) 15 a.0) 14 a.1 in
+    ap put_sums (chunk_ok (byte xs) c omega good ∙ ap (S.chunk (byte xs)) (sym z)) ∙ sym (K.prepared m r)
+
+abbrev pub loop : ℕ → Memory → Registers → Outcome
+loop zero m r = exhausted
+loop (suc fuel) m r =
+    let s = run 22 128 update_words (start 128 (prepare m r) m) in
+    cond (K.guarded (r 1)) trap
+      (cond (eqb s.pc 1168) (ok ((step s (decode (encode pack))).x 0))
+        (loop fuel m s.x))
+
+pub refinement : (fuel : ℕ) (m : Memory) (r : Registers) → Inv m r →
+    loop fuel m r ≡ K.loop fuel m r
+refinement zero m r inv = refl
+refinement (suc fuel) m r inv =
+    let s = K.prepare m r in
+    let c = count (r 1) in
+    let limit = cap (r 1) in
+    let pc = (R.update s m omega omega).3 in
+    let after = λ (u : Registers).
+          let cpu = run 22 128 update_words (start 128 u m) in
+          cond (K.guarded (r 1)) trap
+            (cond (eqb cpu.pc 1168) (ok ((step cpu (decode (encode pack))).x 0))
+              (loop fuel m cpu.x)) in
+    let choose = λ (dest : ℕ) (result : Outcome).
+          cond (K.guarded (r 1)) trap (cond (eqb dest 1168) (ok (A.checksum s)) result) in
+    let go = λ (result : Outcome). choose (A.destination s false) result in
+    let same : go (loop fuel m (A.updated s)) ≡ go (K.loop fuel m (A.updated s)) =
+          elim (dec_lt c (r 1)) [
+            yes h ↦ ap go (refinement fuel m (A.updated s) (K.progress m r inv h)) |
+            no h ↦
+              let done = A.final s false omega omega in
+              rw done refl
+          ] in
+    ap after (prepared m r inv) ∙ ap (λ p. choose p (loop fuel m (A.updated s))) pc ∙ same
+
+abbrev pub execute : Memory → Registers → Outcome
+execute m r =
+    cond (eqb (r 1) 0) (ok 1) (loop ((r 1 + 4095) / 4096) m (K.start r))
+
+pub equivalent : (m : Memory) (r : Registers) →
+    r 0 + r 1 < modulus → valid m (r 0) (r 1) → execute m r ≡ K.execute m r
+equivalent m r addr v =
+    let positive : 0 < r 1 → execute m r ≡ K.execute m r = λ h.
+          let inv : Inv m (K.start r) = record {
+                nonempty = h; address = addr; readable = v;
+                a = omega; b = omega; prime = refl
+              } in
+          ap (cond (eqb (r 1) 0) (ok 1)) (refinement ((r 1 + 4095) / 4096) m (K.start r) inv) in
+    elim (dec_lt 0 (r 1)) [
+      yes h ↦ positive h |
+      no h ↦ let e : eqb (r 1) 0 ≡ std.Bool.true = grind_qf in rw e refl
+    ]
+
+abbrev pub call : Memory → ℕ → Registers → Memory → Registers → F.Exit
+call m sp r old temp =
+    let mem = F.overlay m (F.frame r old) sp in
+    record (F.call m sp r old temp) { value = execute mem r }
+
+pub adler32_correct : (m : Memory) (sp : ℕ) (r : Registers) (old : Memory) (temp : Registers) →
+    F.Region sp r → r 0 + r 1 < modulus → valid m (r 0) (r 1) →
+    call m sp r old temp ≡ record {
+      value = ok (adler32 (view m (r 0) (r 1)));
+      sp = sp;
+      pc = r 30;
+      saved = F.preserved r
+    }
+adler32_correct m sp r old temp region addr v =
+    let s = F.frame r old in
+    let mem = F.overlay m s sp in
+    let input : valid mem (r 0) (r 1) = λ i h. rw (F.unchanged m s sp r region i h) (v i h) in
+    let e = equivalent mem r addr input in
+    (λ i. record (F.call m sp r old temp) { value = e i }) ∙
+      F.adler32_correct m sp r old temp region addr v

@@ -1,0 +1,185 @@
+-- Loop invariant for repeated execution of the 63 linked instructions.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌/◌, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+from std.Bool use Bool, cond, false
+from native.Bool use eqb
+from native.List use get_or
+from std.List use List, ◌++◌
+from Rattle.Rows use Memory
+from Rattle.Kernel use valid
+from Rattle.Lanes use Bases, reads, horizontal
+from Rattle.Vector use initial, iteration, execute
+from Rattle.Simd use Bank, body, init_words, words, next, vectors, fold_words, collect
+from arm64.Machine use CPU, load, run, start
+from Rattle.Packed use duplicate, offsets, mask
+from zlibarm use Registers, modulus, put, word
+
+same : (v : Registers) (j i : ℕ) → v i ≡ put v j (v j) i
+same v j i = grind_qf
+
+push : (v : Registers) {u : Registers} → v ≡ u → (j : ℕ) {x : ℕ} → v j ≡ x → v ≡ put u j x
+push v h j e = (λ y i. same v j i y) ∙ (λ y. put (h y) j (e y))
+
+-- The 14 live vector registers are sufficient for restarting the loop.
+pub restart : (r v : Registers) (m x : Memory) (w : ℕ) (a : Bank) →
+    r 7 + 8 ≤ w → w ≤ 512 → Rattle.Vector.Reads (Rattle.Vector.inputs r m) x w (r 7) →
+    let s = execute r v m w a in
+    s.v ≡ initial s.v w (r 7 + 8) (next x w (r 7) a)
+restart r v m x w a h k read =
+    let e = iteration r v m x w a h k read in
+    let u = (execute r v m w a).v in
+    let p = push u (push u (push u refl 4 refl) 5 refl) 6 refl in
+    let q = push u (push u (push u p 16 refl) 20 e.2) 21 e.3 in
+    let l = push u (push u q 23 e.4) 24 e.5 in
+    let g = λ (j : ℕ) (xs : List ℕ). get_or xs j 0 in
+    let z = push u (push u (push u l 17 (ap (g 0) e.0)) 22 (ap (g 1) e.0)) 19 (ap (g 2) e.0) in
+    push u (push u (push u z 18 (ap (g 0) e.1)) 25 (ap (g 1) e.1)) 7 (ap (g 2) e.1)
+
+abbrev pub region : List ℕ
+region = words body ++ fold_words
+
+abbrev pub fetch : ℕ → CPU → CPU
+fetch n s = run n 0x220 region s
+
+abbrev pub enter : Registers → Registers → Memory → Bank → Bool → Bool → Bool → Bool → CPU
+enter r v m a z c neg ov =
+    record (start 0x220 r m) { v = initial v (r 14) (r 7) a; z = z; c = c; negative = neg; overflow = ov }
+
+abbrev seven : ℕ → ℕ
+seven n = suc (suc (suc (suc (suc (suc (suc n))))))
+
+abbrev eight : ℕ → ℕ
+eight n = suc (seven n)
+
+-- A nonzero loop iteration overwrites flags before the conditional branch.
+pub split : (r v : Registers) (m : Memory) (a : Bank) (z c neg ov : Bool) (n : ℕ) →
+    fetch (63 + n) (enter r v m a z c neg ov) ≡ fetch n (execute r v m (r 14) a)
+split r v m a z c neg ov n =
+    let e : 63 + n ≡ seven (eight (eight (eight (eight (eight (eight (eight n))))))) = omega in
+    rw e refl
+
+abbrev pub advance : Registers → Registers
+advance r = put r 7 ((r 7 + 8) % modulus)
+
+bases : (r : Registers) → Bases r (r 14) → Bases (advance r) (r 14)
+bases r h zero hn = h 0 hn
+bases r h (suc zero) hn = h 1 hn
+bases r h (suc (suc zero)) hn = h 2 hn
+bases r h (suc (suc (suc zero))) hn = h 3 hn
+bases r h (suc (suc (suc (suc zero)))) hn = h 4 hn
+bases r h (suc (suc (suc (suc (suc zero))))) hn = h 5 hn
+bases r h (suc (suc (suc (suc (suc (suc zero)))))) hn = h 6 hn
+bases r h (suc (suc (suc (suc (suc (suc (suc zero))))))) hn = h 7 hn
+bases r h (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) hn = absurd omega
+
+abbrev pub target : Registers → ℕ
+target r = cond (eqb (r 6) (r 7 + 8)) 0x31c 0x220
+
+pub back : (r v : Registers) (m : Memory) (a : Bank) →
+    r 7 + 8 ≤ r 6 → r 6 ≤ r 14 → r 14 ≤ 512 → Bases r (r 14) →
+    valid m (r 0) (8 * r 14) → r 0 + 8 * r 14 < modulus →
+    let s = execute r v m (r 14) a in
+    let x : Memory = λ j. m (r 0 + j) in
+    s ≡ record (enter (advance r) s.v m (next x (r 14) (r 7) a) s.z s.c s.negative s.overflow) {
+        pc = target r }
+back r v m a h k small ptr ok addr =
+    let s = execute r v m (r 14) a in
+    let b = next (λ j. m (r 0 + j)) (r 14) (r 7) a in
+    let p : s.pc ≡ target r = grind_qf in
+    let e : r 7 + 8 ≡ advance r 7 = omega in
+    let u = restart r v m (λ j. m (r 0 + j)) (r 14) a omega small (reads r m (r 14) ptr ok addr omega) in
+    let q = u ∙ ap (λ i. initial s.v (r 14) i b) e in
+    λ i. record s { pc = p i; v = q i }
+
+abbrev pub Done : Registers → Memory → ℕ → CPU → Type 0
+Done r m n s =
+    let a = collect (vectors (λ j. m (r 0 + j)) (r 14) n) in
+    (s.x 20 ≡ a.all % word) × (s.x 19 ≡ a.above % word) ×
+    (s.x 7 ≡ a.left % word) × (s.fault ≡ false) ×
+    (s.pc ≡ cond (eqb (r 14) (r 6)) 0x3e4 0x348)
+
+finish : (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
+    let a = vectors (λ j. m (r 0 + j)) (r 14) n in
+    Done r m n (fetch 11 (record (enter r v m a z c neg ov) { pc = 0x31c }))
+finish r v m z c neg ov n = horizontal r v m (vectors (λ j. m (r 0 + j)) (r 14) n)
+
+-- i batches completed, n+1 still to execute. The only possible exit
+-- is the final B.NE falling through into the horizontal reduction.
+pub loop : (n i : ℕ) (r v : Registers) (m : Memory) (z c neg ov : Bool) →
+    r 7 ≡ 8 * i → r 6 ≡ 8 * (i + suc n) → r 6 ≤ r 14 → r 14 ≤ 512 →
+    Bases r (r 14) → valid m (r 0) (8 * r 14) → r 0 + 8 * r 14 < modulus →
+    let a = vectors (λ j. m (r 0 + j)) (r 14) i in
+    Done r m (i + suc n) (fetch (63 * suc n + 11) (enter r v m a z c neg ov))
+loop zero i r v m z c neg ov index limit end small ptr ok addr =
+    let x : Memory = λ j. m (r 0 + j) in
+    let a = vectors x (r 14) i in
+    let s = execute r v m (r 14) a in
+    let body_done = back r v m a omega end small ptr ok addr in
+    let bank : next x (r 14) (r 7) a ≡ vectors x (r 14) (suc i) = ap (λ j. next x (r 14) j a) index in
+    let pc : target r ≡ 0x31c = grind_qf only (index, limit) in
+    let count : i + suc zero ≡ suc i = omega in
+    let path = split r v m a z c neg ov 11 ∙ ap (fetch 11) (body_done ∙
+          (λ y. record (enter (advance r) s.v m (bank y) s.z s.c s.negative s.overflow) { pc = pc y })) in
+    rw count (subst⁻¹ (λ state. Done r m (suc i) state) path
+      (finish (advance r) s.v m s.z s.c s.negative s.overflow (suc i)))
+loop (suc n) i r v m z c neg ov index limit end small ptr ok addr =
+    let x : Memory = λ j. m (r 0 + j) in
+    let a = vectors x (r 14) i in
+    let s = execute r v m (r 14) a in
+    let body_done = back r v m a omega end small ptr ok addr in
+    let bank : next x (r 14) (r 7) a ≡ vectors x (r 14) (suc i) = ap (λ j. next x (r 14) j a) index in
+    let pc : target r ≡ 0x220 = grind_qf only (index, limit) in
+    let count : i + suc (suc n) ≡ suc i + suc n = omega in
+    let fuel : 63 * suc (suc n) + 11 ≡ 63 + (63 * suc n + 11) = omega in
+    let path = split r v m a z c neg ov (63 * suc n + 11) ∙ ap (fetch (63 * suc n + 11)) (body_done ∙
+          (λ y. record (enter (advance r) s.v m (bank y) s.z s.c s.negative s.overflow) { pc = pc y })) in
+    rw (fuel, count) (subst⁻¹ (Done r m (suc i + suc n)) path
+      (loop n (suc i) (advance r) s.v m s.z s.c s.negative s.overflow omega omega end small (bases r ptr) ok addr))
+
+-- On entry Q2..Q5 contain pool data, Q6 is DUP #8, and the two
+-- scratch vectors contain the column offsets 4..7.
+abbrev pub Ready : Registers → Registers → Memory → Type 0
+Ready r v m = (v 2 ≡ offsets 2) × (v 3 ≡ offsets 0) ×
+    (v 4 ≡ mask 1) × (v 5 ≡ mask 0) × (v 6 ≡ duplicate 8) ×
+    (load m (r 31 + 0) 16 ≡ offsets 4) × (load m (r 31 + 0 + 16) 16 ≡ offsets 6)
+
+abbrev pub init : Registers → Registers → Memory → CPU
+init r v m = run 12 0x1f0 init_words (record (start 0x1f0 r m) { v = v })
+
+pub initialized : (r v : Registers) (m : Memory) → Ready r v m →
+    let s = init r v m in
+    s ≡ enter s.x s.v m (vectors (λ j. m (r 0 + j)) (r 14) 0) false false false false
+initialized r v m h =
+    let u = (init r v m).v in
+    let p = push u (push u (push u refl 4 h.2) 5 h.3) 6 h.4 in
+    let q = push u (push u (push u p 16 refl) 20 h.1) 21 h.0 in
+    let l = push u (push u q 23 h.5) 24 h.6 in
+    let z = push u (push u (push u l 17 refl) 22 refl) 19 refl in
+    let e = push u (push u (push u z 18 refl) 25 refl) 7 refl in
+    λ i. record (init r v m) { v = e i }
+
+init_bases : (r v : Registers) (m : Memory) → Bases r (r 14) → Bases (init r v m).x (r 14)
+init_bases r v m h zero hn = h 0 hn
+init_bases r v m h (suc zero) hn = h 1 hn
+init_bases r v m h (suc (suc zero)) hn = h 2 hn
+init_bases r v m h (suc (suc (suc zero))) hn = h 3 hn
+init_bases r v m h (suc (suc (suc (suc zero)))) hn = h 4 hn
+init_bases r v m h (suc (suc (suc (suc (suc zero))))) hn = h 5 hn
+init_bases r v m h (suc (suc (suc (suc (suc (suc zero)))))) hn = h 6 hn
+init_bases r v m h (suc (suc (suc (suc (suc (suc (suc zero))))))) hn = h 7 hn
+init_bases r v m h (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) hn = absurd omega
+
+pub vector_path : (r v : Registers) (m : Memory) →
+    Ready r v m → 8 ≤ r 14 → r 14 ≤ 512 → Bases r (r 14) →
+    valid m (r 0) (8 * r 14) → r 0 + 8 * r 14 < modulus →
+    let s = init r v m in
+    Done s.x m (r 14 / 8) (fetch (63 * (r 14 / 8) + 11) s)
+vector_path r v m ready min small ptr ok addr =
+    let s = init r v m in
+    let n = r 14 / 8 - 1 in
+    let e : r 14 / 8 ≡ suc n = omega in
+    let q : 0 + suc n ≡ suc n = omega in
+    let proof = loop n 0 s.x s.v m false false false false refl omega omega small (init_bases r v m ptr) ok addr in
+    subst⁻¹ (λ k. Done s.x m k (fetch (63 * k + 11) s)) e
+      (subst⁻¹ (λ t. Done s.x m (suc n) (fetch (63 * suc n + 11) t))
+            (initialized r v m ready) (rw q at proof))

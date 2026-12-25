@@ -1,0 +1,139 @@
+-- Canonical code construction from lengths. Count zero lengths explicitly
+-- instead of recovering their number by subtracting the coded count.
+from Rattle.lemmas.specs.Base use List, ap, cond, eqb, false, get_or, length, suc,
+    sym, take, take-length, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≤◌
+from Rattle.lemmas.specs.Counts use count-nil, count_more, below, below_start, below_step,
+    place, place_apart
+from Rattle.lemmas.specs.Limits use limit, limit-zero, limit-step, limit-last, entry
+from Rattle.lemmas.specs.HuffmanLaws use Code, rank_lt
+from Rattle.lemmas.specs.Turn use turn
+from Rattle.lemmas.specs.Look use At
+from Rattle.format.specs.Huffman use count
+from native.List use get_or-eq_default
+from native.Decide use dec_lt
+from zlibarm use Registers, put
+
+abbrev blank : Registers
+blank _ = 0
+
+-- Increment the counter for each length, starting either from zero
+-- (histogram) or from the cumulative offsets (stable sort).
+abbrev pub tally : List ℕ → Registers → ℕ → Registers
+tally ls base zero = base
+tally ls base (suc n) =
+    let prev = tally ls base n in
+    let l = get_or ls n 0 in put prev l (prev l + 1)
+
+pub counts : (ls : List ℕ) (base : Registers) (n i : ℕ) → n ≤ length ls →
+    tally ls base n i ≡ base i + count (take n ls) i
+counts ls base zero i h = omega (count-nil i)
+counts ls base (suc n) i h =
+    let a = counts ls base n i omega in
+    let b = counts ls base n (get_or ls n 0) omega in
+    let e : suc n ≡ n + 1 = omega in
+    let c = count_more ls n i h in
+    let d : count (take (suc n) ls) i ≡ count (take n ls) i + cond (eqb (get_or ls n 0) i) 1 0 =
+          rw e c in
+    grind_qf only (a, b, d)
+
+abbrev pub freq : List ℕ → Registers
+freq ls = tally ls blank (length ls)
+
+pub frequency : (ls : List ℕ) (l : ℕ) → freq ls l ≡ count ls l
+frequency ls l =
+    let h = counts ls blank (length ls) l omega in
+    omega (h, ap (λ xs. count xs l) (take-length ls))
+
+abbrev pub start : List ℕ → ℕ → ℕ
+start ls zero = 0
+start ls (suc i) = start ls i + freq ls i
+
+abbrev pub upper : List ℕ → ℕ → ℕ
+upper ls zero = 0
+upper ls (suc i) = upper ls i + freq ls (suc i) * 2 ^ (15 - suc i)
+
+pub offset : (ls : List ℕ) (i : ℕ) → start ls i ≡ below ls i
+offset ls zero = sym (below_start ls)
+offset ls (suc i) =
+    let e : suc i ≡ i + 1 = omega in
+    (λ j. offset ls i j + frequency ls i j) ∙ sym (below_step ls i) ∙ ap (below ls) (sym e)
+
+pub threshold : (ls : List ℕ) (i : ℕ) → i ≤ 15 → upper ls i ≡ limit ls i
+threshold ls zero h = sym (limit-zero ls)
+threshold ls (suc i) h =
+    (λ j. threshold ls i omega j + frequency ls (suc i) j * 2 ^ (15 - suc i)) ∙
+    sym (limit-step ls i h)
+
+-- The same check as the early return in Code.set.
+pub fits : (ls : List ℕ) → ((i : ℕ) → get_or ls i 0 ≤ 15) → upper ls 15 ≤ 32768 → Code ls
+fits ls short ok = record { short = short; room = omega (threshold ls 15 omega, limit-last ls) }
+
+abbrev pub slot : List ℕ → ℕ → ℕ
+slot ls v = tally ls (start ls) v (get_or ls v 0)
+
+pub position : (ls : List ℕ) (v : ℕ) → v < length ls → slot ls v ≡ place ls v
+position ls v h =
+    counts ls (start ls) v (get_or ls v 0) omega ∙
+    ap (λ n. n + count (take v ls) (get_or ls v 0)) (offset ls (get_or ls v 0))
+
+abbrev pub scatter : List ℕ → Registers → ℕ → Registers
+scatter ls values zero = blank
+scatter ls values (suc v) =
+    let prev = scatter ls values v in
+    cond (eqb (get_or ls v 0) 0) prev (put prev (slot ls v) (values v))
+
+pub stable : (ls : List ℕ) (values : Registers) (n v : ℕ) → v < n → n ≤ length ls → 1 ≤ get_or ls v 0 →
+    scatter ls values n (place ls v) ≡ values v
+stable ls values zero v h k positive = absurd omega
+stable ls values (suc n) v h k positive =
+    elim (dec_lt v n) [
+      yes before ↦
+        let e = stable ls values n v before omega positive in
+        let different = place_apart ls v n before k in
+        let a : eqb (place ls v) (slot ls n) ≡ false = grind_qf (position ls n k) in
+        grind_qf only (a, e) |
+      no same ↦
+        let e : n ≡ v = omega in
+        let a = position ls n k in
+        let b : eqb (get_or ls n 0) 0 ≡ false = grind_qf in
+        grind_qf only (a, b, e) ]
+
+pub has : (ls : List ℕ) (v : ℕ) → 1 ≤ get_or ls v 0 → v < length ls
+has ls v positive =
+    elim (dec_lt v (length ls)) [
+      yes h ↦ h |
+      no bad ↦ absurd (omega (get_or-eq_default ls 0 {n = v} omega)) ]
+
+-- A successful construction supplies the reversed words needed by lean.
+abbrev pub aligned : List ℕ → ℕ → ℕ
+aligned ls v =
+    let l = get_or ls v 0 in
+    upper ls (l - 1) + (slot ls v - start ls l) * 2 ^ (15 - l)
+
+abbrev pub reversed : List ℕ → ℕ → ℕ
+reversed ls v = turn 15 (aligned ls v)
+
+pub unique : (ls : List ℕ) (u v : ℕ) → u < length ls → v < length ls →
+    place ls u ≡ place ls v → u ≡ v
+unique ls u v h k same =
+    elim (dec_lt u v) [
+      yes lt ↦ absurd (place_apart ls u v lt k same) |
+      no ge ↦ elim (dec_lt v u) [
+        yes lt ↦ absurd (place_apart ls v u lt h (sym same)) |
+        no le ↦ omega ] ]
+
+pub encoded : (ls : List ℕ) (v : ℕ) → Code ls → 1 ≤ get_or ls v 0 →
+    let l = get_or ls v 0 in
+    (At ls v l (reversed ls v)) × (reversed ls v < 2 ^ l) × (aligned ls v < 32768)
+encoded ls v code positive =
+    let l = get_or ls v 0 in
+    let r = count (take v ls) l in
+    let in_range = has ls v positive in
+    let a : slot ls v - start ls l ≡ r = omega (position ls v in_range, offset ls l) in
+    let e : aligned ls v ≡ limit ls (l - 1) + r * 2 ^ (15 - l) =
+          rw (a, threshold ls (l - 1) (omega (code.short v))) std.Path.refl in
+    let t = entry ls code l r (aligned ls v) positive (code.short v) (rank_lt ls v in_range) e in
+    let id = unique ls v t.0.v in_range t.0.at.has t.0.placed in
+    let valid : At ls v l (reversed ls v) =
+          std.Path.subst⁻¹ (λ i. At ls i l (reversed ls v)) id t.0.at in
+    (valid, t.1, omega (t.2, Rattle.lemmas.specs.Base.pow_pos (15 - l)))

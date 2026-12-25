@@ -1,0 +1,147 @@
+-- Loop bodies of Code.set. Effective addresses use the same byte memory
+-- as Find. The input and stack placement are symbolic.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Bool use cond, false, true
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from native.Bool use eqb
+from native.List use take, drop
+from std.List use List
+from Rattle.Rows use Memory
+from arm64.Machine use CPU, run, start, write, load
+from Rattle.SetCode use body
+from Rattle.Codes use generate, stored, code, turn, Table
+from zlibarm use Registers, modulus, word
+
+abbrev slice : List ℕ → ℕ → ℕ → List ℕ
+slice ws i n = take n (drop i ws)
+
+abbrev list_code : List ℕ
+list_code = slice (body false) 19 10
+
+abbrev count_code : List ℕ
+count_code = slice (body false) 37 14
+
+abbrev sort_code : List ℕ
+sort_code = slice (body false) 159 36
+
+pub shared : (list_code ≡ slice (body true) 19 10) ×
+    (count_code ≡ slice (body true) 37 14) × (sort_code ≡ slice (body true) 159 36)
+shared = (refl, refl, refl)
+
+abbrev at : ℕ → ℕ → ℕ
+at p i = (p + 2 * i) % modulus
+
+abbrev len : Registers → Memory → ℕ → ℕ
+len r m i = m ((r 20 + i) % modulus)
+
+-- The temporary slot is overwritten on the next pass for an unused
+-- symbol. CINC advances only for a nonzero length.
+pub collect : (r : Registers) (m : Memory) → r 8 ≤ r 9 → r 9 < r 19 → r 19 ≤ 288 →
+    len r m (r 9) < 256 →
+    let s = run 10 0x4c list_code (start 0x4c r m) in
+    (s.x 8 ≡ cond (eqb (len r m (r 9)) 0) (r 8) (r 8 + 1)) ×
+    (s.x 9 ≡ r 9 + 1) × (s.mem ≡ write m (at (r 22) (r 8)) 2 (r 9)) ×
+    (s.pc ≡ cond (eqb (r 9 + 1) (r 19)) 0x74 0x4c) × (s.fault ≡ false)
+collect r m h k size valid =
+    let s = run 2 0x4c list_code (start 0x4c r m) in
+    let p : s.pc ≡ 0x54 = grind_qf in
+    let f = run 8 0x4c list_code in
+    let t = f (record s { pc = 0x54 }) in
+    let e = ap f (λ j. record s { pc = p j }) in
+    let a : t.x 8 ≡ cond (eqb (len r m (r 9)) 0) (r 8) (r 8 + 1) = grind_qf in
+    let b : t.pc ≡ cond (eqb (r 9 + 1) (r 19)) 0x74 0x4c = grind_qf in
+    rw e (a, omega, refl, b, refl)
+
+abbrev count : ℕ → CPU → CPU
+count n = run n 0x94 count_code
+
+abbrev item : Registers → Memory → ℕ → ℕ
+item r m i = load m (at (r i) (r 9)) 2
+
+pub increment : (r : Registers) (m : Memory) →
+    r 9 < r 10 → r 10 ≤ 288 → item r m 11 < r 19 →
+    let l = len r m (item r m 11) in
+    let p = at (r 12) l in
+    l ≤ 15 → load m p 2 < 288 →
+    let s = count 14 (start 0x94 r m) in
+    (s.mem ≡ write m p 2 (load m p 2 + 1)) × (s.x 9 ≡ r 9 + 1) ×
+    (s.pc ≡ cond (eqb (r 9 + 1) (r 10)) 0xcc 0x94) × (s.fault ≡ false)
+increment r m h size symbol valid few =
+    let a = count 2 (start 0x94 r m) in
+    let b = count 3 (record a { pc = 0x9c }) in
+    let c = count 3 (record b { pc = 0xa8 }) in
+    let d = count 6 (record c { pc = 0xb4 }) in
+    let p : a.pc ≡ 0x9c = grind_qf in
+    let q : b.pc ≡ 0xa8 = grind_qf in
+    let u : c.pc ≡ 0xb4 = grind_qf in
+    let e : count 14 (start 0x94 r m) ≡ d =
+        ap (count 12) (λ i. record a { pc = p i }) ∙ ap (count 9) (λ i. record b { pc = q i }) ∙
+        ap (count 6) (λ i. record c { pc = u i }) in
+    let addr = at (r 12) (len r m (item r m 11)) in
+    let v : (load m addr 2 + 1) % word ≡ load m addr 2 + 1 = omega in
+    rw e (ap (write m addr 2) v, omega, grind_qf, refl)
+
+abbrev sort : ℕ → CPU → CPU
+sort n = run n 0x27c sort_code
+
+abbrev width : Registers → Memory → ℕ
+width r m = len r m (item r m 14)
+
+abbrev cursor : Registers → Memory → ℕ
+cursor r m = at (r 16) (width r m)
+
+abbrev index : Registers → Memory → ℕ
+index r m = load m (cursor r m) 2
+
+abbrev first : Registers → Memory → ℕ
+first r m = load m (at (r 11) (width r m)) 2
+
+abbrev placed : Registers → Memory → Memory
+placed r m = write m (at (r 12) (index r m)) 2 (item r m 14)
+
+abbrev prepared : Registers → Memory → CPU
+prepared r m =
+    let a = sort 2 (start 0x27c r m) in
+    let b = sort 3 (record a { pc = 0x284 }) in
+    let c = sort 3 (record b { pc = 0x290 }) in
+    let d = sort 3 (record c { pc = 0x29c }) in
+    sort 5 (record d { pc = 0x2a8 })
+
+-- Prove the bounds checks and feed the values actually loaded into
+-- the rank and reversal instructions. Only the ROM must still be
+-- intact after writing the sorted symbol.
+pub scatter : (r : Registers) (m : Memory) →
+    r 9 < r 8 → r 8 ≤ 288 → item r m 14 < r 19 →
+    1 ≤ width r m → width r m ≤ 15 → index r m < 288 → first r m ≤ index r m →
+    Table (placed r m) (r 15) →
+    let value = code (prepared r m).x (placed r m) in
+    value < 32768 →
+    let s = sort 36 (start 0x27c r m) in
+    let emitted = write (placed r m) (at (r 13) (index r m)) 2 (turn 15 value) in
+    (s.mem ≡ write emitted (cursor r m) 2 (index r m + 1)) ×
+    (s.x 9 ≡ r 9 + 1) × (s.pc ≡ cond (eqb (r 9 + 1) (r 8)) 0x30c 0x27c) ×
+    (s.fault ≡ false)
+scatter r m more few inside positive short bound ordered rom fits =
+    let a = sort 2 (start 0x27c r m) in
+    let b = sort 3 (record a { pc = 0x284 }) in
+    let c = sort 3 (record b { pc = 0x290 }) in
+    let d = sort 3 (record c { pc = 0x29c }) in
+    let f = prepared r m in
+    let g = sort 8 (record f { pc = 0x2bc }) in
+    let t = sort 9 (record g { pc = 0x2dc }) in
+    let p : a.pc ≡ 0x284 = grind_qf in
+    let q : b.pc ≡ 0x290 = grind_qf in
+    let u : c.pc ≡ 0x29c = grind_qf in
+    let v : d.pc ≡ 0x2a8 = grind_qf in
+    let w : f.pc ≡ 0x2bc = grind_qf in
+    let k = generate f.x f.mem ordered (omega bound) (omega short) fits in
+    let h = stored g.x g.mem rom (omega (k.0, fits)) in
+    let path : sort 36 (start 0x27c r m) ≡ sort 3 t =
+        ap (sort 34) (λ i. record a { pc = p i }) ∙ ap (sort 31) (λ i. record b { pc = q i }) ∙
+        ap (sort 28) (λ i. record c { pc = u i }) ∙ ap (sort 25) (λ i. record d { pc = v i }) ∙
+        ap (sort 20) (λ i. record f { pc = w i }) ∙ ap (sort 12) (λ i. record g { pc = k.1 i }) in
+    let emitted = write (placed r m) (at (r 13) (index r m)) 2 (turn 15 (code f.x f.mem)) in
+    let e : t.mem ≡ emitted =
+          h.1 ∙ ap (λ value. write (placed r m) (at (r 13) (index r m)) 2 (turn 15 value)) k.0 in
+    let inc : (index r m + 1) % word ≡ index r m + 1 = omega in
+    rw path ((λ i. write (e i) (cursor r m) 2 (inc i)), omega, grind_qf only (more, few), refl)

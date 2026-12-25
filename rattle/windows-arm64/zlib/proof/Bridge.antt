@@ -1,0 +1,62 @@
+-- Checked inside the generated Rattle project alongside the original specs.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.format.specs.Adler32 use adler32, step
+from Rattle.format.specs.Zlib use stored_size
+from Rattle.checksum.specs use byte, first, second
+from Rattle.Rows use Bytes, block_ok, fits
+from Rattle.Scalar use chunk, chunk_ok
+from Rattle.Sums use ahead, sums
+from native.List use drop-length, length
+from std.Bool use Bool
+from std.List use List, foldl, foldl-append, ◌++◌
+from std.Path use ◌≡◌
+from zlibarm use
+    Registers, bound_correct, checksum, destination, final, high, modulus, packed, put, result,
+    update_a, update_b, updated, word
+
+pub capacity : (r : Registers) → 2 * r 0 < modulus → result r ≡ stored_size (r 0)
+capacity = bound_correct
+
+-- The C filter rejects input lengths above this limit before computing
+-- the output capacity. This is the numerical implication of that guard.
+pub filter_capacity : (r : Registers) → r 0 ≤ (modulus - 1 - 65536) / 1032 →
+    (result r ≡ stored_size (r 0)) × (stored_size (r 0) < modulus)
+filter_capacity r h = (capacity r omega, omega)
+
+-- X15 and X14 on entry to the update now come from the loop model.
+abbrev pub loaded : Registers → List ℕ → Registers
+loaded r xs =
+    let a = chunk (byte xs) (length xs) in
+    put (put r 15 a.0) 14 a.1
+
+pub computed : (r : Registers) (xs : List ℕ) →
+    Bytes (byte xs) (length xs) → length xs ≤ 4096 →
+    (loaded r xs 15 % word ≡ first (byte xs) (length xs)) ×
+    (high (loaded r xs) ≡ second (byte xs) (length xs))
+computed r xs ok hn =
+    let x = byte xs in
+    let n = length xs in
+    rw (chunk_ok x n hn) (omega (block_ok x n ok hn, fits x n n ok hn omega))
+
+pub adler_chunk : (r : Registers) (xs : List ℕ) →
+    r 8 < 65521 → r 11 < 65521 → r 12 ≡ 65521 → r 13 ≤ 4096 →
+    r 13 ≡ length xs → Bytes (byte xs) (length xs) →
+    ◌≡◌ {A = ℕ × ℕ} (updated (loaded r xs) 8, updated (loaded r xs) 11) (foldl step (r 8, r 11) xs)
+unfolding sums
+adler_chunk r xs ha hb hm hn len ok =
+    let s = loaded r xs in
+    let t = computed r xs ok omega in
+    let e = ahead xs (r 8) (r 11) (length xs) (ha, hb) omega in
+    rw (update_a s ha hm, update_b s ha hb hm hn, t.0, t.1, len)
+      (rw (drop-length xs) at e)
+
+pub adler_finish : (r : Registers) (z : Bool) (prefix xs : List ℕ) →
+    r 8 < 65521 → r 11 < 65521 → r 12 ≡ 65521 → r 13 ≤ 4096 →
+    r 1 ≡ r 13 → r 13 ≡ length xs →
+    foldl step (1, 0) prefix ≡ (r 8, r 11) → Bytes (byte xs) (length xs) →
+    (destination (loaded r xs) z ≡ 1168) × (checksum (loaded r xs) ≡ adler32 (prefix ++ xs))
+unfolding adler32
+adler_finish r z prefix xs ha hb hm hn last len prev ok =
+    (final (loaded r xs) z last omega,
+     rw (foldl-append step (1, 0) prefix xs, prev,
+         ← adler_chunk r xs ha hb hm hn len ok) (packed (loaded r xs) ha hb hm hn))

@@ -1,0 +1,59 @@
+-- A64 encodings used by the small program compiler.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌
+from arm64.Integer use word
+
+abbrev pub radix : ℕ
+radix = word
+
+pub data Op : Type 0 where
+  plus : Op
+  minus : Op
+  times : Op
+
+abbrev pub arithmetic : Op → ℕ → ℕ → ℕ
+arithmetic plus x y = (x + y) % radix
+arithmetic minus x y = (x + radix - y) % radix
+arithmetic times x y = (x * y) % radix
+
+abbrev pub instruction : Op → ℕ
+instruction plus = 184549408
+instruction minus = 1258291232
+instruction times = 453016608
+
+abbrev pub emit : ℕ → ℕ → ℕ
+emit w rest = w + radix * rest
+
+-- Fixed encodings and label fixups. Branch immediates are relative to the
+-- instruction itself. All local targets are within the first 512 words.
+abbrev pub push_pair : ℕ
+push_pair = 2847702013
+
+abbrev pub set_fp : ℕ
+set_fp = 2432697341
+
+abbrev pub pop_pair : ℕ
+pop_pair = 2831449085
+
+abbrev pub return_lr : ℕ
+return_lr = 3596551104
+
+abbrev pub compare_regs : ℕ
+compare_regs = 1795162175
+
+abbrev pub constant : ℕ → ℕ
+constant n = 1384120320 + 32 * n
+
+abbrev pub spill : ℕ → ℕ → ℕ
+spill reg slot = 3103785952 + 1024 * slot + reg
+
+abbrev pub reload : ℕ → ℕ → ℕ
+reload reg slot = 3107980256 + 1024 * slot + reg
+
+abbrev pub jump : ℕ → ℕ → ℕ
+jump pc target = 335544320 + (target + 67108864 - pc) % 67108864
+
+abbrev pub call : ℕ → ℕ → ℕ
+call pc target = 2483027968 + (target + 67108864 - pc) % 67108864
+
+abbrev pub branch : ℕ → ℕ → ℕ → ℕ
+branch cc pc target = 1409286144 + 32 * ((target + 524288 - pc) % 524288) + cc

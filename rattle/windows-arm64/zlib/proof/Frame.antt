@@ -1,0 +1,161 @@
+-- Windows ARM64 normal returns. X registers have keys 0..30, D8..D15
+-- (the preserved low halves of V8..V15) have keys 40..47. Frame slots
+-- are eight bytes each, starting at the adjusted SP.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.Kernel use Outcome, correct, execute, ok, read, size, valid, view
+from Rattle.Rows use Memory
+from Rattle.format.specs.Adler32 use adler32
+from native.List use ext_get_or
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], foldl, ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from zlibarm use Registers, modulus, put
+
+pub data Spill : Type 0 where
+  gp : ℕ → ℕ → Spill
+  fp : ℕ → ℕ → Spill
+  link : Spill
+
+abbrev pub saves : List Spill
+saves = [ gp 19 4, gp 21 6, gp 23 8, gp 25 10, gp 27 12,
+          link, fp 8 15, fp 10 17, fp 12 19, fp 14 21 ]
+
+abbrev pub loads : List Spill
+loads = [ fp 14 21, fp 12 19, fp 10 17, fp 8 15, link,
+          gp 27 12, gp 25 10, gp 23 8, gp 21 6, gp 19 4 ]
+
+abbrev pub pair : ℕ → ℕ → ℕ
+pair d slot = d + 32 * 31 + 1024 * (d + 1) + 32768 * slot
+
+abbrev pub encode : Spill → ℕ
+encode (gp d slot) = 2835349504 + pair d slot
+encode (fp d slot) = 1828716544 + pair d slot
+encode link = 4177526784 + 1024 * 14 + 32 * 31 + 30
+
+abbrev pub words : ℕ → List Spill → List ℕ → List ℕ
+words bit [] tail = tail
+words bit (s ∷ rest) tail = (encode s + bit * 4194304) ∷ words bit rest tail
+
+abbrev pub frame_size : ℕ
+frame_size = 192
+
+abbrev pub prologue : List ℕ
+prologue = (3506439167 + frame_size * 1024) ∷ words 0 saves []
+
+abbrev pub epilogue : List ℕ
+epilogue = words 1 loads [ 2432697343 + frame_size * 1024, 3596551104 ]
+
+abbrev pub store_pair : Registers → Memory → ℕ → ℕ → Memory
+store_pair r s d slot = put (put s slot (r d)) (slot + 1) (r (d + 1))
+
+abbrev pub save : Registers → Memory → Spill → Memory
+save r s (gp d slot) = store_pair r s d slot
+save r s (fp d slot) = store_pair r s (32 + d) slot
+save r s link = put s 14 (r 30)
+
+abbrev pub load_pair : Memory → Registers → ℕ → ℕ → Registers
+load_pair s r d slot = put (put r d (s slot)) (d + 1) (s (slot + 1))
+
+abbrev pub restore : Memory → Registers → Spill → Registers
+restore s r (gp d slot) = load_pair s r d slot
+restore s r (fp d slot) = load_pair s r (32 + d) slot
+restore s r link = put r 30 (s 14)
+
+-- The two STR Q0 instructions use slots 2,3 then 0,1. On the empty
+-- path those slots retain their arbitrary incoming contents.
+abbrev pub stack : Registers → Memory → Memory
+stack r scratch = foldl (save r) scratch saves
+
+abbrev pub scratch_words : Memory → Memory
+scratch_words s = put (put (put (put s 2 6) 3 7) 0 4) 1 5
+
+abbrev pub frame : Registers → Memory → Memory
+frame r scratch =
+    let s = stack r scratch in cond (ltb 0 (r 1)) (scratch_words s) s
+
+abbrev pub preserved : Registers → List ℕ
+preserved r = [
+    r 18, r 19, r 20, r 21, r 22, r 23, r 24, r 25, r 26, r 27, r 28, r 29,
+    r 40, r 41, r 42, r 43, r 44, r 45, r 46, r 47
+  ]
+
+-- X18 and X29 are untouched. Allow arbitrary clobbering of all spilled
+-- registers, including the use of X30 as a scalar temporary.
+abbrev pub exit_regs : Registers → Registers → Memory → Registers
+exit_regs r temp s = foldl (restore s) (put (put temp 18 (r 18)) 29 (r 29)) loads
+
+pub restored : (r temp : Registers) (old : Memory) (nonempty : Bool) →
+    let s = stack r old in
+    let out = exit_regs r temp (cond nonempty (scratch_words s) s) in
+    (preserved out ≡ preserved r) × (out 30 ≡ r 30)
+restored r temp old false = (refl, refl)
+restored r temp old true = (refl, refl)
+
+pub record Region (sp : ℕ) (r : Registers) : Type 0 where
+  pub space : frame_size ≤ sp
+  pub aligned : sp % 16 ≡ 0
+  pub top : sp < modulus
+  pub separate : (i : ℕ) → i < r 1 →
+      (leb (sp - frame_size) (r 0 + i) && ltb (r 0 + i) sp) ≡ false
+
+pub slots : (sp : ℕ) (r : Registers) → Region sp r → (k : ℕ) → k < 24 →
+    ((sp - frame_size) % 16 ≡ 0) × (sp - frame_size + 8 * k + 8 ≤ sp)
+slots sp r region k h = omega
+
+-- Little-endian byte view of the allocated frame over the input memory.
+abbrev pub overlay : Memory → Memory → ℕ → Memory
+overlay m s sp p =
+    let off = p - (sp - frame_size) in
+    cond (leb (sp - frame_size) p && ltb p sp)
+      (s (off / 8) / 256 ^ (off % 8) % 256) (m p)
+
+pub unchanged : (m s : Memory) (sp : ℕ) (r : Registers) → Region sp r →
+    (i : ℕ) → i < r 1 → overlay m s sp (r 0 + i) ≡ m (r 0 + i)
+unchanged m s sp r region i h = rw (region.separate i h) refl
+
+pub view_safe : (m s : Memory) (sp : ℕ) (r : Registers) → Region sp r →
+    view (overlay m s sp) (r 0) (r 1) ≡ view m (r 0) (r 1)
+view_safe m s sp r region =
+    let mem = overlay m s sp in
+    let a = size mem (r 0) (r 1) in
+    ext_get_or 0 _ _ (a ∙ sym (size m (r 0) (r 1))) λ i h.
+      read mem (r 0) (r 1) i omega ∙ unchanged m s sp r region i omega ∙
+      sym (read m (r 0) (r 1) i omega)
+
+pub record Exit : Type 0 where
+  pub value : Outcome
+  pub sp : ℕ
+  pub pc : ℕ
+  pub saved : List ℕ
+
+abbrev pub call : Memory → ℕ → Registers → Memory → Registers → Exit
+call m sp r old temp =
+    let s = frame r old in
+    let out = exit_regs r temp s in
+    record {
+      value = execute (overlay m s sp) r;
+      sp = sp - frame_size + frame_size;
+      pc = out 30;
+      saved = preserved out
+    }
+
+-- Old stack contents and body temporaries are universally quantified.
+-- The input is the original memory before allocation of the frame.
+pub adler32_correct : (m : Memory) (sp : ℕ) (r : Registers) (old : Memory) (temp : Registers) →
+    Region sp r → r 0 + r 1 < modulus → valid m (r 0) (r 1) →
+    call m sp r old temp ≡ record {
+      value = ok (adler32 (view m (r 0) (r 1)));
+      sp = sp;
+      pc = r 30;
+      saved = preserved r
+    }
+adler32_correct m sp r old temp region addr v =
+    let s = frame r old in
+    let mem = overlay m s sp in
+    let input : valid mem (r 0) (r 1) = λ i h. rw (unchanged m s sp r region i h) (v i h) in
+    let result : execute mem r ≡ ok (adler32 (view m (r 0) (r 1))) =
+          rw (correct mem r addr input, view_safe m s sp r region) refl in
+    let back : sp - frame_size + frame_size ≡ sp = omega in
+    let e = restored r temp old (ltb 0 (r 1)) in
+    λ i. record { value = result i; sp = back i; pc = e.1 i; saved = e.0 i }

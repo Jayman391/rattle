@@ -1,0 +1,146 @@
+-- Continuous execution of the tail dispatcher, both loops and the
+-- jump to the chunk update. The chunk's input starts at address zero.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+from std.Bool use Bool, cond, false, true
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from Rattle.Rows use Memory, tail, byte_step
+from arm64.Machine use CPU, run, start
+from Rattle.Layout use tail as body
+from zlibarm use Registers, put, modulus
+use Rattle.Refine as R
+from Rattle.Gates use check_tail
+
+abbrev fetch : ℕ → CPU → CPU
+fetch n = run n 0x3e4 body
+
+abbrev enter : ℕ → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+enter pc r x z c neg ov = record (start pc r x) { z = z; c = c; negative = neg; overflow = ov }
+
+abbrev sums : Registers → ℕ × ℕ
+sums r = (r 15, r 14)
+
+abbrev Done : Memory → ℕ × ℕ → CPU → Type 0
+Done x a s = (sums s.x ≡ a) × (s.pc ≡ 0x80) × (s.fault ≡ false) × (s.mem ≡ x)
+
+abbrev extra : Registers → ℕ
+extra r = cond (ltb (r 2) 3) 0 4
+
+abbrev cost : Registers → ℕ
+cost r = cond (ltb (r 2) 3) 2 21
+
+finish : (r : Registers) (x : Memory) (z c neg ov : Bool) →
+    r 0 ≡ 0 → r 17 ≡ r 16 + extra r → r 17 < modulus →
+    Done x (tail x (r 16) (sums r) (extra r)) (fetch (cost r) (enter 0x43c r x z c neg ov))
+finish r x z c neg ov base end space =
+    let s = fetch 2 (enter 0x43c r x z c neg ov) in
+    elim (dec_lt (r 2) 3) [
+      yes small ↦
+        let p : s.pc ≡ 0x80 = grind_qf in
+        let b : ltb (r 2) 3 ≡ true = grind_qf in
+        rw b (refl, p, refl, refl) |
+      no big ↦
+        let p : s.pc ≡ 0x444 = grind_qf in
+        let b : ltb (r 2) 3 ≡ false = grind_qf in
+        let h : r 17 ≡ r 16 + 4 = rw b at end in
+        let u = fetch 3 (record s { pc = 0x444 }) in
+        let t = fetch 15 u in
+        let e = R.four u.x x (r 16) omega omega in
+        let q : t.pc ≡ 0x48c = grind_qf only (e.2, h, space) in
+        let a : Done x (tail x (r 16) (sums r) 4) (fetch 19 s) =
+            subst⁻¹ (Done x (tail x (r 16) (sums r) 4))
+              (ap (fetch 19) (λ i. record s { pc = p i }) ∙ ap (fetch 1) (λ i. record t { pc = q i }))
+              (e.0, refl, refl, refl) in
+        rw b a ]
+
+abbrev pc : ℕ → ℕ
+pc n = cond (eqb n 0) 0x43c 0x424
+
+abbrev six : ℕ → ℕ
+six n = suc (suc (suc (suc (suc (suc n)))))
+
+singles : (j : ℕ) (r : Registers) (x : Memory) (z c neg ov : Bool) →
+    r 0 ≡ 0 → r 3 ≡ j → r 17 ≡ r 16 + j + extra r → r 17 < modulus →
+    Done x (tail x (r 16) (sums r) (j + extra r))
+      (fetch (6 * j + cost r) (enter (pc j) r x z c neg ov))
+singles zero r x z c neg ov base count end space =
+    let a : 0 + extra r ≡ extra r = omega in
+    let b : 6 * 0 + cost r ≡ cost r = omega in
+    rw (a, b) (finish r x z c neg ov base omega space)
+singles (suc j) r x z c neg ov base count end space =
+    let s = fetch 6 (enter 0x424 r x z c neg ov) in
+    let e = R.single r x omega omega omega in
+    let p : s.pc ≡ pc j = grind_qf only (e.3, count) in
+    let a : s.x 16 ≡ suc (r 16) = omega in
+    let b : sums s.x ≡ byte_step (sums r) (x (r 16)) =
+        e.0 ∙ ap (λ i. byte_step (sums r) (x i)) {x = r 0 + r 16} omega in
+    let h = singles j s.x x s.z s.c s.negative s.overflow base (omega e.2) omega space in
+    let k : 6 * suc j + cost r ≡ six (6 * j + cost r) = omega in
+    let n : suc j + extra r ≡ suc (j + extra r) = omega in
+    let q : s ≡ enter (pc j) s.x x s.z s.c s.negative s.overflow = λ i. record s { pc = p i } in
+    let entry : pc (suc j) ≡ 0x424 = grind_qf in
+    let t = tail x (r 16) (sums r) (suc (j + extra r)) in
+    rw (k, n, entry) (subst⁻¹ (Done x t) (ap (fetch (6 * j + cost r)) q)
+        (h.0 ∙ (λ i. tail x (a i) (b i) (j + extra r)), h.1, h.2, h.3))
+
+abbrev rest : ℕ → ℕ
+rest n = 6 * (n % 4) + cond (ltb (n % 8 - 1) 3) 2 21
+
+abbrev three : ℕ → ℕ
+three n = suc (suc (suc n))
+
+abbrev eleven : ℕ → ℕ
+eleven n = six (three (suc (suc n)))
+
+abbrev pub budget : ℕ → ℕ
+budget n = cond (eqb (n % 8) 0) 3 (three (eleven (rest n)))
+
+abbrev pub execute : Registers → Memory → CPU
+execute r x = fetch (budget (r 13)) (start 0x3ec r x)
+
+pub correct : (r : Registers) (x : Memory) →
+    r 0 ≡ 0 → r 13 ≤ 4096 → r 13 ≤ r 1 → r 1 < modulus →
+    Done x (tail x (8 * (r 13 / 8)) (sums r) (r 13 % 8)) (execute r x)
+correct r x base small fits space =
+    let n = r 13 in
+    let s = fetch 3 (start 0x3ec r x) in
+    let p : s.x 16 ≡ 8 * (n / 8) = omega in
+    let t = tail x (8 * (n / 8)) (sums r) (n % 8) in
+    elim (dec_lt 0 (n % 8)) [
+      no empty ↦
+        let a : n % 8 ≡ 0 = omega in
+        let b : eqb (n % 8) 0 ≡ true = grind_qf in
+        let q : s.pc ≡ 0x80 = grind_qf in
+        rw (b, a) (refl, q, refl, refl) |
+      yes some ↦
+        let b : eqb (n % 8) 0 ≡ false = grind_qf in
+        let q : s.pc ≡ 0x3f8 = grind_qf in
+        let u = fetch 9 (record s { pc = 0x3f8 }) in
+        let e = check_tail s.x x small fits space refl some in
+        let a : u.pc ≡ 0x41c = e.2 in
+        let v = fetch 2 (record u { pc = 0x41c }) in
+        let j = n % 4 in
+        let g : v.pc ≡ pc j = rw e.0 refl in
+        let h : v.x 3 ≡ j = rw e.0 refl in
+        let z : v.x 2 ≡ n % 8 - 1 = e.1 in
+        let y : j + extra v.x ≡ n % 8 = grind_qf only (z, some) in
+        let f : rest n ≡ 6 * j + cost v.x = rw z refl in
+        let l : v.x 17 ≡ n = e.0 in
+        let k = singles j v.x x v.z v.c v.negative v.overflow base h (omega (l, p, y)) (omega l) in
+        let d : Done x t (fetch (6 * j + cost v.x) (enter (pc j) v.x x v.z v.c v.negative v.overflow)) =
+            (k.0 ∙ (λ i. tail x (p i) (sums r) (y i)), k.1, k.2, k.3) in
+        rw b (subst⁻¹ (Done x t)
+            (ap (fetch (eleven (rest n))) (λ i. record s { pc = q i }) ∙
+             ap (fetch (suc (suc (rest n)))) (λ i. record u { pc = a i }) ∙
+             (λ i. fetch (f i) (record v { pc = g i }))) d) ]
+
+abbrev args : ℕ → ℕ × ℕ → Registers
+args n a = put (put (put (put (λ _. 0) 1 n) 13 n) 15 a.0) 14 a.1
+
+abbrev pub last : Memory → ℕ → ℕ × ℕ → ℕ × ℕ
+last x n a = sums (execute (args n a) x).x
+
+pub last_ok : (x : Memory) (n : ℕ) (a : ℕ × ℕ) → n ≤ 4096 →
+    last x n a ≡ tail x (8 * (n / 8)) a (n % 8)
+last_ok x n a h = (correct (args n a) x refl h omega omega).0

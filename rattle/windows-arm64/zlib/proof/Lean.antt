@@ -1,0 +1,131 @@
+-- Table.follow and bit consumption in rt_lean_inflate.symbols.step.
+-- W13 packs total, before and the symbol in little-endian order.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+from std.Bool use cond, false, true
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+from Rattle.Rows use Memory
+from arm64.Machine use CPU, run, start, load, write
+from zlibarm use Registers, word, modulus
+
+abbrev pub follow : List ℕ
+follow = [
+    0x53197da9, 0xa9037bf7, 0x34000169,
+    0x53107da9, 0x51080129, 0x12003d2c, 0x71047d9f, 0x54001428,
+    0x92403d29, 0xd34b394c, 0x8b091829, 0x8b0c0929, 0xb966112d,
+    0x12001dae, 0x37000268, 0xeb0e017f, 0x54000222 ]
+
+abbrev pub consume : List ℕ
+consume = [ 0xcb0e016b, 0x53107da9, 0x9ace254c, 0x53187dae, 0x3500032e ]
+
+abbrev pub end_code : List ℕ
+end_code = [ 0x7104013f, 0x540001e1 ]
+
+abbrev pub reserved : List ℕ
+reserved = [ 0x53117dae, 0x71023ddf, 0x54fff822 ]
+
+abbrev pub symbol : ℕ → ℕ
+symbol e = e % word / 65536
+
+abbrev pub total : ℕ → ℕ
+total e = e % 256
+
+abbrev fetch : ℕ → CPU → CPU
+fetch n = run n 0x20 follow
+
+abbrev spill : Registers → Memory → Memory
+spill r m =
+    let p = r 31 + 48 in
+    write (write m p 8 (r 23)) (r 31 + 56) 8 (r 30)
+
+abbrev pub sub : Registers → Memory → ℕ
+sub r m =
+    let link = symbol (r 13) - 512 in
+    let bits = r 10 / 2048 % 16 in
+    load (spill r m) ((r 1 + 64 * link + 4 * bits + 9744) % modulus) 4 % word
+
+abbrev pub entry : Registers → Memory → ℕ
+entry r m = cond (ltb (symbol (r 13)) 512) (r 13) (sub r m)
+
+abbrev pub locate : Registers → Memory → CPU
+locate r m = fetch (cond (ltb (symbol (r 13)) 512) 3 13) (start 0x20 r m)
+
+abbrev Found : Registers → Memory → ℕ → CPU → Type 0
+Found r m value s =
+    (s.x 13 ≡ value) × (s.pc ≡ 0x54) × (s.fault ≡ false) × (s.mem ≡ spill r m) ×
+    (s.x 8 ≡ r 8) × (s.x 10 ≡ r 10) × (s.x 11 ≡ r 11) × (s.returned ≡ false)
+
+pub lookup : (r : Registers) (m : Memory) → symbol (r 13) < 800 →
+    Found r m (entry r m) (locate r m)
+lookup r m fit =
+    let s = fetch 3 (start 0x20 r m) in
+    elim (dec_lt (symbol (r 13)) 512) [
+      yes direct ↦
+        let p : s.pc ≡ 0x54 = grind_qf in
+        let b : ltb (symbol (r 13)) 512 ≡ true = grind_qf in
+        rw b (refl, p, refl, refl, refl, refl, refl, refl) |
+      no link ↦
+        let b : ltb (symbol (r 13)) 512 ≡ false = grind_qf in
+        let p : s.pc ≡ 0x2c = grind_qf in
+        let t = fetch 5 (record s { pc = 0x2c }) in
+        let q : t.pc ≡ 0x40 = grind_qf in
+        let u = fetch 5 (record t { pc = 0x40 }) in
+        let addr : ((u.x 9 + 9744) % modulus) ≡
+            (r 1 + 64 * (symbol (r 13) - 512) + 4 * (r 10 / 2048 % 16) + 9744) % modulus = omega in
+        let e : u.x 13 ≡ sub r m = ap (λ i. load (spill r m) i 4 % word) addr in
+        rw b (subst⁻¹ (Found r m (sub r m))
+            (ap (fetch 10) (λ i. record s { pc = p i }) ∙ ap (fetch 5) (λ i. record t { pc = q i }))
+            (e, refl, refl, refl, refl, refl, refl, refl)) ]
+
+pub bad_link : (r : Registers) (m : Memory) → 800 ≤ symbol (r 13) →
+    (fetch 8 (start 0x20 r m)).pc ≡ 0x2c0
+bad_link r m bad =
+    let s = fetch 3 (start 0x20 r m) in
+    let p : s.pc ≡ 0x2c = grind_qf in
+    ap (λ t. (fetch 5 t).pc) (λ i. record s { pc = p i }) ∙ grind_qf
+
+-- X8 bit zero is the "ample" flag. Otherwise the bit count in X11
+-- must cover the selected entry, including any extra bits.
+abbrev pub checked : Registers → Memory → CPU
+checked r m =
+    fetch (cond (eqb (r 8 % 2) 1) 2 4) (start 0x54 r m)
+
+pub available : (r : Registers) (m : Memory) →
+    let s = checked r m in
+    (s.x 14 ≡ total (r 13)) × (s.fault ≡ false) ×
+    (s.pc ≡ cond (eqb (r 8 % 2) 1) 0xa4 (cond (ltb (r 11) (total (r 13))) 0x64 0xa4))
+available r m =
+    let s = fetch 2 (start 0x54 r m) in
+    elim (dec_lt (r 8 % 2) 1) [
+      yes slow ↦
+        let b : eqb (r 8 % 2) 1 ≡ false = grind_qf in
+        let p : s.pc ≡ 0x5c = grind_qf in
+        let t = fetch 2 (record s { pc = 0x5c }) in
+        let q : t.pc ≡ cond (ltb (r 11) (total (r 13))) 0x64 0xa4 = grind_qf in
+        let e = ap (fetch 2) (λ i. record s { pc = p i }) in
+        rw (b, e) (refl, refl, q) |
+      no ample ↦
+        let b : eqb (r 8 % 2) 1 ≡ true = grind_qf in
+        rw b (refl, refl, grind_qf) ]
+
+pub skip : (r : Registers) (m : Memory) →
+    r 14 ≡ total (r 13) → r 14 < 64 → r 14 ≤ r 11 → r 11 < modulus →
+    let s = run 5 0xa4 consume (start 0xa4 r m) in
+    (s.x 9 ≡ symbol (r 13)) × (s.x 11 ≡ r 11 - total (r 13)) ×
+    (s.x 12 ≡ r 10 / 2 ^ total (r 13)) ×
+    (s.pc ≡ cond (ltb (symbol (r 13)) 256) 0xb8 0x118) × (s.fault ≡ false)
+skip r m size short room bound =
+    let e : r 14 % 64 ≡ total (r 13) = omega in
+    (refl, omega, rw e refl, grind_qf, refl)
+
+pub end_of_block : (r : Registers) (m : Memory) → r 9 ≡ symbol (r 13) →
+    let s = run 2 0x118 end_code (start 0x118 r m) in
+    (s.pc ≡ cond (eqb (symbol (r 13)) 256) 0x120 0x158) × (s.fault ≡ false)
+end_of_block r m h = (grind_qf, refl)
+
+pub invalid : (r : Registers) (m : Memory) →
+    let s = run 3 0x158 reserved (start 0x158 r m) in
+    (s.pc ≡ cond (ltb (symbol (r 13)) 286) 0x164 0x64) × (s.fault ≡ false)
+invalid r m = (grind_qf, refl)

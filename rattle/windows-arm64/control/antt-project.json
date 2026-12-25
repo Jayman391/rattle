@@ -1,0 +1,5 @@
+{
+  "name": "control",
+  "mounts": {"arm64": "../../../arm64-model/arm64", "std": "../../../antt/lib", "native": "../../../antt/lib/native", "winarm": "../model"},
+  "native-extensions": ["nat"]
+}

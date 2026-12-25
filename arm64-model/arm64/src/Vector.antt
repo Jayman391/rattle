@@ -1,0 +1,31 @@
+-- SIMD instructions and the fixed loop-control encodings used with them.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌
+from arm64.Integer use regs
+
+pub data Op : Type 0 where
+  load : ℕ → ℕ → Op
+  tbl : ℕ → ℕ → ℕ → Op
+  widen : ℕ → ℕ → Op
+  plus : ℕ → ℕ → ℕ → Op
+  plus_d : ℕ → ℕ → ℕ → Op
+  minus_d : ℕ → ℕ → ℕ → Op
+  unzip : ℕ → ℕ → ℕ → Op
+  wide : ℕ → ℕ → ℕ → ℕ → Op
+  mla : ℕ → ℕ → ℕ → Op
+  bump : Op
+  compare : Op
+  again : Op
+
+abbrev pub encode : Op → ℕ
+encode (load d n) = 4234176512 + regs d n 7
+encode (tbl d n m) = 1308622848 + regs d n m
+encode (widen d n) = 789095424 + regs d n 0
+encode (plus d n m) = 1319142400 + regs d n m
+encode (plus_d d n m) = 1323336704 + regs d n m
+encode (minus_d d n m) = 1860207616 + regs d n m
+encode (unzip d n m) = 1317017600 + regs d n m
+encode (wide d n m hi) = 778047488 + regs d n m + 1073741824 * hi
+encode (mla d n m) = 1319146496 + regs d n m
+encode bump = 2432704743
+encode compare = 3943104735
+encode again = 1409286145 + 32 * (524288 - 62)

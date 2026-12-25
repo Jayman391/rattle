@@ -1,0 +1,104 @@
+-- Unrolled Code.set prefix sums at +0xd8. Model the object at zero
+-- and the scratch histogram at 2048 so their byte ranges are disjoint.
+from Rattle.lemmas.specs.Base use List, ap, cond, eqb, false, length, ltb, refl, suc, true, zero,
+    ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≤◌
+from native.List use take, drop
+from arm64.Machine use run, start as enter, load, write
+from Rattle.SetCode use body
+from Rattle.Rows use Memory
+from Rattle.Construction use freq, upper, start, offset
+from Rattle.lemmas.specs.Counts use below_most
+from Rattle.Tables use bound
+from zlibarm use Registers, put, word, diff
+
+abbrev sequence : List ℕ
+sequence = take 96 (drop 54 (body false))
+
+pub shared : sequence ≡ take 96 (drop 54 (body true))
+shared = refl
+
+abbrev args : ℕ → ℕ → Registers
+args n k = put (put (put (λ _. 0) 8 k) 19 n) 31 2048
+
+abbrev counter : Memory → ℕ → ℕ
+counter m l = load m (2048 + 2 * l) 2
+
+abbrev total : Memory → ℕ → ℕ
+total m zero = 0
+total m (suc zero) = counter m 1 * 16384 % word
+total m (suc (suc j)) =
+    let l = suc (suc j) in
+    let x = counter m l in
+    (total m (suc j) + cond (eqb l 15) x (x * 2 ^ (15 - l))) % word
+
+abbrev cursor : Memory → ℕ → ℕ → ℕ → ℕ
+cursor m n k zero = 0
+cursor m n k (suc zero) = diff n k % word
+cursor m n k (suc (suc i)) = (counter m (suc i) + cursor m n k (suc i)) % word
+
+-- The scratch counters become the next free positions, with first[16]
+-- marking the end of the last bucket.
+abbrev emit : Memory → Registers → Registers → ℕ → Memory
+emit m f g zero = write m 296 4 0
+emit m f g (suc i) =
+    let l = suc i in
+    let a = write (emit m f g i) (360 + 2 * l) 2 (f l) in
+    let b = write a (2048 + 2 * l) 2 (f l) in
+    write b (296 + 4 * l) 4 (g l)
+
+abbrev output : Memory → Registers → Registers → Memory
+output m f g = write (emit m f g 15) 392 2 (f 16)
+
+pub stores : (m : Memory) (n k : ℕ) →
+    let s = run 96 0xd8 sequence (enter 0xd8 (args n k) m) in
+    (s.mem ≡ output m (cursor m n k) (total m)) ×
+    (s.x 11 ≡ total m 15) × (s.x 9 ≡ cursor m n k 16) ×
+    (s.pc ≡ cond (ltb 32768 (total m 15)) 0x30c (cond (eqb k 0) 0x30c 0x258)) ×
+    (s.fault ≡ false)
+stores m n k = (refl, refl, refl, grind_qf, refl)
+
+
+pub record Histogram (ls : List ℕ) (m : Memory) (n k : ℕ) : Type 0 where
+    pub size : length ls ≡ n
+    pub few : n ≤ 288
+    pub coded : k ≤ n
+    pub skipped : n - k ≡ freq ls 0
+    pub read : (l : ℕ) → 1 ≤ l → l ≤ 15 → counter m l ≡ freq ls l
+
+mod _ (ls : List ℕ) (m : Memory) (n k : ℕ) (h : Histogram ls m n k) where
+  pub cursor_eq : (i : ℕ) → i ≤ 16 → cursor m n k i ≡ start ls i
+  cursor_eq zero hi = refl
+  cursor_eq (suc zero) hi = omega (h.few, h.coded, h.skipped)
+  cursor_eq (suc (suc i)) hi =
+      let a = suc (suc i) in
+      let b : start ls a ≤ 288 = omega (h.few, h.size, offset ls a, below_most ls a) in
+      omega (b, cursor_eq (suc i) omega, h.read (suc i) omega omega)
+
+  pub total_eq : (i : ℕ) → i ≤ 15 → total m i ≡ upper ls i
+  total_eq zero hi = refl
+  total_eq (suc zero) hi = omega (h.read 1 omega omega, bound ls 1 omega (omega (h.few, h.size)))
+  total_eq (suc (suc i)) hi =
+      let l = suc (suc i) in
+      let b = bound ls l hi (omega (h.few, h.size)) in
+      let e : cond (eqb l 15) (counter m l) (counter m l * 2 ^ (15 - l)) ≡
+          freq ls l * 2 ^ (15 - l) = rw (h.read l omega hi) grind_qf in
+      omega (total_eq (suc i) omega, b, e)
+
+  emit_eq : (i : ℕ) → i ≤ 15 →
+      emit m (cursor m n k) (total m) i ≡ emit m (start ls) (upper ls) i
+  emit_eq zero hi = refl
+  emit_eq (suc i) hi =
+      let l = suc i in
+      let f = cursor_eq l omega in
+      λ t. write (write (write (emit_eq i omega t) (360 + 2 * l) 2 (f t))
+                (2048 + 2 * l) 2 (f t)) (296 + 4 * l) 4 (total_eq l hi t)
+
+  pub prefix :
+      let s = run 96 0xd8 sequence (enter 0xd8 (args n k) m) in
+      (s.mem ≡ output m (start ls) (upper ls)) ×
+      (s.pc ≡ cond (ltb 32768 (upper ls 15)) 0x30c (cond (eqb k 0) 0x30c 0x258)) ×
+      (s.fault ≡ false)
+  prefix =
+      let (a, _, _, b, c) = stores m n k in
+      (a ∙ (λ t. write (emit_eq 15 omega t) 392 2 (cursor_eq 16 omega t)),
+       b ∙ ap (λ x. cond (ltb 32768 x) 0x30c (cond (eqb k 0) 0x30c 0x258)) (total_eq 15 omega), c)

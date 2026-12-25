@@ -1,0 +1,79 @@
+-- Basic-block control for kernel_adler32, offsets relative to the symbol.
+from Prim.Native.Nat use max, min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, ◌||◌
+from std.Path use ◌≡◌
+from zlibarm use modulus
+
+-- CMP / MOV / CSEL LO at +0xd8. X1 is the length still to read.
+abbrev pub count : ℕ → ℕ
+count n = cond (ltb n 4096) n 4096
+
+pub cap : (n : ℕ) → count n ≡ min n 4096
+cap n = grind_qf
+
+-- SUBS and CSEL LO saturate at zero. CMP and CSEL LO then keep
+-- the minimum, finally including X24 = width - 1.
+abbrev pub limit : ℕ → ℕ → ℕ
+limit n w =
+    let k = min (n - w) (n - 2 * w) in
+    let k = min k (n - 3 * w) in
+    let k = min k (n - 4 * w) in
+    let k = min k (n - 5 * w) in
+    let k = min k (n - 6 * w) in
+    min (min k (n - 7 * w)) (w - 1)
+
+-- CCMP ..., #4, NE preserves a prior equality (Z=1).
+abbrev pub hit : ℕ → ℕ → ℕ → Bool
+hit n w k =
+    eqb (n - 7 * w) k || eqb (n - 6 * w) k || eqb (n - 5 * w) k ||
+    eqb (n - 4 * w) k || eqb (n - 3 * w) k || eqb (n - 2 * w) k ||
+    eqb n k || eqb (n - w) k
+
+abbrev pub row_trap : ℕ → ℕ → Bool
+row_trap n w = cond (eqb w 0) false (hit n w (limit n w))
+
+pub rows_safe : (n w : ℕ) → 8 * w ≤ n → row_trap n w ≡ false
+rows_safe n w h =
+    let e : limit n w ≡ w - 1 = omega in
+    rw e grind_qf
+
+-- +0x3ec..+0x420. X16 = X13 & 0x1ff8, hence ORR #1 adds one.
+-- CSINC HI selects X17. MVN and ADD form the last tail index in X2.
+abbrev pub boundary : ℕ → ℕ
+boundary c = (c / 8 % 1024) * 8
+
+abbrev pub stop : ℕ → ℕ
+stop c = max c (boundary c + 1)
+
+abbrev pub index : ℕ → ℕ
+index c = (stop c + (modulus - 1 - boundary c)) % modulus
+
+abbrev pub tail_trap : ℕ → ℕ → Bool
+tail_trap n c = cond (eqb (boundary c) c) false (leb (n - boundary c) (index c))
+
+pub tail_safe : (n c : ℕ) → c ≤ n → c ≤ 4096 → tail_trap n c ≡ false
+tail_safe n c h small = grind_qf
+
+-- +0x1a8 compares the original remaining length with 64. X6 holds
+-- the number of columns done in vectors (width & 0x3f8), or zero.
+abbrev pub done : ℕ → ℕ → ℕ
+done n w = cond (ltb n 64) 0 (w / 8 % 128 * 8)
+
+pub batch : (n : ℕ) → done n (count n / 8) ≡ count n / 8 / 8 * 8
+batch n = rw (cap n) grind_qf
+
+-- The first loop runs X17 & 3 times. CMP X2,#3 skips the second
+-- loop for tails shorter than four bytes. Otherwise ADDS X17,#4
+-- sets Z after exactly one four-byte group.
+abbrev pub extra : ℕ → ℕ
+extra c =
+    cond (eqb (boundary c) c) 0
+      (stop c % 4 + cond (ltb (index c) 3) 0 4)
+
+pub tail_count : (c : ℕ) → c ≤ 4096 → extra c ≡ c % 8
+tail_count c h = grind_qf
+
+pub four_exit : (c : ℕ) → c ≤ 4096 → 4 ≤ c % 8 →
+    ((boundary c + stop c % 4 + modulus - stop c) % modulus + 4) % modulus ≡ 0
+four_exit c h full = omega

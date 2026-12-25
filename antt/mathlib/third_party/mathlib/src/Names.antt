@@ -196,7 +196,6 @@ pub mod ComposableArrows
 pub mod Composition
 pub mod Computable
 pub mod Computation
-pub mod Con
 pub mod ConcaveOn
 pub mod Concrete
 pub mod ConcreteCategory
@@ -204,6 +203,7 @@ pub mod Condensed
 pub mod CondensedMod
 pub mod CondensedSet
 pub mod Cone
+pub mod Congruence
 pub mod CongruenceSubgroup
 pub mod Congruent
 pub mod ConjAct
@@ -1187,6 +1187,7 @@ pub mod ZeroAtInftyContinuousMap
 pub mod ZeroHom
 pub mod ZfSet
 pub mod Zsqrtd
+pub use mathlib.Names.Congruence as Con
 pub from mathlib.Algebra.AddConstMap.Basic use AddConstMap, AddConstMapClass
 pub use mathlib.Algebra.AddConstMap.Basic.AddConstMap
 pub use mathlib.Algebra.AddConstMap.Basic.AddConstMapClass

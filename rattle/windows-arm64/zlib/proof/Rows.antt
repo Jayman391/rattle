@@ -1,0 +1,155 @@
+-- Loop invariants for the linked kernel_adler32. A memory is indexed
+-- relative to the beginning of the current contiguous input chunk.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Nat use mul-le-mul_right, mul-mod
+from Rattle.checksum.specs use first, second
+from Rattle.Sums use Totals, eight, eight_rows, next_column, no_column, row
+from std.Path use refl, ◌≡◌
+from zlibarm use modulus, word
+
+pub from arm64.Machine use Memory
+
+abbrev pub Bytes : Memory → ℕ → Type 0
+Bytes x n = (i : ℕ) → i < n → x i < 256
+
+-- An LDR D reads eight adjacent bytes. LDRB reads one. Each row has
+-- width w = n / 8. This covers every byte lane, including the last row.
+pub load_within : (base n r i size j : ℕ) →
+    base + n < modulus → r < 8 → i + size ≤ n / 8 → j < size →
+    (r * (n / 8) + (i + j) < n) × (base + r * (n / 8) + i + j < modulus)
+load_within base n r i size j addr hr hi hj =
+    omega (mul-le-mul_right (n / 8) hr)
+
+pub record Acc : Type 0 where
+  pub all : ℕ
+  pub above : ℕ
+  pub left : ℕ
+
+abbrev pub empty : Acc
+empty = record { all = 0; above = 0; left = 0 }
+
+-- Exact representatives of the three 32-bit sums. Their final narrowing
+-- is justified below. Every add and multiply is unsigned.
+abbrev pub advance : Acc → ℕ → ℕ → ℕ → Acc
+advance a c u d = record { all = a.all + c; above = a.above + u; left = a.left + c * d }
+
+abbrev pub column : Memory → ℕ → ℕ → Acc → Acc
+column x w i a = advance a (eight (λ r. row x w r i))
+    (eight (λ r. (7 - r) * row x w r i)) (w - i)
+
+abbrev pub columns : Memory → ℕ → ℕ → Acc
+columns x w zero = empty
+columns x w (suc i) = column x w i (columns x w i)
+
+abbrev pub invariant : Memory → ℕ → ℕ → Acc → Type 0
+invariant x w i a = Totals x w i a.all a.above a.left
+
+pub loop : (x : Memory) (w i : ℕ) → i ≤ w → invariant x w i (columns x w i)
+loop x w zero h = no_column x w
+loop x w (suc i) h =
+    next_column x w i _ _ _ _ _ h refl refl (loop x w i omega)
+
+pub bounded : (x : Memory) (n i : ℕ) → Bytes x n → i ≤ n →
+    (first x i ≤ 255 * i) × (second x i ≤ 255 * n * i)
+unfolding first second
+bounded x n zero ok h = omega
+bounded x n (suc i) ok h = omega (bounded x n i ok omega, ok i h)
+
+pub fits : (x : Memory) (n i : ℕ) → Bytes x n → n ≤ 4096 → i ≤ n →
+    (first x i < word) × (second x i < word)
+fits x n i ok hn hi = omega (bounded x n i ok hi, mul-le-mul_right i hn)
+
+abbrev pub finish_rows : Acc → ℕ → ℕ × ℕ
+finish_rows a w = (a.all % word, (w * a.above + a.left) % word)
+
+pub reduced : (x : Memory) (w n : ℕ) → Bytes x n → n ≤ 4096 → 8 * w ≤ n →
+    ((finish_rows (columns x w w) w).0 ≡ first x (8 * w))
+    × ((finish_rows (columns x w w) w).1 ≡ second x (8 * w))
+reduced x w n ok hn hw =
+    let a = columns x w w in
+    omega (eight_rows x w a.all a.above a.left (loop x w w omega), fits x n (8 * w) ok hn hw)
+
+-- Prefix sums in the order produced by UADDW and the scalar adds.
+abbrev pub accumulate : Memory → Acc → ℕ → Acc
+accumulate b a d =
+    let s0 = b 0 in
+    let s1 = b 1 + s0 in
+    let s2 = s1 + b 2 in
+    let s3 = s2 + b 3 in
+    let s4 = s3 + b 4 in
+    let s5 = s4 + b 5 in
+    let s6 = s5 + b 6 in
+    let s7 = s6 + b 7 in
+    record { all = s7 + a.all; above = a.above + s0 + s1 + s2 + s3 + s4 + s5 + s6;
+             left = a.left + s7 * d }
+
+pub acc_eq : (a b : Acc) → a.all ≡ b.all → a.above ≡ b.above → a.left ≡ b.left → a ≡ b
+acc_eq a b p q r i = record { all = p i; above = q i; left = r i }
+
+pub one : (x : Memory) (w i : ℕ) (a : Acc) →
+    accumulate (λ r. row x w r i) a (w - i) ≡ column x w i a
+one x w i a = acc_eq _ _ omega omega omega
+
+-- One iteration of the scalar tail, also used four times by the unrolled body.
+abbrev pub byte_step : ℕ × ℕ → ℕ → ℕ × ℕ
+byte_step a b = ((a.0 + b) % modulus, ((a.0 + b) % modulus + a.1) % modulus)
+
+abbrev pub tail : Memory → ℕ → ℕ × ℕ → ℕ → ℕ × ℕ
+tail x i a zero = a
+tail x i a (suc k) = tail x (suc i) (byte_step a (x i)) k
+
+pub tail_ok : (x : Memory) (i n k : ℕ) (a : ℕ × ℕ) →
+    Bytes x n → n ≤ 4096 → i + k ≡ n →
+    a.0 ≡ first x i → a.1 ≡ second x i →
+    ((tail x i a k).0 ≡ first x n) × ((tail x i a k).1 ≡ second x n)
+unfolding first second
+tail_ok x i n zero a ok hn len ha hb =
+    let e : n ≡ i = omega in rw e (ha, hb)
+tail_ok x i n (suc k) a ok hn len ha hb =
+    let f = fits x n (suc i) ok hn omega in
+    tail_ok x (suc i) n k (byte_step a (x i)) ok hn omega (omega f) (omega f)
+
+abbrev pub block : Memory → ℕ → ℕ × ℕ
+block x n =
+    let w = n / 8 in
+    tail x (8 * w) (finish_rows (columns x w w) w) (n % 8)
+
+pub block_ok : (x : Memory) (n : ℕ) → Bytes x n → n ≤ 4096 →
+    ((block x n).0 ≡ first x n) × ((block x n).1 ≡ second x n)
+block_ok x n ok hn =
+    let w = n / 8 in
+    let t = reduced x w n ok hn omega in
+    tail_ok x (8 * w) n (n % 8) _ ok hn omega t.0 t.1
+
+-- A representative v denotes v % word in a W register or S lane. The
+-- only operations on such accumulators before extraction are ADD and
+-- multiply-add. These laws allow reduction at every operation or at exit.
+pub add32 : (a b : ℕ) → (a % word + b % word) % word ≡ (a + b) % word
+add32 a b = omega
+
+pub madd32 : (a b c : ℕ) →
+    (a % word + b % word * (c % word)) % word ≡ (a + b * c) % word
+madd32 a b c = omega (mul-mod b c word)
+
+-- n / 8 is the row width. There are w / 8 vector iterations, w % 8
+-- scalar columns, n % 4 single bytes and then zero or one group of four.
+pub vector_access : (base n k r j : ℕ) →
+    base + n < modulus → k < n / 8 / 8 → r < 8 → j < 8 →
+    (r * (n / 8) + (8 * k + j) < n) × (base + r * (n / 8) + 8 * k + j < modulus)
+vector_access base n k r j addr hk hr hj =
+    load_within base n r (8 * k) 8 j addr hr omega hj
+
+pub scalar_access : (base n k r : ℕ) →
+    base + n < modulus → k < n / 8 % 8 → r < 8 →
+    (r * (n / 8) + (8 * (n / 8 / 8) + k) < n) ×
+    (base + r * (n / 8) + k + 8 * (n / 8 / 8) < modulus)
+scalar_access base n k r addr hk hr =
+    omega (load_within base n r (8 * (n / 8 / 8) + k) 1 0 addr hr omega omega)
+
+pub single_access : (base n j : ℕ) → base + n < modulus → j < n % 4 →
+    (8 * (n / 8) + j < n) × (base + 8 * (n / 8) + j < modulus)
+single_access base n j addr hj = omega
+
+pub four_access : (base n j : ℕ) → base + n < modulus → 4 ≤ n % 8 → j < 4 →
+    (8 * (n / 8) + n % 4 + j < n) × (base + 8 * (n / 8) + n % 4 + j < modulus)
+four_access base n j addr h hj = omega

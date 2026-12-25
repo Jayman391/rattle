@@ -1,0 +1,43 @@
+-- Signed branch, lane wrap, frame writeback and linked adapter regressions.
+from Prim.Native.Nat use ℕ
+from std.Path use refl, ◌≡◌
+from std.Bool use true, false
+from std.List use [], ◌∷◌
+from arm64.Encoding use push_pair, pop_pair, return_lr
+from arm64.Machine use CPU, run, start
+from arm64.Integer use put
+
+abbrev seed : CPU
+seed = start 0 (put (put (put (λ _. 0) 31 2048) 29 123) 30 88) (λ _. 0)
+
+-- INT_MIN minus 1 is positive after wrapping. LT uses both N and V.
+abbrev branch : ℕ → CPU
+branch cc = run 2 0 [ 0x6b01001f, cc ]
+    (record seed { x = put (put seed.x 0 0x80000000) 1 1 })
+
+pub signed : ((branch 0x5400004b).pc ≡ 12) × ((branch 0x5400004a).pc ≡ 8) ×
+    ((branch 0x5400004b).overflow ≡ true) × ((branch 0x5400004b).negative ≡ false)
+signed = (refl, refl, refl, refl)
+
+abbrev lanes : CPU
+lanes = run 2 0 [ 0x4e228420, 0x6e211c03 ]
+    (record seed { v = put (put (λ _. 0) 1 0xff0000000000000000000000000000ff)
+      2 0x01000000000000000000000000000102 })
+
+pub neon : (lanes.v 0 ≡ 0x101) × (lanes.v 3 ≡ 0xff0000000000000000000000000001fe)
+neon = (refl, refl)
+
+abbrev restored : CPU
+restored = run 5 0 [ push_pair, 0x910003fd, 0xd280001e, pop_pair, return_lr ] seed
+
+pub fp_lr : (restored.returned ≡ true) × (restored.x 31 ≡ 2048) ×
+    (restored.pc ≡ 88) × (restored.x 29 ≡ 123)
+fp_lr = (refl, refl, refl, refl)
+
+abbrev adapter : CPU
+adapter = run 4 0 [ 0x12800140, 0x38401422, 0x51000400, 0xd61f0200 ]
+    (start 0 (put (put seed.x 1 64) 16 80) (λ _. 7))
+
+pub write_args : (adapter.x 0 ≡ 0xfffffff4) × (adapter.x 2 ≡ 7) ×
+    (adapter.x 1 ≡ 65) × (adapter.pc ≡ 80)
+write_args = (refl, refl, refl, refl)

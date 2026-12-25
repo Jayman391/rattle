@@ -104,7 +104,8 @@ pub fn plan(em: &Emitter<'_>, library: &AnttLibrary) -> Plan {
                 other
             };
             if read(em, &other).is_some() {
-                let path = |(folder, name)| format!("overrides/{folder}/{name}.antt");
+                let path =
+                    |(folder, name)| format!("overrides/{folder}/{}", super::override_file(name));
                 plan.misplaced.push((path(other), path(here)));
             }
         }
@@ -160,7 +161,7 @@ fn key<'a>(n: &'a Named, modules: &BTreeSet<&str>) -> (String, &'a str) {
 
 fn read(em: &Emitter<'_>, (folder, name): &(String, &str)) -> Option<String> {
     let folder = em.overrides.as_ref()?.join(folder);
-    super::read_override(&folder.join(format!("{name}.antt")))
+    super::read_override(&folder.join(super::override_file(name)))
 }
 
 fn drops(text: &str) -> impl Iterator<Item = &str> {

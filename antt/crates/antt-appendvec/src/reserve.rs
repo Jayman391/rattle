@@ -13,7 +13,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How much of the reservation is made writable at a time: large enough that the system call
 /// is rare (one per 64 MiB written), small enough that commit charge tracks use.
+#[cfg(not(windows))]
 const CHUNK: usize = 64 << 20;
+#[cfg(windows)]
+const CHUNK: usize = 1 << 20;
+#[cfg(windows)]
+#[path = "../../../windows/memory.rs"]
+mod memory;
 
 /// True only under Miri (`cargo miri` alone sets `cfg(miri)`), which checks the crate's `unsafe`
 /// against Rust's aliasing and memory models (docs/parallelism.md, "Tested how"). Miri models an
@@ -92,6 +98,12 @@ impl std::error::Error for ReserveError {}
 /// The process's address-space limit (`RLIMIT_AS`, what `ulimit -v` sets), in bytes, if it
 /// has a finite one: what every reservation here counts against. For a caller sizing its
 /// reservations to fit (antt's default arena under a limit).
+#[cfg(windows)]
+pub fn address_space_limit() -> Option<usize> {
+    Some(1 << 30)
+}
+
+#[cfg(not(windows))]
 pub fn address_space_limit() -> Option<usize> {
     let mut rl = libc::rlimit {
         rlim_cur: 0,
@@ -142,32 +154,42 @@ impl Region {
         if len > isize::MAX as usize {
             return Err(ReserveError::TooLarge);
         }
-        let access = if MIRI {
-            libc::PROT_READ | libc::PROT_WRITE
-        } else {
-            libc::PROT_NONE
-        };
-        // SAFETY: an anonymous private mapping at an address of the kernel's choosing, with no
-        // access rights, so touching it before ensure_writable faults (which is the point) —
-        // except under Miri, where it is accessible at once (see MIRI). It aliases nothing. The
-        // arguments are valid for mmap(2).
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                access,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            return Err(ReserveError::Refused {
+        #[cfg(windows)]
+        let start = memory::reserve(0, len)
+            .and_then(NonNull::new)
+            .ok_or_else(|| ReserveError::Refused {
                 bytes: len,
                 errno: errno(),
-            });
-        }
-        let start = NonNull::new(p.cast::<u8>()).expect("mmap returned null without MAP_FAILED");
+            })?;
+        #[cfg(not(windows))]
+        let start = {
+            let access = if MIRI {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_NONE
+            };
+            // SAFETY: an anonymous private mapping at an address of the kernel's choosing, with no
+            // access rights, so touching it before ensure_writable faults (which is the point) —
+            // except under Miri, where it is accessible at once (see MIRI). It aliases nothing. The
+            // arguments are valid for mmap(2).
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    access,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(ReserveError::Refused {
+                    bytes: len,
+                    errno: errno(),
+                });
+            }
+            NonNull::new(p.cast::<u8>()).expect("mmap returned null without MAP_FAILED")
+        };
         Ok(Region {
             start,
             len,
@@ -201,6 +223,11 @@ impl Region {
             // page-aligned at both ends (have and want are multiples of CHUNK or equal len, all
             // multiples of the page size), and making our own anonymous pages accessible affects
             // no other memory.
+            #[cfg(windows)]
+            // SAFETY: this is an in-bounds uncommitted suffix of our reservation.
+            let r =
+                i32::from(!unsafe { memory::commit(self.start.as_ptr().add(have), want - have) });
+            #[cfg(not(windows))]
             let r = unsafe {
                 libc::mprotect(
                     self.start.as_ptr().add(have).cast(),
@@ -222,11 +249,24 @@ impl Drop for Region {
         // SAFETY: start/len are exactly the mapping reserve made; it is unmapped once, here,
         // when the last owner (the AppendVec, dropped after every Reader and the Writer, which
         // hold Arcs to it) goes.
+        #[cfg(windows)]
+        // SAFETY: drop owns the complete reservation.
+        unsafe {
+            memory::free(self.start.as_ptr())
+        };
+        #[cfg(not(windows))]
         let r = unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+        #[cfg(not(windows))]
         debug_assert_eq!(r, 0, "munmap failed: errno {}", errno());
     }
 }
 
+#[cfg(windows)]
+fn page_size() -> usize {
+    4096
+}
+
+#[cfg(not(windows))]
 fn page_size() -> usize {
     // SAFETY: sysconf has no preconditions.
     let p = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };

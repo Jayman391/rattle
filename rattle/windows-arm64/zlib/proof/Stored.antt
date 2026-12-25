@@ -1,0 +1,96 @@
+-- Stored DEFLATE blocks. Offsets are relative to rt_codec.inflate.
+-- X23 is the buffer, X8 and X10 point into it at LEN and NLEN,
+-- and X9 is the remaining payload capacity on entry to the check.
+from Prim.Native.Nat use bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from native.Bits use bit_or-zero, zero-bit_or, bit_xor-two-pow-sub-one, bit_not_of_lt
+from native.Bool use leb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from arm64.Machine use load, run, start, write
+from Rattle.Rows use Memory
+from Rattle.format.specs.Parser use ◌==◌
+from zlibarm use Registers, modulus, put
+
+abbrev pub faster : List ℕ
+faster = [ 0x78686af5, 0x786a6aea, 0x8b15014a, 0xeb15013f, 0x529fffe9, 0xfa492140, 0x54004b61 ]
+
+abbrev pub lean : List ℕ
+lean = [ 0x78686afa, 0x786a6aea, 0x8b1a014a, 0xeb1a013f, 0x529fffe9, 0xfa492140, 0x54002fe1 ]
+
+abbrev pub half : Memory → Registers → ℕ → ℕ
+half m r i = load m ((r 23 + r i) % modulus) 2
+
+abbrev pub accept : ℕ → ℕ → ℕ → Bool
+accept len nlen available = leb len available && (len + nlen == 65535)
+
+pub check_faster : (m : Memory) (r : Registers) →
+    half m r 8 < 65536 → half m r 10 < 65536 →
+    let s = run 7 0x1e4 faster (start 0x1e4 r m) in
+    (s.x 21 ≡ half m r 8) × (s.fault ≡ false) ×
+    (s.pc ≡ cond (accept (half m r 8) (half m r 10) (r 9)) 0x200 0xb68)
+check_faster m r h k = (refl, refl, grind_qf)
+
+pub check_lean : (m : Memory) (r : Registers) →
+    half m r 8 < 65536 → half m r 10 < 65536 →
+    let s = run 7 0x118 lean (start 0x118 r m) in
+    (s.x 26 ≡ half m r 8) × (s.fault ≡ false) ×
+    (s.pc ≡ cond (accept (half m r 8) (half m r 10) (r 9)) 0x134 0x72c)
+check_lean m r h k = (refl, refl, grind_qf)
+
+-- Two straight-line fragments of write_stored, separated by the
+-- writer's capacity check and possible flush. Start with no pending bits.
+abbrev pub len_write : List ℕ
+len_write = [ 0x9ad5228a, 0xaa16014a, 0xd350fd56, 0xf828692a, 0x91000908 ]
+
+abbrev pub nlen_write : List ℕ
+nlen_write = [ 0xd2403e89, 0xf9401a6a, 0x9ad52129, 0xaa0902c9, 0xf8286949, 0x91000908, 0xd350fd29 ]
+
+abbrev aligned : Registers → Registers
+aligned r = put (put r 21 0) 22 0
+
+invert : (n : ℕ) → n < 65536 → bit_xor n 65535 ≡ 65535 - n
+invert n h =
+    let same : n ≡ n % 2 ^ 16 = omega in
+    ap (λ k. bit_xor k 65535) same ∙ bit_xor-two-pow-sub-one 16 n ∙ bit_not_of_lt 16 n h
+
+pub emit_len : (m : Memory) (r : Registers) → r 20 < 65536 → r 8 + 2 < modulus →
+    let s = run 5 0x230 len_write (start 0x230 (aligned r) m) in
+    (s.mem ≡ write m ((r 9 + r 8) % modulus) 8 (r 20)) ×
+    (s.x 8 ≡ r 8 + 2) × (s.x 22 ≡ 0) × (s.fault ≡ false)
+emit_len m r h k =
+    let v : bit_or (r 20 * 1 % modulus) 0 ≡ r 20 = omega (bit_or-zero (r 20 * 1 % modulus)) in
+    (ap (write m ((r 9 + r 8) % modulus) 8) v, omega, omega (v), refl)
+
+pub emit_nlen : (m : Memory) (r : Registers) → r 20 < 65536 → r 8 + 2 < modulus →
+    let s = run 7 0x2c8 nlen_write (start 0x2c8 (aligned r) m) in
+    let base = load m ((r 19 + 48) % modulus) 8 in
+    (s.mem ≡ write m ((base + r 8) % modulus) 8 (65535 - r 20)) ×
+    (s.x 8 ≡ r 8 + 2) × (s.x 9 ≡ 0) × (s.fault ≡ false)
+emit_nlen m r h k =
+    let base = load m ((r 19 + 48) % modulus) 8 in
+    let v : bit_or 0 (bit_xor (r 20) 65535 * 1 % modulus) ≡ 65535 - r 20 =
+          omega (zero-bit_or (bit_xor (r 20) 65535 * 1 % modulus), invert (r 20) h) in
+    (ap (write m ((base + r 8) % modulus) 8) v, omega, omega (v), refl)
+
+pub read_header : (m : Memory) (p n : ℕ) → n < 65536 →
+    let out = write (write m p 8 n) (p + 2) 8 (65535 - n) in
+    (load out p 2 ≡ n) × (load out (p + 2) 2 ≡ 65535 - n)
+read_header m p n h = (grind_qf, grind_qf)
+
+-- If the two stores land at consecutive halfwords, the only remaining
+-- reason for either decoder's header check to branch away is short input.
+pub consecutive : (m : Memory) (r : Registers) (p n : ℕ) → n < 65536 →
+    (r 23 + r 8) % modulus ≡ p → (r 23 + r 10) % modulus ≡ p + 2 →
+    let out = write (write m p 8 n) (p + 2) 8 (65535 - n) in
+    let a = run 7 0x1e4 faster (start 0x1e4 r out) in
+    let b = run 7 0x118 lean (start 0x118 r out) in
+    (a.pc ≡ cond (leb n (r 9)) 0x200 0xb68) × (b.pc ≡ cond (leb n (r 9)) 0x134 0x72c)
+consecutive m r p n h first second =
+    let out = write (write m p 8 n) (p + 2) 8 (65535 - n) in
+    let pair = read_header m p n h in
+    let a : half out r 8 ≡ n = rw first pair.0 in
+    let b : half out r 10 ≡ 65535 - n = rw second pair.1 in
+    let f = check_faster out r omega omega in
+    let l = check_lean out r omega omega in
+    (f.2 ∙ rw (a, b) grind_qf, l.2 ∙ rw (a, b) grind_qf)

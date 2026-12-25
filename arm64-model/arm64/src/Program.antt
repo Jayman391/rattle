@@ -1,0 +1,50 @@
+-- Program execution differs from a function proof. An internal RET
+-- resumes at LR. Only a RET to the caller's sentinel ends the program.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌
+from native.Bool use eqb
+from std.Bool use cond, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from arm64.Integer use put, word
+from arm64.Machine use CPU, Memory, run, start
+
+abbrev pub caller : ℕ
+caller = 0xfffffffffffffff0
+
+abbrev pub stack : ℕ
+stack = 0x100000
+
+abbrev pub entry : ℕ → Memory → CPU
+entry pc m = start pc (put (put (λ _. 0) 30 caller) 31 stack) m
+
+abbrev pub tick : ℕ → List ℕ → CPU → CPU
+tick base code s =
+    let t = run 1 base code s in
+    record t { returned = t.returned && eqb t.pc caller }
+
+abbrev pub execute : ℕ → ℕ → List ℕ → CPU → CPU
+execute zero base code s = s
+execute (suc fuel) base code s =
+    cond (s.fault || s.returned) s (execute fuel base code (tick base code s))
+
+-- A tuple of numbers is easy to inspect with antt nf, without printing
+-- an entire register file or the byte-memory function.
+abbrev pub Report : Type 0
+Report = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev pub report : CPU → Report
+report s = (cond s.fault 1 (cond s.returned 0 2), s.pc, s.x 0 % word, s.x 31, s.x 29, s.x 30)
+
+abbrev example : ℕ → CPU
+example n = execute n 4096
+    [ 0xa9bc7bfd, 0x94000003, 0xa8c47bfd, 0xd65f03c0, 0x52800540, 0xd65f03c0 ]
+    (entry 4096 (λ _. 0))
+
+pub nested : report (example 6) ≡ (0, caller, 42, stack, 0, caller)
+nested = refl
+
+pub exhausted : (example 5).returned ≡ false
+exhausted = refl
+
+pub bad_pc : (execute 1 0 [ 0xd65f03c0 ] (entry 2 (λ _. 0))).fault ≡ true
+bad_pc = refl

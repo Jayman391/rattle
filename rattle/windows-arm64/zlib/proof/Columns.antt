@@ -1,0 +1,117 @@
+-- Compose the decoded SIMD loop and the residual scalar columns.
+-- Memory is relative to the chunk. The scheduler supplies row registers.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from native.Nat use zero-add, mul-mod
+from std.Bool use false
+from Rattle.Rows use Acc, Memory, accumulate, acc_eq, empty, finish_rows, one
+from Rattle.Sums use row
+from Rattle.Lanes use Bases
+from Rattle.Kernel use valid
+from Rattle.Simd use vectors, collect
+from Rattle.Refine use accumulators, iteration, reads, scalar
+from zlibarm use Registers, put, word
+use Rattle.Flow as F
+use Rattle.Scalar as S
+
+abbrev pub narrow : Acc → Acc
+narrow a = record { all = a.all % word; above = a.above % word; left = a.left % word }
+
+abbrev pub pointers : ℕ → ℕ → Registers
+pointers w j =
+    let r = put (put (put (λ _. 0) 22 j) 15 (1 * w + j)) 16 (2 * w + j) in
+    let r = put (put (put r 17 (3 * w + j)) 2 (4 * w + j)) 3 (5 * w + j) in
+    put (put (put r 4 (6 * w + j)) 5 (7 * w + j)) 14 w
+
+abbrev pub setup : ℕ → ℕ → Registers
+setup w n = put (pointers w 0) 6 (8 * n)
+
+bases : (w n : ℕ) → Bases (setup w n) w
+bases w n zero hn = omega
+bases w n (suc zero) hn = omega
+bases w n (suc (suc zero)) hn = omega
+bases w n (suc (suc (suc zero))) hn = omega
+bases w n (suc (suc (suc (suc zero)))) hn = omega
+bases w n (suc (suc (suc (suc (suc zero))))) hn = omega
+bases w n (suc (suc (suc (suc (suc (suc zero)))))) hn = omega
+bases w n (suc (suc (suc (suc (suc (suc (suc zero))))))) hn = omega
+bases w n (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) hn = absurd omega
+
+abbrev pub batch : Memory → ℕ → ℕ → Acc
+batch x w zero = empty
+batch x w (suc n) =
+    let s = F.enter (setup w (suc n)) (λ _. 0) x (λ _. empty) false false false false in
+    accumulators (F.fetch (63 * suc n + 11) s).x
+
+pub batches : (x : Memory) (w n : ℕ) → 8 * n ≤ w → w ≤ 512 → valid x 0 (8 * w) →
+    batch x w n ≡ narrow (collect (vectors x w n))
+batches x w zero fits small ok = refl
+batches x w (suc n) fits small ok =
+    let r = setup w (suc n) in
+    let e = F.loop n 0 r (λ _. 0) x false false false false refl omega fits small (bases w (suc n)) ok omega in
+    let count : suc n ≡ 0 + suc n = omega in
+    let mem : x ≡ (λ j. x (0 + j)) = λ i j. x (sym (zero-add j) i) in
+    let eq = ap (λ a. narrow (collect a)) (λ i. vectors (mem i) w (count i)) in
+    acc_eq _ (narrow (collect (vectors (λ j. x (0 + j)) w (0 + suc n)))) e.0 e.1 e.2 ∙ sym eq
+
+abbrev pub regs : ℕ → ℕ → ℕ → Acc → Registers
+regs w k j a =
+    let r = put (put (put (pointers w j) 6 k) 21 ((word - k) % word)) 23 (w + k - (k + j)) in
+    put (put (put r 20 a.all) 19 a.above) 7 a.left
+
+abbrev pub column : Memory → ℕ → ℕ → ℕ → Acc → Acc
+column x w k j a = accumulators (iteration (regs w k j a) x).x
+
+input : (x : Memory) (w k j : ℕ) (a : Acc) → k + j < w → w ≤ 512 →
+    accumulate (reads (regs w k j a) x) a (w - (k + j)) ≡
+      accumulate (λ n. row x w n (k + j)) a (w - (k + j))
+input x w k j a h small =
+    let b = reads (regs w k j a) x in
+    let e0 : b 0 ≡ row x w 0 (k + j) = ap x omega in
+    let e1 : b 1 ≡ row x w 1 (k + j) = ap x omega in
+    let e2 : b 2 ≡ row x w 2 (k + j) = ap x omega in
+    let e3 : b 3 ≡ row x w 3 (k + j) = ap x omega in
+    let e4 : b 4 ≡ row x w 4 (k + j) = ap x omega in
+    let e5 : b 5 ≡ row x w 5 (k + j) = ap x omega in
+    let e6 : b 6 ≡ row x w 6 (k + j) = ap x omega in
+    let e7 : b 7 ≡ row x w 7 (k + j) = ap x omega in
+    rw (e0, e1, e2, e3, e4, e5, e6, e7) refl
+
+step : (x : Memory) (w k j : ℕ) (a : Acc) → k + j < w → w ≤ 512 →
+    column x w k j (narrow a) ≡ narrow (S.next x w k (k + j) a)
+step x w k j a h small =
+    let r = regs w k j (narrow a) in
+    let e = scalar r x w k (k + j) omega h small refl refl refl in
+    let b = accumulate (reads r x) (narrow a) (w - (k + j)) in
+    let c = accumulate (λ n. row x w n (k + j)) (narrow a) (w - (k + j)) in
+    let d = accumulate (λ n. row x w n (k + j)) a (w - (k + j)) in
+    let q : narrow c ≡ narrow d = acc_eq _ _ omega omega omega in
+    acc_eq _ (narrow b) e.0 e.1 e.2 ∙ ap narrow (input x w k j (narrow a) h small) ∙ q ∙
+      ap narrow (one x w (k + j) a ∙ sym (S.scalar x w k (k + j) a omega h small))
+
+abbrev pub columns : Memory → ℕ → ℕ → ℕ → Acc
+columns x w n zero = batch x w n
+columns x w n (suc j) = column x w (8 * n) j (columns x w n j)
+
+pub correct : (x : Memory) (w n j : ℕ) → 8 * n + j ≤ w → w ≤ 512 → valid x 0 (8 * w) →
+    columns x w n j ≡ narrow (S.remainder x w n j)
+correct x w n zero h small ok = batches x w n omega small ok
+correct x w n (suc j) h small ok =
+    ap (column x w (8 * n) j) (correct x w n j omega small ok) ∙
+    step x w (8 * n) j (S.remainder x w n j) omega small
+
+same : (a : Acc) (w : ℕ) → finish_rows (narrow a) w ≡ finish_rows a w
+same a w =
+    let e : w * (a.above % word) % word ≡ w * a.above % word =
+          grind_qf (mul-mod w (a.above % word) word, mul-mod w a.above word) in
+    let p : (finish_rows (narrow a) w).0 ≡ (finish_rows a w).0 = omega in
+    let q : (finish_rows (narrow a) w).1 ≡ (finish_rows a w).1 = omega in
+    λ i. (p i, q i)
+
+abbrev pub result : Memory → ℕ → ℕ × ℕ
+result x w = finish_rows (columns x w (w / 8) (w % 8)) w
+
+pub reduced : (x : Memory) (w : ℕ) → w ≤ 512 → valid x 0 (8 * w) →
+    result x w ≡ finish_rows (S.rows x w) w
+reduced x w small ok =
+    ap (λ a. finish_rows a w) (correct x w (w / 8) (w % 8) omega small ok) ∙ same (S.rows x w) w

@@ -1,0 +1,68 @@
+-- Discharge the vector loop's load assumptions and reduce its results.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from native.List use get_or
+from native.Nat use mul-le-mul_right
+from native.Bool use eqb
+from std.Bool use cond, false
+from std.List use [], ◌∷◌
+from Rattle.Rows use Memory
+from Rattle.Kernel use valid
+from arm64.Machine use build, field, load, run, start
+from Rattle.Packed use unpack
+from Rattle.Simd use Bank, fold_words, collect
+from Rattle.Vector use initial, Reads, inputs
+from zlibarm use Registers, word, modulus
+
+byte : (m : Memory) (p j : ℕ) → valid m p 8 → j < 8 →
+    field (load m p 8) 256 j ≡ m (p + j)
+byte m p zero v h = grind_qf (v 0 omega)
+byte m p (suc zero) v h = grind_qf (v 0 omega, v 1 omega)
+byte m p (suc (suc zero)) v h = grind_qf (v 0 omega, v 1 omega, v 2 omega)
+byte m p (suc (suc (suc zero))) v h = grind_qf (v 0 omega, v 1 omega, v 2 omega, v 3 omega)
+byte m p (suc (suc (suc (suc zero)))) v h = grind_qf (v 0 omega, v 1 omega, v 2 omega, v 3 omega, v 4 omega)
+byte m p (suc (suc (suc (suc (suc zero))))) v h = grind_qf (v 0 omega, v 1 omega, v 2 omega, v 3 omega, v 4 omega, v 5 omega)
+byte m p (suc (suc (suc (suc (suc (suc zero)))))) v h = grind_qf (v 0 omega, v 1 omega, v 2 omega, v 3 omega, v 4 omega, v 5 omega, v 6 omega)
+byte m p (suc (suc (suc (suc (suc (suc (suc zero))))))) v h = grind_qf (v 0 omega, v 1 omega, v 2 omega, v 3 omega, v 4 omega, v 5 omega, v 6 omega, v 7 omega)
+byte m p (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) v h = absurd omega
+
+abbrev pub Bases : Registers → ℕ → Type 0
+Bases r w = (n : ℕ) → n < 8 → r (get_or [ 0, 15, 16, 17, 2, 3, 4, 5 ] n 0) ≡ r 0 + n * w
+
+pub reads : (r : Registers) (m : Memory) (w : ℕ) →
+    Bases r w → valid m (r 0) (8 * w) → r 0 + 8 * w < modulus → r 7 + 8 ≤ w →
+    Reads (inputs r m) (λ j. m (r 0 + j)) w (r 7)
+reads r m w bases v h k n j hn hj =
+    let p = r 0 + n * w + r 7 in
+    let size = mul-le-mul_right w hn in
+    let e : p % modulus ≡ p = omega in
+    let ok : valid m p 8 = λ a ha.
+          let q : p + a ≡ r 0 + (n * w + r 7 + a) = omega in
+          rw q (v (n * w + r 7 + a) omega) in
+    rw (bases n hn, e) (byte m p j ok hj ∙ ap m omega)
+
+abbrev sum : ℕ → ℕ
+sum x = (field x word 0 + field x word 1 + field x word 2 + field x word 3) % word
+
+abbrev pairs : Memory → Memory
+pairs f j = field (build word 4 (λ k. f (0 + k))) word j +
+    field (build word 4 (λ k. f (4 + k))) word j
+
+reduce : (f : Memory) →
+    sum (build word 4 (pairs f)) % word ≡
+      ((f 0 + f 4) + (f 1 + f 5) + (f 2 + f 6) + (f 3 + f 7)) % word
+reduce f =
+    let l : Memory = λ j. f (0 + j) in
+    let h : Memory = λ j. f (4 + j) in
+    let b = pairs f in
+    omega (unpack l 0 omega, unpack l 1 omega, unpack l 2 omega, unpack l 3 omega,
+           unpack h 0 omega, unpack h 1 omega, unpack h 2 omega, unpack h 3 omega,
+           unpack b 0 omega, unpack b 1 omega, unpack b 2 omega, unpack b 3 omega)
+
+pub horizontal : (r v : Registers) (m : Memory) (a : Bank) →
+    let s = run 11 0x31c fold_words (record (start 0x31c r m) { v = initial v (r 14) (r 7) a }) in
+    (s.x 20 ≡ (collect a).all % word) × (s.x 19 ≡ (collect a).above % word) ×
+    (s.x 7 ≡ (collect a).left % word) × (s.fault ≡ false) ×
+    (s.pc ≡ cond (eqb (r 14) (r 6)) 0x3e4 0x348)
+horizontal r v m a = (reduce (λ j. (a j).all), reduce (λ j. (a j).above),
+    reduce (λ j. (a j).left), refl, refl)

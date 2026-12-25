@@ -1,0 +1,264 @@
+-- Faster Code.find. Each fetch uses the PC in the same 100-word image,
+-- including the last fall-through into the shared rank calculation.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from std.Bool use Bool, cond, false, true
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.Rows use Memory
+from arm64.Machine use CPU, run, start, write, load
+from Rattle.Codes use index, invert, find, Table, turn, reversed, merge, byte
+from zlibarm use Registers, put, word, modulus, diff
+
+abbrev pub origin : ℕ
+origin = 0x140003390
+
+abbrev pub lookup : ℕ
+lookup = 0x1400157f0
+
+abbrev pub body : List ℕ
+body = [
+    0xd3483848, 0xd000008a, 0x911fc14a, 0x92401c49,
+    0x38686948, 0x38696949, 0x53017d08, 0x2a091d08,
+    0xb9416429, 0x6b09011f, 0x54000602, 0xb9416029, 0x6b09011f, 0x540005e2,
+    0xb9415c29, 0x6b09011f, 0x540005c2, 0xb9415829, 0x6b09011f, 0x540005a2,
+    0xb9415429, 0x6b09011f, 0x54000582, 0xb9415029, 0x6b09011f, 0x54000562,
+    0xb9414c29, 0x6b09011f, 0x54000542, 0xb9414829, 0x6b09011f, 0x54000522,
+    0xb9414429, 0x6b09011f, 0x54000502, 0xb9414029, 0x6b09011f, 0x540004e2,
+    0xb9413c29, 0x6b09011f, 0x540004c2, 0xb9413829, 0x6b09011f, 0x540004a2,
+    0xb9413429, 0x6b09011f, 0x54000482, 0xb9413029, 0x6b09011f, 0x54000462,
+    0xb9412c29, 0x6b09011f, 0x54000442, 0xb9412829, 0x6b09011f, 0x54000583,
+    0x5280002a, 0x1400001e, 0xa9007c1f, 0xd65f03c0, 0x528001ea, 0x1400001a,
+    0x528001ca, 0x14000018, 0x528001aa, 0x14000016, 0x5280018a, 0x14000014,
+    0x5280016a, 0x14000012, 0x5280014a, 0x14000010, 0x5280012a, 0x1400000e,
+    0x5280010a, 0x1400000c, 0x528000ea, 0x1400000a, 0x528000ca, 0x14000008,
+    0x528000aa, 0x14000006, 0x5280008a, 0x14000004, 0x5280006a, 0x14000002,
+    0x5280004a
+  ] ++ find ++ [ 0xa9002808, 0xd65f03c0, 0xd4200020 ]
+
+abbrev fetch : ℕ → CPU → CPU
+fetch n = run n origin body
+
+abbrev entry : ℕ → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+entry off r m z c neg ov = record (start (origin + off) r m) { z = z; c = c; negative = neg; overflow = ov }
+
+abbrev pub Result : Type 0
+Result = Memory × ℕ × Bool × Bool
+
+abbrev pub observe : CPU → Result
+observe s = (s.mem, s.pc, s.returned, s.fault)
+
+abbrev pub output : Registers → Memory → ℕ → ℕ → Result
+output r m a b = (write (write m (r 0) 8 a) (r 0 + 8) 8 b, r 30, true, false)
+
+abbrev trap : Memory → Result
+trap m = (m, origin + 0x18c, false, true)
+
+abbrev answer : Registers → Memory → ℕ → ℕ → Result
+answer r m i len =
+    cond (ltb i 288)
+      (output r m (load m (((r 1 + i * 2) % modulus + 394) % modulus) 2) len)
+      (trap m)
+
+abbrev finish : Registers → Memory → Bool → Bool → Bool → Bool → CPU
+finish r m z c neg ov = fetch 8 (entry 0x15c r m z c neg ov)
+
+abbrev four : ℕ → ℕ
+four n = suc (suc (suc (suc n)))
+
+pub tail : (r : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
+    r 9 ≤ r 8 → r 8 < 32768 → r 10 < 16 →
+    observe (fetch (four (suc n)) (finish r m z c neg ov)) ≡
+      answer r m (index r m % modulus) (r 10)
+tail r m z c neg ov n h k l =
+    let s = finish r m z c neg ov in
+    let i = index r m % modulus in
+    let e : diff (r 8) (r 9) % word % word ≡ r 8 - r 9 = omega in
+    let a : s.x 8 ≡ i = rw (e, invert (r 10) l) omega in
+    elim (dec_lt i 288) [
+      yes ok ↦
+        let p : s.pc ≡ origin + 0x17c = grind_qf in
+        let b : ltb i 288 ≡ true = grind_qf in
+        ap (λ t. observe (fetch (four (suc n)) t)) (λ j. record s { pc = p j }) ∙
+        ap (λ x. output r m (load m (((r 1 + x * 2) % modulus + 394) % modulus) 2) (r 10)) a ∙
+        rw b refl |
+      no bad ↦
+        let p : s.pc ≡ origin + 0x18c = grind_qf in
+        let b : ltb i 288 ≡ false = grind_qf in
+        ap (λ t. observe (fetch (four (suc n)) t)) (λ j. record s { pc = p j }) ∙
+        rw b refl ]
+
+-- used[i] is the exclusive 15-bit upper bound for length i. Scan from
+-- high to low. The first bound met determines the length and lower bound.
+abbrev pub used : Registers → Memory → ℕ → ℕ
+used r m i = load m ((r 1 + (296 + 4 * i)) % modulus) 4 % word
+
+abbrev pub scan : ℕ → ℕ → (ℕ → ℕ) → (ℕ → ℕ → Result) → Result → Result
+scan zero x u f bad = bad
+scan (suc i) x u f bad = cond (leb (u i) x) (f (suc i) (u i)) (scan i x u f bad)
+
+abbrev pub ranked : Registers → Memory → ℕ → ℕ → Result
+ranked r m len lower =
+    let first = load m (((r 1 + len * 2) % modulus + 360) % modulus) 2 in
+    let pos = first + (r 8 - lower) / 2 ^ (15 - len) in
+    answer r m (pos % modulus) len
+
+abbrev pub spec : ℕ → Registers → Memory → Result
+spec i r m = scan i (r 8) (used r m) (ranked r m) (trap m)
+
+abbrev Stage : ℕ → ℕ → ℕ → Type 0
+Stage i pc fuel = (r : Registers) (m : Memory) (z c neg ov : Bool) → r 8 < 32768 →
+    observe (fetch fuel (entry pc r m z c neg ov)) ≡ spec i r m
+
+-- The last comparison branches to BRK on failure. Length one uses
+-- a MOV and a jump. Length two below will use fall-through instead.
+one : Stage 1 0xd4 18
+one r m z c neg ov h =
+    let u = used r m 0 in
+    let s = fetch 3 (entry 0xd4 r m z c neg ov) in
+    elim (dec_lt (r 8) u) [
+      yes small ↦
+        let p : s.pc ≡ origin + 0x18c = grind_qf in
+        let b : leb u (r 8) ≡ false = grind_qf in
+        ap (λ t. observe (fetch 15 t)) (λ j. record s { pc = p j }) ∙ rw b refl |
+      no big ↦
+        let p : s.pc ≡ origin + 0xe0 = grind_qf in
+        let b : leb u (r 8) ≡ true = grind_qf in
+        let a = put (put r 9 u) 10 1 in
+        ap (λ t. observe (fetch 15 t)) (λ j. record s { pc = p j }) ∙
+        tail a m s.z s.c s.negative s.overflow 0 omega h omega ∙ rw b refl ]
+
+-- These two equations reduce by instruction fetch for each concrete
+-- triple and its target. The argument about data is shared by all 14.
+abbrev branch : ℕ → ℕ → ℕ → Registers → Memory → CPU
+branch i target next r m =
+    let u = used r m i in
+    let x = r 8 % word in
+    let c = leb (u % word) x in
+    let f = arm64.Machine.flags (start 0 r m) word x (u % word) in
+    record (entry next (put r 9 u) m f.z f.c f.negative f.overflow) {
+        pc = cond c (origin + target) (origin + next) }
+
+abbrev Dispatch : ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Dispatch i pc target next fuel =
+    (r : Registers) (m : Memory) (z c neg ov : Bool) →
+    fetch (suc (suc (suc fuel))) (entry pc r m z c neg ov) ≡
+      fetch fuel (branch i target next r m)
+
+abbrev Hit : ℕ → ℕ → ℕ → ℕ → Type 0
+Hit i target fuel extra =
+    (r : Registers) (m : Memory) (z c neg ov : Bool) →
+    fetch fuel (entry target r m z c neg ov) ≡
+      fetch (four (suc extra)) (finish (put r 10 (suc i)) m z c neg ov)
+
+advance : (i pc target next fuel extra : ℕ) → suc i < 16 →
+    Dispatch i pc target next fuel → Hit i target fuel extra →
+    Stage i next fuel → Stage (suc i) pc (suc (suc (suc fuel)))
+advance i pc target next fuel extra fits dispatch hit prev r m z c neg ov h =
+    let u = used r m i in
+    let s = branch i target next r m in
+    let t = put r 9 u in
+    let e = ap observe (dispatch r m z c neg ov) in
+    elim (dec_lt (r 8) u) [
+      yes small ↦
+        let p : s.pc ≡ origin + next = grind_qf in
+        let b : leb u (r 8) ≡ false = grind_qf in
+        e ∙ ap (λ a. observe (fetch fuel a)) (λ j. record s { pc = p j }) ∙
+        prev t m s.z s.c s.negative s.overflow h ∙ rw b refl |
+      no big ↦
+        let p : s.pc ≡ origin + target = grind_qf in
+        let b : leb u (r 8) ≡ true = grind_qf in
+        e ∙ ap (λ a. observe (fetch fuel a)) (λ j. record s { pc = p j }) ∙
+        ap observe (hit t m s.z s.c s.negative s.overflow) ∙
+        tail (put t 10 (suc i)) m s.z s.c s.negative s.overflow extra omega h fits ∙ rw b refl ]
+
+stage2 : Stage 2 0xc8 21
+stage2 = advance 1 0xc8 0x158 0xd4 18 4 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) one
+
+stage3 : Stage 3 0xbc 24
+stage3 = advance 2 0xbc 0x150 0xc8 21 6 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage2
+
+stage4 : Stage 4 0xb0 27
+stage4 = advance 3 0xb0 0x148 0xbc 24 9 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage3
+
+stage5 : Stage 5 0xa4 30
+stage5 = advance 4 0xa4 0x140 0xb0 27 12 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage4
+
+stage6 : Stage 6 0x98 33
+stage6 = advance 5 0x98 0x138 0xa4 30 15 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage5
+
+stage7 : Stage 7 0x8c 36
+stage7 = advance 6 0x8c 0x130 0x98 33 18 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage6
+
+stage8 : Stage 8 0x80 39
+stage8 = advance 7 0x80 0x128 0x8c 36 21 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage7
+
+stage9 : Stage 9 0x74 42
+stage9 = advance 8 0x74 0x120 0x80 39 24 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage8
+
+stage10 : Stage 10 0x68 45
+stage10 = advance 9 0x68 0x118 0x74 42 27 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage9
+
+stage11 : Stage 11 0x5c 48
+stage11 = advance 10 0x5c 0x110 0x68 45 30 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage10
+
+stage12 : Stage 12 0x50 51
+stage12 = advance 11 0x50 0x108 0x5c 48 33 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage11
+
+stage13 : Stage 13 0x44 54
+stage13 = advance 12 0x44 0x100 0x50 51 36 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage12
+
+stage14 : Stage 14 0x38 57
+stage14 = advance 13 0x38 0xf8 0x44 54 39 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage13
+
+stage15 : Stage 15 0x2c 60
+stage15 = advance 14 0x2c 0xf0 0x38 57 42 omega (λ _ _ _ _ _ _. refl) (λ _ _ _ _ _ _. refl) stage14
+
+-- A code at or above the top threshold returns (0,0), without a
+-- sorted-symbol lookup. This is distinct from either bounds trap.
+abbrev pub decode : Registers → Memory → Result
+decode r m = cond (leb (used r m 15) (r 8)) (output r m 0 0) (spec 15 r m)
+
+highest : (r : Registers) (m : Memory) → r 8 < 32768 →
+    observe (fetch 63 (entry 0x20 r m false false false false)) ≡ decode r m
+highest r m h =
+    let s = fetch 3 (entry 0x20 r m false false false false) in
+    let u = used r m 15 in
+    elim (dec_lt (r 8) u) [
+      yes small ↦
+        let p : s.pc ≡ origin + 0x2c = grind_qf in
+        let b : leb u (r 8) ≡ false = grind_qf in
+        ap (λ a. observe (fetch 60 a)) (λ j. record s { pc = p j }) ∙
+        stage15 s.x m s.z s.c s.negative s.overflow h ∙ rw b refl |
+      no big ↦
+        let p : s.pc ≡ origin + 0xe8 = grind_qf in
+        let b : leb u (r 8) ≡ true = grind_qf in
+        ap (λ a. observe (fetch 60 a)) (λ j. record s { pc = p j }) ∙ rw b refl ]
+
+abbrev pub prefix : ℕ → ℕ
+prefix x = turn 15 (x % 32768)
+
+reverse : (r : Registers) (m : Memory) → Table m lookup →
+    (fetch 8 (start origin r m)).x 8 ≡ prefix (r 2)
+reverse r m table =
+    let x = r 2 in
+    let a = x % 256 in
+    let b = x / 256 % 128 in
+    let u : x % 32768 % 256 ≡ a = omega in
+    let v : x % 32768 / 256 ≡ b = omega in
+    let e : turn 8 a * 128 + turn 8 b / 2 ≡ prefix x =
+        rw (← u, ← v) (reversed (x % 32768)) in
+    rw (table a omega, table b omega)
+      (merge (turn 8 a) (turn 8 b) (byte a) (byte b) ∙ e)
+
+bounded : (x : ℕ) → prefix x < 32768
+bounded x = omega (reversed (x % 32768), byte (x % 32768 % 256), byte (x % 32768 / 256))
+
+pub correct : (r : Registers) (m : Memory) → Table m lookup →
+    observe (run 71 origin body (start origin r m)) ≡ decode (put r 8 (prefix (r 2))) m
+correct r m table =
+    let s = fetch 8 (start origin r m) in
+    let e = reverse r m table in
+    highest s.x m (omega (bounded (r 2))) ∙
+    ap (λ x. decode (put r 8 x) m) e

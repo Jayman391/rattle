@@ -1,0 +1,134 @@
+-- Register values together with exact (unreduced) representatives of
+-- their four unsigned S lanes. Arithmetic on the latter uses naturals.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.Path use ◌∙◌, ◌≡◌
+from native.Bool use ltb
+from std.Bool use cond
+from Rattle.Rows use Memory, madd32
+from arm64.Machine use field, build, load, tbl
+from Rattle.Refine use memory
+from zlibarm use word, modulus, diff
+
+pub record Pack : Type 0 where
+    pub bits : ℕ
+    pub lane : Memory
+    pub ok : (j : ℕ) → j < 4 → field bits word j ≡ lane j % word
+
+pub unpack : (f : Memory) (j : ℕ) → j < 4 → field (build word 4 f) word j ≡ f j % word
+unpack f zero h = omega
+unpack f (suc zero) h = omega
+unpack f (suc (suc zero)) h = omega
+unpack f (suc (suc (suc zero))) h = omega
+unpack f (suc (suc (suc (suc k)))) h = absurd omega
+
+abbrev pub pack : Memory → Pack
+pack f = record { bits = build word 4 f; lane = f; ok = unpack f }
+
+abbrev pub add : Pack → Pack → Pack
+add a b =
+    let f : Memory = λ j. field a.bits word j + field b.bits word j in
+    record { bits = build word 4 f; lane = λ j. a.lane j + b.lane j;
+             ok = λ j h. unpack f j h ∙ omega (a.ok j h, b.ok j h) }
+
+abbrev pub mla : Pack → Pack → Pack → Pack
+mla a b c =
+    let f : Memory = λ j. field a.bits word j + field b.bits word j * field c.bits word j in
+    record { bits = build word 4 f; lane = λ j. a.lane j + b.lane j * c.lane j;
+             ok = λ j h. unpack f j h ∙ rw (a.ok j h, b.ok j h, c.ok j h)
+                (madd32 (a.lane j) (b.lane j) (c.lane j)) }
+
+abbrev pub widen : ℕ → ℕ
+widen x = build 65536 8 (field x 256)
+
+pub widen_ok : (x j : ℕ) → j < 8 → field (widen x) 65536 j ≡ field x 256 j
+widen_ok x zero h = omega
+widen_ok x (suc zero) h = omega
+widen_ok x (suc (suc zero)) h = omega
+widen_ok x (suc (suc (suc zero))) h = omega
+widen_ok x (suc (suc (suc (suc zero)))) h = omega
+widen_ok x (suc (suc (suc (suc (suc zero))))) h = omega
+widen_ok x (suc (suc (suc (suc (suc (suc zero)))))) h = omega
+widen_ok x (suc (suc (suc (suc (suc (suc (suc zero))))))) h = omega
+widen_ok x (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) h = absurd omega
+
+abbrev pub wide : Pack → ℕ → (hi : ℕ) → hi < 2 → Pack
+wide a x hi k =
+    let f : Memory = λ j. field a.bits word j + field (widen x) 65536 (4 * hi + j) in
+    record { bits = build word 4 f; lane = λ j. a.lane j + field x 256 (4 * hi + j);
+             ok = λ j h. unpack f j h ∙ omega (a.ok j h, widen_ok x (4 * hi + j) omega) }
+
+-- The two mask vectors in the PE are indexed in reverse order.
+abbrev pub mask : ℕ → ℕ
+mask hi = load (memory 0) (80 - hi * 16) 16
+
+abbrev pub shuffle : ℕ → ℕ → ℕ
+shuffle x hi = build 256 16 (λ j. tbl x (field (mask hi) 256 j))
+
+pub shuffle_ok : (x hi j : ℕ) → hi < 2 → j < 4 →
+    field (shuffle x hi) word j ≡ field x 256 (4 * hi + j) % word
+shuffle_ok x zero zero h kx = omega
+shuffle_ok x zero (suc zero) h kx = omega
+shuffle_ok x zero (suc (suc zero)) h kx = omega
+shuffle_ok x zero (suc (suc (suc zero))) h kx = omega
+shuffle_ok x zero (suc (suc (suc (suc k)))) h kx = absurd omega
+shuffle_ok x (suc zero) zero h kx = omega
+shuffle_ok x (suc zero) (suc zero) h kx = omega
+shuffle_ok x (suc zero) (suc (suc zero)) h kx = omega
+shuffle_ok x (suc zero) (suc (suc (suc zero))) h kx = omega
+shuffle_ok x (suc zero) (suc (suc (suc (suc k)))) h kx = absurd omega
+shuffle_ok x (suc (suc i)) j h k = absurd omega
+
+abbrev pub expand : ℕ → (hi : ℕ) → hi < 2 → Pack
+expand x hi h = record { bits = shuffle x hi; lane = λ j. field x 256 (4 * hi + j);
+    ok = λ j k. shuffle_ok x hi j h k }
+
+abbrev pub offsets : ℕ → ℕ
+offsets i = build modulus 2 (λ j. i + j)
+
+abbrev pub duplicate : ℕ → ℕ
+duplicate w = build modulus 2 (λ _. w)
+
+abbrev pub sub : ℕ → ℕ → ℕ
+sub a b = build modulus 2 (λ j. diff (field a modulus j) (field b modulus j))
+
+abbrev pub increment : ℕ → ℕ
+increment a = build modulus 2 (λ j. field a modulus j + field (duplicate 8) modulus j)
+
+pub advanced : (i : ℕ) → increment (offsets i) ≡ offsets (i + 8)
+advanced i = omega
+
+-- UZP1 selects low words from the two pairs of differences.
+abbrev pub weights : ℕ → ℕ → Memory
+weights w i j =
+    let a = sub (duplicate w) (offsets i) in
+    let b = sub (duplicate w) (offsets (i + 2)) in
+    field (cond (ltb j 2) a b) word (2 * (j % 2))
+
+pub weight : (w i j : ℕ) → i + 4 ≤ w → w ≤ 512 → j < 4 →
+    weights w i j % word ≡ (w - (i + j)) % word
+weight w i zero h k l = omega
+weight w i (suc zero) h k l = omega
+weight w i (suc (suc zero)) h k l = omega
+weight w i (suc (suc (suc zero))) h k l = omega
+weight w i (suc (suc (suc (suc n)))) h k l = absurd omega
+
+abbrev pub factors : (w i : ℕ) → i + 4 ≤ w → w ≤ 512 → Pack
+factors w i h k = record {
+    bits = build word 4 (weights w i);
+    lane = λ j. w - (i + j);
+    ok = λ j l. unpack (weights w i) j l ∙ weight w i j h k l }
+
+-- A packed write can also be constructed directly from the exact
+-- representatives. This is the invariant needed at the next iteration.
+pub canonical : (f g : Memory) →
+    ((j : ℕ) → j < 4 → field (build word 4 f) word j ≡ g j % word) →
+    build word 4 f ≡ build word 4 g
+canonical f g h = omega (unpack f 0 omega, unpack f 1 omega, unpack f 2 omega, unpack f 3 omega,
+    h 0 omega, h 1 omega, h 2 omega, h 3 omega)
+
+pub normalize_add : (a b : Pack) → (add a b).bits ≡ build word 4 (add a b).lane
+normalize_add a b = canonical (λ j. field a.bits word j + field b.bits word j) _ (add a b).ok
+
+pub normalize_mla : (a b c : Pack) → (mla a b c).bits ≡ build word 4 (mla a b c).lane
+normalize_mla a b c = canonical
+    (λ j. field a.bits word j + field b.bits word j * field c.bits word j) _ (mla a b c).ok

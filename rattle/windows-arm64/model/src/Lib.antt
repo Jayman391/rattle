@@ -1,0 +1,187 @@
+-- Single-threaded A64 leaf functions. A packed natural holds the little-endian
+-- code bytes. The low 32 bits are the instruction at the entry point.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Path use refl, ◌≡◌
+
+pub from arm64.Encoding use radix, Op, plus, minus, times, arithmetic, instruction, emit
+from arm64.Encoding use constant, spill, reload, return_lr
+
+-- A byte-addressed stack. Outside the allocated frame there is no permission
+-- to touch memory. Reading a byte before its first store is rejected.
+pub data Byte : Type 0 where
+  unset : Byte
+  byte : ℕ → Byte
+
+abbrev pub Memory : Type 0
+Memory = ℕ → Byte
+
+abbrev pub put : Memory → ℕ → ℕ → Memory
+put m a v i = cond (eqb i a) (byte (v % 256)) (m i)
+
+abbrev pub store : Memory → ℕ → ℕ → Memory
+store m a v =
+    put (put (put (put m a v) (a + 1) (v / 256)) (a + 2) (v / 65536)) (a + 3) (v / 16777216)
+
+pub data Value : Type 0 where
+  absent : Value
+  value : ℕ → Value
+
+abbrev pub assemble : Byte → Byte → Byte → Byte → Value
+assemble (byte a) (byte b) (byte c) (byte d) = value (a + 256 * b + 65536 * c + 16777216 * d)
+assemble _ _ _ _ = absent
+
+abbrev pub load : Memory → ℕ → Value
+load m a = assemble (m a) (m (a + 1)) (m (a + 2)) (m (a + 3))
+
+pub roundtrip : load (store (λ _. unset) 16 305419896) 16 ≡ value 305419896
+roundtrip = refl
+
+pub little_endian : store (λ _. unset) 16 305419896 17 ≡ byte 86
+little_endian = refl
+
+-- Only these registers can be changed. PC is a byte offset from the entry
+-- point. Returning to the caller via the unchanged X30 ends the trace.
+pub record Cpu : Type 0 where
+  pub pc : ℕ
+  pub sp : ℕ
+  pub w0 : ℕ
+  pub w1 : ℕ
+  pub mem : Memory
+
+abbrev pub initial : Cpu
+initial = record { pc = 0; sp = 65536; w0 = 0; w1 = 0; mem = λ _. unset }
+
+pub data Result : Type 0 where
+  fault : Result
+  running : Cpu → Result
+  returned : ℕ → Result
+
+pub data Instruction : Type 0 where
+  invalid : Instruction
+  enter : Instruction
+  leave : Instruction
+  ret : Instruction
+  mov : ℕ → Instruction
+  save : ℕ → Instruction
+  restore : ℕ → Instruction
+  alu : Op → Instruction
+
+-- MOVZ W0,#imm16; STR W0,[SP,#4*i]; LDR W1,[SP,#4*i].
+-- Only the four word slots in the 16-byte frame are supported.
+abbrev pub decode_data : ℕ → Instruction
+decode_data w = cond (eqb (w / 2097152) 660 && eqb (w % 32) 0) (mov ((w / 32) % 65536)) (
+    cond (eqb (w / 4096) 757760 && eqb (w % 1024) 992) (save ((w / 1024) % 4))
+      (cond (eqb (w / 4096) 758784 && eqb (w % 1024) 993) (restore ((w / 1024) % 4)) invalid))
+
+abbrev pub decode : ℕ → Instruction
+decode w = cond (eqb w 3506455551) enter (
+    cond (eqb w 2432713727) leave (
+      cond (eqb w 3596551104) ret (
+        cond (eqb w 184549408) (alu plus) (
+          cond (eqb w 1258291232) (alu minus)
+            (cond (eqb w 453016608) (alu times) (decode_data w))))))
+
+abbrev pub next : Cpu → Result
+next s = running (record s { pc = s.pc + 4 })
+
+abbrev pub loaded : Cpu → Value → Result
+loaded s absent = fault
+loaded s (value v) = next (record s { w1 = v })
+
+abbrev pub access : Cpu → ℕ → Bool
+access s i = eqb s.sp 65520 && ltb i 4
+
+abbrev pub step : Instruction → Cpu → Result
+step invalid _ = fault
+step enter s = cond (eqb s.pc 0 && eqb s.sp 65536) (next (record s { sp = s.sp - 16 })) fault
+step leave s = cond (eqb s.sp 65520) (next (record s { sp = s.sp + 16 })) fault
+step ret s = cond (eqb s.sp 65536) (returned s.w0) fault
+step (mov v) s = next (record s { w0 = v })
+step (save i) s =
+    cond (access s i) (next (record s { mem = store s.mem (s.sp + 4 * i) s.w0 })) fault
+step (restore i) s = cond (access s i) (loaded s (load s.mem (s.sp + 4 * i))) fault
+step (alu op) s = next (record s { w0 = arithmetic op s.w1 s.w0 })
+
+-- Sequential fetch. There are no branches other than RET. Require the last
+-- word to be RET, with no trailing instructions or exhausted fuel.
+abbrev pub run : ℕ → ℕ → Result → Result
+run _ zero r = r
+run zero (suc _) _ = fault
+run (suc n) (suc w) (running s) = run n (suc w / radix) (step (decode (suc w % radix)) s)
+run (suc _) (suc _) _ = fault
+
+pub bad_stack : step (save 0) initial ≡ fault
+bad_stack = refl
+
+pub outside_frame : step (save 4) (record initial { sp = 65520 }) ≡ fault
+outside_frame = refl
+
+pub bad_word : step (decode 0) initial ≡ fault
+bad_word = refl
+
+pub uninitialized : step (restore 0) (record initial { sp = 65520 }) ≡ fault
+uninitialized = refl
+
+pub unbalanced : step ret (record initial { sp = 65520 }) ≡ fault
+unbalanced = refl
+
+pub wraps : arithmetic plus 4294967295 1 ≡ 0
+wraps = refl
+
+-- Backend for closed arithmetic expressions. Spill a left operand, evaluate
+-- the right operand, then reload into W1. The driver bounds depth and checks
+-- each source intermediate against u8 before submitting a program.
+pub data Expr : Type 0 where
+  lit : ℕ → Expr
+  bin : Op → Expr → Expr → Expr
+
+abbrev pub eval : Expr → ℕ
+eval (lit n) = n
+eval (bin plus x y) = eval x + eval y
+eval (bin minus x y) = eval x - eval y
+eval (bin times x y) = eval x * eval y
+
+-- A native natural subtraction saturates. Exclude underflow explicitly.
+abbrev pub fits : Op → ℕ → ℕ → Bool
+fits plus x y = ltb (x + y) 256
+fits minus x y = ltb y (suc x)
+fits times x y = ltb (x * y) 256
+
+abbrev pub valid : Expr → ℕ → Bool
+valid (lit n) _ = ltb n 256
+valid (bin op x y) i = ltb i 4 && valid x i && valid y (suc i) && fits op (eval x) (eval y)
+
+pub underflow_rejected : valid (bin minus (lit 2) (lit 3)) 0 ≡ false
+underflow_rejected = refl
+
+pub overflow_rejected : valid (bin plus (lit 255) (lit 1)) 0 ≡ false
+overflow_rejected = refl
+
+abbrev pub compile : Expr → ℕ → ℕ → ℕ
+compile (lit n) _ tail = emit (constant n) tail
+compile (bin op x y) i tail = compile x i (
+    emit (spill 0 i)
+      (compile y (suc i) (emit (reload 1 i) (emit (instruction op) tail))))
+
+abbrev pub image : Expr → ℕ
+image e = emit 3506455551 (compile e 0 (emit 2432713727 return_lr))
+
+abbrev pub execute_from : ℕ → ℕ → ℕ → Result
+execute_from code a b = run 256 code (running (record initial { w0 = a; w1 = b }))
+
+abbrev pub execute : ℕ → Result
+execute code = execute_from code 0 0
+
+abbrev pub example : Expr
+example = bin times (bin plus (lit 2) (lit 4)) (bin minus (lit 10) (lit 3))
+
+pub example_valid : valid example 0 ≡ true
+example_valid = refl
+
+pub example_correct : (a b : ℕ) → execute_from (image example) a b ≡ returned (eval example)
+example_correct a b = refl
+
+pub example_answer : execute (image example) ≡ returned 42
+example_answer = refl

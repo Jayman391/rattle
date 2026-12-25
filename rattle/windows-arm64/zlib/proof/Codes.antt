@@ -1,0 +1,158 @@
+-- Shared canonical Huffman code generation in rt_common.code.Code.set.
+from Prim.Native.Nat use bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from native.Bits use bit_xor-two-pow-sub-one, bit_not_of_lt, mul-two-pow-bit_or
+from native.List use drop, get_or
+from std.Bool use cond, false
+from native.Bool use ltb
+from std.List use List, [], ◌∷◌
+from Rattle.format.specs.Bits use msb, from_lsb
+from arm64.Machine use run, start, load, write
+from Rattle.Rows use Memory
+from zlibarm use Registers, word, modulus, diff
+
+abbrev pub rank : List ℕ
+rank = [ 0x4b020002, 0xb8617941, 0x52000e23, 0x12003c42, 0x1ac32042, 0x0b020021,
+         0x7140403f, 0x54000242 ]
+
+abbrev pub reverse : List ℕ
+reverse = [ 0xd348fc22, 0x92401c21, 0x91000529, 0x386269e2, 0x386169e1,
+            0xeb09011f, 0x53017c42, 0x2a011c41, 0x782079a1 ]
+
+-- Same bit convention as lemmas/specs/Turn.antt.
+abbrev pub turn : ℕ → ℕ → ℕ
+turn k x = from_lsb (msb k x)
+
+abbrev pub table : ℕ → ℕ → List ℕ
+table start zero = []
+table start (suc n) = turn 8 start ∷ table (suc start) n
+
+pub lookup : (start n i : ℕ) → i < n →
+    get_or (table start n) i 0 ≡ turn 8 (start + i)
+lookup start zero i h = absurd omega
+lookup start (suc n) zero h = ap (turn 8) omega
+lookup start (suc n) (suc i) h = lookup (suc start) n i omega ∙ ap (turn 8) omega
+
+pub invert : (n : ℕ) → n < 16 → bit_xor (n % word) 15 % 32 ≡ 15 - n
+invert n h =
+    let e : n % word ≡ n % 2 ^ 4 = omega in
+    rw e (omega (bit_xor-two-pow-sub-one 4 n, bit_not_of_lt 4 n h))
+
+abbrev pub base : Registers → Memory → ℕ
+base r m = load m ((r 10 + 4 * r 1) % modulus) 4
+
+abbrev pub code : Registers → Memory → ℕ
+code r m = base r m + (r 0 - r 2) * 2 ^ (15 - r 17)
+
+pub generate : (r : Registers) (m : Memory) → r 2 ≤ r 0 → r 0 < 65536 →
+    r 17 < 16 → code r m < 32768 →
+    let s = run 8 0x2bc rank (start 0x2bc r m) in
+    (s.x 1 ≡ code r m) × (s.pc ≡ 0x2dc) × (s.fault ≡ false)
+generate r m h k n fits =
+    let e : diff (r 0) (r 2) % word % 65536 ≡ r 0 - r 2 = omega in
+    let a : (run 8 0x2bc rank (start 0x2bc r m)).x 1 ≡ code r m =
+        rw (e, invert (r 17) n) omega in
+    (a, grind_qf, refl)
+
+pub byte : (x : ℕ) → turn 8 x < 256
+unfolding msb from_lsb
+byte x = omega
+
+low : (x : ℕ) → turn 8 (x % 256) ≡ turn 8 x
+unfolding msb from_lsb
+low x =
+    let a0 : x % 256 / 1 % 2 ≡ x / 1 % 2 = omega in
+    let a1 : x % 256 / 2 % 2 ≡ x / 2 % 2 = omega in
+    let a2 : x % 256 / 4 % 2 ≡ x / 4 % 2 = omega in
+    let a3 : x % 256 / 8 % 2 ≡ x / 8 % 2 = omega in
+    let a4 : x % 256 / 16 % 2 ≡ x / 16 % 2 = omega in
+    let a5 : x % 256 / 32 % 2 ≡ x / 32 % 2 = omega in
+    let a6 : x % 256 / 64 % 2 ≡ x / 64 % 2 = omega in
+    let a7 : x % 256 / 128 % 2 ≡ x / 128 % 2 = omega in
+    rw (a0, a1, a2, a3, a4, a5, a6, a7) refl
+
+split : (x : ℕ) → turn 8 x * 256 + turn 8 (x / 256) ≡ turn 16 x
+unfolding msb from_lsb
+split x =
+    let a0 : x / 256 / 1 ≡ x / 256 = omega in
+    let a1 : x / 256 / 2 ≡ x / 512 = omega in
+    let a2 : x / 256 / 4 ≡ x / 1024 = omega in
+    let a3 : x / 256 / 8 ≡ x / 2048 = omega in
+    let a4 : x / 256 / 16 ≡ x / 4096 = omega in
+    let a5 : x / 256 / 32 ≡ x / 8192 = omega in
+    let a6 : x / 256 / 64 ≡ x / 16384 = omega in
+    let a7 : x / 256 / 128 ≡ x / 32768 = omega in
+    rw (a0, a1, a2, a3, a4, a5, a6, a7) omega
+
+top : (x : ℕ) → turn 16 x ≡ turn 15 x * 2 + x / 32768 % 2
+unfolding msb from_lsb
+top x = refl
+
+pub reversed : (x : ℕ) →
+    turn 8 (x % 256) * 128 + turn 8 (x / 256) / 2 ≡ turn 15 x
+reversed x = omega (low x, split x, top x)
+
+abbrev pub Table : Memory → ℕ → Type 0
+Table m p = (i : ℕ) → i < 256 → m ((p + i) % modulus) ≡ turn 8 i
+
+pub merge : (a b : ℕ) → a < 256 → b < 256 →
+    bit_or (a * 128 % word) (b % word / 2 % word) ≡ a * 128 + b / 2
+merge a b h k =
+    let l : a * 128 % word ≡ a * 128 = omega in
+    let r : b % word / 2 % word ≡ b / 2 = omega in
+    rw (l, r) (mul-two-pow-bit_or 7 a (b / 2) omega)
+
+pub stored : (r : Registers) (m : Memory) → Table m (r 15) → r 1 < 32768 →
+    let s = run 9 0x2dc reverse (start 0x2dc r m) in
+    (s.x 1 ≡ turn 15 (r 1)) ×
+    (s.mem ≡ write m ((r 13 + 2 * r 0) % modulus) 2 (turn 15 (r 1))) ×
+    (s.pc ≡ 0x300) × (s.fault ≡ false)
+stored r m tbl h =
+    let x = r 1 in
+    let a = turn 8 (x % 256) in
+    let b = turn 8 (x / 256) in
+    let e : (run 9 0x2dc reverse (start 0x2dc r m)).x 1 ≡ turn 15 x =
+          rw (tbl (x % 256) omega, tbl (x / 256) omega)
+            (merge a b (byte (x % 256)) (byte (x / 256)) ∙ reversed x) in
+    (e, ap (write m ((r 13 + 2 * r 0) % modulus) 2) e, refl, refl)
+
+-- Faster's slow lookup, after the threshold search chose X10 = length
+-- and W9 = used[length-1]. The first eight instructions check the index.
+abbrev pub find : List ℕ
+find = [ 0x8b0a042b, 0x4b090108, 0x52000d49, 0x1ac92508, 0x7942d169, 0x8b080128,
+         0xf1047d1f, 0x540000a8, 0x8b080428, 0x79431508 ]
+
+abbrev pub first : Registers → Memory → ℕ
+first r m = load m (((r 1 + r 10 * 2) % modulus + 360) % modulus) 2
+
+abbrev pub index : Registers → Memory → ℕ
+index r m = first r m + (r 8 - r 9) / 2 ^ (15 - r 10)
+
+pub search : (r : Registers) (m : Memory) → r 9 ≤ r 8 → r 8 < 32768 → r 10 < 16 →
+    index r m < modulus →
+    let s = run 8 0x15c find (start 0x15c r m) in
+    (s.x 8 ≡ index r m) × (s.pc ≡ cond (ltb (index r m) 288) 0x17c 0x18c) × (s.fault ≡ false)
+search r m h k n fits =
+    let e : diff (r 8) (r 9) % word % word ≡ r 8 - r 9 = omega in
+    let a : (run 8 0x15c find (start 0x15c r m)).x 8 ≡ index r m =
+          rw (e, invert (r 10) n) omega in
+    (a, grind_qf, refl)
+
+abbrev pub sorted : List ℕ
+sorted = drop 8 find
+
+pub symbol : (r : Registers) (m : Memory) →
+    let s = run 2 0x17c sorted (start 0x17c r m) in
+    (s.x 8 ≡ load m (((r 1 + r 8 * 2) % modulus + 394) % modulus) 2) × (s.fault ≡ false)
+symbol r m = (refl, refl)
+
+-- Lean's 11-bit primary lookup. The intervening spill must be
+-- disjoint from the table. Read from the post-spill memory.
+abbrev pub lean : List ℕ
+lean = [ 0x9240292b, 0xaa1a03e1, 0x2a1f03e3, 0xf9003bea, 0xb86b798b ]
+
+pub primary : (r : Registers) (m : Memory) →
+    let s = run 5 0xf8 lean (start 0xf8 r m) in
+    (s.x 11 ≡ load s.mem ((r 12 + 4 * (r 9 % 2048)) % modulus) 4) ×
+    (s.pc ≡ 0x10c) × (s.fault ≡ false)
+primary r m = (refl, refl, refl)

@@ -1,0 +1,85 @@
+-- The source contract of Code.find, applied to decoded machine code.
+-- Only the portions of the canonical table read by this routine are needed.
+from Rattle.lemmas.specs.Base use List, false, get_or, length, refl, suc, true, zero,
+    ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌∙◌, ◌≡◌, ◌≢◌, ◌≤◌
+from Rattle.lemmas.specs.HuffmanLaws use Code
+from Rattle.lemmas.specs.Limits use limit, limit-zero, seen, nothing-at
+from Rattle.lemmas.specs.Look use At
+from Rattle.lemmas.specs.Counts use below, place, place-lt
+from Rattle.lemmas.specs.Turn use turn, turn-mod
+from arm64.Machine use run, start, load
+from Rattle.Rows use Memory
+from Rattle.Codes use Table
+from Rattle.Find use origin, body, lookup, observe, used, ranked, spec, prefix, output, correct
+from native.Bool use leb, ltb
+from native.Decide use dec_lt
+from zlibarm use Registers, put, modulus
+
+abbrev pub first : Registers → Memory → ℕ → ℕ
+first r m l = load m (((r 1 + l * 2) % modulus + 360) % modulus) 2
+
+abbrev pub sorted : Registers → Memory → ℕ → ℕ
+sorted r m k = load m (((r 1 + k * 2) % modulus + 394) % modulus) 2
+
+pub record Canonical (r : Registers) (m : Memory) (ls : List ℕ) : Type 0 where
+    pub code : Code ls
+    pub few : length ls ≤ 288
+    pub measured : (i : ℕ) → i ≤ 15 → used r m i ≡ limit ls i
+    pub starts : (l : ℕ) → 1 ≤ l → l ≤ 15 → first r m l ≡ below ls l
+    pub placed : (v : ℕ) → 1 ≤ get_or ls v 0 → sorted r m (place ls v) ≡ v
+
+abbrev input : Registers → Registers
+input r = put r 8 (prefix (r 2))
+
+bits : (r : Registers) → prefix (r 2) ≡ turn 15 (r 2)
+unfolding turn
+bits r = turn-mod 15 (r 2)
+
+mod _ (r : Registers) (m : Memory) (ls : List ℕ) (C : Canonical r m ls) where
+  hit : (i : ℕ) → suc i ≤ 15 → used r m i ≤ prefix (r 2) → prefix (r 2) < used r m (suc i) →
+      (v : ℕ) × At ls v (suc i) (r 2) ×
+      (ranked (input r) m (suc i) (used r m i) ≡ output r m v (suc i))
+  hit i fit lo hi =
+      let a = bits r in
+      let b = C.measured i omega in
+      let s = seen ls C.code i (r 2) fit (omega (a, b)) (omega (a, C.measured (suc i) fit)) in
+      let rank = (prefix (r 2) - used r m i) / 2 ^ (15 - suc i) in
+      let pos = first r m (suc i) + rank in
+      let e : pos ≡ place ls s.v = rw (a, b, C.starts (suc i) omega fit) s.placed in
+      let k : pos < 288 = omega (e, C.few, place-lt ls s.v s.at.has) in
+      let p : pos % modulus ≡ place ls s.v = omega in
+      let q : ltb (pos % modulus) 288 ≡ true = grind_qf in
+      let t = C.placed s.v (omega s.at.long) in
+      (s.v, s.at, rw (q, p, t) refl)
+
+  search : (i : ℕ) → i ≤ 15 → prefix (r 2) < used r m i →
+      (v l : ℕ) × At ls v l (r 2) × (spec i (input r) m ≡ output r m v l)
+  search zero fit hi = absurd (omega (C.measured 0 omega, limit-zero ls))
+  search (suc i) fit hi =
+      elim (dec_lt (prefix (r 2)) (used r m i)) [
+        yes small ↦
+          let b : leb (used r m i) (prefix (r 2)) ≡ false = grind_qf in
+          let s = search i omega small in
+          (s.0, s.1, s.2, rw b s.3) |
+        no big ↦
+          let b : leb (used r m i) (prefix (r 2)) ≡ true = grind_qf in
+          let s = hit i fit omega hi in
+          (s.0, suc i, s.1, rw b s.2) ]
+
+  -- Equality includes the two result stores, return to X30 and no fault.
+  -- These are the 'none' and 'some' postconditions of common/src/code.rt.
+  pub find_symbol : Table m lookup →
+      (v l : ℕ) × (observe (run 71 origin body (start origin r m)) ≡ output r m v l) ×
+      (l ≡ 0 → (w n : ℕ) → ¬ (At ls w n (r 2))) ×
+      (l ≢ 0 → At ls v l (r 2))
+  find_symbol table =
+      let e = correct r m table in
+      elim (dec_lt (prefix (r 2)) (used r m 15)) [
+        yes small ↦
+          let b : leb (used r m 15) (prefix (r 2)) ≡ false = grind_qf in
+          let s = search 15 omega small in
+          (s.0, s.1, e ∙ rw b s.3, (λ z. absurd (omega s.2.some)), λ _. s.2) |
+        no big ↦
+          let b : leb (used r m 15) (prefix (r 2)) ≡ true = grind_qf in
+          let h : limit ls 15 ≤ turn 15 (r 2) = omega (bits r, C.measured 15 omega) in
+          (0, 0, e ∙ rw b refl, (λ _. nothing-at ls C.code (r 2) h), λ bad. absurd (bad refl)) ]

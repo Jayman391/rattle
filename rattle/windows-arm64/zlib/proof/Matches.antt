@@ -1,0 +1,315 @@
+-- rt_common.output.copy, small-distance Q-register copy at +0x130.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Path use ap, subst⁻¹, refl, sym, ◌∙◌, ◌≡◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, false, cond
+from native.Bool use ltb
+from native.List use ext_get_or
+from native.Decide use dec_lt
+from native.Nat use div-div-eq-div-mul, pow-succ'
+from Rattle.Kernel use size, read, view, split
+from arm64.Machine use field, load, write, CPU, start, run
+from Rattle.Rows use Memory
+from Rattle.format.specs.Deflate use copy_back
+from zlibarm use Registers, modulus
+
+abbrev pub body : List ℕ
+body = [ 0xad400500, 0x8b030029, 0x8b0300a3, 0xad000520, 0xf10044bf,
+         0x1a9f27e9, 0xeb13007f, 0x9ac920a5, 0x54fffea3 ]
+
+abbrev pub Bytes : Memory → Type 0
+Bytes m = (p : ℕ) → m p < 256
+
+digit : (m : Memory) (p n j : ℕ) → Bytes m → j < n →
+    field (load m p n) 256 j ≡ m (p + j)
+digit m p zero j ok h = absurd omega
+digit m p (suc n) zero ok h = grind_qf (ok p)
+digit m p (suc n) (suc j) ok h =
+    let e : load m p (suc n) / 256 ≡ load m (suc p) n = omega (ok p) in
+    let a : suc p + j ≡ p + suc j = omega in
+    rw (pow-succ' 256 j, ← div-div-eq-div-mul (load m p (suc n)) 256 (256 ^ j), e)
+        (digit m (suc p) n j ok omega ∙ ap m a)
+
+abbrev pub copy : Memory → ℕ → ℕ → Memory
+copy m src dst =
+    let a = write m dst 16 (load m src 16) in
+    write a (dst + 16) 16 (load m (src + 16) 16)
+
+pub copied : (m : Memory) (src dst j : ℕ) → Bytes m → j < 32 →
+    copy m src dst (dst + j) ≡ m (src + j)
+copied m src dst j ok h =
+    let a = digit m src 16 j ok in
+    let b = digit m (src + 16) 16 (j - 16) ok in
+    grind_qf (a, b)
+
+pub before : (m : Memory) (src dst p : ℕ) → p < dst → copy m src dst p ≡ m p
+before m src dst p h = grind_qf
+
+pub instruction : (r : Registers) (m : Memory) →
+    r 1 + r 3 < modulus → r 3 + r 5 < modulus → r 5 ≤ 32 →
+    let s = run 9 0x130 body (start 0x130 r m) in
+    (s.mem ≡ copy m (r 8) (r 1 + r 3)) × (s.x 3 ≡ r 3 + r 5) ×
+    (s.x 5 ≡ cond (ltb (r 5) 17) (2 * r 5) (r 5)) ×
+    (s.pc ≡ cond (ltb (r 3 + r 5) (r 19)) 0x124 0x154) × (s.fault ≡ false)
+instruction r m h k d =
+    let a : (r 1 + r 3 * 1) % modulus + 0 ≡ r 1 + r 3 = omega in
+    let b : r 8 + 0 ≡ r 8 = omega in
+    (rw (a, b) refl, omega, grind_qf, grind_qf, refl)
+
+-- A view of a periodic output satisfies DEFLATE's byte-at-a-time
+-- recursion, including matches longer than the original distance.
+abbrev pub Repeats : Memory → ℕ → ℕ → ℕ → ℕ → Type 0
+Repeats m p pos n d = (j : ℕ) → j < n →
+    m (p + (pos + j)) ≡ m (p + (pos + j - d))
+
+snoc : (m : Memory) (p pos : ℕ) →
+    view m p (suc pos) ≡ view m p pos ++ [ m (p + pos) ]
+snoc m p pos =
+    let e : suc pos - pos ≡ 1 = omega in
+    split m p pos (suc pos) omega ∙ ap (λ k. view m p pos ++ view m (p + pos) k) e
+
+pub periodic : (m : Memory) (p pos n d : ℕ) → 0 < d → d ≤ pos →
+    Repeats m p pos n d →
+    view m p (pos + n) ≡ copy_back n d (view m p pos)
+unfolding copy_back
+periodic m p pos zero d h k repeat = ap (view m p) omega
+periodic m p pos (suc n) d h k repeat =
+    let e : pos + 0 ≡ pos = omega in
+    let x = rw e at (repeat 0 omega) in
+    let prefix = snoc m p pos ∙ ap (λ b. view m p pos ++ [ b ])
+          (x ∙ sym (read m p pos (pos - d) omega)) in
+    let later : Repeats m p (suc pos) n d = λ j hj.
+          let q : suc pos + j ≡ pos + suc j = omega in rw q (repeat (suc j) omega) in
+    let r : pos + suc n ≡ suc pos + n = omega in
+    rw (size m p pos, r) (periodic m p (suc pos) n d h omega later ∙ ap (copy_back n d) prefix)
+
+prefix : (m : Memory) (p src pos : ℕ) →
+    view (copy m src (p + pos)) p pos ≡ view m p pos
+prefix m p src pos =
+    let t = copy m src (p + pos) in
+    let e = size t p pos in
+    ext_get_or 0 _ _ (e ∙ sym (size m p pos)) λ i h.
+        read t p pos i omega ∙ before m src (p + pos) (p + i) omega ∙ sym (read m p pos i omega)
+
+-- At the first store no more than one distance is committed. A later
+-- store can reuse the same source if the intervening output repeats.
+pub first : (m : Memory) (p pos n d : ℕ) → Bytes m →
+    0 < d → d ≤ pos → n ≤ d → n ≤ 32 →
+    view (copy m (p + (pos - d)) (p + pos)) p (pos + n) ≡ copy_back n d (view m p pos)
+first m p pos n d ok h k short fits =
+    let src = p + (pos - d) in
+    let dst = p + pos in
+    let t = copy m src dst in
+    let rep : Repeats t p pos n d = λ j hj.
+        ap t omega ∙ copied m src dst j ok omega ∙ ap m omega ∙
+          sym (before m src dst (p + (pos + j - d)) omega) in
+    periodic t p pos n d h k rep ∙ ap (copy_back n d) (prefix m p src pos)
+
+-- Invariant of the doubling loop. The source contains a whole number
+-- of periods, and the last period before dst equals the first at src.
+pub record Tile (m : Memory) (src dst step d : ℕ) : Type 0 where
+    pub positive : 0 < d
+    pub distance : d ≤ step
+    pub fits : step ≤ 32
+    pub gap : src + step ≤ dst
+    pub adjacent : step ≤ 16 → src + step ≡ dst
+    pub tail : (j : ℕ) → j < d → m (dst - d + j) ≡ m (src + j)
+    pub last : (j : ℕ) → j < d → m (src + step - d + j) ≡ m (src + j)
+    pub periodic : (j : ℕ) → d ≤ j → j < step → m (src + j) ≡ m (src + j - d)
+
+abbrev pub stride : ℕ → ℕ
+stride k = cond (ltb k 17) (2 * k) k
+
+pub preserves : (m : Memory) (src dst : ℕ) → Bytes m → Bytes (copy m src dst)
+preserves m src dst ok p = grind_qf (ok p)
+
+pub extends : (m : Memory) (src dst k d : ℕ) → Bytes m → Tile m src dst k d →
+    (j : ℕ) → j < k →
+    copy m src dst (dst + j) ≡ copy m src dst (dst + j - d)
+extends m src dst k d ok t j h =
+    let f = copied m src dst j ok (omega (t.fits)) in
+    let a : dst + j - d ≡ dst - d + j = omega (t.distance, t.gap) in
+    f ∙ elim (dec_lt j d) [
+        yes short ↦ sym (t.tail j short) ∙ ap m (sym a) ∙ sym (before m src dst (dst + j - d) omega) |
+        no long ↦ t.periodic j omega h ∙ ap m omega ∙ sym (copied m src dst (j - d) ok (omega (t.fits))) ∙
+          ap (copy m src dst) omega
+      ]
+
+pub grow : (m : Memory) (src dst k d : ℕ) → Bytes m → Tile m src dst k d →
+    Tile (copy m src dst) src (dst + k) (stride k) d
+grow m src dst k d ok t =
+    let z = copy m src dst in
+    let bound = t.fits in
+    let gap = t.gap in
+    let pos = t.positive in
+    let fit = t.distance in
+    let old = λ (j : ℕ) (h : j < k). before m src dst (src + j) omega in
+    let last : (j : ℕ) → j < d → z (dst + k - d + j) ≡ z (src + j) =
+          λ j h. ap z omega ∙ copied m src dst (k - d + j) ok omega ∙
+            ap m omega ∙ t.last j h ∙ sym (old j omega) in
+    record {
+      positive = pos; distance = grind_qf; fits = grind_qf; gap = grind_qf;
+      adjacent = λ small. grind_qf (t.adjacent);
+      tail = last;
+      last = λ j h. elim (dec_lt k 17) [
+        yes little ↦ ap z (grind_qf (t.adjacent omega)) ∙ last j h |
+        no big ↦ before m src dst _ grind_qf ∙ ap m grind_qf ∙ t.last j h ∙ sym (old j omega)
+      ];
+      periodic = λ j lo hi. elim (dec_lt j k) [
+        yes small ↦ old j small ∙ t.periodic j lo small ∙ sym (before m src dst _ omega) |
+        no large ↦ let a = t.adjacent grind_qf in
+          ap z omega ∙ extends m src dst k d ok t (j - k) grind_qf ∙ ap z omega
+      ] }
+
+abbrev pub loop : ℕ → Memory → ℕ → ℕ → ℕ → ℕ → Memory
+loop zero m p src pos k = m
+loop (suc fuel) m p src pos k =
+    loop fuel (copy m src (p + pos)) p src (pos + k) (stride k)
+
+-- Number of Q-pair writes until X3 first reaches or passes X19.
+abbrev pub stop : ℕ → ℕ → ℕ → ℕ
+stop zero n k = 0
+stop (suc fuel) zero k = 0
+stop (suc fuel) (suc n) k = suc (stop fuel (suc n - k) (stride k))
+
+pub join : (k n d : ℕ) (xs : List ℕ) → k ≤ n →
+    copy_back (n - k) d (copy_back k d xs) ≡ copy_back n d xs
+unfolding copy_back
+join zero n d xs h =
+    let e : n - 0 ≡ n = omega in rw e refl
+join (suc k) zero d xs h = absurd omega
+join (suc k) (suc n) d xs h =
+    let e : suc n - suc k ≡ n - k = omega in
+    rw e (join k n d _ omega)
+
+chunk : (m : Memory) (p src pos k d n : ℕ) → Bytes m → d ≤ pos →
+    Tile m src (p + pos) k d → n ≤ k →
+    view (copy m src (p + pos)) p (pos + n) ≡ copy_back n d (view m p pos)
+chunk m p src pos k d n ok h t fit =
+    let z = copy m src (p + pos) in
+    let rep : Repeats z p pos n d = λ j hj.
+        ap z omega ∙ extends m src (p + pos) k d ok t j omega ∙ ap z omega in
+    periodic z p pos n d t.positive h rep ∙ ap (copy_back n d) (prefix m p src pos)
+
+idle : (fuel k : ℕ) → stop fuel 0 k ≡ 0
+idle zero k = refl
+idle (suc n) k = refl
+
+correct : (fuel : ℕ) (m : Memory) (p src pos k d n : ℕ) → Bytes m → d ≤ pos →
+    Tile m src (p + pos) k d → n ≤ fuel →
+    view (loop (stop fuel n k) m p src pos k) p (pos + n) ≡ copy_back n d (view m p pos)
+unfolding copy_back
+correct zero m p src pos k d n ok h t budget =
+    let e : n ≡ 0 = omega in rw e (ap (view m p) omega)
+correct (suc fuel) m p src pos k d zero ok h t budget = ap (view m p) omega
+correct (suc fuel) m p src pos k d (suc n) ok h t budget =
+    let z = copy m src (p + pos) in
+    let e : p + pos + k ≡ p + (pos + k) = omega in
+    let a : Tile z src (p + (pos + k)) (stride k) d = rw (← e) (grow m src (p + pos) k d ok t) in
+    let b = preserves m src (p + pos) ok in
+    let left = suc n - k in
+    elim (dec_lt (suc n) k) [
+      yes short ↦
+        let q : left ≡ 0 = omega in
+        let done : stop fuel left (stride k) ≡ 0 = rw q (idle fuel (stride k)) in
+        rw done (chunk m p src pos k d (suc n) ok h t omega) |
+      no long ↦
+        let q : pos + suc n ≡ pos + k + left = omega in
+        rw q (correct fuel z p src (pos + k) (stride k) d left b omega a (omega (t.distance, t.positive)) ∙
+          ap (copy_back left d) (chunk m p src pos k d k ok h t omega) ∙ join k (suc n) d (view m p pos) omega)
+    ]
+
+pub overlap : (m : Memory) (p pos n d : ℕ) → Bytes m → 0 < d → d ≤ pos → d < 32 →
+    view (loop (stop n n d) m p (p + pos - d) pos d) p (pos + n) ≡ copy_back n d (view m p pos)
+overlap m p pos n d ok positive within short =
+    let t : Tile m (p + pos - d) (p + pos) d d = record {
+        positive = positive; distance = omega; fits = omega; gap = omega;
+        adjacent = λ _. omega; tail = λ j h. refl; last = λ j h. ap m omega;
+        periodic = λ j lo hi. absurd omega } in
+    correct n m p (p + pos - d) pos d d n ok within t omega
+
+-- Execute the capacity check as well as the copy. A stride of 16
+-- doubles to 32 and stays there on subsequent back edges.
+abbrev pub region : List ℕ
+region = [ 0xeb030049, 0xfa5f2920, 0x54000169 ] ++ body
+
+abbrev pub fetch : ℕ → CPU → CPU
+fetch n s = run n 0x124 region s
+
+abbrev pub entry : Registers → Registers → Memory → Bool → Bool → Bool → Bool → CPU
+entry r v m z c neg ov = record (start 0x124 r m) { v = v; z = z; c = c; negative = neg; overflow = ov }
+
+abbrev body_end : Registers → Registers → Memory → CPU
+body_end r v m =
+    let s = fetch 3 (entry r v m false false false false) in
+    fetch 9 (record s { pc = 0x130 })
+
+abbrev nine : ℕ → ℕ
+nine n = suc (suc (suc (suc (suc (suc (suc (suc (suc n))))))))
+
+dispatch : (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
+    r 3 + 32 ≤ r 2 → r 2 < modulus →
+    fetch (12 + n) (entry r v m z c neg ov) ≡ fetch n (body_end r v m)
+dispatch r v m z c neg ov n room top =
+    let t = fetch 3 (entry r v m false false false false) in
+    let e : t.pc ≡ 0x130 = grind_qf in
+    let q : 12 + n ≡ suc (suc (suc (nine n))) = omega in
+    let path : t ≡ record t { pc = 0x130 } = λ i. record t { pc = e i } in
+    ap (λ k. fetch k (entry r v m z c neg ov)) q ∙ ap (fetch (nine n)) path
+
+effect : (r v : Registers) (m : Memory) →
+    r 1 + r 3 < modulus → r 3 + r 5 < modulus → r 5 ≤ 32 →
+    let s = body_end r v m in
+    (s.mem ≡ copy m (r 8) (r 1 + r 3)) × (s.x 3 ≡ r 3 + r 5) ×
+    (s.x 5 ≡ stride (r 5)) × (s.pc ≡ cond (ltb (r 3 + r 5) (r 19)) 0x124 0x154) ×
+    (s.fault ≡ false)
+effect r v m h k d = instruction r m h k d
+
+abbrev post : Memory → CPU → Type 0
+post m s = (s.mem ≡ m) × (s.pc ≡ 0x154) × (s.fault ≡ false)
+
+simulate : (fuel : ℕ) (r v : Registers) (m : Memory) (z c neg ov : Bool) (n : ℕ) →
+    0 < n → n ≤ fuel → r 3 + n ≡ r 19 → r 19 + 32 ≤ r 2 → r 1 + r 2 < modulus →
+    0 < r 5 → r 5 ≤ 32 →
+    let k = stop fuel n (r 5) in
+    post (loop k m (r 1) (r 8) (r 3) (r 5)) (fetch (12 * k) (entry r v m z c neg ov))
+simulate zero r v m z c neg ov n more budget end room top pos fits = absurd omega
+simulate (suc fuel) r v m z c neg ov zero more budget end room top pos fits = absurd omega
+simulate (suc fuel) r v m z c neg ov (suc n) more budget end room top pos fits =
+    let s = body_end r v m in
+    let e = effect r v m omega omega fits in
+    let left = suc n - r 5 in
+    let count = stop fuel left (stride (r 5)) in
+    let out = loop count (copy m (r 8) (r 1 + r 3)) (r 1) (r 8) (r 3 + r 5) (stride (r 5)) in
+    let a : 12 * suc count ≡ 12 + 12 * count = omega in
+    let path = ap (λ k. fetch k (entry r v m z c neg ov)) a ∙ dispatch r v m z c neg ov (12 * count) omega omega in
+    subst⁻¹ (post out) path (elim (dec_lt (r 5) (suc n)) [
+      yes long ↦
+        let pc : s.pc ≡ 0x124 = e.3 ∙ grind_qf in
+        let next = simulate fuel s.x s.v s.mem s.z s.c s.negative s.overflow left omega omega
+              (omega (e.1)) room top (grind_qf (e.2)) (grind_qf (e.2)) in
+        let move : s ≡ entry s.x s.v s.mem s.z s.c s.negative s.overflow = λ i. record s { pc = pc i } in
+        let j = stop fuel left (s.x 5) in
+        let target = loop j s.mem (r 1) (r 8) (s.x 3) (s.x 5) in
+        let p : target ≡ out = λ i. loop (stop fuel left (e.2 i)) (e.0 i)
+               (r 1) (r 8) (e.1 i) (e.2 i) in
+        let q : fetch (12 * count) s ≡ fetch (12 * j) (entry s.x s.v s.mem s.z s.c s.negative s.overflow) =
+              λ i. fetch (12 * stop fuel left (sym e.2 i)) (move i) in
+        subst⁻¹ (post out) q (next.0 ∙ p, next.1, next.2) |
+      no short ↦
+        let empty : left ≡ 0 = omega in
+        let done : count ≡ 0 = rw empty (idle fuel (stride (r 5))) in
+        rw done (e.0, e.3 ∙ grind_qf, e.4)
+    ])
+
+pub decoded_overlap : (r v : Registers) (m : Memory) (n : ℕ) →
+    Bytes m → 1 < r 5 → r 5 ≤ r 3 → r 5 < 32 → r 8 ≡ r 1 + r 3 - r 5 →
+    0 < n → r 3 + n ≡ r 19 → r 19 + 32 ≤ r 2 → r 1 + r 2 < modulus →
+    let s = fetch (12 * stop n n (r 5)) (entry r v m false false false false) in
+    (view s.mem (r 1) (r 19) ≡ copy_back n (r 5) (view m (r 1) (r 3))) ×
+    (s.pc ≡ 0x154) × (s.fault ≡ false)
+decoded_overlap r v m n ok near within small src more end room top =
+    let e = simulate n r v m false false false false n more omega end room top omega omega in
+    let q = ap (λ p. loop (stop n n (r 5)) m (r 1) p (r 3) (r 5)) src in
+    let a = e.0 ∙ q in
+    ((λ i. view (a i) (r 1) (sym end i)) ∙ overlap m (r 1) (r 3) n (r 5) ok omega within small, e.1, e.2)

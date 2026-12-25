@@ -1,0 +1,135 @@
+-- Match dispatch in rt_common.output.copy with a padded output window.
+-- A call to memset is modeled by its byte-fill contract.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.List use List, [], ◌∷◌
+from std.Bool use cond, false, ◌&&◌
+from native.Bool use eqb, leb, ltb
+from native.List use ext_get_or
+from native.Decide use dec_lt
+from Rattle.Kernel use size, read, view
+from Rattle.Matches use Bytes, periodic
+from arm64.Machine use CPU, start, run
+from Rattle.Rows use Memory
+from Rattle.format.specs.Deflate use copy_back
+from zlibarm use Registers, modulus, word
+use Rattle.Matches as M
+use Rattle.Far as F
+
+-- The LR spill at +0xc preserves the flags from CMP.
+abbrev pub route : List ℕ
+route = [ 0xf10080bf, 0xf9000bfe, 0x540002a2, 0xf10004bf, 0x54000761 ]
+
+pub select : (r : Registers) (m : Memory) →
+    let a = run 3 8 route (start 8 r m) in
+    let b = run 2 0x14 (native.List.drop 3 route) (start 0x14 r m) in
+    (a.pc ≡ cond (ltb (r 5) 32) 0x14 0x64) × (b.pc ≡ cond (eqb (r 5) 1) 0x1c 0x104)
+select r m = (grind_qf, grind_qf)
+
+abbrev pub far_setup : List ℕ
+far_setup = [ 0xcb0503e8, 0xcb030049, 0xcb05002a ]
+
+abbrev pub near_setup : List ℕ
+near_setup = [ 0xeb13007f, 0x54ffff62, 0xcb050068, 0xeb080049, 0x54000223,
+               0xf100813f, 0x540001e3, 0x8b080028 ]
+
+abbrev pub repeat_setup : List ℕ
+repeat_setup = [ 0xd1000468, 0xeb02011f, 0x540009a2, 0xeb030049, 0x54000963,
+                 0xeb09009f, 0x54000928, 0xb40005e4, 0x38686828, 0xaa0003f4,
+                 0x8b030020, 0xaa0403e2, 0x2a0803e1 ]
+
+pub record Window (r : Registers) : Type 0 where
+    pub positive : 0 < r 4
+    pub distance : 0 < r 5
+    pub prior : r 5 ≤ r 3
+    pub end : r 3 + r 4 ≡ r 19
+    pub room : r 19 + 64 ≤ r 2
+    pub address : r 1 + r 2 < modulus
+
+abbrev pub far : Registers → Memory → Memory
+far r m =
+    let s = run 3 0x64 far_setup (start 0x64 r m) in
+    (F.fetch (33 * ((r 4 + 63) / 64)) (F.entry s.x s.v m false false false false)).mem
+
+abbrev pub Correct : Registers → Memory → Memory → Type 0
+Correct r m t = view t (r 1) (r 19) ≡ copy_back (r 4) (r 5) (view m (r 1) (r 3))
+
+pub distant : (r : Registers) (m : Memory) → Window r → Bytes m → 32 ≤ r 5 →
+    Correct r m (far r m)
+distant r m w ok h =
+    let s = run 3 0x64 far_setup (start 0x64 r m) in
+    let a : F.Room s.x = record { space = omega; address = w.address;
+        distance = h; prior = w.prior; neg = refl; room = omega; src = refl } in
+    (F.decoded_far s.x s.v m (r 4) a ok w.end w.room w.positive).0
+
+abbrev setup : Registers → Memory → CPU
+setup r m = run 8 0x104 near_setup (start 0x104 r m)
+
+abbrev pub near : Registers → Memory → Memory
+near r m =
+    let s = setup r m in
+    (M.fetch (12 * M.stop (r 4) (r 4) (r 5)) (M.entry s.x s.v m false false false false)).mem
+
+pub close : (r : Registers) (m : Memory) → Window r → Bytes m →
+    1 < r 5 → r 5 < 32 → Correct r m (near r m)
+close r m w ok h k =
+    let a = run 2 0x104 near_setup (start 0x104 r m) in
+    let b = run 3 0x104 near_setup (record a { pc = 0x10c }) in
+    let c = run 2 0x104 near_setup (record b { pc = 0x118 }) in
+    let s = run 1 0x104 near_setup (record c { pc = 0x120 }) in
+    let p : a.pc ≡ 0x10c = grind_qf in
+    let q : b.pc ≡ 0x118 = grind_qf in
+    let u : c.pc ≡ 0x120 = grind_qf in
+    rw (p, q, u) (M.decoded_overlap s.x s.v m (r 4) ok h w.prior k omega w.positive w.end omega w.address).0
+
+abbrev fill : Memory → ℕ → ℕ → ℕ → Memory
+fill m dst value n p = cond (leb dst p && ltb p (dst + n)) value (m p)
+
+abbrev pub repeat : Registers → Memory → Memory
+repeat r m =
+    let s = run 13 0x1c repeat_setup (start 0x1c r m) in
+    fill m (s.x 0) (s.x 1) (s.x 2)
+
+args : (r : Registers) (m : Memory) → Window r → Bytes m →
+    repeat r m ≡ fill m (r 1 + r 3) (m (r 1 + r 3 - 1)) (r 4)
+args r m w ok =
+    let a = run 3 0x1c repeat_setup (start 0x1c r m) in
+    let b = run 2 0x1c repeat_setup (record a { pc = 0x28 }) in
+    let c = run 2 0x1c repeat_setup (record b { pc = 0x30 }) in
+    let d = run 1 0x1c repeat_setup (record c { pc = 0x38 }) in
+    let p : a.pc ≡ 0x28 = grind_qf in
+    let q : b.pc ≡ 0x30 = grind_qf in
+    let u : c.pc ≡ 0x38 = grind_qf in
+    let v : d.pc ≡ 0x3c = grind_qf in
+    let dst : (r 1 + r 3 * 1) % modulus ≡ r 1 + r 3 = omega in
+    let src : (r 1 + zlibarm.diff (r 3) 1) % modulus ≡ r 1 + r 3 - 1 = omega in
+    let value : m (r 1 + r 3 - 1) % word ≡ m (r 1 + r 3 - 1) = omega (ok (r 1 + r 3 - 1)) in
+    rw (p, q, u, v, dst, src, value) refl
+
+pub repeated : (r : Registers) (m : Memory) → Window r → Bytes m →
+    r 5 ≡ 1 → Correct r m (repeat r m)
+repeated r m w ok h =
+    let p = r 1 in let pos = r 3 in let n = r 4 in
+    let t = fill m (p + pos) (m (p + pos - 1)) n in
+    let rep : M.Repeats t p pos n 1 = λ j hj. grind_qf in
+    let e = size t p pos in
+    let prefix : view t p pos ≡ view m p pos =
+          ext_get_or 0 _ _ (e ∙ sym (size m p pos)) λ i hi.
+            let same : t (p + i) ≡ m (p + i) = grind_qf in read t p pos i omega ∙ same ∙ sym (read m p pos i omega) in
+    rw (args r m w ok, h, ← w.end)
+      (periodic t p pos n 1 omega omega rep ∙ ap (copy_back n 1) prefix)
+
+abbrev pub output : Registers → Memory → Memory
+output r m = cond (ltb (r 5) 32) (cond (eqb (r 5) 1) (repeat r m) (near r m)) (far r m)
+
+pub correct : (r : Registers) (m : Memory) → Window r → Bytes m → Correct r m (output r m)
+correct r m w ok =
+    elim (dec_lt (r 5) 32) [
+      yes small ↦
+        let e : ltb (r 5) 32 ≡ std.Bool.true = grind_qf in
+        rw e (elim (dec_lt 1 (r 5)) [
+          yes h ↦ let a : eqb (r 5) 1 ≡ false = grind_qf in rw a (close r m w ok h small) |
+          no h ↦ let a : eqb (r 5) 1 ≡ std.Bool.true = grind_qf in rw a (repeated r m w ok omega)
+        ]) |
+      no big ↦ let e : ltb (r 5) 32 ≡ false = grind_qf in rw e (distant r m w ok omega)
+    ]

@@ -1,0 +1,52 @@
+-- Address arithmetic projected from the nonempty-row path. The intervening
+-- bounds checks and their flags are outside this projection.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from std.List use List, [], foldl, ◌∷◌
+from zlibarm use Registers, add_left, encode, lsr, modulus, put, regs, step, sub
+from std.Path use ◌≡◌
+
+pub data Op : Type 0 where
+  width : Op
+  scale : ℕ → ℕ → ℕ → Op
+  add : ℕ → ℕ → ℕ → Op
+  diff : ℕ → ℕ → ℕ → Op
+
+abbrev pub instruction : Op → ℕ
+instruction width = encode (lsr 14 13 3)
+instruction (scale d n k) = 3544186880 + regs d n (64 - k) + 1024 * (63 - k)
+instruction (add d n m) = encode (add_left d n m 0)
+instruction (diff d n m) = encode (sub d n m)
+
+abbrev pub words : List Op → List ℕ
+words [] = []
+words (op ∷ ops) = instruction op ∷ words ops
+
+abbrev pub body : List Op
+body = [
+    width, scale 15 14 3, scale 16 14 1, scale 2 14 2, diff 5 15 14,
+    add 17 16 14, add 3 2 14, scale 4 17 1,
+    add 15 0 14, add 16 0 16, add 17 0 17, add 2 0 2,
+    add 3 0 3, add 4 0 4, add 5 0 5
+  ]
+
+abbrev pub apply : Registers → Op → Registers
+apply r width = step r (lsr 14 13 3)
+apply r (scale d n k) = put r d ((r n * 2 ^ k) % modulus)
+apply r (add d n m) = step r (add_left d n m 0)
+apply r (diff d n m) = step r (sub d n m)
+
+abbrev pub base : Registers → Registers
+base r = foldl apply r body
+
+-- X0 points at the current chunk and X13 holds its length. None of the
+-- computed bases wraps, including the last row of the largest chunk.
+pub addresses : (r : Registers) → r 13 ≤ 4096 → r 0 + r 13 < modulus →
+    (base r 0 ≡ r 0) ×
+    (base r 15 ≡ r 0 + 1 * (r 13 / 8)) ×
+    (base r 16 ≡ r 0 + 2 * (r 13 / 8)) ×
+    (base r 17 ≡ r 0 + 3 * (r 13 / 8)) ×
+    (base r 2 ≡ r 0 + 4 * (r 13 / 8)) ×
+    (base r 3 ≡ r 0 + 5 * (r 13 / 8)) ×
+    (base r 4 ≡ r 0 + 6 * (r 13 / 8)) ×
+    (base r 5 ≡ r 0 + 7 * (r 13 / 8))
+addresses r hn addr = omega
