@@ -1,0 +1,452 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Follow the main thread through the function proof. MIR memory
+-- operations run ahead of the instructions that implement them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleArm64.Step use Registers
+from RattleBehavior.Behavior use Shows, exited, has_aborted, overflowed, status_for
+from RattleBehavior.Proofs.Behavior use count_last, last_step, schedule_count
+from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, IsSafe
+from RattleDarwinProcess.Process use
+    DarwinProcess, DarwinStep, Reachable, advancing, init_process, reachable_unkilled_when_alive,
+    snapshot, stays, step_then
+from RattleDenotation.Operations use Builtin, BuiltinAnswer, abort, on_memory
+from RattleDenotation.Platform use Event, calls_in
+from RattleFunction.Cache use no_updates
+from RattleFunction.Function use BothMoved, IsExit
+from RattleFunction.Operations use
+    Finds, IsAtomic, IsLocal, IsOverflowing, IsPanicking, IsRoutine, at_builtin, perform_local,
+    resumed, touched_after
+from RattleFunction.Processor use Access, Cpu, Routine, Setting, reads, updates, writes
+from RattleFunction.Simulation use
+    InSync, IsCall, Reaches, State, Synchronizes, aborts, after_instruction, after_step, arrives,
+    assumes, by_atomic, by_cache, by_finding, by_instruction, by_memory, by_routine, by_step,
+    faults, is_cache_word, panics, plain_rights, synchronizes, the_cache
+from RattleInstances.Proofs.ToMir use thread_step
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp
+from RattleLanguage.Syntax use AbortKind, stack_overflow, table_overflow, user_abort
+from RattleLanguage.Value use Pointer, Value
+use RattleMachine.History
+from RattleMachine.Machine use
+    Outcome, Step, StepBy, Steps, aborted, ending, exhausts, faulted, first_step, halted, halts,
+    is_asleep, moves, no_steps, returned, running, schedules
+from RattleMachine.Thread use Caller, Computation, Thread, new_thread
+from RattleMachine.World use World, plain_access
+from RattleMemory.Memory use Memory, MemoryChoice
+from RattleMemory.Result use done, impossible
+from RattleMiniArm64Proof.InitialMemory use launched
+from RattleMiniArm64Proof.Linker use Loaded, cpu, file, host, main_site
+from RattleMiniArm64Proof.Local use
+    BoundedLocal, IsThreadLocal, Ordinary, local_step, no_fault, no_local_atomic, no_local_call,
+    no_local_tls, resolve
+from RattleMiniArm64Proof.Main use
+    Executing, Invocation, RunsMain, at_call, drain_for_exit, entry_state, execute, executing,
+    fetch, matches_return, valid
+from RattleMiniArm64Proof.MemoryMap use Mapped, covers, forbids_image
+from RattleMiniArm64Proof.RelocationLoop use resume
+from RattleMiniArm64Proof.Relocations use first_world
+from RattleMiniArm64Proof.Stack use overflow_step, panic_step
+from RattleMiniArm64Proof.Startup use StackRoom, advances, continue_from, count_from
+from RattleThreads.Proofs.Sharing.Blocks use becomes_itself
+from RattleThreads.Proofs.Steps.Settle use faulted_ending
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+panicking : (thread : Thread) → IsPanicking thread → ending 0 thread ≡ some (aborted user_abort)
+panicking (at_builtin (abort user_abort) _ _) _ = refl
+panicking _ never = absurd never
+
+overflowing : (thread : Thread)
+    → IsOverflowing thread
+    → (kind : AbortKind) × (ending 0 thread ≡ some (aborted kind)) × (status_for kind ≡ overflowed)
+overflowing (at_builtin (abort user_abort) _ _) never = absurd never
+overflowing (at_builtin (abort kind) _ _) _ = (kind, refl, refl)
+overflowing _ never = absurd never
+
+mod _ (link : Loaded) where
+  abbrev setting : Setting
+  setting = (host link).setting
+
+  mod _ (config : DarwinRuntimeConfig) (call : Invocation link config) where
+    abbrev source : DarwinSource
+    source = launched link config
+
+    abbrev start : State (cpu link)
+    start = entry_state link call.entry call.blocks
+
+    abbrev first : RattleMachine.Machine.State
+    first = running [ new_thread source.main ] (first_world start.memory)
+
+    pub record Paired (now : State (cpu link)) : Type 0 where
+      pub process : DarwinProcess
+      pub world : World
+      pub others : List Thread
+      pub same : world.memory ≡ now.memory
+      pub awake : is_asleep world 0 ≡ false
+      pub trace : calls_in process.trace ≡ calls_in world.trace
+      pub mir :
+          Steps source.program
+            (running [ start.thread ] (first_world start.memory))
+            (running (now.thread ∷ others) world)
+      pub reached : Reachable (at_call link config call) process
+      pub scheduled : now.steps ≡ 1 + schedule_count mir
+      pub retired : now.instructions ≡ advances reached
+      pub current : Executing link process 0 now.cpu
+      pub mapped : Mapped setting process.perms now.memory now.touched
+
+    pub at_entry : Paired start
+    at_entry = record {
+      process = at_call link config call;
+      world = first_world start.memory;
+      others = [];
+      same = refl;
+      awake = refl;
+      trace = refl;
+      mir = no_steps _;
+      reached = stays;
+      scheduled = refl;
+      retired = refl;
+      current = executing link config call;
+      mapped = call.memory.mapped;
+    }
+
+    mod _ (now : State (cpu link)) (pair : Paired now) where
+      silent : (thread : Thread) (touched : List History.Access)
+          → StepBy source.program
+              (now.thread ∷ pair.others)
+              pair.world 0 now.thread
+              (running (thread ∷ pair.others) pair.world)
+          → Mapped setting pair.process.perms now.memory touched
+          → Paired
+              (record (after_step (cpu link) setting now thread now.memory) { touched = touched })
+      silent thread touched move mapped =
+          let step : Step source.program (running (now.thread ∷ pair.others) pair.world)
+              (running (thread ∷ pair.others) pair.world) =
+            schedules (now.thread ∷ pair.others) pair.world 0 now.thread refl pair.awake move in
+          record {
+            process = pair.process;
+            world = pair.world;
+            others = pair.others;
+            same = pair.same;
+            awake = pair.awake;
+            trace = pair.trace;
+            mir = last_step pair.mir step;
+            scheduled = omega only (pair.scheduled, count_last pair.mir step);
+            retired = pair.retired;
+            reached = pair.reached;
+            current = pair.current;
+            mapped = mapped;
+          }
+
+      moved : (q : DarwinProcess) (after : Cpu Registers) (reaches : Reachable pair.process q)
+          → advances reaches ≡ 1
+          → Executing link q 0 after
+          → q.perms ≡ pair.process.perms
+          → q.trace ≡ pair.process.trace
+          → Paired (after_instruction (cpu link) setting now after)
+      moved q after reaches one current perms trace = record {
+        process = q;
+        world = pair.world;
+        others = pair.others;
+        same = pair.same;
+        awake = pair.awake;
+        trace = rw trace pair.trace;
+        mir = pair.mir;
+        reached = continue_from pair.reached reaches;
+        scheduled = pair.scheduled;
+        retired = omega only (pair.retired, one, count_from pair.reached reaches);
+        current = current;
+        mapped = rw perms pair.mapped;
+      }
+
+      local :
+          IsSafe source
+          → (o : MemoryOp) (next : MemoryAnswer o → Computation) (callers : List Caller)
+            (choice : MemoryChoice o)
+          → now.thread ≡ at_builtin (on_memory o) next callers
+          → IsLocal setting now.memory o choice
+          → (perform_local now.memory o choice 0 ≡ impossible → ⊥)
+          → (answer : MemoryAnswer o) × (memory : Memory) × (perform_local now.memory o choice 0
+              ≡ done (answer, memory))
+            × Paired
+                (record (after_step (cpu link) setting now (resumed (next answer) callers) memory) {
+                  touched = touched_after (plain_access o answer) now.touched;
+                })
+      local safe o next callers choice here allowed possible =
+          let w = pair.world in
+          let past = first_step call.called pair.mir in
+          let (answer, memory, history, result, map, step, one) =
+            local_step source safe first call.initial (now.thread ∷ pair.others) w past setting
+              pair.process.perms now.touched 0 o next callers choice link.arm (rw here) pair.awake
+              (rw pair.same pair.mapped) (rw pair.same allowed) (rw pair.same possible) in
+          (answer, memory, rw pair.same at result,
+            record {
+              process = pair.process;
+              world = record w { memory = memory; history = history };
+              others = pair.others;
+              same = refl;
+              awake = pair.awake;
+              trace = pair.trace;
+              mir = last_step pair.mir step;
+              scheduled = omega only (pair.scheduled, one, count_last pair.mir step);
+              retired = pair.retired;
+              reached = pair.reached;
+              current = pair.current;
+              mapped = map;
+            })
+
+    pub record Completion : Type 0 where
+      pub process : DarwinProcess
+      pub reached : Reachable (init_process (file link) link.launch) process
+      pub outcome : Outcome
+      pub trace : List Event
+      pub steps : Steps source.program first (halted outcome trace)
+      pub shown : Shows (halted outcome trace) (snapshot process).status (snapshot process).trace
+
+    mod _ (now : State (cpu link)) (pair : Paired now) where
+      abbrev running_now : RattleMachine.Machine.State
+      running_now = running (now.thread ∷ pair.others) pair.world
+
+      reject_fault :
+          IsSafe source → Step source.program running_now (halted faulted pair.world.trace) → ⊥
+      reject_fault safe =
+          no_fault source safe first call.initial (now.thread ∷ pair.others) pair.world
+            (first_step call.called pair.mir)
+
+      finish_abort : (kind : AbortKind)
+          → StepBy source.program
+              (now.thread ∷ pair.others)
+              pair.world 0 now.thread
+              (halted (aborted kind) pair.world.trace)
+          → DarwinStep pair.process
+              (advancing 0)
+              (record pair.process { ended = some (status_for kind) })
+          → Completion
+      finish_abort kind stop trap =
+          let here = continue_from call.entry.reached pair.reached in
+          let live = reachable_unkilled_when_alive here (λ _. refl) pair.current.active.alive in
+          record {
+            process = record pair.process { ended = some (status_for kind) };
+            reached = continue_from here (step_then trap stays);
+            outcome = aborted kind;
+            trace = pair.world.trace;
+            steps = first_step call.called (
+                last_step pair.mir (
+                  schedules (now.thread ∷ pair.others) pair.world 0 now.thread refl pair.awake
+                    stop));
+            shown = rw (live, pair.trace) has_aborted;
+          }
+
+      finish_return :
+          IsSafe source → IsExit (cpu link) setting (main_site link) start now → ∥ Completion ∥₁
+      finish_return safe out =
+          let (p, flushes, context, trace, _) = drain_for_exit link pair.current in
+          let (steps, ended) =
+            matches_return link config call safe now out pair.world pair.others pair.awake pair.mir
+              p (continue_from pair.reached flushes) context (rw trace pair.trace) in
+          ∥∥₁_map ended λ (code, _, _, s, (reached, shown)). record {
+            process = record (resume p s) { ended = some (exited code) };
+            reached = reached;
+            outcome = returned out.result;
+            trace = pair.world.trace;
+            steps = steps;
+            shown = shown;
+          }
+
+    -- This is the part of Reaches that still needs a synchronizing
+    -- operation or a runtime call before local execution can continue.
+    pub data Request (now : State (cpu link)) : Type 0 where
+      lookup : {a : ℕ} {next : Pointer → Thread}
+          → IsThreadLocal now.thread
+          → Finds setting now.thread a next
+          → InSync (cpu link) setting now
+          → Request now
+      atomic : {access : Access}
+          → IsAtomic setting now.memory now.thread access
+          → InSync (cpu link) setting now
+          → Request now
+      service :
+          {o : Builtin} {next : BuiltinAnswer o → Computation} {callers : List Caller}
+          {routine : Routine} {args : List Value}
+          → now.thread ≡ at_builtin o next callers
+          → IsRoutine o routine args
+          → IsCall (cpu link) setting routine args now
+          → Request now
+
+    abbrev goal : State (cpu link) → State (cpu link) → Type 0
+    goal origin now =
+        IsExit (cpu link) setting (main_site link) start now
+        ⊎ (BothMoved (cpu link) setting origin now × call.runs.Invariant now)
+
+    -- The bound counts scheduled MIR steps after entry and retiring
+    -- instructions. Neither a pause nor a store flush can increase it.
+    pub data Segment (bound : ℕ) : Type 0 where
+      completed : ∥ Completion ∥₁ → Segment bound
+      continued : (now : State (cpu link)) (pair : Paired now)
+          → call.runs.Invariant now
+          → bound ≤ schedule_count pair.mir
+          → bound ≤ advances pair.reached
+          → Segment bound
+      pending : (origin now : State (cpu link))
+          → Paired now
+          → Request now
+          → Reaches (cpu link) setting (goal origin) now
+          → Segment bound
+
+    -- The Stage 0 image has no instance cache.
+    no_cache : (access : Access) → is_cache_word setting.image access ≡ true → ⊥
+    no_cache (reads _) bad = grind_qf only bad
+    no_cache (writes _) bad = grind_qf only bad
+    no_cache (updates _) bad = grind_qf only bad
+
+    mod _ (safe : IsSafe source) (bound : ℕ) (origin : State (cpu link))
+        (more : (now : State (cpu link))
+          → Paired now
+          → BothMoved (cpu link) setting origin now
+          → call.runs.Invariant now
+          → Segment bound) where
+      advance : {now : State (cpu link)}
+          → Reaches (cpu link) setting (goal origin) now
+          → Paired now
+          → Segment bound
+      advance {now} (arrives (inl exit)) pair = completed (finish_return now pair safe exit)
+      advance {now} (arrives (inr (progress, again))) pair = more now pair progress again
+      advance {now} (faults fault) pair = absurd (
+          reject_fault now pair safe (
+            schedules (now.thread ∷ pair.others) pair.world 0 now.thread refl pair.awake
+              (halts now.thread faulted (faulted_ending 0 now.thread fault))))
+      advance {now} (panics at why) pair =
+          let cur = pair.current in
+          let trap =
+            panic_step link pair.process 0 now.cpu.registers cur.active.alive cur.task
+              (fetch link cur) at in
+          completed
+            ∣ finish_abort now pair user_abort
+              (halts now.thread (aborted user_abort) (panicking now.thread why)) trap ∣₁
+      advance {now} (aborts at why) pair =
+          let cur = pair.current in
+          let trap =
+            overflow_step link pair.process 0 now.cpu.registers cur.active.alive cur.task
+              (fetch link cur) at in
+          completed ∣ elim why [
+            | inl reason ↦
+                let (kind, end, code) = overflowing now.thread reason in
+                finish_abort now pair kind (halts now.thread (aborted kind) end) (rw code trap)
+            | inr (inl short) ↦
+                finish_abort now pair stack_overflow (exhausts now.thread short) trap
+            | inr (inr short) ↦
+                finish_abort now pair table_overflow (exhausts now.thread short) trap
+          ] ∣₁
+      advance {now} (assumes next) pair =
+          advance (next (valid link pair.current now refl pair.mapped)) pair
+      advance {now} (by_instruction may next) pair =
+          let permission = plain_rights (cpu link) setting now in
+          let (q, steps, one, after, _, proceed, current, perms, trace, _) =
+            execute link
+              {Then = λ after.
+                Paired (after_instruction (cpu link) setting now after) → Segment bound}
+              now permission pair.current
+              (covers setting pair.process.perms (cpu link) now pair.mapped)
+              (forbids_image setting pair.process.perms (cpu link) now pair.mapped)
+              (may, λ after step. advance (next after step)) in
+          proceed (moved now pair q after steps one current perms trace)
+      advance (by_cache {access} _ word _ _ _ _) _ = absurd (no_cache access word)
+      advance {now} (by_step {thread} move next) pair = advance next (
+          silent now pair thread now.touched (moves (thread_step {program = source.program} move))
+            pair.mapped)
+      advance {now} (by_memory {o} {next} {callers} here choice allowed possible rest) pair =
+          let (answer, memory, done_at, later) =
+            local now pair safe o next callers choice here allowed (possible 0) in
+          advance (rest 0 answer memory done_at) later
+      advance {now} (by_finding {address} {next = after} finds sync next) pair =
+          let mapped = pair.mapped in
+          let describes = (the_cache (cpu link) setting).Describes now.tables in
+          elim (resolve source.program setting pair.process.perms describes
+            (now.thread ∷ pair.others) pair.world 0 now.touched (rw pair.same mapped) finds) [
+              | inl tls ↦
+                  pending origin now pair (lookup tls finds sync) (by_finding finds sync next)
+              | inr (provenance, public, move) ↦
+                  let pointer : Pointer = record { address = address; provenance = provenance } in
+                  let reset = record now { touched = [] } in
+                  let renewed : Synchronizes (cpu link) setting now reset =
+                    synchronizes
+                      (becomes_itself setting now.memory now.cpu.bytes now.cpu.bytes λ _ _. refl)
+                      no_updates sync (valid link pair.current now refl mapped) in
+                  let later = silent now pair (after pointer) [] move (record {
+                    pages = mapped.pages;
+                    blocks = mapped.blocks;
+                    apart = mapped.apart;
+                    writes = λ _ _ never. absurd (cc only never);
+                  }) in
+                  advance (next reset provenance renewed (rw pair.same at public)) later
+            ]
+      advance {now} (by_atomic op sync may next) pair =
+          pending origin now pair (atomic op sync) (by_atomic op sync may next)
+      advance {now} (by_routine at routine ready next) pair =
+          pending origin now pair (service at routine ready) (by_routine at routine ready next)
+
+    proceed : (safe : IsSafe source) (bound remaining : ℕ) (origin : State (cpu link))
+        → Paired origin
+        → call.runs.Invariant origin
+        → 1 + bound ≤ origin.steps + remaining
+        → bound ≤ origin.instructions + remaining
+        → Segment bound
+    proceed _ bound zero now pair invariant steps instr =
+        continued now pair invariant (omega only (pair.scheduled, steps))
+          (omega only (pair.retired, instr))
+    proceed safe bound (suc remaining) origin pair invariant steps instr =
+        advance safe bound origin
+          (λ now later both again.
+            proceed safe bound remaining now later again (omega only (steps, both.0))
+              (omega only (instr, both.1)))
+          (call.runs.is_kept origin invariant) pair
+
+    no_request : {now : State (cpu link)} → Request now → Ordinary now.thread → ⊥
+    no_request {now} (lookup tls _ _) = no_local_tls now.thread tls
+    no_request (atomic acts _) = no_local_atomic acts
+    no_request (service {next} {callers} here routine _) =
+        λ plain. no_local_call next callers routine (rw here at plain)
+
+    -- Use the bound on actual MIR schedules to rule out a continuing
+    -- segment, and the reachable thread to rule out a pending request.
+    finishes : {bound : ℕ} → BoundedLocal source bound → Segment bound → ∥ Completion ∥₁
+    finishes _ (completed result) = result
+    finishes limit (continued now pair _ enough _) =
+        let few =
+          (limit first call.initial now.thread pair.others pair.world
+            (first_step call.called pair.mir)).1 in
+        absurd (omega only (few, enough))
+    finishes limit (pending _ now pair request _) =
+        let ordinary =
+          (limit first call.initial now.thread pair.others pair.world
+            (first_step call.called pair.mir)).0 in
+        absurd (no_request request ordinary)
+
+  abbrev pub Begins : Type 1
+  Begins =
+      (config : DarwinRuntimeConfig)
+      → IsSafe (launched link config)
+      → StackRoom (file link) link.launch
+      → (call : Invocation link config) × ((bound : ℕ) → Segment config call bound)
+
+  pub from_entry : RunsMain link → Begins
+  from_entry enter config safe room =
+      let call = enter config safe room in
+      let start = entry_state link call.entry call.blocks in
+      (call,
+        λ bound.
+          proceed config call safe bound bound start (at_entry config call) call.runs.at_start
+            (omega only) (omega only))
+
+  pub bounded_execution :
+      (began : Begins) (config : DarwinRuntimeConfig) (safe : IsSafe (launched link config))
+      (room : StackRoom (file link) link.launch) (bound : ℕ)
+      → BoundedLocal (launched link config) bound
+      → ∥ Completion config (began config safe room).0 ∥₁
+  bounded_execution began config safe room bound limit =
+      let (call, run) = began config safe room in finishes config call limit (run bound)

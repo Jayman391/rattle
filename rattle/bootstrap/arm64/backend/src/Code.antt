@@ -1,0 +1,197 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 machine code pieces built from `RattleArm64.Decode.encode` (provably `svc`-free).
+-- Micro-scratch registers `x16` and `x17` are reserved for leaf addressing/immediate helpers.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
+from RattleArm64.Decode use encode
+from RattleArm64.Syntax use
+    AtomicSize, Instr, a1, a2, a4, a8, add_sub_ext, add_sub_imm, branch_cond, branch_imm, load_s64,
+    load_store, load_u, logical_shift, mov_wide, movk, movz, op_orr, store_m, unsigned_off
+from RattleArm64.Words use Condition, al, lsl, uxtx
+pub from RattleMini.Code use
+    Code, Parts, both, bytes_before, bytes_in, bytes_of, concat, failure, given, invalid, is_valid,
+    mention, mentions_before, need, nothing, of_size, piece, size_of, ◌++◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+
+-- Micro-scratch GPRs never used as working registers or across helper boundaries.
+abbrev pub scratch0 : ℕ
+scratch0 = 16
+
+abbrev pub scratch1 : ℕ
+scratch1 = 17
+
+abbrev pub width_size : Width → AtomicSize
+width_size Bits8 = a1
+width_size Bits16 = a2
+width_size Bits32 = a4
+width_size Bits64 = a8
+
+unfoldable pub emit : Instr → Code
+emit instr = elim (encode instr) [ some w ↦ piece 4 w | none ↦ invalid ]
+
+abbrev pub assemble : List Instr → Code
+assemble [] = nothing
+assemble (first ∷ rest) = emit first ++ assemble rest
+
+-- Load an arbitrary 64-bit unsigned constant into `rd` (always 4 instructions, 16 bytes).
+unfoldable pub mov64_fixed : (rd value : ℕ) → Code
+mov64_fixed rd value =
+    let v = value % 2 ^ 64 in
+    emit (mov_wide true movz 0 (v % 65536) rd)
+    ++ emit (mov_wide true movk 1 (v / 65536 % 65536) rd)
+    ++ emit (mov_wide true movk 2 (v / 2 ^ 32 % 65536) rd)
+    ++ emit (mov_wide true movk 3 (v / 2 ^ 48 % 65536) rd)
+
+-- Load an arbitrary 64-bit unsigned constant into `rd` (1..4 instructions).
+unfoldable pub mov64 : (rd value : ℕ) → Code
+mov64 rd value =
+    let v = value % 2 ^ 64 in
+    let h0 = v % 65536 in
+    let h1 = v / 65536 % 65536 in
+    let h2 = v / 2 ^ 32 % 65536 in
+    let h3 = v / 2 ^ 48 % 65536 in
+    emit (mov_wide true movz 0 h0 rd)
+    ++ cond (eqb h1 0) nothing (emit (mov_wide true movk 1 h1 rd))
+    ++ cond (eqb h2 0) nothing (emit (mov_wide true movk 2 h2 rd))
+    ++ cond (eqb h3 0) nothing (emit (mov_wide true movk 3 h3 rd))
+
+-- `mov rd, rn` for GPRs (31 = XZR).
+abbrev pub mov_reg : (rd rn : ℕ) → Code
+mov_reg rd rn = emit (logical_shift true op_orr false lsl rn 0 31 rd)
+
+-- `mov rd, sp` / `mov sp, rn` (encoded as `add rd, sp, #0` / `add sp, rn, #0`).
+abbrev pub mov_from_sp : (rd : ℕ) → Code
+mov_from_sp rd = emit (add_sub_imm 1 0 0 0 0 31 rd)
+
+abbrev pub mov_to_sp : (rn : ℕ) → Code
+mov_to_sp rn = emit (add_sub_imm 1 0 0 0 0 rn 31)
+
+-- Add/subtract an arbitrary unsigned offset to `rn` into `rd` (preserving `x16` when small).
+-- Caller must ensure `rn ≠ tmp` when `offset >= 4096`.
+unfoldable pub add_imm : (rd rn offset tmp : ℕ) → Code
+add_imm rd rn offset tmp = elim (ltb offset 4096) [
+  | true ↦ elim (eqb offset 0 && eqb rd rn) [
+    | true ↦ nothing
+    | false ↦ emit (add_sub_imm 1 0 0 0 offset rn rd)
+  ]
+  | false ↦ elim (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) [
+    | true ↦ emit (add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+    | false ↦ mov64 tmp offset ++ emit (add_sub_ext true false false tmp uxtx 0 rn rd)
+  ]
+]
+
+unfoldable pub sub_imm : (rd rn offset tmp : ℕ) → Code
+sub_imm rd rn offset tmp = elim (ltb offset 4096) [
+  | true ↦ elim (eqb offset 0 && eqb rd rn) [
+    | true ↦ nothing
+    | false ↦ emit (add_sub_imm 1 1 0 0 offset rn rd)
+  ]
+  | false ↦ elim (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) [
+    | true ↦ emit (add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+    | false ↦ mov64 tmp offset ++ emit (add_sub_ext true true false tmp uxtx 0 rn rd)
+  ]
+]
+
+-- Frame/base-relative addressing helpers using `scratch0` (x16) when offset does not fit `imm12`.
+abbrev pub lea_below : (base depth rd : ℕ) → Code
+lea_below base depth rd = sub_imm rd base depth scratch0
+
+abbrev pub lea_above : (base offset rd : ℕ) → Code
+lea_above base offset rd = add_imm rd base offset scratch0
+
+-- Note: `load_*` and `store_*` take `rn` distinct from `scratch0` (use `add_imm`/`sub_imm` + `[x16]`).
+unfoldable pub load_at : Width → (signed : Bool) (base offset rd : ℕ) → Code
+load_at w signed base offset rd =
+    let sz = width_size w in
+    let bytes = byte_count w in
+    let kind = cond signed load_s64 load_u in
+    elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096) [
+      | true ↦ emit (load_store sz kind (unsigned_off (offset / bytes)) base rd)
+      | false ↦
+          add_imm scratch0 base offset scratch0
+          ++ emit (load_store sz kind (unsigned_off 0) scratch0 rd)
+    ]
+
+unfoldable pub store_at : Width → (base offset rs : ℕ) → Code
+store_at w base offset rs =
+    let sz = width_size w in
+    let bytes = byte_count w in
+    elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096) [
+      | true ↦ emit (load_store sz store_m (unsigned_off (offset / bytes)) base rs)
+      | false ↦
+          add_imm scratch0 base offset scratch0
+          ++ emit (load_store sz store_m (unsigned_off 0) scratch0 rs)
+    ]
+
+unfoldable pub load_below : Width → (base depth rd : ℕ) → Code
+load_below w base depth rd =
+    sub_imm scratch0 base depth scratch0
+    ++ emit (load_store (width_size w) load_u (unsigned_off 0) scratch0 rd)
+
+unfoldable pub store_below : Width → (base depth rs : ℕ) → Code
+store_below w base depth rs =
+    sub_imm scratch0 base depth scratch0
+    ++ emit (load_store (width_size w) store_m (unsigned_off 0) scratch0 rs)
+
+unfoldable pub load_above : Width → (base offset rd : ℕ) → Code
+load_above w base offset rd = load_at w false base offset rd
+
+unfoldable pub store_above : Width → (base offset rs : ℕ) → Code
+store_above w base offset rs = store_at w base offset rs
+
+-- ---- Branches (distances count from the END of the branch sequence, matching `RattleMini.Code`)
+
+abbrev pub invert_cond : Condition → Condition
+invert_cond Condition.eq = Condition.ne
+invert_cond Condition.ne = Condition.eq
+invert_cond Condition.cs = Condition.cc
+invert_cond Condition.cc = Condition.cs
+invert_cond Condition.mi = Condition.pl
+invert_cond Condition.pl = Condition.mi
+invert_cond Condition.vs = Condition.vc
+invert_cond Condition.vc = Condition.vs
+invert_cond Condition.hi = Condition.ls
+invert_cond Condition.ls = Condition.hi
+invert_cond Condition.ge = Condition.lt
+invert_cond Condition.lt = Condition.ge
+invert_cond Condition.gt = Condition.le
+invert_cond Condition.le = Condition.gt
+invert_cond al = al
+invert_cond _ = al
+
+abbrev pub jump_size : ℕ
+jump_size = 4
+
+-- `b.<inv> +8 ; b distance` gives ±128 MiB reach for conditional branches.
+abbrev pub jump_if_size : ℕ
+jump_if_size = 8
+
+unfoldable pub jump : (distance : ℕ) → Code
+jump distance =
+    given (eqb (distance % 4) 0 && ltb (distance + 4) (2 ^ 27))
+      (emit (branch_imm false ((distance + 4) / 4)))
+
+unfoldable pub jump_if : Condition → (distance : ℕ) → Code
+jump_if c distance =
+    given (eqb (distance % 4) 0 && ltb (distance + 4) (2 ^ 27))
+      (emit (branch_cond 2 (invert_cond c)) ++ jump distance)
+
+-- Jump backwards `distance` bytes from the END of this 4-byte `b` instruction.
+unfoldable pub jump_back : (distance : ℕ) → Code
+jump_back distance =
+    given (leb 4 distance && (eqb (distance % 4) 0 && ltb distance (2 ^ 27)))
+      (emit (branch_imm false ((2 ^ 64 - (distance - 4) / 4) % 2 ^ 64)))
+
+-- Sub/add SP by `temporary_bytes` (256) around calls so expression temporaries stay above SP.
+abbrev pub alloc_temporaries : (bytes : ℕ) → Code
+alloc_temporaries bytes = sub_imm 31 31 bytes scratch0
+
+abbrev pub free_temporaries : (bytes : ℕ) → Code
+free_temporaries bytes = add_imm 31 31 bytes scratch0

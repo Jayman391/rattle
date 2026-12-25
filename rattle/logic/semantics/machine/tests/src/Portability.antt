@@ -8,9 +8,9 @@ from RattleDenotation.Program use Program
 from RattleIntegers.Integer use pos
 from RattleLanguage.Syntax use
     Body, Local, acquire_release, add, cast, compare_exchange, constant, copy, fetch, field_of, int,
-    intrinsic, load, map_pages, named, non_null, raw_pointer, return, skip, store, u32, u8,
-    variant_at, wrapping, ◌⨾◌
-from RattleLanguage.Target use Target, x86_64
+    intrinsic, load, map_pages, named, non_null, raw_pointer, return, skip, store, u32, u8, unit,
+    unmap_pages, variant_at, wrapping, ◌⨾◌
+from RattleLanguage.Target use Target, apple_arm64, x86_64
 from RattleLanguage.Value use int
 from RattleLanguageTests.Layouts use enum, struct
 from RattleLanguageTests.Targets use OnEach, narrow, reversed
@@ -35,8 +35,25 @@ first_byte target =
 
 byte_order_shows :
     Ends (first_byte x86_64) [] (returned (number 2))
+    × Ends (first_byte apple_arm64) [] (returned (number 2))
     × Ends (first_byte reversed) [] (returned (number 1))
-byte_order_shows = (runs refl, runs refl)
+byte_order_shows = (runs refl, runs refl, runs refl)
+
+-- Only a whole page can be unmapped from the front of a larger mapping.
+abbrev unmap_prefix : Target → ℕ → Program
+unmap_prefix target size =
+    program target []
+      [ fn [] long [ raw_pointer, unit ] λ page nothing.
+          page ≔ intrinsic map_pages [ word 32768 ]
+          ⨾ nothing ≔ intrinsic unmap_pages [ copy page, word size ]
+          ⨾ return (constant long 0)
+          ⨾ skip ]
+
+page_size_matters :
+    Ends (unmap_prefix x86_64 4096) [] (returned (number 0))
+    × Ends (unmap_prefix apple_arm64 4096) [] faulted
+    × Ends (unmap_prefix apple_arm64 16384) [] (returned (number 0))
+page_size_matters = (runs refl, runs refl, runs refl)
 
 -- Adds 1 to 255, and replaces the sum by 7 if it is 256.
 abbrev counting : Target → Program
@@ -50,8 +67,9 @@ counting target = after_storing target 255 λ page n.
 
 atomics_follow_it :
     Ends (counting x86_64) [] (returned (number 7))
+    × Ends (counting apple_arm64) [] (returned (number 7))
     × Ends (counting reversed) [] (returned (number 7))
-atomics_follow_it = (runs refl, runs refl)
+atomics_follow_it = (runs refl, runs refl, runs refl)
 
 too_wide_an_atomic_faults : Ends (counting narrow) [] faulted
 too_wide_an_atomic_faults = runs refl

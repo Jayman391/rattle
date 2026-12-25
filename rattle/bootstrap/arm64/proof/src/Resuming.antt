@@ -1,0 +1,414 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Resume an arm64 caller after the callee satisfies Rattle's function contract.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use stored
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Signature, bytes_from, padded, signature_by, type_of, type_size, word_bytes, word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, word_bytes-stored
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers, read_sp
+from RattleArm64.Words use trunc
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use Flow, normally
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use IsWellFormed, MayBecome, is_private
+from RattleFunction.Frames use frames_after
+from RattleFunction.Function use IsExit
+from RattleFunction.Operations use resumed
+from RattleFunction.Processor use Cpu, program_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use
+    InFrame, callers_stay_private, frame_after_others, frame_after_writes
+from RattleFunction.Simulation use InSync, Reaches, State, after_step, assumes, by_step
+from RattleInstances.Thread use ThreadStep, returns
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use Local, Ty, local_types
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleMini.Frames use Home
+from RattleMini.Statements.Calls use is_word
+from RattleMiniArm64.A64 use r_acc, r_fp
+from RattleMiniArm64.Code use nothing, store_below
+from RattleMiniArm64.Statements.Calls use keep_result
+from RattleMiniArm64Proof.A64.State use
+    BytesWellFormed, WordsWellFormed, all_write_of_in, stored_is_bytes, wf_after_keep_gpr
+from RattleMiniArm64Proof.Calling use
+    CallFrame, Pending, call_space, caller_for, entry_frames, entry_state, site_of
+from RattleMiniArm64Proof.Host use
+    HasReturnedArm64, arguments_end_arm64, mini_abi, result_place_arm64
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, HasRegisters, HasValue, Ready, Scope, encoding_in,
+    frame_pointer, has_registers_kept, is_ordered, is_unreachable, the_start
+from RattleMiniArm64Proof.Passing use after_call, called_cpu
+from RattleMiniArm64Proof.Placed use AtArm64, size_of_store_below_mod4
+from RattleMiniArm64Proof.Simple use InHomes, bounds, faulted, home_size, on_arm64, with_result
+from RattleMiniArm64Proof.Step use store_below_runs
+from RattleMiniArm64Proof.Streams use KeptSaved
+from RattleMiniArm64Proof.TargetBridge use as_x86, size_as_x86
+from RattleMiniProof.Control.Passing use passing_of, word_is_small
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Placed use past, size_of-nothing
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Layouts use is_type_size
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from native.Bool use leb
+from native.List use drop, get_elem?
+from std.Bool use Bool, not, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  abbrev pub Continuation : Scope this → ℕ → (Flow → Computation) → GoalArm64 this → Type 0
+  Continuation scope end rest goal =
+      end % 4 ≡ 0
+      → (changed : Locals) (h : Heap) (cpu : Cpu Registers) → Ready this scope changed h.memory cpu
+      → At this goal scope.frames (rest (normally changed)) h end cpu
+
+  mod _ {scope : Scope this} {locals : Locals} {target : Local} {home : Home} {kind : Concrete}
+      {values : List Value} {address end : ℕ} (cur : State machine)
+      (pending : CallFrame this scope locals target home kind values address end cur) where
+    abbrev signature : Signature
+    signature = signature_by word_passing values kind
+
+    abbrev entry : Cpu Registers
+    entry = called_cpu this cur.cpu address pending.back
+
+    abbrev kept : ℕ → Bool
+    kept a =
+        leb (arguments_end_arm64 this.host.setting signature entry) a
+        && not (in_range (result_place_arm64 this.host.setting signature entry kind) a)
+
+    -- The ABI result of a runtime routine is always a word. The destination
+    -- type is checked by MIR when the caller receives the result.
+    pub record Returned (now : State machine) : Type 0 where
+      pub result : Value
+      pub fits :
+          is_word kind ≡ true
+          → IsOf this.prepared.context.declarations result home.type
+          → is_word home.type ≡ true
+      pub returns :
+          HasReturnedArm64 this.host.setting signature entry
+            (encoding_in this now.memory)
+            result now.cpu
+      pub memory :
+          MayBecome this.host.setting kept cur.memory cur.cpu.bytes now.memory now.cpu.bytes
+      pub in_sync : InSync machine this.host.setting now
+
+    mod _ {rest : Flow → Computation} (wf : IsWellFormed this.host.setting cur.memory cur.cpu.bytes)
+        (now : State machine) (exit : Returned now) where
+      abbrev place : ℕ
+      place = frame_pointer this - home.depth
+
+      abbrev heap : Heap
+      heap = record { memory = now.memory; touched = now.touched }
+
+      -- The only caller-owned bytes lent to this callee are its indirect result.
+      outside_result : (a : ℕ)
+          → frame_pointer this ≤ a + this.prepared.plan.limit
+          → (a < place) ⊎ (place + padded home.size ≤ a)
+          → kept a ≡ true
+      outside_result a high outside =
+          let size : type_size this.host.setting.program.declarations home.type ≡ home.size =
+            rw (← this.prepared.same_declarations) (
+              is_type_size this.prepared.context.declarations home.type home.size
+                (home_size this target home pending.listed)) in
+          let room = call_space this pending.prepared values pending.arguments kind in
+          rw (passing_of kind) (
+            by_test (is_word kind) (λ direct. rw direct (grind_qf only (high, room)))
+              λ indirect. rw indirect (
+                grind_qf only
+                  (outside, high, size, room, pending.prepared.place, pending.indirect indirect)))
+
+      abbrev StillInFrame : (ℕ → ℕ) → Type 0
+      StillInFrame = InFrame (the_start this) (Described this) scope.blocks now.memory
+
+      still_in_frame : StillInFrame now.cpu.bytes
+      still_in_frame =
+          let saved = pending.prepared.frame.is_laid_out.in_frame in
+          let order = is_ordered this in
+          let facts = bounds this target home pending.listed in
+          frame_after_others saved (Described this) (callers_stay_private saved wf) exit.memory
+            (λ a high _.
+              outside_result a (omega only (high, order.has_return))
+                (inr (omega only (high, order.has_return, facts))))
+            exit.in_sync
+
+      same_local : (a : ℕ)
+          → InHomes this a
+          → (a < place) ⊎ (place + padded home.size ≤ a)
+          → now.cpu.bytes a ≡ cur.cpu.bytes a
+      same_local a own outside =
+          exit.memory.same_private_bytes a
+            (outside_result a (omega only (own, (is_ordered this).has_plan)) outside)
+            (is_unreachable this {scope = scope} pending.prepared.frame.is_laid_out.in_frame wf a
+              (inr own))
+
+      restored : (ty : Ty)
+          → get_elem? (local_types this.prepared.f) target ≡ some ty
+          → has_type this.prepared.context exit.result ty ≡ true
+          → (bytes : ℕ → ℕ) → StillInFrame bytes
+          → Holds this.prepared.context.declarations
+              (encoding_in this now.memory)
+              exit.result
+              (bytes_from place bytes)
+          → ((a : ℕ) → (a < place) ⊎ (place + padded home.size ≤ a) → bytes a ≡ now.cpu.bytes a)
+          → RattleMiniArm64Proof.Invariant.IsFrame this scope
+              (update locals target exit.result)
+              now.memory bytes
+      restored ty listed typed bytes frame holds same =
+          let updated : HasValue this now.memory bytes target exit.result = record {
+            type = ty;
+            home = home;
+            is_home = pending.listed;
+            has_type_listed = listed;
+            is_typed = typed;
+            holds = holds;
+          } in
+          with_result this pending.prepared.frame (record { keeps = exit.memory.same_addresses })
+            frame target home exit.result pending.listed updated
+            λ a own outside. same a outside ∙ same_local a own outside
+
+      mod _ {goal : GoalArm64 this} (next : Continuation scope end rest goal) (ty : Ty)
+          (listed : get_elem? (local_types this.prepared.f) target ≡ some ty)
+          (typed : has_type this.prepared.context exit.result ty ≡ true) where
+        abbrev onward : Computation
+        onward = rest (normally (update locals target exit.result))
+
+        typed_result : IsOf this.prepared.context.declarations exit.result home.type
+        typed_result =
+            let (_, _, is_ty, concrete, _, _, _, _) =
+              this.prepared.is_planned.is_home target home pending.listed in
+            is_of_type this.prepared.context exit.result ty home.type
+              (rw (some-injective _ _ (sym listed ∙ is_ty)) concrete) typed
+
+        sized : type_size this.prepared.context.declarations (type_of exit.result) ≡ home.size
+        sized =
+            size_of_value this.prepared.context.declarations exit.result home.type home.size
+              typed_result (home_size this target home pending.listed)
+
+        -- Zero-sized values and indirect results have no result store.
+        no_store : (cpu : Cpu Registers)
+            → HasRegisters this cpu
+            → cpu.bytes ≡ now.cpu.bytes
+            → Holds this.prepared.context.declarations
+                (encoding_in this now.memory)
+                exit.result
+                (bytes_from place now.cpu.bytes)
+            → AtArm64 this.host.setting.image nothing pending.store
+            → past nothing pending.store ≡ end
+            → At this goal scope.frames onward heap pending.store cpu
+        no_store cpu regs bytes holds code ends =
+            let same : pending.store ≡ end = omega only (ends, size_of-nothing) in
+            let aligned : end % 4 ≡ 0 = omega only (code.aligned, same) in
+            rw same (
+              next aligned _ heap cpu (record {
+                registers = regs;
+                frame =
+                    subst⁻¹
+                      (RattleMiniArm64Proof.Invariant.IsFrame this scope
+                        (update locals target exit.result) now.memory)
+                      bytes (restored ty listed typed _ still_in_frame holds λ _ _. refl);
+              }))
+
+        store_word : (cpu : Cpu Registers)
+            → HasRegisters this cpu
+            → cpu.bytes ≡ now.cpu.bytes
+            → is_word home.type ≡ true
+            → 0 < home.size
+            → Holds this.prepared.context.declarations
+                (encoding_in this now.memory)
+                exit.result
+                (word_bytes (cpu.registers.x r_acc))
+            → let code = store_below Bits64 r_fp home.depth r_acc in
+              AtArm64 this.host.setting.image code pending.store
+              → past code pending.store ≡ end
+              → At this goal scope.frames onward heap pending.store cpu
+        store_word cpu regs bytes direct nonempty holds code ends later thread mem frames touched
+              current at =
+            assumes λ valid.
+              let order = is_ordered this in
+              let facts = bounds this target home pending.listed in
+              let frame = subst⁻¹ StillInFrame bytes still_in_frame in
+              let valid_now =
+                subst (λ m. IsWellFormed this.host.setting m later.cpu.bytes) mem valid.0 in
+              let hidden : (a : ℕ)
+                  → place ≤ a
+                  → a < place + 8
+                  → is_private this.host.setting now.memory a ≡ true =
+                λ a lo hi.
+                  is_unreachable this {scope = scope} frame valid_now a
+                    (inr (omega only (facts, lo, hi, nonempty))) in
+              let can =
+                all_write_of_in {abi = mini_abi image_base this.host.places}
+                  {setting = this.host.setting} {now = later} place 8
+                  λ a lo hi. grind_qf only (mem, hidden a lo hi) in
+              let actual : trunc 64
+                    (read_sp later.cpu.registers r_fp + (2 ^ 64 - home.depth % 2 ^ 64))
+                  ≡ place =
+                rw current (omega only (regs.fp, facts, order.is_low)) in
+              store_below_runs Bits64 r_fp home.depth r_acc pending.store later omega omega omega
+                omega (rw actual can) code (rw current at)
+                λ final meta pc (writes, sp, x, tmp, base).
+                  let result = cpu.registers.x r_acc in
+                  let same : final.cpu.bytes ≡ stored 8 place result cpu.bytes =
+                    writes
+                    ∙ rw (actual, current)
+                        (ap (λ w. stored 8 place w cpu.bytes)
+                          (omega only (regs.words.0 r_acc omega))) in
+                  let apart : (a : ℕ)
+                      → (a < place) ⊎ (place + 8 ≤ a)
+                      → final.cpu.bytes a ≡ cpu.bytes a =
+                    λ a outside.
+                      ap (λ f. f a) same
+                      ∙ (stored_writes 8 place result cpu.bytes).keeps a outside in
+                  let updated = frame_after_writes frame final.cpu.bytes λ a.
+                    let cases : ((a < place) ⊎ (place + 8 ≤ a)) ⊎ ((place ≤ a) × (a < place + 8)) =
+                      omega only in
+                    elim cases [
+                      | inl outside ↦ inl (apart a outside)
+                      | inr inside ↦ inr (hidden a inside.0 inside.1,
+                          inl (omega only (inside, facts, nonempty, order.has_return)))
+                    ] in
+                  let d = this.prepared.context.declarations in
+                  let small = word_is_small (as_x86 d) refl home.type home.size direct (
+                    size_as_x86 d (on_arm64 this) home.type
+                    ∙ home_size this target home pending.listed) in
+                  let stored_value =
+                    holds_moves (bytes_from place final.cpu.bytes) holds λ i inside.
+                      ap (λ f. f (place + i)) same
+                      ∙ word_bytes-stored 8 place result i cpu.bytes
+                          (omega only (inside, sized, small)) in
+                  let words =
+                    subst⁻¹ (λ (s : Cpu Registers). WordsWellFormed s.registers) current
+                      regs.words in
+                  let aligned : end % 4 ≡ 0 =
+                    omega only
+                      (ends, code.aligned, size_of_store_below_mod4 Bits64 r_fp home.depth r_acc) in
+                  next aligned _ heap final.cpu
+                    (record {
+                      registers = has_registers_kept this regs (
+                          subst (λ s. KeptSaved s final.cpu) current
+                            (record {
+                              words =
+                                  wf_after_keep_gpr {s = later.cpu.registers}
+                                    {t = final.cpu.registers} words x tmp sp;
+                              cpu_bytes =
+                                  subst⁻¹ BytesWellFormed writes
+                                    (stored_is_bytes _ _ _ _ valid.0.has_bytes);
+                              gpr = λ i saved. x i (grind_qf only saved);
+                              state = (sp, base.v, base.tpidrro, base.fpcr, base.fpsr);
+                            }));
+                      frame = restored ty listed typed _ updated stored_value λ a outside.
+                          apart a (omega only (outside, nonempty)) ∙ ap (λ f. f a) bytes;
+                    })
+                    final (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
+                    (meta.touched ∙ touched) refl (pc ∙ ends)
+
+        keep_result_at : (cpu : Cpu Registers)
+            → HasRegisters this cpu
+            → cpu.bytes ≡ now.cpu.bytes
+            → cpu.registers.x r_acc ≡ now.cpu.registers.x r_acc
+            → At this goal scope.frames onward heap pending.store cpu
+        unfolding keep_result
+        keep_result_at cpu regs bytes result =
+            let passing = passing_of kind in
+            let holds = exit.returns.has_result in
+            by_test (is_word kind)
+              (λ direct.
+                let word : Holds this.prepared.context.declarations (encoding_in this now.memory)
+                    exit.result (word_bytes (cpu.registers.x r_acc)) =
+                  rw (result, this.prepared.same_declarations) (rw (passing, direct) at holds) in
+                by_size home.size refl word (exit.fits direct typed_result)
+                  (rw direct at pending.result_code) (rw direct at pending.finishes))
+              λ indirect.
+                let placed : Holds this.prepared.context.declarations (encoding_in this now.memory)
+                    exit.result (bytes_from place now.cpu.bytes) =
+                  rw (this.prepared.same_declarations, ← pending.prepared.place)
+                    (rw (passing, indirect) at holds) in
+                no_store cpu regs bytes placed (rw indirect at pending.result_code)
+                  (rw indirect at pending.finishes)
+          where
+            by_size : (count : ℕ)
+                → home.size ≡ count
+                → Holds this.prepared.context.declarations
+                    (encoding_in this now.memory)
+                    exit.result
+                    (word_bytes (cpu.registers.x r_acc))
+                → is_word home.type ≡ true
+                → let code : RattleMini.Code.Code = elim count [
+                  | zero ↦ nothing
+                  | suc _ ↦ store_below Bits64 r_fp home.depth r_acc
+                ] in
+                  AtArm64 this.host.setting.image code pending.store
+                  → past code pending.store ≡ end
+                  → At this goal scope.frames onward heap pending.store cpu
+            by_size zero empty word _ =
+                no_store cpu regs bytes
+                  (holds_moves _ word λ _ inside. absurd (omega only (sized, empty, inside)))
+            by_size (suc _) room word direct =
+                store_word cpu regs bytes direct (omega only room) word
+
+      pub write_back : {goal : GoalArm64 this}
+          → now.thread ≡ resumed (caller_for this locals target rest exit.result) this.site.callers
+          → now.frames ≡ scope.frames
+          → Continuation scope end rest goal
+          → Reaches machine this.host.setting goal now
+      write_back {goal} thread frames next =
+          let (ty, _, listed, _, _, _, _, _) =
+            this.prepared.is_planned.is_home target home pending.listed in
+          after_call this pending.prepared now exit.returns λ later meta pc regs bytes result.
+            let caller = caller_for this locals target rest in
+            let resumes : At this goal scope.frames (caller exit.result) heap pending.store
+                later.cpu =
+              by_test (has_type this.prepared.context exit.result ty)
+                (λ typed.
+                  rw (listed, typed, pure-bind (normally (update locals target exit.result)) rest)
+                    (keep_result_at next ty listed typed later.cpu regs bytes result))
+                λ bad.
+                  rw (listed, bad, fault-bind rest)
+                    (faulted this scope goal heap pending.store later.cpu) in
+            resumes later (meta.thread ∙ thread) meta.memory (meta.frames ∙ frames) meta.touched
+              refl pc
+
+  pub resume_call :
+      {scope : Scope this} {locals : Locals} {target : Local} {rest : Flow → Computation} {end : ℕ}
+      {goal : GoalArm64 this} (cur : State machine)
+      (pending : Pending this scope locals target rest end cur)
+      → IsWellFormed this.host.setting cur.memory cur.cpu.bytes
+      → (now : State machine)
+      → IsExit machine this.host.setting
+          (site_of this cur pending)
+          (entry_state this cur pending)
+          now
+      → Continuation scope end rest goal
+      → Reaches machine this.host.setting goal now
+  resume_call {scope} {locals} {target} {rest} cur pending wf now exit next =
+      let caller = caller_for this locals target rest in
+      let run = resumed (caller exit.result) this.site.callers in
+      let move : ThreadStep (program_in this.host.setting) now.thread run =
+        subst⁻¹ (λ t. ThreadStep (program_in this.host.setting) t run) exit.is_returning
+          (returns exit.result caller this.site.callers) in
+      let mid = after_step machine this.host.setting now run now.memory in
+      let frames : mid.frames ≡ scope.frames =
+        ap (λ t. frames_after t now.frames) exit.is_returning
+        ∙ ap (drop 1) (exit.same_frames ∙ entry_frames this cur pending) in
+      let returned : Returned cur pending.frame mid = record {
+        result = exit.result;
+        fits = λ direct _. direct;
+        returns = exit.is_return.returns;
+        memory = exit.is_return.memory;
+        in_sync = exit.is_return.in_sync;
+      } in
+      by_step move (write_back cur pending.frame {rest = rest} wf mid returned refl frames next)

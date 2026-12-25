@@ -1,0 +1,466 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Processor frame, stack-temporary, register-preservation, and spill/reload invariants for AArch64.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from RattleArm64.Processor use Abi, arm64
+from RattleArm64.Step use Registers, all_read, all_write, read_sp
+from RattleArm64.Words use trunc
+from RattleFunction.Operations use is_readable, is_writable
+from RattleFunction.Processor use Cpu, Setting, in_cache
+from RattleFunction.Proofs.Blocks use any_at, any_found, by_test
+from RattleFunction.Simulation use State, plain_rights, the_cache
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use any
+use RattleMachine.History
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMiniArm64.A64 use is_working, r_acc, r_fp, r_sp, r_tp, reload, spill
+from RattleMiniArm64.Code use scratch0, scratch1
+from RattleMiniArm64Proof.Placed use AtArm64, given_arm64, was_given_arm64
+from RattleMiniArm64Proof.Step use Runs, SameGprBase, SameMeta, load_at_runs, store_at_runs
+from RattleMiniProof.Machine.Meaning use AllIn, Frame, Rights
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Machine.Scene use Fits
+from native.Bool use all_below_of_forall, eqb, leb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Plain read/write rights bridge
+
+abbrev pub may_read_at : {abi : Abi} → Setting → State (arm64 abi) → ℕ → Bool
+may_read_at {abi} setting now address =
+    is_readable setting now.memory now.touched address
+    || in_cache setting.image address && (the_cache (arm64 abi) setting).is_fixed now.tables address
+
+abbrev pub may_write_at : {abi : Abi} → Setting → State (arm64 abi) → ℕ → Bool
+may_write_at setting now = is_writable setting now.memory now.touched
+
+pub may_read_same : {abi : Abi} {setting : Setting} {a b : State (arm64 abi)}
+    → SameMeta a b
+    → (addr : ℕ) → may_read_at setting b addr ≡ may_read_at setting a addr
+may_read_same m addr = rw (m.memory, m.touched, m.tables) refl
+
+pub may_write_same : {abi : Abi} {setting : Setting} {a b : State (arm64 abi)}
+    → SameMeta a b
+    → (addr : ℕ) → may_write_at setting b addr ≡ may_write_at setting a addr
+may_write_same m addr = rw (m.memory, m.touched) refl
+
+pub all_read_of_in : {abi : Abi} {setting : Setting} {now : State (arm64 abi)} (addr size : ℕ)
+    → AllIn (may_read_at {abi = abi} setting now) addr size
+    → all_read (plain_rights (arm64 abi) setting now) addr size ≡ true
+all_read_of_in {abi} {setting} {now} addr size ok =
+    all_below_of_forall size (λ i. may_read_at {abi = abi} setting now (addr + i))
+      λ i lt. ok (addr + i) omega omega
+
+pub all_write_of_in : {abi : Abi} {setting : Setting} {now : State (arm64 abi)} (addr size : ℕ)
+    → AllIn (may_write_at {abi = abi} setting now) addr size
+    → all_write (plain_rights (arm64 abi) setting now) addr size ≡ true
+all_write_of_in {abi} {setting} {now} addr size ok =
+    all_below_of_forall size (λ i. may_write_at {abi = abi} setting now (addr + i))
+      λ i lt. ok (addr + i) omega omega
+
+pub writable_is_readable : {abi : Abi} {setting : Setting} {now : State (arm64 abi)} (a : ℕ)
+    → may_write_at {abi = abi} setting now a ≡ true
+    → may_read_at {abi = abi} setting now a ≡ true
+writable_is_readable {now} a can_write =
+    by_test
+      (any (λ (it : History.Access). it.writes && in_range it.location.addresses a) now.touched)
+      (λ is_written.
+        let (index, it, is_at, has_it) =
+          any_found (λ (it : History.Access). it.writes && in_range it.location.addresses a)
+            now.touched is_written in
+        grind_qf only (can_write,
+          any_at (λ (other : History.Access). in_range other.location.addresses a) now.touched index
+            it is_at (grind_qf only has_it)))
+      λ is_not. grind_qf only (is_not, can_write)
+
+-- ## Word/byte well-formedness
+
+abbrev pub WordsWellFormed : Registers → Type 0
+WordsWellFormed r = ((i : ℕ) → i < 31 → r.x i < 2 ^ 64) × (r.sp < 2 ^ 64)
+
+pub wf_after_set_gpr : {r val : ℕ} {s t : Registers}
+    → val < 2 ^ 64
+    → WordsWellFormed s
+    → t.x r ≡ val
+    → ((i : ℕ) → i ≢ r → i ≢ scratch0 → t.x i ≡ s.x i)
+    → (s.x scratch0 < 2 ^ 64 → t.x scratch0 < 2 ^ 64)
+    → t.sp ≡ s.sp
+    → WordsWellFormed t
+wf_after_set_gpr {r} {t} val_lt wf xr xo xs sp_eq =
+    (λ i lt.
+        by_test (eqb i scratch0)
+          (λ e. subst (λ k. t.x k < 2 ^ 64) (sym (grind_qf only e)) (xs (wf.0 scratch0 omega)))
+          λ nes.
+            by_test (eqb i r)
+              (λ e.
+                subst (λ k. t.x k < 2 ^ 64) (sym (grind_qf only e))
+                  (subst (λ v. v < 2 ^ 64) (sym xr) val_lt))
+              λ ner.
+                subst (λ v. v < 2 ^ 64) (sym (xo i (grind_qf only ner) (grind_qf only nes)))
+                  (wf.0 i lt),
+      subst (λ v. v < 2 ^ 64) (sym sp_eq) wf.1)
+
+pub wf_after_keep_gpr : {s t : Registers}
+    → WordsWellFormed s
+    → ((i : ℕ) → i ≢ scratch0 → t.x i ≡ s.x i)
+    → (s.x scratch0 < 2 ^ 64 → t.x scratch0 < 2 ^ 64)
+    → t.sp ≡ s.sp
+    → WordsWellFormed t
+wf_after_keep_gpr {s} {t} wf xo xs sp_eq =
+    wf_after_set_gpr {r = scratch0} {val = t.x scratch0} {s = s} {t = t} (xs (wf.0 scratch0 omega))
+      wf refl (λ i _. xo i) xs sp_eq
+
+abbrev pub BytesWellFormed : (ℕ → ℕ) → Type 0
+BytesWellFormed bytes = (addr : ℕ) → bytes addr < 256
+
+pub stored_is_bytes : (count addr word : ℕ) (bytes : ℕ → ℕ)
+    → BytesWellFormed bytes
+    → BytesWellFormed (stored count addr word bytes)
+unfolding stored
+stored_is_bytes zero _ _ _ ok a = ok a
+stored_is_bytes (suc count) addr word bytes ok a =
+    grind_qf only (ok a, stored_is_bytes count (addr + 1) (word / 256) bytes ok a)
+
+-- ## Stack temporaries (strictly >= SP; zero red-zone)
+
+abbrev pub IsAside : (stack depth address : ℕ) → Type 0
+IsAside stack depth address = (address < stack + 8 * depth) ⊎ (stack + temporary_bytes ≤ address)
+
+abbrev pub is_saved_gpr : ℕ → Bool
+is_saved_gpr r = leb 19 r && leb r 30
+
+abbrev pub SameStateRegs : (s t : Registers) → Type 0
+SameStateRegs s t =
+    (t.sp ≡ s.sp) × (t.v ≡ s.v) × (t.tpidrro ≡ s.tpidrro) × (t.fpcr ≡ s.fpcr) × (t.fpsr ≡ s.fpsr)
+
+pub same_state_refl : {s : Registers} → SameStateRegs s s
+same_state_refl = (refl, refl, refl, refl, refl)
+
+pub same_state_trans :
+    {a b c : Registers} → SameStateRegs a b → SameStateRegs b c → SameStateRegs a c
+same_state_trans ab bc = (bc.0 ∙ ab.0, bc.1 ∙ ab.1, bc.2 ∙ ab.2, bc.3 ∙ ab.3, bc.4 ∙ ab.4)
+
+pub same_state_of_gpr : {s t : Registers} → t.sp ≡ s.sp → SameGprBase s t → SameStateRegs s t
+same_state_of_gpr sp b = (sp, b.v, b.tpidrro, b.fpcr, b.fpsr)
+
+pub record Station {abi : Abi} (setting : Setting) (now : State (arm64 abi)) : Type 0 where
+  pub frame : Frame
+  pub fits : Fits frame
+  pub rights : Rights
+  pub stack : ℕ
+  pub stack_aligned : stack % 16 ≡ 0
+  pub has_room : stack + temporary_bytes + image_depth ≤ frame.pointer
+  pub has_temporaries : AllIn (may_write_at setting now) stack temporary_bytes
+  pub reads_image : AllIn (may_read_at setting now) (frame.pointer - image_depth) 8
+  pub reads : (address : ℕ)
+      → rights.may_read address ≡ true
+      → (may_read_at setting now address ≡ true) × (address < 2 ^ 47) × IsAside stack 0 address
+  pub writes : (address : ℕ)
+      → rights.may_write address ≡ true
+      → (may_write_at setting now address ≡ true)
+        × (address < 2 ^ 47)
+        × IsAside stack 0 address
+        × ((address + image_depth < frame.pointer) ⊎ (frame.pointer ≤ address))
+
+abbrev pub station_same : {abi : Abi} {setting : Setting} {a b : State (arm64 abi)}
+    → SameMeta a b
+    → Station setting a
+    → Station setting b
+station_same {setting} m st = record {
+  frame = st.frame;
+  fits = st.fits;
+  rights = st.rights;
+  stack = st.stack;
+  stack_aligned = st.stack_aligned;
+  has_room = st.has_room;
+  has_temporaries = λ a lo hi. may_write_same {setting = setting} m a ∙ st.has_temporaries a lo hi;
+  reads_image = λ a lo hi. may_read_same {setting = setting} m a ∙ st.reads_image a lo hi;
+  reads = λ a ok.
+      let (r, lt, aside) = st.reads a ok in (may_read_same {setting = setting} m a ∙ r, lt, aside);
+  writes = λ a ok.
+      let (w, lt, aside, img) = st.writes a ok in
+      (may_write_same {setting = setting} m a ∙ w, lt, aside, img);
+}
+
+pub record IsAt (frame : Frame) (stack : ℕ) (bytes : ℕ → ℕ) (cpu : Cpu Registers) : Type 0 where
+  pub words : WordsWellFormed cpu.registers
+  pub cpu_bytes : BytesWellFormed cpu.bytes
+  pub pointer : cpu.registers.x r_fp ≡ frame.pointer
+  pub thread : cpu.registers.x r_tp ≡ frame.thread
+  pub stack_pointer : cpu.registers.sp ≡ stack
+  pub image : load 8 (frame.pointer - image_depth) bytes ≡ frame.image
+  pub has_bytes : (address : ℕ) → IsAside stack 0 address → cpu.bytes address ≡ bytes address
+
+-- ## Register & memory preservation
+
+abbrev pub changes : (chain : Bool) (r other : ℕ) → Bool
+changes chain r other =
+    eqb other r || eqb other scratch0 || eqb other scratch1 || not chain && is_working other
+
+abbrev pub Suits : (chain : Bool) (r : ℕ) → Type 0
+Suits chain r =
+    (r ≡ r_acc)
+    ⊎ ((chain ≡ true) × (r < 31) × (r ≢ scratch0) × (r ≢ scratch1) × (is_saved_gpr r ≡ false))
+
+pub suits_lt31 : {chain : Bool} {r : ℕ} → Suits chain r → r < 31
+suits_lt31 (inl eq) = omega only eq
+suits_lt31 (inr it) = it.1
+
+pub suits_not_saved : {chain : Bool} {r : ℕ} → Suits chain r → is_saved_gpr r ≡ false
+suits_not_saved (inl eq) = rw eq refl
+suits_not_saved (inr it) = it.4
+
+pub suits_not_scratch : {chain : Bool} {r : ℕ} → Suits chain r → (r ≢ scratch0) × (r ≢ scratch1)
+suits_not_scratch (inl eq) = (λ h. absurd (omega only (eq, h)), λ h. absurd (omega only (eq, h)))
+suits_not_scratch (inr it) = (it.2, it.3)
+
+pub saved_not_working : (i : ℕ) → is_saved_gpr i ≡ true → is_working i ≡ false
+saved_not_working i s = grind_qf only s
+
+pub saved_not_scratch : (i : ℕ) → is_saved_gpr i ≡ true → (i ≢ scratch0) × (i ≢ scratch1)
+saved_not_scratch i s = (grind_qf only s, grind_qf only s)
+
+pub record Changed (stack depth : ℕ) (may_change : ℕ → Bool) (s t : Cpu Registers) : Type 0 where
+  pub words : WordsWellFormed t.registers
+  pub cpu_bytes : BytesWellFormed t.bytes
+  pub gpr : (i : ℕ) → i < 31 → may_change i ≡ false → t.registers.x i ≡ s.registers.x i
+  pub state : SameStateRegs s.registers t.registers
+  pub bytes : (address : ℕ) → IsAside stack depth address → t.bytes address ≡ s.bytes address
+
+pub record Kept (stack depth : ℕ) (s t : Cpu Registers) : Type 0 where
+  pub words : WordsWellFormed t.registers
+  pub cpu_bytes : BytesWellFormed t.bytes
+  pub gpr : (i : ℕ) → is_saved_gpr i ≡ true → t.registers.x i ≡ s.registers.x i
+  pub state : SameStateRegs s.registers t.registers
+  pub bytes : (address : ℕ) → IsAside stack depth address → t.bytes address ≡ s.bytes address
+
+pub changed_refl : {stack depth : ℕ} {may_change : ℕ → Bool} {s : Cpu Registers}
+    → WordsWellFormed s.registers
+    → BytesWellFormed s.bytes
+    → Changed stack depth may_change s s
+changed_refl {s} w b = record {
+  words = w;
+  cpu_bytes = b;
+  gpr = λ _ _ _. refl;
+  state = same_state_refl {s = s.registers};
+  bytes = λ _ _. refl;
+}
+
+pub changed_trans : {stack depth : ℕ} {p : ℕ → Bool} {a b c : Cpu Registers}
+    → Changed stack depth p a b
+    → Changed stack depth p b c
+    → Changed stack depth p a c
+changed_trans {a} {b} {c} ab bc = record {
+  words = bc.words;
+  cpu_bytes = bc.cpu_bytes;
+  gpr = λ i lt ok. bc.gpr i lt ok ∙ ab.gpr i lt ok;
+  state = same_state_trans {a = a.registers} {b = b.registers} {c = c.registers} ab.state bc.state;
+  bytes = λ addr aside. bc.bytes addr aside ∙ ab.bytes addr aside;
+}
+
+pub changed_widen : {stack depth : ℕ} {p q : ℕ → Bool} {a b : Cpu Registers}
+    → ((i : ℕ) → q i ≡ false → p i ≡ false)
+    → Changed stack depth p a b
+    → Changed stack depth q a b
+changed_widen imp ab = record {
+  words = ab.words;
+  cpu_bytes = ab.cpu_bytes;
+  gpr = λ i lt ok. ab.gpr i lt (imp i ok);
+  state = ab.state;
+  bytes = ab.bytes;
+}
+
+pub changed_is_kept : {stack depth : ℕ} {s t : Cpu Registers} (chain : Bool) (r : ℕ)
+    → is_saved_gpr r ≡ false
+    → Changed stack depth (changes chain r) s t
+    → Kept stack depth s t
+changed_is_kept chain r not_saved it = record {
+  words = it.words;
+  cpu_bytes = it.cpu_bytes;
+  gpr = λ i saved.
+      let (ns0, ns1) = saved_not_scratch i saved in
+      let nw = saved_not_working i saved in
+      let ne_r : eqb i r ≡ false = grind_qf only (saved, not_saved) in
+      it.gpr i (grind_qf only saved) (grind_qf only (ne_r, ns0, ns1, nw));
+  state = it.state;
+  bytes = it.bytes;
+}
+
+pub working_is_kept : {stack depth : ℕ} {s t : Cpu Registers}
+    → Changed stack depth (λ i. eqb i scratch0 || eqb i scratch1 || is_working i) s t
+    → Kept stack depth s t
+working_is_kept it = record {
+  words = it.words;
+  cpu_bytes = it.cpu_bytes;
+  gpr = λ i saved.
+      let (ns0, ns1) = saved_not_scratch i saved in
+      let nw = saved_not_working i saved in
+      it.gpr i (grind_qf only saved) (grind_qf only (ns0, ns1, nw));
+  state = it.state;
+  bytes = it.bytes;
+}
+
+pub kept_shallower : {stack depth deeper : ℕ} {s t : Cpu Registers}
+    → depth ≤ deeper
+    → Kept stack deeper s t
+    → Kept stack depth s t
+kept_shallower order kept = record {
+  words = kept.words;
+  cpu_bytes = kept.cpu_bytes;
+  gpr = kept.gpr;
+  state = kept.state;
+  bytes = λ addr aside. kept.bytes addr (omega only (order, aside));
+}
+
+pub kept_trans : {stack depth : ℕ} {a b c : Cpu Registers}
+    → Kept stack depth a b
+    → Kept stack depth b c
+    → Kept stack depth a c
+kept_trans {a} {b} {c} ab bc = record {
+  words = bc.words;
+  cpu_bytes = bc.cpu_bytes;
+  gpr = λ i s. bc.gpr i s ∙ ab.gpr i s;
+  state = same_state_trans {a = a.registers} {b = b.registers} {c = c.registers} ab.state bc.state;
+  bytes = λ addr aside. bc.bytes addr aside ∙ ab.bytes addr aside;
+}
+
+pub still_at : {frame : Frame} {stack depth : ℕ} {bytes : ℕ → ℕ} {s t : Cpu Registers}
+    → IsAt frame stack bytes s
+    → Kept stack depth s t
+    → IsAt frame stack bytes t
+still_at at kept = record {
+  words = kept.words;
+  cpu_bytes = kept.cpu_bytes;
+  pointer = kept.gpr r_fp refl ∙ at.pointer;
+  thread = kept.gpr r_tp refl ∙ at.thread;
+  stack_pointer = kept.state.0 ∙ at.stack_pointer;
+  image = at.image;
+  has_bytes = λ addr aside. kept.bytes addr (omega only aside) ∙ at.has_bytes addr aside;
+}
+
+-- ## Spill and reload (strictly `>= sp`, zero red-zone)
+
+mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
+  pub spill_runs :
+      {bytes : ℕ → ℕ} {now : State (arm64 abi)} (station : Station setting now) (depth from : ℕ)
+      → IsAt station.frame station.stack bytes now.cpu
+      → AtArm64 setting.image (spill depth) from
+      → Runs {setting = setting} {Goal = Goal} (spill depth) from now λ cpu.
+        (load 8 (station.stack + 8 * depth) cpu.bytes ≡ now.cpu.registers.x r_acc)
+        × (cpu.registers.sp ≡ now.cpu.registers.sp)
+        × ((i : ℕ) → i ≢ scratch0 → cpu.registers.x i ≡ now.cpu.registers.x i)
+        × SameStateRegs now.cpu.registers cpu.registers
+        × ((addr : ℕ) → IsAside station.stack depth addr → cpu.bytes addr ≡ now.cpu.bytes addr)
+        × WordsWellFormed cpu.registers
+        × BytesWellFormed cpu.bytes
+  unfolding spill
+  spill_runs {now} station depth from at placed at_pc next =
+      let (ok_b, eq_spill) = was_given_arm64 _ _ placed in
+      let fits : 8 * depth + 8 ≤ temporary_bytes = grind_qf only ok_b in
+      let st_at = given_arm64 _ _ placed in
+      let sp_eq = at.stack_pointer in
+      let sp_fit = at.words.1 in
+      let sp_mod : read_sp now.cpu.registers r_sp ≡ now.cpu.registers.sp = mod-eq_of_lt sp_fit in
+      let st_lt47 : station.stack + 8 * depth + 8 < 2 ^ 47 =
+        omega only (station.has_room, station.fits.pointer, fits) in
+      let ea_eq : trunc 64 (read_sp now.cpu.registers r_sp + 8 * depth)
+          ≡ station.stack + 8 * depth =
+        grind_qf only (sp_mod, sp_eq, sp_fit, st_lt47) in
+      let w_ok : all_write (plain_rights (arm64 abi) setting now)
+            (trunc 64 (read_sp now.cpu.registers r_sp + 8 * depth)) 8
+          ≡ true =
+        rw ea_eq (
+          all_write_of_in {abi = abi} {setting = setting} {now = now} (station.stack + 8 * depth) 8
+            λ a lo hi. station.has_temporaries a (omega only lo) (omega only (hi, fits))) in
+      store_at_runs Bits64 r_sp (8 * depth) r_acc from now omega omega omega omega
+        (λ _. rw sp_eq station.stack_aligned) w_ok st_at at_pc
+        λ later m pc (b_eq, sp_l, x_l, s0_lt, base_l).
+          let acc_lt : now.cpu.registers.x r_acc < 2 ^ 64 = at.words.0 r_acc omega in
+          let acc_mod : trunc 64 (now.cpu.registers.x r_acc) ≡ now.cpu.registers.x r_acc =
+            mod-eq_of_lt acc_lt in
+          let b_eq' : later.cpu.bytes ≡ stored 8 (station.stack + 8 * depth)
+                (now.cpu.registers.x r_acc) now.cpu.bytes =
+            b_eq
+            ∙ ap (λ x. stored 8 x (trunc 64 (now.cpu.registers.x r_acc)) now.cpu.bytes) ea_eq
+            ∙ ap (λ y. stored 8 (station.stack + 8 * depth) y now.cpu.bytes) acc_mod in
+          let loaded : load 8 (station.stack + 8 * depth) later.cpu.bytes
+              ≡ now.cpu.registers.x r_acc =
+            rw b_eq' (
+              Rattle.assembler.specs.Lemmas.Bytes.load-stored 8 (station.stack + 8 * depth)
+                (now.cpu.registers.x r_acc) now.cpu.bytes
+              ∙ mod-eq_of_lt acc_lt) in
+          let keeps_bytes : (addr : ℕ)
+              → IsAside station.stack depth addr
+              → later.cpu.bytes addr ≡ now.cpu.bytes addr =
+            λ addr aside.
+              ap (λ f. f addr) b_eq'
+              ∙ (stored_writes 8 (station.stack + 8 * depth) (now.cpu.registers.x r_acc)
+                    now.cpu.bytes).keeps
+                  addr (omega only (aside, fits)) in
+          let wf_l =
+            wf_after_keep_gpr {s = now.cpu.registers} {t = later.cpu.registers} at.words x_l s0_lt
+              sp_l in
+          next later m (subst (λ c. later.cpu.registers.pc ≡ past c from) (sym eq_spill) pc)
+            (loaded, sp_l, x_l, same_state_of_gpr sp_l base_l, keeps_bytes, wf_l,
+              subst BytesWellFormed (sym b_eq') (
+                stored_is_bytes 8 (station.stack + 8 * depth) (now.cpu.registers.x r_acc)
+                  now.cpu.bytes at.cpu_bytes))
+
+  pub reload_runs :
+      {bytes : ℕ → ℕ} {now : State (arm64 abi)} (station : Station setting now) (r depth from : ℕ)
+      → r < 31
+      → r ≢ scratch0
+      → 8 * depth + 8 ≤ temporary_bytes
+      → IsAt station.frame station.stack bytes now.cpu
+      → AtArm64 setting.image (reload r depth) from
+      → Runs {setting = setting} {Goal = Goal} (reload r depth) from now λ cpu.
+        (cpu.registers.x r ≡ load 8 (station.stack + 8 * depth) now.cpu.bytes)
+        × (cpu.registers.sp ≡ now.cpu.registers.sp)
+        × ((i : ℕ) → i ≢ r → i ≢ scratch0 → cpu.registers.x i ≡ now.cpu.registers.x i)
+        × SameStateRegs now.cpu.registers cpu.registers
+        × (cpu.bytes ≡ now.cpu.bytes)
+        × WordsWellFormed cpu.registers
+        × BytesWellFormed cpu.bytes
+  unfolding reload
+  reload_runs {now} station r depth from r_lt ne_s fits at placed at_pc next =
+      let sp_eq = at.stack_pointer in
+      let sp_fit = at.words.1 in
+      let sp_mod : read_sp now.cpu.registers r_sp ≡ now.cpu.registers.sp = mod-eq_of_lt sp_fit in
+      let st_lt47 : station.stack + 8 * depth + 8 < 2 ^ 47 =
+        omega only (station.has_room, station.fits.pointer, fits) in
+      let ea_eq : trunc 64 (read_sp now.cpu.registers r_sp + 8 * depth)
+          ≡ station.stack + 8 * depth =
+        grind_qf only (sp_mod, sp_eq, sp_fit, st_lt47) in
+      let r_ok : all_read (plain_rights (arm64 abi) setting now)
+            (trunc 64 (read_sp now.cpu.registers r_sp + 8 * depth)) 8
+          ≡ true =
+        rw ea_eq (
+          all_read_of_in {abi = abi} {setting = setting} {now = now} (station.stack + 8 * depth) 8
+            λ a lo hi.
+              writable_is_readable {abi = abi} {setting = setting} {now = now} a
+                (station.has_temporaries a (omega only lo) (omega only (hi, fits)))) in
+      load_at_runs Bits64 r_sp (8 * depth) r from now omega r_lt omega
+        (λ _. rw sp_eq station.stack_aligned) r_ok placed at_pc
+        λ later m pc (b_eq, rm).
+          let val = load 8 (station.stack + 8 * depth) now.cpu.bytes in
+          let val_lt : val < 2 ^ 64 = load-lt 8 (station.stack + 8 * depth) now.cpu.bytes in
+          let sp_l : later.cpu.registers.sp ≡ now.cpu.registers.sp = rm.sp ∙ grind_qf only r_lt in
+          let x_r : later.cpu.registers.x r ≡ val =
+            rm.rd_val r_lt ∙ ap (λ a. load 8 a now.cpu.bytes) ea_eq in
+          let x_other : (i : ℕ)
+              → i ≢ r
+              → i ≢ scratch0
+              → later.cpu.registers.x i ≡ now.cpu.registers.x i =
+            λ i ner nes. rm.x i nes ∙ grind_qf only (r_lt, ner) in
+          let wf_l =
+            wf_after_set_gpr {r = r} {val = val} {s = now.cpu.registers} {t = later.cpu.registers}
+              val_lt at.words x_r x_other rm.tmp_word sp_l in
+          next later m pc (x_r, sp_l, x_other, same_state_of_gpr sp_l rm.base, b_eq, wf_l,
+            subst BytesWellFormed (sym b_eq) at.cpu_bytes)

@@ -37,7 +37,7 @@ from RattleLemmas.Tests use MatchBool
 from RattleMini.Item use Item
 from RattleMini.Linker.Directory use Entry, Hints, end_of_image, marker_offset, offset_of, start_of
 from RattleMini.Linker.Header use after_headers, header_page
-from RattleMini.Linker.Slots use file_bytes, is_in_file, suits_section
+from RattleMini.Linker.Slots use elf, file_bytes, is_in_file, suits_section
 from RattleMiniProof.Link.Claim use definition_for, whole
 from RattleMiniProof.Link.Entries use all_entries, entries_in
 from RattleMiniProof.Link.Items use
@@ -156,7 +156,12 @@ mod _ (hints : Hints) where
   fits_each_copy : (start : ℕ) (contents : Contents)
       → IsInSection (Spec.section_of contents) start (start + size_of contents)
       → 4096 % align_of contents ≡ 0
-      → suits_section hints (Spec.section_of contents) start (size_of contents) (align_of contents)
+      → suits_section
+          (elf hints)
+          (Spec.section_of contents)
+          start
+          (size_of contents)
+          (align_of contents)
         ≡ true
       → FitsEachCopy (offset_of hints) start contents
   fits_each_copy start (ThreadLocal _ align) inside divides suits =
@@ -184,7 +189,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
 
   pub each : (P : Definition → Type 0)
       → ((at : Entry)
-          → IsLaid hints runtime define it.body at
+          → IsLaid hints runtime define (elf hints) 4096 it.body at
           → P (definition_for hints runtime define at))
       → All P items
   each P holds = subst⁻¹ (All P) one_object (
@@ -211,8 +216,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
   sections = record { table = 1024; count = 4; names = 3 }
 
   has_parts :
-      HasAt bytes 0 (headers_with (bounds_of the_sizes) entry sections)
-      × HasAt bytes 4096 it.body
+      HasAt bytes 0 (headers_with (bounds_of the_sizes) entry sections) × HasAt bytes 4096 it.body
   unfolding header_page replicate
   has_parts =
       let page = header_page hints.sizes entry in
@@ -244,7 +248,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
         ∙ sym (zeros-index size i)
 
     has_own_bytes : (at : Entry)
-        → IsLaid hints runtime define it.body at
+        → IsLaid hints runtime define (elf hints) 4096 it.body at
         → let own = bytes_at (offset_of hints) at.offset (contents_at hints runtime define at) in
           (length own ≡ size_of (contents_at hints runtime define at))
           × ((i : ℕ)
@@ -265,7 +269,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
         ]
 
     has_item : (at : Entry)
-        → IsLaid hints runtime define it.body at
+        → IsLaid hints runtime define (elf hints) 4096 it.body at
         → HasItem (offset_of hints) process maps.base (definition_for hints runtime define at)
     has_item at laid =
         let contents = contents_at hints runtime define at in
@@ -325,7 +329,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
 
     lists_pointers :
         flat_map (pointer_entries (offset_of hints)) items
-        ≡ flat_map (pointers_at hints runtime define) (entries_in hints Data)
+        ≡ flat_map (pointers_at hints runtime define (elf hints)) (entries_in hints Data)
     lists_pointers =
         ap (flat_map (pointer_entries (offset_of hints))) one_object
         ∙ flat_map-map (pointer_entries (offset_of hints)) (definition_for hints runtime define)

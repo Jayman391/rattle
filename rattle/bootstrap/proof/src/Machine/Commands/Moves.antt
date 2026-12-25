@@ -22,7 +22,7 @@ from native.Bool use ltb
 from std.Logic use ◌⊎◌
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
-widest_fits : (left : ℕ) → 0 < left → byte_count (widest left) ≤ left
+pub widest_fits : (left : ℕ) → 0 < left → byte_count (widest left) ≤ left
 unfolding widest
 widest_fits left is_some =
     by_test (ltb left 4)

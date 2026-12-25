@@ -66,22 +66,24 @@ holds_words (first ∷ rest) at bytes ram same =
       holds_words rest (at + 8) (stored 8 at first bytes) ram
         λ address inside. same address (omega only inside))
 
-mod _ (at : ℕ) (it : Bounds) (bytes : ℕ → ℕ) where
-  abbrev words : List ℕ
-  words = [ it.start, it.middle, it.end, it.argv, it.envp, it.after_envp ]
+abbrev pub bound_words : Bounds → List ℕ
+bound_words it = [ it.start, it.middle, it.end, it.argv, it.envp, it.after_envp ]
 
+mod _ (at : ℕ) (it : Bounds) (bytes : ℕ → ℕ) where
   abbrev pub with_bounds : ℕ → ℕ
-  with_bounds = with_words words at bytes
+  with_bounds = with_words (bound_words it) at bytes
 
   pub bounds_keep_bytes : AreBytes bytes → AreBytes with_bounds
-  bounds_keep_bytes = words_keep_bytes words at bytes
+  bounds_keep_bytes = words_keep_bytes (bound_words it) at bytes
 
   pub beside_bounds :
       (address : ℕ) → in_range (range at 48) address ≡ false → with_bounds address ≡ bytes address
-  beside_bounds address outside = beside_words words at bytes address (grind_qf only outside)
+  beside_bounds address outside =
+      beside_words (bound_words it) at bytes address (grind_qf only outside)
 
   pub holds_bounds : (ram : ℕ → ℕ)
       → ((address : ℕ) → in_range (range at 48) address ≡ true → ram address ≡ with_bounds address)
-      → HoldsEach 8 ram words at
+      → HoldsEach 8 ram (bound_words it) at
   holds_bounds ram same =
-      holds_words words at bytes ram λ address inside. same address (grind_qf only inside)
+      holds_words (bound_words it) at bytes ram
+        λ address inside. same address (grind_qf only inside)

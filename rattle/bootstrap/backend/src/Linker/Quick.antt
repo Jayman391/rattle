@@ -11,7 +11,7 @@ from RattleLanguage.Options use bind
 from RattleMini.Code use Code, both, bytes_in, merged, of_size, size_of
 from RattleMini.Item use Item
 from RattleMini.Linker.Directory use Entry, Hints
-from RattleMini.Linker.Slots use is_fine, is_from_runtime, named, slot_for
+from RattleMini.Linker.Slots use elf, is_fine, is_from_runtime, named, slot_for
 from RattleMini.Symbols use symbol_at
 from native.Bool use eqb
 from std.Bool use false, not, true, ◌&&◌
@@ -66,7 +66,7 @@ mod _ (hints : Hints) (code_for : Item → (offset : ℕ) → Option Code) where
       let next = cursor + slot_for size 1 in
       elim (not (is_from_runtime first.item)
         && (eqb first.offset cursor
-            && is_fine hints Text cursor size first (without_bytes first))) [
+            && is_fine hints (elf hints) Text cursor size first (without_bytes first))) [
               | true ↦
                   bind (lay_code end next rest) (padded_words code (next - (first.offset + size)))
               | false ↦ none

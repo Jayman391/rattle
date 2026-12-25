@@ -40,7 +40,7 @@ types() {
     { sub(/^pub(\(crate\))? /, "") }
     /^(enum|struct) / && $2 ~ names {
       name = prefix $2
-      print "\npub", $1 == "enum" ? "data" : "record", name, ": Type 0 where"
+      print "\npub", ($1 == "enum" ? "data" : "record"), name, ": Type 0 where"
       next
     }
     !name || /^ *(\/\/|#|$)/ { next }

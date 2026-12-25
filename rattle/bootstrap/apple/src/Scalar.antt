@@ -1,0 +1,1942 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Verified arm64 compiler for scalar/aggregate exports and leaf or framed mains.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String, ◌++◌ as ◌+++◌
+use RattleApple.Arm64 as Arm64
+use RattleApple.Frame as Frame
+use RattleApple.Word as Word
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Expressions use update
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_named
+from RattleLanguage.Bytes use byte_number
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Rules use round_up
+from RattleLanguage.Operators use binary_mode
+from RattleLanguage.Options use any, bind, only_if, repeat, traverse, without, ◌>>=◌
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, Function, FunctionId, GenericArg, IntTy, Local, Operand, Place, Rvalue,
+    Statement, Static, StaticId, Ty, UnaryOp, abs, add, address_of, align_from, align_of, arm,
+    assign, black_box, block, bool, cast, const_value, constant, construct, copy, deref, div,
+    element_of, eq, exit, extract, field_of, function, i16, i32, i64, i8, int, intrinsic, isize, le,
+    local_types, lt, mul, ne, offset, operand, otherwise, rem, return, rotate_left, rotate_right,
+    select, shl, shr, size_from, size_of, skip, static_pointer, strict, sub, switch, system_call,
+    truncating_cast, u16, u32, u64, u8, unary, unit, unreachable, usize, variant_of, wrapping, ◌⨾◌
+from RattleLanguage.Types use Concrete, as_const, instantiate, lookup, scalar, variants_of
+from RattleLanguage.Value use eqb_IntTy, width
+from RattleLemmas.Text use text_of
+from RattleMachine.Statics use Placement, value_of_constant
+from RattleReference.Prelude use digits_of
+from RattleReference.Prelude.Lists use count_from
+from Word use
+    Hints, ScalarKind, eqb_kind, is_apple_signed, is_apple_unsigned, k_bool, k_int, kind_is_signed,
+    kind_is_wide, kind_of_ty, kind_width
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map as map_list, ◌++◌, ◌∷◌
+from std.Option use Option, map, none, some
+
+pub data Chunk : Type 0 where
+  raw : List ℕ → Chunk
+  call_stub : String → Chunk
+
+pub data MainEmission : Type 0 where
+  leaf_main : (code : List ℕ) (hint : String) → MainEmission
+  framed_main :
+      (chunks : List Chunk) (rodata : List ℕ) (epilogue_off : ℕ) (imports : List String)
+      (hint : String)
+      → MainEmission
+
+pub record ExportResult : Type 0 where
+  pub params : List ScalarKind
+  pub result : Option ScalarKind
+  pub code : List ℕ
+  pub hint : String
+  pub exhaustive : Bool
+
+abbrev pub export_kinds : Function → Option (List ScalarKind × Option ScalarKind)
+export_kinds f = do
+  _ ← only_if (eqb f.generics.parameter_count 0 && leb (length f.parameters) 8) tt
+  params ← traverse kind_of_ty f.parameters
+  result ← elim f.result [ unit ↦ some none | ty ↦ map some (kind_of_ty ty) ]
+  some (params, result)
+
+abbrev chunk_bytes : Chunk → ℕ
+chunk_bytes (raw bytes) = length bytes
+chunk_bytes (call_stub _) = 4
+
+abbrev chunks_len : List Chunk → ℕ
+chunks_len [] = 0
+chunks_len (first ∷ rest) = chunk_bytes first + chunks_len rest
+
+abbrev append_chunk : List Chunk → List ℕ → List Chunk
+append_chunk [] bytes = [ raw bytes ]
+append_chunk [ raw existing ] bytes = [ raw (existing ++ bytes) ]
+append_chunk (first ∷ rest) bytes = first ∷ append_chunk rest bytes
+
+abbrev pub flatten_chunks : List Chunk → List ℕ
+flatten_chunks [] = []
+flatten_chunks (raw bytes ∷ rest) = bytes ++ flatten_chunks rest
+flatten_chunks (call_stub _ ∷ rest) = Arm64.word_bytes 0x94000000 ++ flatten_chunks rest
+
+abbrev has_name : String → List String → Bool
+has_name name = any (is_named name)
+
+abbrev add_import : String → List String → List String
+add_import name list = cond (has_name name list) list (list ++ [ name ])
+
+abbrev num_str : ℕ → String
+num_str n = text_of (digits_of n)
+
+abbrev default_placement : (program : Program) → Placement program.declarations.target
+default_placement program = record {
+  of_static = λ id. program.declarations.target.page_size * (id + 1);
+  of_nans = λ _. 0;
+  of_function = λ _ _. (0, native.Nat.zero-lt-suc _);
+  of_table = λ _ _. (0, native.Nat.zero-lt-suc _);
+}
+
+abbrev extract_rodata : Program → Option (List (StaticId × ℕ × List ℕ) × List ℕ)
+extract_rodata program = go program.statics [] []
+  where
+    go :
+        List Static
+        → List (StaticId × ℕ × List ℕ)
+        → List ℕ
+        → Option (List (StaticId × ℕ × List ℕ) × List ℕ)
+    go [] table bytes = some (table, bytes)
+    go (item ∷ rest) table bytes = do
+      _ ← only_if (not item.writable) tt
+      env ← instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+      let ctx : Context = record { declarations = program.declarations; environment = env }
+      layout ← type_layout ctx item.type
+      val ← value_of_constant program (default_placement program) item.id ctx item.initial
+      encoded ← layout.encode 0 val
+      raw_bytes ← traverse (λ i. byte_number (encoded i)) (count_from 0 layout.size)
+      let start = length bytes
+      let padded = max 4 (round_up layout.size 4)
+      let zeros = repeat (padded - layout.size) 0
+      go rest (table ++ [ (item.id, start, raw_bytes) ]) (bytes ++ raw_bytes ++ zeros)
+
+abbrev lookup_static : List (StaticId × ℕ × List ℕ) → StaticId → Option (ℕ × List ℕ)
+lookup_static [] _ = none
+lookup_static ((id, off, bytes) ∷ rest) target =
+    cond (eqb id target) (some (off, bytes)) (lookup_static rest target)
+
+mutual
+  data Location : Type 0 where
+    empty : Location
+    register : ScalarKind → ℕ → Location
+    literal : Bool → Location
+    test : ScalarKind → BinaryOp → (left right : ℕ) → Location
+    inverted : Location → Location
+    aggregate : (variant : ℕ) (fields : Locations) → Location
+    tagged : Concrete → (tag_reg : ℕ) (variants : Variants) → Location
+    static_addr : StaticId → (offset : ℕ) → Location
+    static_ptr : StaticId → (reg : ℕ) → Option ℕ → Location
+
+  data Locations : Type 0 where
+    no_locs : Locations
+    cons_loc : Location → Locations → Locations
+
+  data Variants : Type 0 where
+    no_vars : Variants
+    cons_var : Locations → Variants → Variants
+
+abbrev list_to_locs : List Location → Locations
+list_to_locs [] = no_locs
+list_to_locs (first ∷ rest) = cons_loc first (list_to_locs rest)
+
+abbrev locs_to_list : Locations → List Location
+locs_to_list no_locs = []
+locs_to_list (cons_loc first rest) = first ∷ locs_to_list rest
+
+abbrev list_to_vars : List (List Location) → Variants
+list_to_vars [] = no_vars
+list_to_vars (first ∷ rest) = cons_var (list_to_locs first) (list_to_vars rest)
+
+abbrev vars_to_list : Variants → List (List Location)
+vars_to_list no_vars = []
+vars_to_list (cons_var first rest) = locs_to_list first ∷ vars_to_list rest
+
+record State : Type 0 where
+  context : Context
+  statics : List (StaticId × ℕ × List ℕ)
+  rodata_off : ℕ
+  framed : Bool
+  epilogue_off : ℕ
+  exhaustive : Bool
+  locals : Local → Option Location
+  free : List ℕ
+  scratch : List ℕ
+  offset : ℕ
+  chunks : List Chunk
+  imports : List String
+  hints : Option Hints
+  consts : ℕ → Option ℕ
+  emit : Bool
+  budget : ℕ
+  used_getpid : Bool
+  used_syscall : Bool
+  pid_count : ℕ
+  write_count : ℕ
+  close_count : ℕ
+  in_loop : Bool
+  call_prefix : String
+  seg_prefix : String
+  seg_closers : ℕ
+
+abbrev fresh : State → Option (ℕ × State)
+fresh state = elim state.free [
+  | [] ↦ none
+  | reg ∷ rest ↦
+      some (reg, record state { free = rest; consts = λ r. cond (eqb r reg) none (state.consts r) })
+]
+
+abbrev const_reg : State → ScalarKind → ℕ → Option ℕ
+const_reg state kind reg =
+    cond (eqb reg 31) (some (cond (kind_is_signed kind) (2 ^ (kind_width kind - 1)) 0))
+      (state.consts reg)
+
+abbrev known_const_branch : State → ScalarKind → BinaryOp → (left right : ℕ) → Option Bool
+known_const_branch state kind op left right = do
+  a ← const_reg state kind left
+  b ← const_reg state kind right
+  elim op [
+    | eq ↦ some (eqb a b)
+    | ne ↦ some (not (eqb a b))
+    | lt ↦ some (ltb a b)
+    | le ↦ some (leb a b)
+    | BinaryOp.gt ↦ some (ltb b a)
+    | BinaryOp.ge ↦ some (leb b a)
+    | _ ↦ none
+  ]
+
+abbrev parallel_consts : (ℕ → Option ℕ) → List (ℕ × ℕ) → ℕ → Option ℕ
+parallel_consts orig copies = go copies orig
+  where
+    go : List (ℕ × ℕ) → (ℕ → Option ℕ) → ℕ → Option ℕ
+    go [] current = current
+    go ((dest, src) ∷ rest) current = go rest λ r. cond (eqb r dest) (orig src) (current r)
+
+abbrev cur_off : State → ℕ
+cur_off state = state.offset + chunks_len state.chunks
+
+abbrev append_code : State → List ℕ → List Chunk
+append_code state bytes = cond state.emit (append_chunk state.chunks bytes) state.chunks
+
+abbrev append_stub : State → String → List Chunk
+append_stub state name = cond state.emit (state.chunks ++ [ call_stub name ]) state.chunks
+
+abbrev is_narrow_unsigned : ScalarKind → Bool
+is_narrow_unsigned (k_int u8) = true
+is_narrow_unsigned (k_int u16) = true
+is_narrow_unsigned _ = false
+
+abbrev is_narrow_signed : ScalarKind → Bool
+is_narrow_signed (k_int i8) = true
+is_narrow_signed (k_int i16) = true
+is_narrow_signed _ = false
+
+abbrev is_narrow_int : ScalarKind → Bool
+is_narrow_int k = is_narrow_unsigned k || is_narrow_signed k
+
+abbrev narrow_mask : Bool → ScalarKind → (dest src : ℕ) → List ℕ
+narrow_mask false (k_int u8) d s = Arm64.uxtb d s
+narrow_mask false (k_int u16) d s = Arm64.uxth d s
+narrow_mask false (k_int i8) d s = Arm64.sxtb false d s
+narrow_mask false (k_int i16) d s = Arm64.sxth false d s
+narrow_mask _ _ _ _ = []
+
+abbrev mask_to_unsigned : ScalarKind → (dest src : ℕ) → List ℕ
+mask_to_unsigned (k_int i8) d s = Arm64.uxtb d s
+mask_to_unsigned (k_int i16) d s = Arm64.uxth d s
+mask_to_unsigned (k_int u8) d s = Arm64.uxtb d s
+mask_to_unsigned (k_int u16) d s = Arm64.uxth d s
+mask_to_unsigned _ d s = cond (eqb d s) [] (Arm64.move false d s)
+
+abbrev wraps_count : BinaryOp → Bool
+wraps_count (shl wrapping) = true
+wraps_count (shr wrapping) = true
+wraps_count rotate_left = true
+wraps_count rotate_right = true
+wraps_count _ = false
+
+abbrev truncates : BinaryOp → Bool
+truncates (shl _) = true
+truncates op = elim (binary_mode op) [ wrapping ↦ true | _ ↦ false ]
+
+abbrev mutual
+  uses : Location → ℕ → Bool
+  uses (register _ r) i = eqb r i
+  uses (test _ _ a b) i = eqb a i || eqb b i
+  uses (inverted predicate) i = uses predicate i
+  uses (aggregate _ fields) i = uses_locs fields i
+  uses (tagged _ tag_reg variants) i = eqb tag_reg i || uses_vars variants i
+  uses (static_ptr _ reg _) i = eqb reg i
+  uses _ _ = false
+
+  uses_locs : Locations → ℕ → Bool
+  uses_locs no_locs _ = false
+  uses_locs (cons_loc first rest) i = uses first i || uses_locs rest i
+
+  uses_vars : Variants → ℕ → Bool
+  uses_vars no_vars _ = false
+  uses_vars (cons_var first rest) i = uses_locs first i || uses_vars rest i
+
+abbrev kind_of_operand : Context → Operand → Option ScalarKind
+kind_of_operand _ (constant ty _) = kind_of_ty ty
+kind_of_operand _ _ = none
+
+abbrev resolve_ty : Context → Ty → Option Concrete
+resolve_ty ctx ty = concrete ctx ty
+
+abbrev kind_of_concrete : Concrete → Option ScalarKind
+kind_of_concrete (scalar ty) = kind_of_ty ty
+kind_of_concrete _ = none
+
+abbrev int_bits_of : Ty → Option IntTy
+int_bits_of (int ty) = some ty
+int_bits_of usize = some u64
+int_bits_of isize = some i64
+int_bits_of _ = none
+
+abbrev biased_of_bits : ScalarKind → ℕ → ℕ
+biased_of_bits (k_int ty) bits =
+    cond (is_apple_signed ty) ((bits + 2 ^ (width ty - 1)) % 2 ^ width ty) bits
+biased_of_bits _ bits = bits
+
+abbrev raw_const : ScalarKind → ℕ → ℕ
+raw_const (k_int ty) bits =
+    cond (is_apple_signed ty)
+      (cond (ltb bits (2 ^ (width ty - 1))) bits (bits + (2 ^ (Word.reg_bits ty) - 2 ^ width ty)))
+      bits
+raw_const _ bits = bits
+
+abbrev fits_const : State → ScalarKind → ℕ → Bool
+fits_const _ k_bool bits = ltb bits 2
+fits_const _ (k_int ty) bits =
+    (is_apple_unsigned ty || is_apple_signed ty) && ltb bits (2 ^ width ty)
+
+abbrev load_const : State → ScalarKind → (dest bits : ℕ) → Option State
+load_const state kind dest bits = do
+  _ ← only_if (fits_const state kind bits) tt
+  let wide = kind_is_wide kind
+  let raw = raw_const kind bits
+  let biased = biased_of_bits kind bits
+  some (record state {
+    hints = map (λ h. Word.literal h dest kind biased) state.hints;
+    consts = λ r. cond (eqb r dest) (some biased) (state.consts r);
+    chunks = append_code state (Arm64.constant wide dest raw);
+  })
+
+abbrev locate : State → Operand → Option (Location × State)
+locate state (copy id) = do value ← state.locals id; some (value, state)
+locate state (constant unit zero) = some (empty, state)
+locate state (constant bool bits) = only_if (ltb bits 2) (literal (eqb bits 1), state)
+locate state (constant ty bits) = do
+  kind ← kind_of_ty ty
+  _ ← only_if (fits_const state kind bits) tt
+  (reg, after) ← fresh state
+  loaded ← load_const after kind reg bits
+  some (register kind reg, loaded)
+
+abbrev read : State → Operand → Option (ScalarKind × ℕ × State)
+read state source = elim (locate state source) [
+  | some (register kind reg, after) ↦ some (kind, reg, after)
+  | _ ↦ none
+]
+
+abbrev emit_cmp_move :
+    Bool → (code dest left right : ℕ) (keep_right_if_true : Bool) → Option (List ℕ)
+emit_cmp_move wide code dest left right keep_right = do
+  _ ← only_if (not (eqb dest left) && not (eqb dest right)) tt
+  jump ← Arm64.branch wide code left right 4
+  let first = cond keep_right right left
+  let second = cond keep_right left right
+  some (Arm64.move wide dest first ++ jump ++ Arm64.move wide dest second)
+
+abbrev emit_narrow_ror :
+    ScalarKind
+    → (is_left : Bool) (dest src amt_reg orig_right : ℕ) → State
+    → Option (List ℕ × Option Hints)
+emit_narrow_ror kind is_left dest src amt_reg orig_right state = do
+  let w = kind_width kind
+  (tmp_src, s1) ← fresh state
+  (tmp_l, s2) ← fresh s1
+  (tmp_r, s3) ← fresh s2
+  (tmp_neg, s4) ← fresh s3
+  (tmp_w, _) ← fresh s4
+  let ext_src = mask_to_unsigned kind tmp_src src
+  let r_shift = Arm64.lsr_op false tmp_r tmp_src amt_reg
+  let l_amt_code =
+      Arm64.constant false tmp_w w
+      ++ Arm64.sub_op false tmp_neg tmp_w amt_reg
+      ++ Arm64.constant false tmp_w (w - 1)
+      ++ Arm64.and_op false tmp_neg tmp_neg tmp_w
+  let l_shift =
+      Arm64.lsl_op false tmp_l tmp_src tmp_neg
+      ++ cond (eqb w 8) (Arm64.uxtb tmp_l tmp_l) (Arm64.uxth tmp_l tmp_l)
+  let or_code = Arm64.orr_op false dest tmp_r tmp_l
+  let fin_ext = narrow_mask false kind dest dest
+  let shift_code = ext_src ++ r_shift ++ l_amt_code ++ l_shift ++ or_code ++ fin_ext
+  hints ← elim state.hints [
+    | none ↦ some none
+    | some h ↦ do
+      some (some (← Word.binary h kind (cond is_left rotate_left rotate_right) dest src orig_right))
+  ]
+  some (shift_code, hints)
+
+abbrev emit_cast_bytes : (from to : ScalarKind) (dest src : ℕ) → List ℕ
+emit_cast_bytes k_bool (k_int ty) d s =
+    cond (is_apple_signed ty) (Arm64.eor_op false d s 31)
+      (cond (eqb (width ty) 64) (Arm64.move false d s) (cond (eqb d s) [] (Arm64.move false d s)))
+emit_cast_bytes (k_int s_ty) (k_int d_ty) d s =
+    let ss = is_apple_signed s_ty in
+    let ds = is_apple_signed d_ty in
+    let sw = width s_ty in
+    let dw = width d_ty in
+    cond (eqb_IntTy s_ty d_ty) (cond (eqb d s) [] (Arm64.move (eqb dw 64) d s)) (
+      cond (not ss && ds) (Arm64.eor_op false d s 31) (
+        cond (ss && ds && ltb sw dw)
+          (cond (eqb sw 8) (Arm64.sxtb (eqb dw 64) d s)
+            (cond (eqb sw 16) (Arm64.sxth (eqb dw 64) d s) (Arm64.sxtw d s)))
+          (cond (eqb dw 64 && ltb sw 64) (Arm64.move false d s)
+            (cond (eqb d s) [] (Arm64.move (eqb dw 64) d s)))))
+emit_cast_bytes _ _ d s = cond (eqb d s) [] (Arm64.move false d s)
+
+abbrev emit_trunc_bytes : (from to : ScalarKind) (dest src : ℕ) → List ℕ
+emit_trunc_bytes k_bool to d s = emit_cast_bytes k_bool to d s
+emit_trunc_bytes (k_int s_ty) (k_int d_ty) d s =
+    let ss = is_apple_signed s_ty in
+    let ds = is_apple_signed d_ty in
+    let sw = width s_ty in
+    let dw = width d_ty in
+    cond (not ss && not ds)
+      (cond (leb sw dw) (emit_cast_bytes (k_int s_ty) (k_int d_ty) d s) (
+        cond (eqb dw 8) (Arm64.uxtb d s)
+          (cond (eqb dw 16) (Arm64.uxth d s) (Arm64.move false d s))))
+      (cond (not ss && ds)
+        (cond (ltb sw dw) (emit_cast_bytes (k_int s_ty) (k_int d_ty) d s) (
+          cond (eqb dw 8) (Arm64.sxtb false d s)
+            (cond (eqb dw 16) (Arm64.sxth false d s) (Arm64.eor_op (eqb dw 64) d s 31))))
+        (cond (ss && not ds)
+          (cond (eqb dw 8) (Arm64.uxtb d s) (
+            cond (eqb dw 16) (Arm64.uxth d s) (
+              cond (eqb dw 32) (Arm64.move false d s)
+                (cond (ltb sw 64) (Arm64.sxtw d s) (cond (eqb d s) [] (Arm64.move true d s))))))
+          (cond (leb sw dw) (emit_cast_bytes (k_int s_ty) (k_int d_ty) d s) (
+            cond (eqb dw 8) (Arm64.sxtb false d s)
+              (cond (eqb dw 16) (Arm64.sxth false d s) (Arm64.move false d s))))))
+emit_trunc_bytes _ _ d s = cond (eqb d s) [] (Arm64.move false d s)
+
+abbrev materialize_bool_bytes :
+    Bool → ScalarKind → BinaryOp → (dest left right : ℕ) → Option (List ℕ)
+materialize_bool_bytes sense kind op dest left right = do
+  let wide = kind_is_wide kind
+  code ← Word.cond_code (kind_is_signed kind) op
+  _ ← only_if (not (eqb dest left) && not (eqb dest right)) tt
+  jump ← Arm64.branch wide code left right 4
+  some (
+      Arm64.constant false dest (cond sense 1 0)
+      ++ jump
+      ++ Arm64.constant false dest (cond sense 0 1))
+
+abbrev materialize_into : State → (dest : ℕ) → Location → Option State
+materialize_into state dest (literal value) = load_const state k_bool dest (cond value 1 0)
+materialize_into state dest (register kind reg) =
+    let wide = kind_is_wide kind in
+    let bytes = cond (eqb dest reg) [] (Arm64.move wide dest reg) in
+    some (record state {
+      chunks = append_code state bytes;
+      hints = map (λ h. Word.copy h dest reg) state.hints;
+      consts = λ r. cond (eqb r dest) (state.consts reg) (state.consts r);
+    })
+materialize_into state dest (inverted (literal value)) =
+    load_const state k_bool dest (cond value 0 1)
+materialize_into state dest (inverted (inverted inner)) = materialize_into state dest inner
+materialize_into state dest (inverted (register k_bool reg)) =
+    let bytes = Arm64.constant false dest 1 ++ Arm64.sub_op false dest dest reg in
+    some (record state {
+      chunks = append_code state bytes;
+      hints = bind state.hints λ h. Word.unary h k_bool UnaryOp.not dest reg;
+    })
+materialize_into state dest (inverted (register kind reg)) = do
+  bytes ← materialize_bool_bytes false kind ne dest reg 31
+  hints ← elim state.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.materialize_cmp h false kind ne dest reg 31))
+  ]
+  some (record state { chunks = append_code state bytes; hints = hints })
+materialize_into state dest (test kind op left right) = do
+  bytes ← materialize_bool_bytes true kind op dest left right
+  hints ← elim state.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.materialize_cmp h true kind op dest left right))
+  ]
+  some (record state { chunks = append_code state bytes; hints = hints })
+materialize_into state dest (inverted (test kind op left right)) = do
+  bytes ← materialize_bool_bytes false kind op dest left right
+  hints ← elim state.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.materialize_cmp h false kind op dest left right))
+  ]
+  some (record state { chunks = append_code state bytes; hints = hints })
+materialize_into state dest (static_addr id off) = do
+  (base_off, _) ← lookup_static state.statics id
+  let target = state.rodata_off + base_off + off
+  let pc = cur_off state
+  _ ← only_if (leb pc target) tt
+  bytes ← Arm64.adr dest (target - pc)
+  some (record state { chunks = append_code state bytes })
+materialize_into _ _ _ = none
+
+abbrev ensure_reg : State → Operand → Option (ScalarKind × ℕ × State)
+ensure_reg state source = elim (locate state source) [
+  | some (register kind reg, after) ↦ some (kind, reg, after)
+  | some (literal value, after) ↦ materialize_bool after (literal value)
+  | some (inverted inner, after) ↦ materialize_bool after (inverted inner)
+  | some (test kind op left right, after) ↦ materialize_bool after (test kind op left right)
+  | _ ↦ none
+]
+  where
+    materialize_bool : State → Location → Option (ScalarKind × ℕ × State)
+    materialize_bool after loc = do
+      (reg, alloc) ← fresh after
+      done ← materialize_into alloc reg loc
+      some (k_bool, reg, done)
+
+abbrev binary_bytes : Bool → BinaryOp → (dest left right : ℕ) → Option (List ℕ)
+binary_bytes wide (add _) d a b = some (Arm64.add_op wide d a b)
+binary_bytes wide (sub _) d a b = some (Arm64.sub_op wide d a b)
+binary_bytes wide (mul _) d a b = some (Arm64.mul_op wide d a b)
+binary_bytes wide (div _) d a b = some (Arm64.udiv_op wide d a b)
+binary_bytes wide (rem _) d a b = some (Arm64.udiv_op wide d a b ++ Arm64.msub_op wide d d b a)
+binary_bytes wide (shl _) d a b = some (Arm64.lsl_op wide d a b)
+binary_bytes wide (shr _) d a b = some (Arm64.lsr_op wide d a b)
+binary_bytes wide rotate_right d a b = some (Arm64.ror_op wide d a b)
+binary_bytes wide BinaryOp.bit_and d a b = some (Arm64.and_op wide d a b)
+binary_bytes wide BinaryOp.bit_or d a b = some (Arm64.orr_op wide d a b)
+binary_bytes wide BinaryOp.bit_xor d a b = some (Arm64.eor_op wide d a b)
+binary_bytes _ _ _ _ _ = none
+
+abbrev signed_binary_bytes : Bool → BinaryOp → (dest left right : ℕ) → Option (List ℕ)
+signed_binary_bytes wide (div strict) d a b = some (Arm64.sdiv_op wide d a b)
+signed_binary_bytes wide (rem strict) d a b =
+    some (Arm64.sdiv_op wide d a b ++ Arm64.msub_op wide d d b a)
+signed_binary_bytes wide (shr _) d a b = some (Arm64.asr_op wide d a b)
+signed_binary_bytes wide op d a b = binary_bytes wide op d a b
+
+abbrev emit_binary : State → ScalarKind → BinaryOp → (dest left right : ℕ) → Option State
+emit_binary state k_bool op dest left right = elim op [
+  | eq ↦ do
+    (tmp, s1) ← fresh state
+    let code =
+        Arm64.eor_op false dest left right
+        ++ Arm64.constant false tmp 1
+        ++ Arm64.sub_op false dest tmp dest
+    hints ← elim state.hints [
+      | none ↦ some none
+      | some h ↦ do some (some (← Word.binary h k_bool eq dest left right))
+    ]
+    some (record s1 { chunks = append_code state code; hints = hints })
+  | other ↦ do
+    code ← elim other [
+      | BinaryOp.bit_and ↦ some (Arm64.and_op false dest left right)
+      | BinaryOp.bit_or ↦ some (Arm64.orr_op false dest left right)
+      | BinaryOp.bit_xor ↦ some (Arm64.eor_op false dest left right)
+      | ne ↦ some (Arm64.eor_op false dest left right)
+      | _ ↦ none
+    ]
+    hints ← elim state.hints [
+      | none ↦ some none
+      | some h ↦ do some (some (← Word.binary h k_bool other dest left right))
+    ]
+    some (record state { chunks = append_code state code; hints = hints })
+]
+emit_binary state (k_int ty) op dest left right = do
+  let kind = k_int ty
+  let wide = kind_is_wide kind
+  let signed = is_apple_signed ty
+  let narrow = is_narrow_int kind
+  let w = width ty
+  -- Handle min, max, rotate_left, narrow rotates, wrapping shifts cleanly.
+  elim op [
+    | BinaryOp.min strict ↦ do
+      let code_id = cond signed 10 2  -- GE or CS/HS: if a >= b, keep b; else move a
+      code ← emit_cmp_move wide code_id dest left right true
+      hints ← elim state.hints [
+        | none ↦ some none
+        | some h ↦ do some (some (← Word.binary h kind (BinaryOp.min strict) dest left right))
+      ]
+      some (record state { chunks = append_code state code; hints = hints })
+    | BinaryOp.max strict ↦ do
+      let code_id = cond signed 13 9  -- LE or LS: if a <= b, keep b; else move a
+      code ← emit_cmp_move wide code_id dest left right true
+      hints ← elim state.hints [
+        | none ↦ some none
+        | some h ↦ do some (some (← Word.binary h kind (BinaryOp.max strict) dest left right))
+      ]
+      some (record state { chunks = append_code state code; hints = hints })
+    | rotate_left ↦
+        cond narrow
+          (do
+            (amt, s1) ← fresh state
+            (mask_r, s2) ← fresh s1
+            let mask_code =
+                Arm64.constant false mask_r (w - 1)
+                ++ Arm64.and_op false amt right mask_r
+                ++ Arm64.constant false mask_r w
+                ++ Arm64.sub_op false amt mask_r amt
+                ++ Arm64.constant false mask_r (w - 1)
+                ++ Arm64.and_op false amt amt mask_r
+            (ror_code, new_h) ← emit_narrow_ror kind true dest left amt right s2
+            some (record s2 { chunks = append_code state (mask_code ++ ror_code); hints = new_h }))
+          do
+            (neg_amt, s1) ← fresh state
+            let code = Arm64.sub_op wide neg_amt 31 right ++ Arm64.ror_op wide dest left neg_amt
+            hints ← elim state.hints [
+              | none ↦ some none
+              | some h ↦ do some (some (← Word.binary h kind rotate_left dest left right))
+            ]
+            some (record s1 { chunks = append_code state code; hints = hints })
+    | rotate_right ↦
+        cond narrow
+          (do
+            (amt, s1) ← fresh state
+            (mask_r, s2) ← fresh s1
+            let mask_code =
+                Arm64.constant false mask_r (w - 1) ++ Arm64.and_op false amt right mask_r
+            (ror_code, new_h) ← emit_narrow_ror kind false dest left amt right s2
+            some (record s2 { chunks = append_code state (mask_code ++ ror_code); hints = new_h }))
+          do
+            code ← binary_bytes wide rotate_right dest left right
+            hints ← elim state.hints [
+              | none ↦ some none
+              | some h ↦ do some (some (← Word.binary h kind rotate_right dest left right))
+            ]
+            some (record state { chunks = append_code state code; hints = hints })
+    | other_op ↦ do
+      (amt, prefix_code, s1) ← elim (narrow && wraps_count other_op) [
+        | false ↦ some (right, [], state)
+        | true ↦ do
+          (reg, allocated) ← fresh state
+          let mask_code = Arm64.constant false reg (w - 1) ++ Arm64.and_op false reg right reg
+          some (reg, mask_code, allocated)
+      ]
+      raw_op ←
+          cond signed (signed_binary_bytes wide other_op dest left amt)
+            (binary_bytes wide other_op dest left amt)
+      let ext_code = cond (narrow && truncates other_op) (narrow_mask false kind dest dest) []
+      hints ← elim s1.hints [
+        | none ↦ some none
+        | some h ↦ do some (some (← Word.binary h kind other_op dest left right))
+      ]
+      let folded = cond signed none (
+          bind (const_reg s1 kind left)
+            λ a. bind (const_reg s1 kind right) λ b. Word.fold_unsigned w other_op a b)
+      some (record s1 {
+        chunks = append_code state (prefix_code ++ raw_op ++ ext_code);
+        hints = hints;
+        consts = λ r. cond (eqb r dest) folded (s1.consts r);
+      })
+  ]
+
+abbrev compute : State → Rvalue → Option (Location × State)
+compute state (operand source) = locate state source
+compute state (cast from to source) = do
+  fc ← resolve_ty state.context from
+  tc ← resolve_ty state.context to
+  elim fc [
+    | scalar Ty.raw_pointer ↦ elim tc [ scalar Ty.raw_pointer ↦ locate state source | _ ↦ none ]
+    | other_fc ↦ do
+      fk ← kind_of_concrete other_fc
+      tk ← kind_of_concrete tc
+      (actual_k, src, first) ← ensure_reg state source
+      _ ← only_if (eqb_kind actual_k fk) tt
+      (dest, after) ← fresh first
+      let bytes = emit_cast_bytes fk tk dest src
+      hints ← elim after.hints [
+        | none ↦ some none
+        | some h ↦ do some (some (← Word.cast h fk tk dest src))
+      ]
+      let folded : Option ℕ = elim fk [
+        | k_bool ↦ elim tk [
+          | k_bool ↦ const_reg after k_bool src
+          | k_int dst ↦
+              map (λ b. cond (is_apple_signed dst) (b + 2 ^ (width dst - 1)) b)
+                (const_reg after k_bool src)
+        ]
+        | k_int s ↦ elim tk [
+          | k_bool ↦ none
+          | k_int d ↦ cond (eqb_kind (k_int s) (k_int d)) (const_reg after (k_int s) src) (
+              bind (const_reg after (k_int s) src) λ v.
+                let ss = is_apple_signed s in
+                let ds = is_apple_signed d in
+                cond (not ss && not ds) (only_if (ltb v (2 ^ width d)) v) (
+                  cond (not ss && ds) (only_if (ltb v (2 ^ (width d - 1))) (v + 2 ^ (width d - 1)))
+                    (cond (ss && not ds)
+                      (only_if
+                        (leb (2 ^ (width s - 1)) v && ltb (v - 2 ^ (width s - 1)) (2 ^ width d))
+                        (v - 2 ^ (width s - 1)))
+                      none)))
+        ]
+      ]
+      some (register tk dest,
+          record after {
+            chunks = append_code first bytes;
+            hints = hints;
+            consts = λ r. cond (eqb r dest) folded (after.consts r);
+          })
+  ]
+compute state (truncating_cast from to source) = do
+  fc ← resolve_ty state.context from
+  tc ← resolve_ty state.context to
+  fk ← kind_of_concrete fc
+  tk ← kind_of_concrete tc
+  (actual_k, src, first) ← ensure_reg state source
+  _ ← only_if (eqb_kind actual_k fk) tt
+  (dest, after) ← fresh first
+  let bytes = emit_trunc_bytes fk tk dest src
+  hints ← elim after.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.trunc_cast h fk tk dest src))
+  ]
+  some (register tk dest, record after { chunks = append_code first bytes; hints = hints })
+compute state (unary UnaryOp.not ty source) = do
+  kind ← kind_of_ty ty
+  elim kind [
+    | k_bool ↦ do (loc, after) ← locate state source; some (inverted loc, after)
+    | k_int own ↦ do
+      let k = k_int own
+      (_, src, first) ← read state source
+      (dest, after) ← fresh first
+      let bytes = Arm64.mvn (kind_is_wide k) dest src
+      hints ← elim after.hints [
+        | none ↦ some none
+        | some h ↦ do some (some (← Word.unary h k UnaryOp.not dest src))
+      ]
+      some (register k dest, record after { chunks = append_code first bytes; hints = hints })
+  ]
+compute state (unary UnaryOp.neg ty source) = do
+  kind ← kind_of_ty ty
+  _ ← only_if (kind_is_signed kind) tt
+  (_, src, first) ← read state source
+  (dest, after) ← fresh first
+  let wide = kind_is_wide kind
+  let bytes = Arm64.sub_op wide dest 31 src
+  hints ← elim after.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.unary h kind UnaryOp.neg dest src))
+  ]
+  some (register kind dest, record after { chunks = append_code first bytes; hints = hints })
+compute state (unary (abs mode) ty source) = do
+  kind ← kind_of_ty ty
+  _ ← only_if (kind_is_signed kind) tt
+  _ ← elim mode [ strict ↦ some tt | wrapping ↦ some tt | _ ↦ none ]
+  (_, src, first) ← read state source
+  (dest, after) ← fresh first
+  _ ← only_if (not (eqb dest src)) tt
+  let wide = kind_is_wide kind
+  jump ← Arm64.branch wide 10 src 31 4  -- GE #4: if src >= 0 keep src, else negate
+  let mode_is_wrap : Bool = elim mode [ wrapping ↦ true | _ ↦ false ]
+  let ext = cond (mode_is_wrap && is_narrow_signed kind) (narrow_mask false kind dest dest) []
+  let bytes = Arm64.move wide dest src ++ jump ++ Arm64.sub_op wide dest 31 src ++ ext
+  hints ← elim after.hints [
+    | none ↦ some none
+    | some h ↦ do some (some (← Word.unary h kind (abs mode) dest src))
+  ]
+  some (register kind dest, record after { chunks = append_code first bytes; hints = hints })
+compute state (Rvalue.binary op ty left right) = do
+  kind ← kind_of_ty ty
+  elim op [
+    | eq ↦ deferred_cmp kind eq
+    | ne ↦ deferred_cmp kind ne
+    | lt ↦ deferred_cmp kind lt
+    | le ↦ deferred_cmp kind le
+    | BinaryOp.gt ↦ deferred_cmp kind BinaryOp.gt
+    | BinaryOp.ge ↦ deferred_cmp kind BinaryOp.ge
+    | other_op ↦ do
+      (_, a, first) ← ensure_reg state left
+      let is_shift : Bool = elim other_op [
+        | shl _ ↦ true
+        | shr _ ↦ true
+        | rotate_left ↦ true
+        | rotate_right ↦ true
+        | _ ↦ false
+      ]
+      let tk = k_int (cond (kind_is_wide kind) u64 u32)
+      let const_shift : Option (ℕ × State) =
+          cond is_shift
+            (elim right [
+              | constant r_ty bits ↦ do
+                rk ← kind_of_ty r_ty
+                _ ← only_if (fits_const first rk bits) tt
+                _ ← only_if (not (kind_is_signed rk) || ltb bits (2 ^ (kind_width rk - 1))) tt
+                _ ← only_if (ltb bits (2 ^ kind_width tk)) tt
+                (tmp, alloc) ← fresh first
+                loaded ← load_const alloc tk tmp bits
+                some (tmp, loaded)
+              | _ ↦ none
+            ])
+            none
+      (amt_reg, third) ← elim const_shift [
+        | some hit ↦ some hit
+        | none ↦ do
+          (rk, b, second) ← ensure_reg first right
+          cond (is_shift && not (eqb_kind rk tk))
+              (do
+                (tmp, alloc) ← fresh second
+                let bytes = emit_cast_bytes rk tk tmp b
+                hints ← elim alloc.hints [
+                  | none ↦ some none
+                  | some h ↦ do some (some (← Word.cast h rk tk tmp b))
+                ]
+                some (tmp, record alloc { chunks = append_code second bytes; hints = hints }))
+              (some (b, second))
+      ]
+      (dest, after) ← fresh third
+      done ← emit_binary after kind other_op dest a amt_reg
+      some (register kind dest, done)
+  ]
+  where
+    deferred_cmp : ScalarKind → BinaryOp → Option (Location × State)
+    deferred_cmp k cmp_op = do
+      (_, a, first) ← ensure_reg state left
+      (_, b, after) ← ensure_reg first right
+      some (test k cmp_op a b, after)
+compute state (construct ty variant fields) = do _ ← concrete state.context ty; go fields [] state
+  where
+    go : List Operand → List Location → State → Option (Location × State)
+    go [] acc s = some (aggregate variant (list_to_locs acc), s)
+    go (op ∷ rest) acc s = do (loc, next_s) ← locate s op; go rest (acc ++ [ loc ]) next_s
+compute state (extract source variant index) = do
+  (loc, after) ← locate state source
+  elim loc [
+    | aggregate own fields ↦ do
+      _ ← only_if (eqb own variant) tt
+      field ← get_elem? (locs_to_list fields) index
+      some (field, after)
+    | tagged _ _ variants ↦ do
+      fields ← get_elem? (vars_to_list variants) variant
+      field ← get_elem? fields index
+      some (field, after)
+    | _ ↦ none
+  ]
+compute state (variant_of source) = do
+  (loc, after) ← locate state source
+  elim loc [
+    | aggregate own _ ↦ do
+      (reg, alloc) ← fresh after
+      done ← load_const alloc (k_int u32) reg own
+      some (register (k_int u32) reg, done)
+    | tagged _ tag_reg _ ↦ some (register (k_int u32) tag_reg, after)
+    | _ ↦ none
+  ]
+compute state (size_of ty) = do
+  c ← concrete state.context ty
+  layout ← layout_of state.context.declarations c
+  (reg, alloc) ← fresh state
+  done ← load_const alloc (k_int u64) reg layout.size
+  some (register (k_int u64) reg, done)
+compute state (align_of ty) = do
+  c ← concrete state.context ty
+  layout ← layout_of state.context.declarations c
+  (reg, alloc) ← fresh state
+  done ← load_const alloc (k_int u64) reg layout.align
+  some (register (k_int u64) reg, done)
+compute state (size_from arg) = do
+  c ← elim arg [ GenericArg.known idx ↦ lookup state.context.environment idx | _ ↦ none ]
+  layout ← layout_of state.context.declarations c
+  (reg, alloc) ← fresh state
+  done ← load_const alloc (k_int u64) reg layout.size
+  some (register (k_int u64) reg, done)
+compute state (align_from arg) = do
+  c ← elim arg [ GenericArg.known idx ↦ lookup state.context.environment idx | _ ↦ none ]
+  layout ← layout_of state.context.declarations c
+  (reg, alloc) ← fresh state
+  done ← load_const alloc (k_int u64) reg layout.align
+  some (register (k_int u64) reg, done)
+compute state (const_value idx) = do
+  t ← lookup state.context.environment idx
+  n ← as_const t
+  (reg, alloc) ← fresh state
+  done ← load_const alloc (k_int u64) reg n
+  some (register (k_int u64) reg, done)
+compute state (static_pointer id) = do
+  _ ← lookup_static state.statics id
+  some (static_addr id 0, state)
+compute state (address_of place) = resolve_place state place
+  where
+    resolve_place : State → Place → Option (Location × State)
+    resolve_place s (deref ptr _) = locate s ptr
+    resolve_place s (element_of inner idx) = do
+      (base_loc, s1) ← resolve_place s inner
+      elim base_loc [
+        | static_addr id off ↦ elim idx [
+          | constant _ k ↦ some (static_addr id (off + k), s1)
+          | other_idx ↦ do
+            (idx_loc, s2) ← locate s1 other_idx
+            elim idx_loc [
+              | register (k_int u64) idx_reg ↦ do
+                (base_off, _) ← lookup_static s2.statics id
+                (dest, s3) ← fresh s2
+                let target = s2.rodata_off + base_off + off
+                let pc = cur_off s2
+                _ ← only_if (leb pc target) tt
+                adr_code ← Arm64.adr dest (target - pc)
+                let code = adr_code ++ Arm64.add_op true dest dest idx_reg
+                let known_off = bind s3.hints λ h. map (λ k. off + k) (Word.known_reg h idx_reg)
+                some (static_ptr id dest known_off, record s3 { chunks = append_code s2 code })
+              | _ ↦ none
+            ]
+        ]
+        | static_ptr id base_reg prev_off ↦ elim idx [
+          | constant _ k ↦ do
+            (k_reg, s2) ← fresh s1
+            (dest, s3) ← fresh s2
+            let code = Arm64.constant true k_reg k ++ Arm64.add_op true dest base_reg k_reg
+            some (static_ptr id dest (map (λ p. p + k) prev_off),
+                record s3 { chunks = append_code s1 code })
+          | other_idx ↦ do
+            (idx_loc, s2) ← locate s1 other_idx
+            elim idx_loc [
+              | register (k_int u64) idx_reg ↦ do
+                (dest, s3) ← fresh s2
+                let code = Arm64.add_op true dest base_reg idx_reg
+                let next_off = do
+                  p ← prev_off
+                  h ← s3.hints
+                  k ← Word.known_reg h idx_reg
+                  some (p + k)
+                some (static_ptr id dest next_off, record s3 { chunks = append_code s2 code })
+              | _ ↦ none
+            ]
+        ]
+        | _ ↦ none
+      ]
+    resolve_place _ _ = none
+compute state (intrinsic (black_box _) [ source ]) = locate state source
+compute state (intrinsic (select ty) [ cond_op, a_op, b_op ]) = do
+  kind ← kind_of_ty ty
+  (_, c_reg, s1) ← ensure_reg state cond_op
+  (_, a_reg, s2) ← ensure_reg s1 a_op
+  (_, b_reg, s3) ← ensure_reg s2 b_op
+  (dest, s4) ← fresh s3
+  let wide = kind_is_wide kind
+  jump ← Arm64.branch false 0 c_reg 31 4  -- EQ #4: if c == 0 keep b, else move a
+  let bytes = Arm64.move wide dest b_reg ++ jump ++ Arm64.move wide dest a_reg
+  let hints = map (λ h. Word.select_val h kind dest c_reg a_reg b_reg) s4.hints
+  some (register kind dest, record s4 { chunks = append_code s3 bytes; hints = hints })
+compute state (intrinsic offset [ ptr_op, cnt_op ]) = do
+  (ptr_loc, s1) ← locate state ptr_op
+  let offset_from : Hints → ScalarKind → ℕ → ℕ → Option ℕ = λ h cnt_kind cnt_reg base.
+      elim cnt_kind [
+        | k_int u64 ↦ map (λ k. base + k) (Word.known_reg h cnt_reg)
+        | k_int i64 ↦ do
+          k ← Word.known_reg h cnt_reg
+          _ ← only_if (leb (2 ^ 63) k) tt
+          some (base + (k - 2 ^ 63))
+        | _ ↦ none
+      ]
+  elim ptr_loc [
+    | static_addr id off ↦ do
+      (cnt_loc, s2) ← locate s1 cnt_op
+      elim cnt_loc [
+        | register cnt_kind cnt_reg ↦ do
+          (base_off, _) ← lookup_static s2.statics id
+          (dest, s3) ← fresh s2
+          let target = s2.rodata_off + base_off + off
+          let pc = cur_off s2
+          _ ← only_if (leb pc target) tt
+          adr_code ← Arm64.adr dest (target - pc)
+          let code = adr_code ++ Arm64.add_op true dest dest cnt_reg
+          let known_off = bind s3.hints λ h. offset_from h cnt_kind cnt_reg off
+          some (static_ptr id dest known_off, record s3 { chunks = append_code s2 code })
+        | _ ↦ none
+      ]
+    | static_ptr id base_reg prev_off ↦ do
+      (cnt_loc, s2) ← locate s1 cnt_op
+      elim cnt_loc [
+        | register cnt_kind cnt_reg ↦ do
+          (dest, s3) ← fresh s2
+          let code = Arm64.add_op true dest base_reg cnt_reg
+          let next_off = do p ← prev_off; h ← s3.hints; offset_from h cnt_kind cnt_reg p
+          some (static_ptr id dest next_off, record s3 { chunks = append_code s2 code })
+        | _ ↦ none
+      ]
+    | _ ↦ none
+  ]
+compute _ _ = none
+
+abbrev list_nat_str : List ℕ → String
+list_nat_str [] = "[]"
+list_nat_str (first ∷ rest) = "(" +++ num_str first +++ go rest +++ " ∷ [])"
+  where
+    go : List ℕ → String
+    go [] = ""
+    go (x ∷ xs) = " ∷ " +++ num_str x +++ go xs
+
+abbrev emit_seg_call :
+    State
+    → (call_name extra reply_name : String) (next_hints : Hints) → (State → State)
+    → Option State
+emit_seg_call state call_name extra reply_name next_hints upd = elim state.hints [
+  | none ↦ some (upd state)
+  | some h ↦ do
+    _ ← only_if (not state.in_loop) tt
+    let machine =
+        "simp (native.Bits.zero-bit_or, RattleApple.Word.mod64_mod32, native.Nat.mod-mod, native.Nat.add_assoc, native.Nat.mod-add-mod"
+        +++ h.machine +++ ") steps 50000000"
+    let mir = "simp (" +++ Word.tree_laws +++ h.mir +++ ") steps 50000000"
+    let step_str =
+        call_name +++ extra +++ " (" +++ h.lets +++ machine +++ h.close_lets +++ ") (" +++ h.lets
+        +++ mir +++ h.close_lets +++ ") λ " +++ reply_name +++ ". ("
+    some (upd (record state {
+      hints = some next_hints;
+      seg_prefix = state.seg_prefix +++ step_str;
+      seg_closers = suc state.seg_closers;
+    }))
+]
+
+abbrev assign_syscall : State → Local → String → List Operand → Option State
+assign_syscall state id name args = do
+  _ ← only_if state.framed tt
+  cond (is_named "getpid" name)
+      (elim args [
+        | [] ↦ do
+          (dest, after) ← fresh state
+          let pid_name = "pid" +++ num_str state.pid_count
+          let chunks =
+              append_code (record state { chunks = append_stub state "getpid" }) (Arm64.sxtw dest 0)
+          let base_upd : State → State = λ s. record s {
+            free = after.free;
+            locals = update after.locals id (register (k_int i64) dest);
+            chunks = chunks;
+            imports = add_import "getpid" state.imports;
+            used_getpid = true;
+            used_syscall = true;
+            pid_count = suc state.pid_count;
+          }
+          let next_h : Hints = elim state.hints [
+            | some h ↦ Word.recv_getpid h dest pid_name
+            | none ↦ Word.empty_hints
+          ]
+          let reply_bind =
+              "back_" +++ pid_name +++ " " +++ pid_name +++ " pos_" +++ pid_name +++ " small_"
+              +++ pid_name +++ " h_" +++ pid_name
+          emit_seg_call state ("RattleApple.step_getpid_seg" +++ state.call_prefix) "" reply_bind
+              next_h base_upd
+        | _ ↦ none
+      ])
+      (cond (is_named "write" name)
+        (elim args [
+          | [ fd_op, buf_op, len_op ] ↦ do
+            (_, fd_reg, s1) ← ensure_reg state fd_op
+            (buf_loc, s2) ← locate s1 buf_op
+            (_, len_reg, s3) ← ensure_reg s2 len_op
+            (dest, s4) ← fresh s3
+            let set_fd = Arm64.move false 0 fd_reg
+            let after_fd = record s3 { chunks = append_code s3 set_fd }
+            (set_buf, buf_meta) ← elim buf_loc [
+              | static_addr id_s off_s ↦ do
+                (base_off, raw_bytes) ← lookup_static after_fd.statics id_s
+                let target = after_fd.rodata_off + base_off + off_s
+                let pc = cur_off after_fd
+                _ ← only_if (leb pc target) tt
+                adr_bs ← Arm64.adr 1 (target - pc)
+                some (adr_bs, some (target, drop off_s raw_bytes))
+              | static_ptr id_s reg known_off ↦
+                  let m = (do
+                    off_s ← known_off
+                    (base_off, raw_bytes) ← lookup_static after_fd.statics id_s
+                    let target = after_fd.rodata_off + base_off + off_s
+                    some (target, drop off_s raw_bytes)) in
+                  some (Arm64.move true 1 reg, m)
+              | _ ↦ none
+            ]
+            let setup_bytes = set_buf ++ Arm64.move true 2 len_reg
+            let after_setup = record after_fd { chunks = append_code after_fd setup_bytes }
+            let after_bl = record after_setup { chunks = append_stub after_setup "write" }
+            let final_chunks = append_code after_bl (Arm64.move true dest 0)
+            let idx_name = "widx" +++ num_str s4.write_count
+            let base_upd : State → State = λ s. record s {
+              free = s4.free;
+              locals = update s4.locals id (register (k_int i64) dest);
+              chunks = final_chunks;
+              imports = add_import "write" s4.imports;
+              used_syscall = true;
+              write_count = suc s4.write_count;
+            }
+            elim s4.hints [
+              | none ↦ some (base_upd s4)
+              | some h ↦ do
+                fd_k ← Word.known_reg h fd_reg
+                len_k ← Word.known_reg h len_reg
+                (buf_off, avail) ← buf_meta
+                let bytes = take len_k avail
+                _ ← only_if (eqb (length bytes) len_k) tt
+                let fd_raw = cond (eqb fd_reg 31) 0 (Word.raw_signed i32 fd_k)
+                let extra =
+                    " "
+                    +++ num_str fd_raw
+                    +++ " "
+                    +++ num_str buf_off
+                    +++ " "
+                    +++ num_str len_k
+                    +++ " "
+                    +++ list_nat_str bytes
+                    +++ " omega refl"
+                let next_h = Word.recv_write h dest len_k idx_name
+                let reply_bind =
+                    "back_" +++ idx_name +++ " " +++ idx_name +++ " bound_" +++ idx_name +++ " h_"
+                    +++ idx_name
+                emit_seg_call s4 ("RattleApple.step_write_seg" +++ s4.call_prefix) extra reply_bind
+                    next_h base_upd
+            ]
+          | _ ↦ none
+        ])
+        (cond (is_named "close" name)
+          (elim args [
+            | [ fd_op ] ↦ do
+              (_, fd_reg, s1) ← ensure_reg state fd_op
+              (dest, s2) ← fresh s1
+              let after_fd = record s1 { chunks = append_code s1 (Arm64.move false 0 fd_reg) }
+              let after_bl = record after_fd { chunks = append_stub after_fd "close" }
+              let final_chunks = append_code after_bl (Arm64.sxtw dest 0)
+              let idx_name = "cidx" +++ num_str s2.close_count
+              let base_upd : State → State = λ s. record s {
+                free = s2.free;
+                locals = update s2.locals id (register (k_int i64) dest);
+                chunks = final_chunks;
+                imports = add_import "close" s2.imports;
+                used_syscall = true;
+                close_count = suc s2.close_count;
+              }
+              elim s2.hints [
+                | none ↦ some (base_upd s2)
+                | some h ↦ do
+                  fd_k ← Word.known_reg h fd_reg
+                  let fd_raw = cond (eqb fd_reg 31) 0 (Word.raw_signed i32 fd_k)
+                  let extra = " " +++ num_str fd_raw
+                  let next_h = Word.recv_close h dest idx_name
+                  let reply_bind =
+                      "back_" +++ idx_name +++ " " +++ idx_name +++ " bound_" +++ idx_name +++ " h_"
+                      +++ idx_name
+                  emit_seg_call s2 ("RattleApple.step_close_seg" +++ s2.call_prefix) extra
+                      reply_bind next_h base_upd
+              ]
+            | _ ↦ none
+          ])
+          none))
+
+abbrev assign_local : State → Local → Rvalue → Option State
+assign_local state id (intrinsic (system_call name) args) = assign_syscall state id name args
+assign_local state id source = do
+  (loc, after) ← compute state source
+  some (record after { locals = update after.locals id loc })
+
+abbrev reads_operand : Operand → Local → Bool
+reads_operand (copy id) target = eqb id target
+reads_operand _ _ = false
+
+abbrev reads_place : Place → Local → Bool
+reads_place (deref ptr _) target = reads_operand ptr target
+reads_place (element_of place idx) target = reads_place place target || reads_operand idx target
+reads_place (field_of place _ _) target = reads_place place target
+reads_place _ _ = false
+
+abbrev reads_rvalue : Rvalue → Local → Bool
+reads_rvalue (operand source) target = reads_operand source target
+reads_rvalue (unary _ _ source) target = reads_operand source target
+reads_rvalue (Rvalue.binary _ _ left right) target =
+    reads_operand left target || reads_operand right target
+reads_rvalue (cast _ _ source) target = reads_operand source target
+reads_rvalue (truncating_cast _ _ source) target = reads_operand source target
+reads_rvalue (construct _ _ fields) target = any (λ op. reads_operand op target) fields
+reads_rvalue (extract source _ _) target = reads_operand source target
+reads_rvalue (variant_of source) target = reads_operand source target
+reads_rvalue (address_of place) target = reads_place place target
+reads_rvalue (intrinsic _ args) target = any (λ op. reads_operand op target) args
+reads_rvalue _ _ = false
+
+abbrev mutual
+  writes_arms : Arms → Local → Bool
+  writes_arms (arm _ body rest) target = writes_body body target || writes_arms rest target
+  writes_arms (otherwise body) target = writes_body body target
+
+  writes_body : Body → Local → Bool
+  writes_body skip _ = false
+  writes_body (first ⨾ rest) target = writes_stmt first target || writes_body rest target
+
+  writes_stmt : Statement → Local → Bool
+  writes_stmt (assign id _) target = eqb id target
+  writes_stmt (Statement.call id _ _) target = eqb id target
+  writes_stmt (block body) target = writes_body body target
+  writes_stmt (Statement.loop body) target = writes_body body target
+  writes_stmt (Statement.cond _ when_true when_false) target =
+      writes_body when_true target || writes_body when_false target
+  writes_stmt (switch _ arms) target = writes_arms arms target
+  writes_stmt _ _ = false
+
+abbrev mutual
+  live_arms : Arms → (Local → Bool) → (ℕ → Local → Bool) → Local → Bool
+  live_arms (arm _ body rest) next leave =
+      let lb = live_body body next leave in let lr = live_arms rest next leave in λ t. lb t || lr t
+  live_arms (otherwise body) next leave = live_body body next leave
+
+  live_body : Body → (Local → Bool) → (ℕ → Local → Bool) → Local → Bool
+  live_body skip next _ = next
+  live_body (first ⨾ rest) next leave = live_stmt first (live_body rest next leave) leave
+
+  live_stmt : Statement → (Local → Bool) → (ℕ → Local → Bool) → Local → Bool
+  live_stmt (block body) next leave = live_body body next (elim [ zero ↦ next | suc d ↦ leave d ])
+  live_stmt (Statement.loop body) _ leave =
+      live_body body (λ _. false) (elim [ zero ↦ λ _. false | suc d ↦ leave d ])
+  live_stmt (exit depth) _ leave = leave depth
+  live_stmt (assign id source) next _ = λ t. reads_rvalue source t || (not (eqb t id) && next t)
+  live_stmt (Statement.cond source when_true when_false) next leave =
+      let lt = live_body when_true next leave in
+      let lf = live_body when_false next leave in λ t. reads_operand source t || lt t || lf t
+  live_stmt (switch source arms) next leave =
+      let la = live_arms arms next leave in λ t. reads_operand source t || la t
+  live_stmt (Statement.call dest _ args) next _ =
+      λ t. any (λ op. reads_operand op t) args || (not (eqb t dest) && next t)
+  live_stmt (return source) _ _ = reads_operand source
+  live_stmt _ _ _ = λ _. false
+
+abbrev Continuation : Type 0
+Continuation = State → Option (List Chunk × String × ℕ × Bool × Bool)
+
+abbrev close_parens : ℕ → String
+close_parens zero = ""
+close_parens (suc n) = ")" +++ close_parens n
+
+abbrev choose_test :
+    ScalarKind → BinaryOp → (left right : ℕ) → Continuation → Continuation → Continuation
+choose_test kind op left right when_true when_false state =
+    let wide = kind_is_wide kind in
+    let signed = kind_is_signed kind in
+    elim (known_const_branch state kind op left right) [
+      | some chosen ↦ cond chosen when_true when_false state
+      | none ↦ elim (not state.emit) [
+        | true ↦ do
+          h ← state.hints
+          elim (Word.known_branch h kind op left right) [
+            | some taken ↦ cond taken when_true when_false state
+            | none ↦ do
+              h_false ← Word.branch h kind op left right false
+              (_, on_false, b1, g1, sc1) ←
+                  when_false
+                    (record state { hints = some h_false; seg_prefix = ""; seg_closers = 0 })
+              h_true ← Word.branch h kind op left right true
+              (_, on_true, b2, g2, sc2) ← when_true (record state {
+                hints = some h_true;
+                budget = b1;
+                seg_prefix = "";
+                seg_closers = 0;
+              })
+              joined ← Word.join h op left right on_true on_false
+              some ([], state.seg_prefix +++ joined +++ close_parens state.seg_closers, b2,
+                  g1 || g2, sc1 || sc2)
+          ]
+        | false ↦ do
+          code ← Word.cond_code signed op
+          let after_jump = cur_off state + 8
+          let start : Bool → ℕ → ℕ → Option State = λ taken at budget. do
+            (hints, keep_seg) ← elim state.hints [
+              | none ↦ some (none, true)
+              | some h ↦ do some (some (← Word.branch h kind op left right taken), false)
+            ]
+            some (record state {
+              offset = at;
+              chunks = [];
+              hints = hints;
+              budget = budget;
+              seg_prefix = cond keep_seg state.seg_prefix "";
+              seg_closers = cond keep_seg state.seg_closers 0;
+            })
+          (else_chunks, on_false, b1, g1, sc1) ← when_false (← start false after_jump state.budget)
+          (then_chunks, on_true, b2, g2, sc2) ←
+              when_true (← start true (after_jump + chunks_len else_chunks) b1)
+          jump ← Arm64.branch wide code left right (chunks_len else_chunks)
+          proof ← elim state.hints [
+            | none ↦ some on_true
+            | some h ↦ do
+              joined ← Word.join h op left right on_true on_false
+              some (state.seg_prefix +++ joined +++ close_parens state.seg_closers)
+          ]
+          some (append_code state jump ++ else_chunks ++ then_chunks, proof, b2, g1 || g2,
+              sc1 || sc2)
+      ]
+    ]
+
+abbrev choose : Location → Continuation → Continuation → Continuation
+choose (register kind reg) when_true when_false state =
+    choose_test kind ne reg 31 when_true when_false state
+choose (literal value) when_true when_false state = cond value when_true when_false state
+choose (inverted predicate) when_true when_false state = choose predicate when_false when_true state
+choose (test kind op left right) when_true when_false state =
+    choose_test kind op left right when_true when_false state
+choose _ _ _ _ = none
+
+abbrev arguments : State → List Operand → Option (List Location × State)
+arguments state [] = some ([], state)
+arguments state (first ∷ rest) = do
+  (value, after) ← locate state first
+  (tail, last) ← arguments after rest
+  some (value ∷ tail, last)
+
+abbrev unroll :
+    ℕ
+    → (Continuation → (ℕ → Continuation) → Continuation)
+    → (State → Option State)
+    → (ℕ → Continuation)
+    → Continuation
+unroll zero _ _ _ _ = none
+unroll (suc fuel) run_body step_back leave state =
+    let again : Continuation =
+      λ after. do next ← step_back after; unroll fuel run_body step_back leave next
+    in run_body again (elim [ zero ↦ again | suc depth ↦ leave depth ]) state
+
+mutual
+  data SlotShape : Type 0 where
+    s_empty : SlotShape
+    s_reg : ScalarKind → ℕ → SlotShape
+    s_agg : ℕ → SlotShapes → SlotShape
+    s_tag : Concrete → ℕ → List (List (ScalarKind × ℕ)) → SlotShape
+
+  data SlotShapes : Type 0 where
+    no_shapes : SlotShapes
+    cons_shape : SlotShape → SlotShapes → SlotShapes
+
+abbrev list_to_shapes : List SlotShape → SlotShapes
+list_to_shapes [] = no_shapes
+list_to_shapes (first ∷ rest) = cons_shape first (list_to_shapes rest)
+
+abbrev shapes_to_list : SlotShapes → List SlotShape
+shapes_to_list no_shapes = []
+shapes_to_list (cons_shape first rest) = first ∷ shapes_to_list rest
+
+abbrev mutual
+  slot_uses : SlotShape → ℕ → Bool
+  slot_uses s_empty _ = false
+  slot_uses (s_reg _ r) i = eqb r i
+  slot_uses (s_agg _ fields) i = shapes_use fields i
+  slot_uses (s_tag _ tag_reg variants) i = eqb tag_reg i || any (any λ p. eqb p.1 i) variants
+
+  shapes_use : SlotShapes → ℕ → Bool
+  shapes_use no_shapes _ = false
+  shapes_use (cons_shape first rest) i = slot_uses first i || shapes_use rest i
+
+abbrev mutual
+  slot_to_loc : SlotShape → Location
+  slot_to_loc s_empty = empty
+  slot_to_loc (s_reg kind r) = register kind r
+  slot_to_loc (s_agg v fields) = aggregate v (shapes_to_locs fields)
+  slot_to_loc (s_tag ty tag_reg variants) =
+      tagged ty tag_reg (list_to_vars (map_list (map_list λ p. register p.0 p.1) variants))
+
+  shapes_to_locs : SlotShapes → Locations
+  shapes_to_locs no_shapes = no_locs
+  shapes_to_locs (cons_shape first rest) = cons_loc (slot_to_loc first) (shapes_to_locs rest)
+
+abbrev Call : Type 0
+Call = FunctionId → List GenericArg → List Operand → (Location → Continuation) → Continuation
+
+mod _ (types : List Ty) (pool : List ℕ) (invoke : Call) (return_to : Location → Continuation) where
+  abbrev all_locals : List Local
+  all_locals = count_from 0 (length types)
+
+  abbrev used_in : (Local → Option Location) → List Local → ℕ → Bool
+  used_in locals ids reg =
+      any (λ id. elim (locals id) [ some loc ↦ uses loc reg | none ↦ false ]) ids
+
+  abbrev reclaim : (Local → Bool) → State → State
+  reclaim live state =
+      let kept : Local → Option Location = λ id. cond (live id) (state.locals id) none in
+      record state { locals = kept; free = without (used_in kept all_locals) pool }
+
+  abbrev alloc_slot : ScalarKind → Option Location → List ℕ → State → Option (ℕ × List ℕ × State)
+  alloc_slot kind (some (register _ r)) claimed state = elim (not (any (eqb r) claimed)) [
+    | true ↦ some (r, r ∷ claimed, state)
+    | false ↦ do
+      (reg, allocated) ← fresh state
+      moved ← materialize_into allocated reg (register kind r)
+      some (reg, reg ∷ claimed, moved)
+  ]
+  alloc_slot kind (some other) claimed state = do
+    (reg, allocated) ← fresh state
+    moved ← materialize_into allocated reg other
+    some (reg, reg ∷ claimed, moved)
+  alloc_slot kind none claimed state = do
+    (reg, allocated) ← fresh state
+    loaded ← load_const allocated kind reg 0
+    some (reg, reg ∷ claimed, loaded)
+
+  abbrev setup_fields :
+      List Location → List ℕ → State → Option (List (ScalarKind × ℕ) × List ℕ × State)
+  setup_fields [] c s = some ([], c, s)
+  setup_fields (register k r ∷ rest) c s = do
+    (reg, c1, s1) ← alloc_slot k (some (register k r)) c s
+    (tail, c2, s2) ← setup_fields rest c1 s1
+    some ((k, reg) ∷ tail, c2, s2)
+  setup_fields _ _ _ = none
+
+  abbrev setup_vars :
+      Variants → List ℕ → State → Option (List (List (ScalarKind × ℕ)) × List ℕ × State)
+  setup_vars no_vars c s = some ([], c, s)
+  setup_vars (cons_var vs rest) c s = do
+    (fs, c1, s1) ← setup_fields (locs_to_list vs) c s
+    (fss, c2, s2) ← setup_vars rest c1 s1
+    some (fs ∷ fss, c2, s2)
+
+  abbrev mutual
+    setup_loc : Location → List ℕ → State → Option (SlotShape × List ℕ × State)
+    setup_loc empty claimed state = some (s_empty, claimed, state)
+    setup_loc (register kind r) claimed state = do
+      (reg, next_c, after) ← alloc_slot kind (some (register kind r)) claimed state
+      some (s_reg kind reg, next_c, after)
+    setup_loc (aggregate v fields) claimed state = do
+      (shapes, next_c, after) ← setup_locs fields claimed state
+      some (s_agg v shapes, next_c, after)
+    setup_loc (tagged ty tag_reg variants) claimed state = do
+      (t_reg, c1, s1) ← alloc_slot (k_int u32) (some (register (k_int u32) tag_reg)) claimed state
+      (vshapes, c2, s2) ← setup_vars variants c1 s1
+      some (s_tag ty t_reg vshapes, c2, s2)
+    setup_loc other claimed state = do
+      (reg, next_c, after) ← alloc_slot k_bool (some other) claimed state
+      some (s_reg k_bool reg, next_c, after)
+
+    setup_locs : Locations → List ℕ → State → Option (SlotShapes × List ℕ × State)
+    setup_locs no_locs c s = some (no_shapes, c, s)
+    setup_locs (cons_loc f rest) c s = do
+      (sh, c1, s1) ← setup_loc f c s
+      (shs, c2, s2) ← setup_locs rest c1 s1
+      some (cons_shape sh shs, c2, s2)
+
+  abbrev upgrade_enum : Local → State → Option State
+  upgrade_enum id state = do
+    ty ← get_elem? types id
+    c ← concrete state.context ty
+    variants ← variants_of state.context.declarations c
+    _ ← only_if (ltb 1 (length variants)) tt
+    loc ← state.locals id
+    elim loc [
+      | tagged _ _ _ ↦ some state
+      | aggregate v fields ↦ do
+        (t_reg, s1) ← fresh state
+        s2 ← load_const s1 (k_int u32) t_reg v
+        (all_vars, s3) ← init_variants v 0 variants (locs_to_list fields) s2
+        some (record s3 { locals = update s3.locals id (tagged c t_reg (list_to_vars all_vars)) })
+      | _ ↦ none
+    ]
+    where
+      init_fields : Bool → List Concrete → List Location → State → Option (List Location × State)
+      init_fields _ [] _ s = some ([], s)
+      init_fields true (_ ∷ fts) (fl ∷ fls) s = do
+        (tail, s1) ← init_fields true fts fls s
+        some (fl ∷ tail, s1)
+      init_fields false (ft ∷ fts) _ s = do
+        fk ← kind_of_concrete ft
+        (r, s1) ← fresh s
+        s2 ← load_const s1 fk r 0
+        (tail, s3) ← init_fields false fts [] s2
+        some (register fk r ∷ tail, s3)
+      init_fields _ _ _ _ = none
+
+      init_variants :
+          ℕ
+          → ℕ
+          → List (List Concrete)
+          → List Location
+          → State
+          → Option (List (List Location) × State)
+      init_variants _ _ [] _ s = some ([], s)
+      init_variants active_v idx (v ∷ vs) active_fields s = do
+        (fs, s1) ← init_fields (eqb idx active_v) v active_fields s
+        (rest, s2) ← init_variants active_v (suc idx) vs active_fields s1
+        some (fs ∷ rest, s2)
+
+  abbrev setup_slots : List Local → List ℕ → State → Option (List (Local × SlotShape) × State)
+  setup_slots [] _ state = some ([], state)
+  setup_slots (id ∷ rest) claimed state = do
+    upgraded ← elim (upgrade_enum id state) [ some s ↦ some s | none ↦ some state ]
+    loc ← upgraded.locals id
+    (shape, next_c, after) ← setup_loc loc claimed upgraded
+    let updated = record after { locals = update after.locals id (slot_to_loc shape) }
+    (tail, last) ← setup_slots rest next_c updated
+    some ((id, shape) ∷ tail, last)
+
+  abbrev collect_scalar : ℕ → Location → State → Option (List (ℕ × ℕ) × State)
+  collect_scalar dest (register _ r) state = some ([ (dest, r) ], state)
+  collect_scalar dest other state = do
+    (reg, alloc) ← fresh state
+    moved ← materialize_into alloc reg other
+    some ([ (dest, reg) ], moved)
+
+  abbrev collect_active_fields :
+      List (ScalarKind × ℕ) → List Location → State → Option (List (ℕ × ℕ) × State)
+  collect_active_fields [] [] s = some ([], s)
+  collect_active_fields ((_, d) ∷ ds) (fl ∷ fls) s = do
+    (cs1, s1) ← collect_scalar d fl s
+    (cs2, s2) ← collect_active_fields ds fls s1
+    some (cs1 ++ cs2, s2)
+  collect_active_fields _ _ _ = none
+
+  abbrev collect_active_vars :
+      ℕ → ℕ → List (List (ScalarKind × ℕ)) → List Location → State → Option (List (ℕ × ℕ) × State)
+  collect_active_vars _ _ [] _ s = some ([], s)
+  collect_active_vars own idx (vs ∷ vss) fls s = do
+    (c1, s1) ← cond (eqb idx own) (collect_active_fields vs fls s) (some ([], s))
+    (c2, s2) ← collect_active_vars own (suc idx) vss fls s1
+    some (c1 ++ c2, s2)
+
+  abbrev collect_tagged_fields :
+      List (ScalarKind × ℕ) → List Location → State → Option (List (ℕ × ℕ) × State)
+  collect_tagged_fields [] [] s = some ([], s)
+  collect_tagged_fields ((_, d) ∷ ds) (register _ r ∷ rs) s = do
+    (rest, s1) ← collect_tagged_fields ds rs s
+    some ((d, r) ∷ rest, s1)
+  collect_tagged_fields _ _ _ = none
+
+  abbrev collect_vars :
+      List (List (ScalarKind × ℕ)) → List (List Location) → State → Option (List (ℕ × ℕ) × State)
+  collect_vars [] [] s = some ([], s)
+  collect_vars (ds ∷ dss) (rs ∷ rss) s = do
+    (c1, s1) ← collect_tagged_fields ds rs s
+    (c2, s2) ← collect_vars dss rss s1
+    some (c1 ++ c2, s2)
+  collect_vars _ _ _ = none
+
+  abbrev mutual
+    collect_loc : SlotShape → Location → State → Option (List (ℕ × ℕ) × State)
+    collect_loc s_empty empty state = some ([], state)
+    collect_loc (s_reg _ dest) other state = collect_scalar dest other state
+    collect_loc (s_agg v shapes) (aggregate own fields) state = do
+      _ ← only_if (eqb v own) tt
+      collect_locs shapes fields state
+    collect_loc (s_tag _ dest_tag vshapes) (aggregate own fields) state = do
+      (tmp_t, s1) ← fresh state
+      s2 ← load_const s1 (k_int u32) tmp_t own
+      (field_copies, s3) ← collect_active_vars own 0 vshapes (locs_to_list fields) s2
+      some ((dest_tag, tmp_t) ∷ field_copies, s3)
+    collect_loc (s_tag _ dest_tag vshapes) (tagged _ src_tag variants) state = do
+      (cs, s1) ← collect_vars vshapes (vars_to_list variants) state
+      some ((dest_tag, src_tag) ∷ cs, s1)
+    collect_loc _ _ _ = none
+
+    collect_locs : SlotShapes → Locations → State → Option (List (ℕ × ℕ) × State)
+    collect_locs no_shapes no_locs s = some ([], s)
+    collect_locs (cons_shape sh shs) (cons_loc fl fls) s = do
+      (cs1, s1) ← collect_loc sh fl s
+      (cs2, s2) ← collect_locs shs fls s1
+      some (cs1 ++ cs2, s2)
+    collect_locs _ _ _ = none
+
+  abbrev collect_copies : List (Local × SlotShape) → State → Option (List (ℕ × ℕ) × State)
+  collect_copies [] state = some ([], state)
+  collect_copies ((id, shape) ∷ rest) state = do
+    loc ← state.locals id
+    (cs, after) ← collect_loc shape loc state
+    (tail, last) ← collect_copies rest after
+    some (cs ++ tail, last)
+
+  abbrev restore_slots :
+      List (Local × SlotShape) → (Local → Option Location) → Local → Option Location
+  restore_slots [] base = base
+  restore_slots ((id, shape) ∷ rest) base = update (restore_slots rest base) id (slot_to_loc shape)
+
+  abbrev lower_keys : ScalarKind → ℕ → List ℕ → Continuation → Continuation → Continuation
+  lower_keys _ _ [] _ fallback = fallback
+  lower_keys kind reg (key ∷ keys) on_hit fallback = λ state. do
+    (k_reg, alloc) ← elim (eqb key 0 && not (kind_is_signed kind)) [
+      | true ↦ some (31, state)
+      | false ↦ do (r, s1) ← fresh state; s2 ← load_const s1 kind r key; some (r, s2)
+    ]
+    choose_test kind eq reg k_reg on_hit (lower_keys kind reg keys on_hit fallback) alloc
+
+  abbrev mutual
+    lower_arms :
+        ScalarKind
+        → ℕ
+        → Arms
+        → (Local → Bool)
+        → (ℕ → Local → Bool)
+        → Continuation
+        → (ℕ → Continuation)
+        → Continuation
+    lower_arms _ _ (otherwise body) live_next live_leave next leave =
+        lower body live_next live_leave next leave
+    lower_arms kind reg (arm keys body rest) live_next live_leave next leave =
+        lower_keys kind reg keys (lower body live_next live_leave next leave)
+          (lower_arms kind reg rest live_next live_leave next leave)
+
+    lower :
+        Body
+        → (Local → Bool)
+        → (ℕ → Local → Bool)
+        → Continuation
+        → (ℕ → Continuation)
+        → Continuation
+    lower skip _ _ next _ = next
+    lower (first ⨾ rest) live_next live_leave next leave =
+        let after_first = live_body rest live_next live_leave in
+        step first after_first live_leave (lower rest live_next live_leave next leave) leave
+
+    step :
+        Statement
+        → (Local → Bool)
+        → (ℕ → Local → Bool)
+        → Continuation
+        → (ℕ → Continuation)
+        → Continuation
+    step (block body) live_next live_leave next leave =
+        lower body live_next (elim [ zero ↦ live_next | suc depth ↦ live_leave depth ]) next
+          (elim [ zero ↦ next | suc depth ↦ leave depth ])
+    step (Statement.loop body) _ live_leave _ leave = λ state. do
+      let header_live = live_stmt (Statement.loop body) (λ _. false) live_leave
+      let written = writes_body body
+      let unmodified = without (λ id. not (header_live id) || written id) all_locals
+      let modified = without (λ id. not (header_live id) || not (written id)) all_locals
+      let pruned = reclaim header_live state
+      let reserved =
+          without (λ r. any (eqb r) pool && not (used_in pruned.locals unmodified r))
+            (count_from 0 31)
+      (slots, ready) ← setup_slots modified reserved pruned
+      let header_state = reclaim header_live ready
+      let header_locals = header_state.locals
+      let header_free = header_state.free
+      let header_offset = cur_off ready
+      let scratch_of : List (ℕ × ℕ) → List ℕ = λ copies.
+          without
+            (λ r.
+              any (λ pair. eqb pair.0 r || eqb pair.1 r) copies
+              || used_in header_locals unmodified r)
+            (cond state.framed (state.scratch ++ pool) pool)
+      let run_once : Continuation → (ℕ → Continuation) → Continuation =
+          lower body header_live (elim [ zero ↦ header_live | suc depth ↦ live_leave depth ])
+      let back_edge : Continuation = λ after. do
+        (copies, moved) ← collect_copies slots (reclaim header_live after)
+        moves ← Arm64.parallel true (scratch_of copies) copies
+        let body_chunks = append_code moved moves
+        let at = moved.offset + chunks_len body_chunks
+        let pad = cond (eqb at header_offset) (Arm64.move false 0 0) []
+        jump ← Arm64.back (at + length pad - header_offset)
+        some (append_code (record moved { chunks = body_chunks }) (pad ++ jump), "λ _. refl",
+            moved.budget, moved.used_getpid, moved.used_syscall)
+      let step_proof : State → Option State = λ after. do
+        rest_budget ← elim after.budget [ zero ↦ none | suc n ↦ some n ]
+        (copies, moved) ← collect_copies slots (reclaim header_live after)
+        some (record moved {
+          locals = restore_slots slots header_locals;
+          free = header_free;
+          hints = map (λ h. Word.parallel h copies) moved.hints;
+          consts = parallel_consts moved.consts copies;
+          budget = rest_budget;
+        })
+      elim state.emit [
+        | false ↦ unroll 64 run_once step_proof leave header_state
+        | true ↦ do
+          let code_header = record header_state {
+            offset = header_offset;
+            chunks = [];
+            hints = none;
+            consts = λ _. none;
+            emit = true;
+            in_loop = true;
+          }
+          (loop_chunks, _, _, lg, lsc) ←
+              run_once back_edge (elim [ zero ↦ back_edge | suc depth ↦ leave depth ]) code_header
+          (proof, final_budget) ← elim header_state.hints [
+            | none ↦ some ("λ _. refl", header_state.budget)
+            | some _ ↦ do
+              (_, text, left, _, _) ←
+                  unroll 64 run_once step_proof leave (record header_state { emit = false })
+              some (text, left)
+          ]
+          some (ready.chunks ++ loop_chunks, proof, final_budget, lg, lsc)
+      ]
+    step (exit depth) _ _ _ leave = leave depth
+    step (assign id source) live_next _ next _ =
+        λ state. do after ← assign_local state id source; next (reclaim live_next after)
+    step (Statement.cond source when_true when_false) live_next live_leave next leave = λ state. do
+      (predicate, after) ← locate state source
+      choose predicate (lower when_true live_next live_leave next leave)
+          (lower when_false live_next live_leave next leave) after
+    step (switch source arms) live_next live_leave next leave = λ state. do
+      (kind, reg, after) ← ensure_reg state source
+      lower_arms kind reg arms live_next live_leave next leave after
+    step (Statement.call dest (function id generic_args) args) live_next _ next _ = λ state.
+        invoke id generic_args args
+          (λ result after. next (
+            reclaim live_next (record after {
+              locals = update state.locals dest result;
+              free = without (uses result) state.free;
+            })))
+          state
+    step (return source) _ _ _ _ =
+        λ state. do (value, after) ← locate state source; return_to value after
+    step unreachable _ _ _ _ = λ state. elim state.hints [
+      | none ↦
+          cond state.emit
+            (some (append_code state [ 0, 0, 0, 0 ], "⊥", state.budget, state.used_getpid,
+              state.used_syscall))
+            none
+      | some _ ↦ none
+    ]
+    step _ _ _ _ _ = λ _. none
+
+abbrev resolve_args : Context → List GenericArg → Option (List Concrete)
+resolve_args ctx =
+    traverse λ arg. elim arg [ GenericArg.known idx ↦ lookup ctx.environment idx | _ ↦ none ]
+
+abbrev inline :
+    Program
+    → ℕ
+    → List FunctionId
+    → Function
+    → List Concrete
+    → List ℕ
+    → (Location → Continuation)
+    → Continuation
+inline _ zero _ _ _ _ _ _ = none
+inline program (suc depth) active f generic_args pool return_to state = do
+  env ← instantiate program.declarations f.generics generic_args
+  let callee_ctx : Context = record { declarations = program.declarations; environment = env }
+  let invoke : Call = λ id gargs args resume caller. do
+    _ ← only_if (not (any (eqb id) active)) tt
+    callee ← program.functions id
+    concrete_args ← resolve_args caller.context gargs
+    _ ← only_if (eqb (length callee.parameters) (length args)) tt
+    (values, after) ← arguments caller args
+    inline program depth (id ∷ active) callee concrete_args after.free resume
+        (record after { locals = get_elem? values })
+  let saved_ctx = state.context
+  let restore_return : Location → Continuation =
+      λ result after. return_to result (record after { context = saved_ctx })
+  lower (local_types f) pool invoke restore_return f.body (λ _. false) (λ _ _. false) (λ _. none)
+      (λ _ _. none) (record state { context = callee_ctx })
+
+abbrev emit_ret_reg : ScalarKind → ℕ → Continuation
+emit_ret_reg kind reg after =
+    let wide = kind_is_wide kind in
+    let move = cond (eqb reg 0) [] (Arm64.move wide 0 reg) in
+    let proof : String = elim after.hints [
+      | none ↦ "λ _. refl"
+      | some h ↦ Word.proof h (some (kind, reg))
+    ] in
+    some (append_code after (move ++ Arm64.ret), proof, after.budget, after.used_getpid,
+      after.used_syscall)
+
+abbrev emit_ret : Location → Continuation
+emit_ret empty after =
+    let proof : String = elim after.hints [ none ↦ "λ _. refl" | some h ↦ Word.proof h none ] in
+    some (append_code after Arm64.ret, proof, after.budget, after.used_getpid, after.used_syscall)
+emit_ret (register kind reg) after = emit_ret_reg kind reg after
+emit_ret other after = do
+  (reg, alloc) ← fresh after
+  moved ← materialize_into alloc reg other
+  emit_ret_reg k_bool reg moved
+
+abbrev emit_framed_ret_reg : ScalarKind → ℕ → Continuation
+emit_framed_ret_reg _ reg after = do
+  let move = cond (eqb reg 0) [] (Arm64.move false 0 reg)
+  let after_move = record after { chunks = append_code after move }
+  let at = cur_off after_move
+  let jump =
+      cond (eqb at after.epilogue_off) []
+        (elim (Arm64.forward (after.epilogue_off - (at + 4))) [ some bs ↦ bs | none ↦ [] ])
+  let proof : String = elim after.hints [
+    | none ↦ "check"
+    | some h ↦
+        after.seg_prefix
+        +++ "RattleApple.finish_symbolic_main"
+        +++ after.call_prefix
+        +++ " ("
+        +++ Word.framed_proof h reg
+        +++ ")"
+        +++ close_parens after.seg_closers
+  ]
+  some (append_code after_move jump, proof, after.budget, after.used_getpid, after.used_syscall)
+
+abbrev emit_framed_ret : Location → Continuation
+emit_framed_ret (register kind reg) after = emit_framed_ret_reg kind reg after
+emit_framed_ret other after = do
+  (reg, alloc) ← fresh after
+  moved ← materialize_into alloc reg other
+  emit_framed_ret_reg (k_int u8) reg moved
+
+abbrev init_param_locals : List ScalarKind → Local → Option Location
+init_param_locals params i = map (λ k. register k i) (get_elem? params i)
+
+pub compile_export : Program → ℕ → FunctionId → Option ExportResult
+compile_export program depth entry = do
+  f ← program.functions entry
+  (params, result) ← export_kinds f
+  let count = length params
+  let empty_ctx : Context = record { declarations = program.declarations; environment = [] }
+  let try_run : Bool → Option (List Chunk × String) = λ exhaustive. do
+    let hints = only_if (not exhaustive) (Word.start_params params)
+    (chunks, proof, _, used_pid, used_sc) ←
+        inline program depth [ entry ] f [] (count_from 0 16) emit_ret (record {
+          context = empty_ctx;
+          statics = [];
+          rodata_off = 0;
+          framed = false;
+          epilogue_off = 0;
+          exhaustive = exhaustive;
+          locals = init_param_locals params;
+          free = count_from count (16 - count);
+          scratch = [];
+          offset = cond exhaustive 4 0;
+          chunks = cond exhaustive [ raw (Arm64.move false 0 0) ] [];
+          imports = [];
+          hints = hints;
+          consts = λ _. none;
+          emit = true;
+          budget = 64;
+          used_getpid = false;
+          used_syscall = false;
+          pid_count = 0;
+          write_count = 0;
+          close_count = 0;
+          in_loop = false;
+          call_prefix = "";
+          seg_prefix = "";
+          seg_closers = 0;
+        })
+    _ ← only_if (not used_pid && not used_sc) tt
+    some (chunks, elim hints [ none ↦ "(refl, " +++ proof +++ ")" | some _ ↦ Word.prefix proof ])
+  elim (try_run false) [
+    | some (chunks, proof) ↦ some (record {
+      params = params;
+      result = result;
+      code = flatten_chunks chunks;
+      hint = proof;
+      exhaustive = false;
+    })
+    | none ↦ elim params [
+      | [ k_int u8 ] ↦ elim result [
+        | some (k_int u8) ↦ do
+          (chunks, proof) ← try_run true
+          some (record {
+            params = [ k_int u8 ];
+            result = some (k_int u8);
+            code = flatten_chunks chunks;
+            hint = proof;
+            exhaustive = true;
+          })
+        | _ ↦ none
+      ]
+      | [ k_int i8 ] ↦ elim result [
+        | some (k_int i8) ↦ do
+          (chunks, proof) ← try_run true
+          some (record {
+            params = [ k_int i8 ];
+            result = some (k_int i8);
+            code = flatten_chunks chunks;
+            hint = proof;
+            exhaustive = true;
+          })
+        | _ ↦ none
+      ]
+      | _ ↦ none
+    ]
+  ]
+
+pub compile_main : String → Program → ℕ → FunctionId → Option MainEmission
+compile_main dst_name program depth entry = do
+  f ← program.functions entry
+  _ ← elim f.parameters [ [] ↦ some tt | _ ↦ none ]
+  _ ← elim f.result [ int u8 ↦ some tt | _ ↦ none ]
+  (table, rodata) ← extract_rodata program
+  let empty_ctx : Context = record { declarations = program.declarations; environment = [] }
+  let try_leaf : Option MainEmission = do
+    _ ← elim program.statics [ [] ↦ some tt | _ ↦ none ]
+    (chunks, proof, _, used_pid, used_sc) ←
+        inline program depth [ entry ] f [] (count_from 0 16) emit_ret (record {
+          context = empty_ctx;
+          statics = [];
+          rodata_off = 0;
+          framed = false;
+          epilogue_off = 0;
+          exhaustive = false;
+          locals = λ _. none;
+          free = count_from 0 16;
+          scratch = [];
+          offset = 0;
+          chunks = [];
+          imports = [];
+          hints = some Word.empty_hints;
+          consts = λ _. none;
+          emit = true;
+          budget = 64;
+          used_getpid = false;
+          used_syscall = false;
+          pid_count = 0;
+          write_count = 0;
+          close_count = 0;
+          in_loop = false;
+          call_prefix = "";
+          seg_prefix = "";
+          seg_closers = 0;
+        })
+    _ ← only_if (not used_pid && not used_sc) tt
+    some (leaf_main (flatten_chunks chunks) (Word.prefix proof))
+  elim try_leaf [
+    | some leaf ↦ some leaf
+    | none ↦ do
+      let run_pass : ℕ → Option Hints → Option (List Chunk × String × Bool) = λ epi hints. do
+        let ro_off = epi + Frame.epilogue_size
+        let start_state : State = record {
+          context = empty_ctx;
+          statics = table;
+          rodata_off = ro_off;
+          framed = true;
+          epilogue_off = epi;
+          exhaustive = false;
+          locals = λ _. none;
+          free = count_from 19 10;
+          scratch = count_from 8 8;
+          offset = Frame.prologue_size;
+          chunks = [];
+          imports = [];
+          hints = hints;
+          consts = λ _. none;
+          emit = true;
+          budget = 64;
+          used_getpid = false;
+          used_syscall = false;
+          pid_count = 0;
+          write_count = 0;
+          close_count = 0;
+          in_loop = false;
+          call_prefix = " " +++ dst_name +++ " mir";
+          seg_prefix = "";
+          seg_closers = 0;
+        }
+        (body_chunks, proof, _, used_pid, _) ←
+            inline program depth [ entry ] f [] (count_from 19 10) emit_framed_ret start_state
+        some (body_chunks, proof, used_pid)
+      (pass1, _, _) ← run_pass (2 ^ 19) none
+      let exact_epi = Frame.prologue_size + chunks_len pass1
+      _ ← only_if (eqb (exact_epi % 4) 0) tt
+      (pass2, _, used_pid) ← run_pass exact_epi none
+      _ ← only_if (eqb (Frame.prologue_size + chunks_len pass2) exact_epi) tt
+      let all_chunks = (raw Frame.prologue_bytes ∷ pass2) ++ [ raw Frame.epilogue_bytes ]
+      let imports = collect_imports pass2 []
+      hint ← elim used_pid [
+        | false ↦ some "check"
+        | true ↦ do (_, proof, _) ← run_pass exact_epi (some Word.empty_hints); some proof
+      ]
+      some (framed_main all_chunks rodata exact_epi imports hint)
+  ]
+  where
+    collect_imports : List Chunk → List String → List String
+    collect_imports [] acc = acc
+    collect_imports (raw _ ∷ rest) acc = collect_imports rest acc
+    collect_imports (call_stub name ∷ rest) acc = collect_imports rest (add_import name acc)

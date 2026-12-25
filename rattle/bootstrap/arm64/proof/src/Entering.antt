@@ -1,0 +1,1362 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The arm64 frame is built only after both unsigned stack checks pass.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Signature, by_address, bytes_from, in_word, next_word, signature_by, type_of, word_bytes,
+    word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size, word_bytes-load
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers, all_write, exec_instr, read_sp, write_xzr
+from RattleArm64.Syntax use add_sub_imm, load_store_pair, pair_offset
+from RattleArm64.Words use trunc
+from RattleDenotation.Context use Context, have_types
+from RattleDenotation.Denotation use
+    aborting, check_result, context_of, goes_on, or_fault, reserving, run_body, run_function
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Operations use Invocation, Room, call, for_frame, for_tables, reserve
+use RattleDenotation.Program as Mir
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Frames use frames_after
+from RattleFunction.Function use
+    BothMoved, CallSite, CallsThen, Implements, IsExit, IsOwnEntry, Simulation, routine_of
+from RattleFunction.Operations use at_builtin, resumed
+from RattleFunction.Processor use Cpu, function, overflow, program_in
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Compose use reaches_then
+from RattleFunction.Proofs.Frame use frame_after_writes, frame_at_start, is_spill
+from RattleFunction.Simulation use
+    Reaches, State, aborts, after_instruction, arrives, assumes, by_step, faults, plain_rights
+from RattleInstances.Program use or_instance
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Proofs.Bytes use same_type_iff
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Syntax use Function, FunctionId, local_types, stack_overflow, type_overflow
+from RattleLanguage.Types use same_type
+from RattleLanguage.Value use Callee, Value
+from RattleLemmas.Proofs.Quantifiers use All-Contains, All_of_all
+from RattleMachine.Machine use runs_out
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMini.Code use is_valid, nothing, size_of, ◌++◌
+from RattleMini.Control use plan_for
+from RattleMini.Frames use Home, first_home, image_depth, result_depth, spare_depth, temporary_bytes
+from RattleMini.Item use function_item
+from RattleMini.Linker.Directory use Entry, places
+from RattleMini.Statements.Calls use incoming, is_word, or_invalid, receive, receive_all
+use RattleMini.Words as Words
+from RattleMini.Words use Command, Word, below, skip, ◌⨾◌
+from RattleMiniArm64.A64 use r_fp, r_limit, r_sp
+from RattleMiniArm64.Code use emit, mov_to_sp, scratch0, scratch1, store_below
+from RattleMiniArm64.Commands use command_code
+from RattleMiniArm64.Control use compiled, function_code, or_stub, run_body as compile_body
+from RattleMiniArm64.Statements.Calls use
+    link_frame, open_frame, prologue, r_lr, r_xr, spill_registers, stack_guard, stub
+from RattleMiniArm64Proof.A64.State use WordsWellFormed, all_write_of_in, wf_after_keep_gpr
+from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
+from RattleMiniArm64Proof.Control use RunsBody, Stop, body_runs, resume, supports_body
+from RattleMiniArm64Proof.Decode use rt_add_sub_imm
+from RattleMiniArm64Proof.Host use
+    HasArgumentArm64, HasArgumentsArm64, Host, IsStartArm64, Linkage, arguments_end_arm64, mini_abi,
+    slot_word_arm64
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, HasRegisters, HasValue, HoldsAt, IsFrame, IsLaidOut,
+    PreparedFunction, Ready, command_finishes, compiled_body, encoding_in, entry_cpu, frame_pointer,
+    initial_scope, is_ordered, is_temporary, stack_pointer, the_start
+from RattleMiniArm64Proof.Linker use
+    Loaded, base, cpu, function_entry, function_placed, host, image, runtime_linked, with_tables
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, first_arm64, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
+    size_of_store_below_mod4, split_arm64, valid_code
+from RattleMiniArm64Proof.Returning use finish
+from RattleMiniArm64Proof.Simple use
+    access, after_assignment, bounds, faulted, home_is, home_size, on_arm64, scene
+from RattleMiniArm64Proof.Stack use
+    Guarded, OverflowLinked, guard_aligned, guard_runs, image_aligned, relative_address, stub_runs
+from RattleMiniArm64Proof.Step use
+    Runs, mov_reg_runs, runs_nothing, same_meta_trans, step_det, store_below_runs,
+    write_le_eq_stored
+from RattleMiniArm64Proof.TargetBridge use as_x86, size_as_x86
+from RattleMiniProof.Activation.Changes use same_load
+from RattleMiniProof.Control.Entering.Slots use
+    argument_at, passing_of, same_count, taken_at, takes_all, typed_at, word_is_small
+from RattleMiniProof.Host use HasTables, signature_for
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Link.Directory use placed_is_listed
+from RattleMiniProof.Link.Entries use all_entries
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value as value_of
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-nothing
+from RattleMiniProof.Machine.Scene use Is
+from RattleMiniProof.Objects.Building use copy_copies
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type, same_passing, size_of_value
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, []
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+link_aligned : size_of link_frame % 4 ≡ 0
+unfolding link_frame
+link_aligned = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (size_of_emit_mod4 _)))
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev processor : RattleFunction.Processor.Processor
+  processor = arm64 (mini_abi image_base this.host.places)
+
+  -- At entry no MIR block occupies this part of the stack.
+  private_slot : (a : ℕ)
+      → this.host.setting.stack.start ≤ a
+      → a < (the_start this).top
+      → is_private this.host.setting this.start.memory a ≡ true
+  private_slot a lo hi =
+      is_spill
+        (frame_at_start {start = the_start this} {Describes = Described this}
+          this.is_entry.is_call.in_sync)
+        this.is_valid a hi (grind_qf only (lo, hi, (is_ordered this).is_inside))
+        λ _ _ never. absurd (cc only never)
+
+  can_save : (cur : State processor)
+      → cur.memory ≡ this.start.memory
+      → (addr : ℕ) → stack_pointer this ≤ addr
+      → addr + 8 ≤ frame_pointer this + 16
+      → all_write (plain_rights processor this.host.setting cur) addr 8 ≡ true
+  can_save cur memory addr lo hi =
+      all_write_of_in {abi = mini_abi image_base this.host.places} {setting = this.host.setting}
+        {now = cur} addr 8
+        λ a before after.
+          let order = is_ordered this in
+          let hidden =
+            private_slot a (omega only (order.has_reserve, lo, before))
+              (omega only (after, hi, order.has_return)) in
+          grind_qf only (hidden, memory)
+
+  record Linked (s : Cpu Registers) : Type 0 where
+    registers : HasRegisters this s
+    incoming : (i : ℕ) → i ≤ r_xr → s.registers.x i ≡ (entry_cpu this).registers.x i
+    keeps : (a : ℕ)
+        → (a + first_home < frame_pointer this) ⊎ (frame_pointer this + 16 ≤ a)
+        → s.bytes a ≡ this.start.cpu.bytes a
+    saves_fp : load 8 (frame_pointer this) s.bytes ≡ (entry_cpu this).registers.x r_fp
+    saves_lr : load 8 (frame_pointer this + 8) s.bytes ≡ (entry_cpu this).registers.x r_lr
+
+  link_runs : {goal : GoalArm64 this} (pc : ℕ) (cur : State processor)
+      → cur.memory ≡ this.start.memory
+      → Guarded this.prepared.plan (entry_cpu this) cur.cpu
+      → AtArm64 this.host.setting.image link_frame pc
+      → Runs {setting = this.host.setting} {Goal = goal} link_frame pc cur Linked
+  unfolding link_frame
+  link_runs pc cur memory ready placed at_pc next =
+      let entry = (entry_cpu this).registers in
+      let fp = frame_pointer this in
+      let sp = stack_pointer this in
+      let order = is_ordered this in
+      let old_fp = entry.x r_fp in
+      let lr = entry.x r_lr in
+      let i1 = add_sub_imm 1 1 0 0 16 r_sp scratch1 in
+      let pair = load_store_pair false false false 8 pair_offset 0 scratch1 r_fp r_lr in
+      let (p1, r1) = split_arm64 (emit i1) _ (size_of_emit_mod4 i1) placed in
+      let (p2, r2) = split_arm64 (mov_to_sp scratch0) _ (size_of_emit_mod4 _) r1 in
+      let (p3, p4) = split_arm64 (emit pair) _ (size_of_emit_mod4 pair) r2 in
+      let a1 = past (emit i1) pc in
+      let a2 = past (mov_to_sp scratch0) a1 in
+      let a3 = past (emit pair) a2 in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_xzr true scratch1 fp cur.cpu.registers) { pc = a1 };
+      } in
+      let c2 : Cpu Registers = record c1 { registers.pc = a2; registers.sp = sp } in
+      let first = stored 8 fp old_fp cur.cpu.bytes in
+      let saved = stored 8 (fp + 8) lr first in
+      let c3 : Cpu Registers = record c2 { registers.pc = a3; bytes = saved } in
+      let st1 = after_instruction processor this.host.setting cur c1 in
+      let st2 = after_instruction processor this.host.setting st1 c2 in
+      let st3 = after_instruction processor this.host.setting st2 c3 in
+      let ok1 : exec_instr (plain_rights processor this.host.setting cur) i1 cur.cpu ≡ some c1 =
+        grind_qf only (ready.sp, at_pc, order.has_plan, order.has_frame, order.is_low,
+          ready.words.1, size_of_emit_valid _ p1.placed.is_valid, ends_low_arm64 p1) in
+      let i2 = add_sub_imm 1 0 0 0 0 scratch0 r_sp in
+      let ok2 : exec_instr (plain_rights processor this.host.setting st1) i2 c1 ≡ some c2 =
+        grind_qf only (ready.new_sp, order.has_frame, order.is_low,
+          size_of_emit_valid _ p2.placed.is_valid, ends_low_arm64 p2) in
+      let below : sp ≤ fp = omega only order.has_frame in
+      let write_fp = can_save st2 memory fp below (omega only) in
+      let write_lr = can_save st2 memory (fp + 8) (omega only below) (omega only) in
+      let wf = this.is_entry.is_call.passes.words in
+      let ok3 : exec_instr (plain_rights processor this.host.setting st2) pair c2 ≡ some c3 =
+        grind_qf only (write_fp, write_lr, order.is_low, ready.x r_fp omega omega,
+          ready.x r_lr omega omega, wf.0 r_fp omega, wf.0 r_lr omega,
+          write_le_eq_stored 8 old_fp fp cur.cpu.bytes, write_le_eq_stored 8 lr (fp + 8) first,
+          size_of_emit_valid _ p3.placed.is_valid, ends_low_arm64 p3) in
+      step_det i1 i1 pc cur c1 p1 (rt_add_sub_imm 1 1 0 0 16 r_sp scratch1) (λ _ f. f) ok1 at_pc
+        (step_det i2 i2 a1 st1 c2 p2 (rt_add_sub_imm 1 0 0 0 0 scratch0 r_sp) (λ _ f. f) ok2 refl
+          (step_det pair pair a2 st2 c3 p3 (λ w enc. rw (← some-injective _ w enc) (omega, refl))
+            (λ _ f. f) ok3 refl
+            (mov_reg_runs r_fp scratch1 a3 st3 omega omega p4 refl λ later meta p (bytes, regs).
+              let fp_write = stored_writes 8 fp old_fp cur.cpu.bytes in
+              let lr_write = stored_writes 8 (fp + 8) lr first in
+              next later
+                (record {
+                  thread = meta.thread;
+                  memory = meta.memory;
+                  frames = meta.frames;
+                  touched = meta.touched;
+                  steps = meta.steps;
+                  tables = meta.tables;
+                })
+                (p ∙ sym (past-join _ _ pc ∙ past-join _ _ _ ∙ past-join _ _ _))
+                (record {
+                  registers = record {
+                    words = (λ i lt. grind_qf only (regs, ready.words.0 i lt),
+                        grind_qf only (regs, below, order.is_low));
+                    sp = grind_qf only regs;
+                    fp = grind_qf only (regs, order.is_low);
+                    saved_gpr = λ i lo hi.
+                        grind_qf only (regs, lo, hi, ready.x i (omega only lo) (omega only lo));
+                    saved_simd = λ i _ _. grind_qf only (regs, ready.v);
+                    tpidrro = grind_qf only (regs, ready.tp);
+                  };
+                  incoming = λ i low.
+                      grind_qf only (regs, low, ready.x i (omega only low) (omega only low));
+                  keeps = λ a outside.
+                      ap (λ bs. bs a) bytes
+                      ∙ lr_write.keeps a (omega only outside)
+                      ∙ fp_write.keeps a (omega only outside)
+                      ∙ ap (λ bs. bs a) ready.bytes;
+                  saves_fp =
+                      ap (load 8 fp) bytes
+                      ∙ same_load 8 fp saved first (λ a _ hi. lr_write.keeps a (omega only hi))
+                      ∙ load-stored 8 fp old_fp cur.cpu.bytes
+                      ∙ mod-eq_of_lt (wf.0 r_fp omega);
+                  saves_lr =
+                      ap (load 8 (fp + 8)) bytes
+                      ∙ load-stored 8 (fp + 8) lr first
+                      ∙ mod-eq_of_lt (wf.0 r_lr omega);
+                }))))
+
+  -- The next instructions can change X16, X17 and the slots below X29.
+  linked_after : {s t : Cpu Registers}
+      → Linked s
+      → WordsWellFormed t.registers
+      → t.registers.sp ≡ s.registers.sp
+      → ((i : ℕ) → i ≢ scratch0 → i ≢ scratch1 → t.registers.x i ≡ s.registers.x i)
+      → t.registers.v ≡ s.registers.v
+      → t.registers.tpidrro ≡ s.registers.tpidrro
+      → ((a : ℕ)
+          → (a + first_home < frame_pointer this) ⊎ (frame_pointer this ≤ a)
+          → t.bytes a ≡ s.bytes a)
+      → Linked t
+  linked_after {s} {t} was words sp x v tp same =
+      let fp = frame_pointer this in
+      record {
+        registers = record {
+          words = words;
+          sp = sp ∙ was.registers.sp;
+          fp = x r_fp omega omega ∙ was.registers.fp;
+          saved_gpr =
+              λ i lo hi. x i (omega only lo) (omega only lo) ∙ was.registers.saved_gpr i lo hi;
+          saved_simd = λ i lo hi. ap (λ f. f i % 2 ^ 64) v ∙ was.registers.saved_simd i lo hi;
+          tpidrro = tp ∙ was.registers.tpidrro;
+        };
+        incoming = λ i lo. x i (omega only lo) (omega only lo) ∙ was.incoming i lo;
+        keeps = λ a outside. same a (omega only outside) ∙ was.keeps a outside;
+        saves_fp = same_load 8 fp t.bytes s.bytes (λ a lo _. same a (inr lo)) ∙ was.saves_fp;
+        saves_lr =
+            same_load 8 (fp + 8) t.bytes s.bytes (λ a lo _. same a (inr (omega only lo)))
+            ∙ was.saves_lr;
+      }
+
+  record Saved (depth value : ℕ) (before after : Cpu Registers) : Type 0 where
+    linked : Linked after
+    there : load 8 (frame_pointer this - depth) after.bytes ≡ value
+    keeps : (a : ℕ)
+        → (a + depth < frame_pointer this) ⊎ (frame_pointer this + 8 ≤ a + depth)
+        → after.bytes a ≡ before.bytes a
+
+  save_runs : {goal : GoalArm64 this} (depth r pc : ℕ) (cur : State processor)
+      → cur.memory ≡ this.start.memory
+      → 8 ≤ depth
+      → depth ≤ first_home
+      → r < 31
+      → r ≢ scratch0
+      → Linked cur.cpu
+      → AtArm64 this.host.setting.image (store_below Bits64 r_fp depth r) pc
+      → Runs {setting = this.host.setting} {Goal = goal}
+          (store_below Bits64 r_fp depth r)
+          pc cur
+          (Saved depth (cur.cpu.registers.x r) cur.cpu)
+  save_runs depth r pc cur memory deep fits r_lt ne was placed at_pc next =
+      let fp = frame_pointer this in
+      let order = is_ordered this in
+      let addr = fp - depth in
+      let value = cur.cpu.registers.x r in
+      let room : stack_pointer this ≤ addr = omega only (order.has_frame, order.has_plan, fits) in
+      let effective : trunc 64 (read_sp cur.cpu.registers r_fp + (2 ^ 64 - depth % 2 ^ 64)) ≡ addr =
+        omega only (was.registers.fp, order.is_low, fits, order.has_plan, order.has_frame) in
+      let valid = can_save cur memory addr room (omega only) in
+      store_below_runs Bits64 r_fp depth r pc cur omega r_lt omega ne (rw effective valid) placed
+        at_pc
+        λ later meta after (bytes, sp, x, tmp, base).
+          let size = was.registers.words.0 r r_lt in
+          let same : later.cpu.bytes ≡ stored 8 addr value cur.cpu.bytes =
+            bytes
+            ∙ ap (λ a. stored 8 a (trunc 64 value) cur.cpu.bytes) effective
+            ∙ ap (λ n. stored 8 addr n cur.cpu.bytes) (omega only size) in
+          let keeps : (a : ℕ)
+              → (a + depth < fp) ⊎ (fp + 8 ≤ a + depth)
+              → later.cpu.bytes a ≡ cur.cpu.bytes a =
+            λ a outside.
+              ap (λ f. f a) same
+              ∙ (stored_writes 8 addr value cur.cpu.bytes).keeps a
+                  (omega only (outside, fits, order.has_frame, order.has_plan)) in
+          next later meta after (record {
+            linked =
+                linked_after was
+                  (wf_after_keep_gpr {s = cur.cpu.registers} {t = later.cpu.registers}
+                    was.registers.words x tmp sp)
+                  sp (λ i nes _. x i nes) base.v base.tpidrro
+                  λ a outside. keeps a (omega only (outside, deep, fits));
+            there =
+                ap (load 8 addr) same ∙ load-stored 8 addr value cur.cpu.bytes ∙ mod-eq_of_lt size;
+            keeps = keeps;
+          })
+
+  record Open (count : ℕ) (s : Cpu Registers) : Type 0 where
+    linked : Linked s
+    image : load 8 (frame_pointer this - image_depth) s.bytes ≡ image_base
+    result : load 8 (frame_pointer this - result_depth) s.bytes ≡ (entry_cpu this).registers.x r_xr
+    spilled : (index : ℕ)
+        → index < count
+        → index < 6
+        → load 8 (frame_pointer this - spare_depth index) s.bytes
+          ≡ (entry_cpu this).registers.x index
+
+  spills_aligned : (count : ℕ) → size_of (spill_registers count) % 4 ≡ 0
+  unfolding spill_registers
+  spills_aligned zero = omega only size_of-nothing
+  spills_aligned (suc n) =
+      size_of_join_mod4 _ _ (spills_aligned n)
+        (elim (ltb n 6)
+          as (λ b.
+            size_of (elim b [ true ↦ store_below Bits64 r_fp (spare_depth n) n | false ↦ nothing ])
+              % 4
+            ≡ 0) [ true ↦ size_of_store_below_mod4 _ _ _ _ | false ↦ omega only size_of-nothing ])
+
+  spill_runs : {goal : GoalArm64 this} (count pc : ℕ) (cur : State processor)
+      → cur.memory ≡ this.start.memory
+      → Open 0 cur.cpu
+      → AtArm64 this.host.setting.image (spill_registers count) pc
+      → Runs {setting = this.host.setting} {Goal = goal} (spill_registers count) pc cur (Open count)
+  unfolding spill_registers
+  spill_runs zero pc cur _ opened _ at_pc next =
+      runs_nothing pc cur at_pc λ later meta p eq. next later meta p (rw eq opened)
+  spill_runs (suc n) pc cur memory opened placed at_pc next =
+      let (earlier, one) = split_arm64 _ _ (spills_aligned n) placed in
+      spill_runs n pc cur memory opened earlier at_pc λ mid meta p current.
+        by_test (ltb n 6)
+          (λ in_reg.
+            let fits : n < 6 = grind_qf only in_reg in
+            let store = rw in_reg at one in
+            let finish = rw in_reg at next in
+            save_runs (spare_depth n) n _ mid (meta.memory ∙ memory) (omega only) (omega only fits)
+              (omega only fits) (omega only fits) current.linked store p
+              λ last m after saved.
+                let old : (depth : ℕ)
+                    → depth + 8 ≤ spare_depth n
+                    → load 8 (frame_pointer this - depth) last.cpu.bytes
+                      ≡ load 8 (frame_pointer this - depth) mid.cpu.bytes =
+                  λ depth above.
+                    same_load 8 _ last.cpu.bytes mid.cpu.bytes
+                      λ a low _. saved.keeps a (inr (omega only (low, above))) in
+                finish last (same_meta_trans meta m) (after ∙ sym (past-join _ _ pc)) (record {
+                  linked = saved.linked;
+                  image = old image_depth (omega only) ∙ current.image;
+                  result = old result_depth (omega only) ∙ current.result;
+                  spilled = λ i before small.
+                      let cases : (i < n) ⊎ (i ≡ n) = omega only before in
+                      elim cases [
+                        | inl past_index ↦
+                            old (spare_depth i) (omega only past_index)
+                            ∙ current.spilled i past_index small
+                        | inr same ↦
+                            rw same (saved.there ∙ current.linked.incoming n (omega only fits))
+                      ];
+                }))
+          λ stacked.
+            let finish = rw stacked at next in
+            finish mid meta (p ∙ sym (past-join _ _ pc ∙ omega only size_of-nothing)) (record {
+              linked = current.linked;
+              image = current.image;
+              result = current.result;
+              spilled = λ i _ small. current.spilled i (grind_qf only (small, stacked)) small;
+            })
+
+  laid_out : {count : ℕ} {s : Cpu Registers}
+      → Open count s
+      → IsLaidOut this (initial_scope this) this.start.memory s.bytes
+  laid_out {s} opened =
+      let order = is_ordered this in
+      let fp = frame_pointer this in
+      let prior =
+        frame_at_start {start = the_start this} {Describes = Described this}
+          this.is_entry.is_call.in_sync in
+      record {
+        in_frame = frame_after_writes prior s.bytes λ a.
+            let cases : ((a + first_home < fp) ⊎ (fp + 16 ≤ a))
+                ⊎ ((this.host.setting.stack.start ≤ a) × (a < (the_start this).top)) =
+              omega only (order.has_frame, order.has_reserve, order.has_plan, order.has_return) in
+            elim cases [
+              | inl outside ↦ inl (opened.linked.keeps a outside)
+              | inr inside ↦ inr (private_slot a inside.0 inside.1, inl inside.1)
+            ];
+        saves_fp = opened.linked.saves_fp;
+        saves_lr = opened.linked.saves_lr;
+        has_image = opened.image;
+        has_result_address = opened.result;
+      }
+
+  open_aligned : (count offset : ℕ)
+      → size_of (open_frame this.host.places this.prepared.plan count offset) % 4 ≡ 0
+  unfolding open_frame
+  open_aligned count offset = size_of_join_mod4 _ _ (guard_aligned _ _ _) (
+      size_of_join_mod4 _ _ link_aligned (
+        size_of_join_mod4 _ _ (image_aligned _) (
+          size_of_join_mod4 _ _ (size_of_store_below_mod4 _ _ _ _)
+            (size_of_join_mod4 _ _ (size_of_store_below_mod4 _ _ _ _) (spills_aligned count)))))
+
+  opens : {goal : GoalArm64 this} (count offset : ℕ) (cur : State processor)
+      → cur.cpu ≡ entry_cpu this
+      → cur.memory ≡ this.start.memory
+      → AtArm64 this.host.setting.image
+          (open_frame this.host.places this.prepared.plan count offset)
+          (image_base + offset)
+      → Runs {setting = this.host.setting} {Goal = goal}
+          (open_frame this.host.places this.prepared.plan count offset)
+          (image_base + offset)
+          cur
+          (Open count)
+  unfolding open_frame
+  opens count offset cur starts memory placed at_pc next =
+      let pc = image_base + offset in
+      let location =
+        offset
+        + size_of (stack_guard this.host.places this.prepared.plan offset)
+        + size_of link_frame in
+      let (guard, r1) = split_arm64 _ _ (guard_aligned _ _ _) placed in
+      let (link, r2) = split_arm64 _ _ link_aligned r1 in
+      let (base, r3) = split_arm64 _ _ (image_aligned location) r2 in
+      let (save_base, r4) = split_arm64 _ _ (size_of_store_below_mod4 _ _ _ _) r3 in
+      let (save_target, spill) = split_arm64 _ _ (size_of_store_below_mod4 _ _ _ _) r4 in
+      guard_runs this.host this.prepared.plan offset cur (entry_cpu this) starts
+        this.is_entry.is_call.passes.words this.prepared.is_planned.is_ordered.3 guard at_pc
+        (λ short. absurd (omega only (short, this.has_room)))
+        λ _ s1 m1 pc1 guarded.
+          link_runs _ s1 (m1.memory ∙ memory) guarded link pc1 λ s2 m2 pc2 linked.
+            let m02 = same_meta_trans m1 m2 in
+            relative_address this.host location _ image_base s2 (omega only (ends_low_arm64 base))
+              base pc2
+              λ s3 m3 pc3 address.
+                let now : Linked s3.cpu =
+                  linked_after linked (address.words linked.registers.words) address.sp address.x
+                    address.v address.tp λ a _. ap (λ bs. bs a) address.bytes in
+                let is_base = address.there in
+                let m03 = same_meta_trans m02 m3 in
+                save_runs image_depth scratch1 _ s3 (m03.memory ∙ memory) omega omega omega omega
+                  now save_base pc3
+                  λ s4 m4 pc4 image.
+                    let m04 = same_meta_trans m03 m4 in
+                    save_runs result_depth r_xr _ s4 (m04.memory ∙ memory) omega omega omega omega
+                      image.linked save_target pc4
+                      λ s5 m5 pc5 target.
+                        let m05 = same_meta_trans m04 m5 in
+                        let opened : Open 0 s5.cpu = record {
+                          linked = target.linked;
+                          image =
+                              same_load 8 (frame_pointer this - image_depth) s5.cpu.bytes
+                                s4.cpu.bytes (λ a lo _. target.keeps a (inr (omega only lo)))
+                              ∙ image.there
+                              ∙ is_base;
+                          result = target.there ∙ image.linked.incoming r_xr omega;
+                          spilled = λ _ never _. absurd (omega only never);
+                        } in
+                        spill_runs count _ s5 (m05.memory ∙ memory) opened spill pc5
+                          λ later meta after finished.
+                            next later (same_meta_trans m05 meta)
+                              (after
+                                ∙ sym (
+                                    past-join _ _ pc
+                                    ∙ past-join _ _ _
+                                    ∙ past-join _ _ _
+                                    ∙ past-join _ _ _
+                                    ∙ past-join _ _ _))
+                              finished
+
+  -- Register arguments have been spilled below X29. Further arguments start at the entry SP.
+  abbrev signature : Signature
+  signature = signature_by word_passing this.site.arguments this.site.result_type
+
+  same_signature :
+      signature_for this.host.setting (routine_of this.site) this.site.arguments ≡ signature
+  same_signature =
+      ap
+        (λ way.
+          signature_for this.host.setting (function this.site.callee this.site.result_type way)
+            this.site.arguments)
+        this.by_words
+
+  abbrev Starts : Signature → Type 0
+  Starts it =
+      IsStartArm64 this.host.setting it (entry_cpu this) (encoding_in this this.start.memory)
+        (is_private this.host.setting this.start.memory) this.site.arguments this.site.result_type
+
+  abbrev slot : ℕ → ℕ
+  slot i =
+      cond (ltb i 6) (frame_pointer this - spare_depth i) (frame_pointer this + (16 + 8 * (i - 6)))
+
+  abbrev incoming_word : ℕ → ℕ
+  incoming_word i =
+      slot_word_arm64 this.host.setting signature (entry_cpu this) (next_word (taken_at i))
+
+  abbrev prefix : ℕ → Locals
+  prefix count index = cond (ltb index count) (get_elem? this.site.arguments index) none
+
+  grows : (index : ℕ) (value : Value)
+      → get_elem? this.site.arguments index ≡ some value
+      → update (prefix index) index value ≡ prefix (suc index)
+  grows index value found = fun_ext λ i.
+      by_test (eqb i index)
+        (λ equal. let same : i ≡ index = grind_qf only equal in rw same (grind_qf only found))
+        λ different. grind_qf only different
+
+  abbrev heap : Heap
+  heap = record { memory = this.start.memory; touched = this.start.touched }
+
+  -- Each receive command initializes one more local without disturbing the remaining inputs.
+  record Receiving (count : ℕ) (s : Cpu Registers) : Type 0 where
+    ready : Ready this (initial_scope this) (prefix count) this.start.memory s
+    slot_has_word :
+        (i : ℕ) → i < length this.prepared.f.parameters → load 8 (slot i) s.bytes ≡ incoming_word i
+    above : (a : ℕ) → (the_start this).top ≤ a → s.bytes a ≡ this.start.cpu.bytes a
+
+  mod _
+      (typed : have_types this.prepared.context this.site.arguments this.prepared.f.parameters
+        ≡ true) where
+    same_top :
+        (the_start this).top ≡ arguments_end_arm64 this.host.setting signature (entry_cpu this)
+    same_top = ap (λ it. arguments_end_arm64 this.host.setting it (entry_cpu this)) same_signature
+
+    top :
+        (the_start this).top
+        ≡ (entry_cpu this).registers.sp + 8 * (length this.prepared.f.parameters - 6)
+    top =
+        same_top
+        ∙ ap (λ it. (entry_cpu this).registers.sp + 8 * it.stack) {y = taken_at _}
+            (takes_all this.site.arguments 0
+              ∙ ap taken_at {y = length this.prepared.f.parameters} (
+                  omega only (
+                    same_count this.prepared.context this.site.arguments this.prepared.f.parameters
+                      typed)))
+
+    slot_bounds : (index : ℕ)
+        → index < length this.prepared.f.parameters
+        → (frame_pointer this ≤ slot index + first_home) × (slot index + 8 ≤ (the_start this).top)
+    slot_bounds index inside =
+        let order = is_ordered this in
+        grind_qf only (inside, top, order.has_frame, order.has_plan, order.has_reserve)
+
+    first_slots : {s : Cpu Registers} → Open (length this.prepared.f.parameters) s → Receiving 0 s
+    first_slots {s} opened =
+        let order = is_ordered this in
+        record {
+          ready = record {
+            registers = opened.linked.registers;
+            frame = record {
+              is_laid_out = laid_out opened;
+              has_values = λ i v set. absurd (grind_qf only set);
+            };
+          };
+          slot_has_word = λ i inside.
+              by_test (ltb i 6)
+                (λ early.
+                  let holds : ltb (min i 6) 6 ≡ true = grind_qf only early in
+                  let same : min i 6 ≡ i = grind_qf only early in
+                  rw (early, holds, same) (opened.spilled i inside (grind_qf only early)))
+                λ late.
+                  let not_early : ltb (min i 6) 6 ≡ false = grind_qf only late in
+                  let addr = frame_pointer this + (16 + 8 * (i - 6)) in
+                  let same : addr ≡ (entry_cpu this).registers.sp + 8 * (i - 6) =
+                    omega only (order.has_frame, order.has_reserve) in
+                  rw (late, not_early)
+                    (same_load 8 addr s.bytes this.start.cpu.bytes
+                        (λ a low _. opened.linked.keeps a (inr (omega only low)))
+                      ∙ ap (λ p. load 8 p this.start.cpu.bytes) same);
+          above = λ a lo. opened.linked.keeps a (inr (omega only (lo, order.has_return)));
+        }
+
+    mod _ (index : ℕ) (inside : index < length this.prepared.f.parameters) (s : Cpu Registers)
+        (received : Receiving index s)
+        (wf : IsWellFormed this.host.setting this.start.memory s.bytes) where
+      abbrev before : RattleMiniProof.Machine.Scene.Scene
+      before = scene this {h = heap} received.ready wf
+
+      slot_is : Is before (incoming index) (slot index)
+      unfolding CanCompute value_of
+      slot_is =
+          let order = is_ordered this in
+          let facts = slot_bounds index inside in
+          by_test (ltb index 6)
+            (λ early. rw early (record {
+              can_compute = grind_qf only (early, order.has_frame, order.has_plan);
+              has_value = refl;
+            }))
+            λ late. rw late (record {
+              can_compute = grind_qf only (late, facts, order.has_frame, order.has_plan,
+                  wf.is_mapped ((the_start this).top - 1) (
+                    grind_qf only
+                      (order.has_reserve, order.has_frame, order.has_return, order.is_inside)));
+              has_value = refl;
+            })
+
+      reads_slot : (size : ℕ) → size ≤ 8 → AllIn before.rights.may_read (slot index) size
+      reads_slot size small a lo hi =
+          let order = is_ordered this in
+          let bounds = slot_bounds index inside in
+          let hidden =
+            private_slot a
+              (omega only (bounds, lo, order.has_reserve, order.has_frame, order.has_plan))
+              (omega only (bounds, hi, small)) in
+          grind_qf only (hidden, bounds, lo, order.has_frame, order.has_plan)
+
+      record Source (home : Home) (value : Value) (command : Command) : Type 0 where
+        word : Word
+        address : ℕ
+        is_copy : command ≡ Words.copy home.size (below home.depth) word
+        found : Is before word address
+        readable : AllIn before.rights.may_read address home.size
+        above : frame_pointer this ≤ address + first_home
+        holds : HoldsAt this this.start.memory s.bytes address value
+
+      mod _ (home : Home) (listed : this.prepared.plan.home index ≡ some home) (value : Value)
+          (is_of : IsOf this.prepared.context.declarations value home.type) where
+        abbrev PassedAs : Bool → Type 0
+        PassedAs by_word =
+            HasArgumentArm64 this.host.setting signature (entry_cpu this)
+              (encoding_in this this.start.memory) (is_private this.host.setting this.start.memory)
+              (cond by_word in_word by_address) value (taken_at index)
+
+        sized : value_size this.prepared.context.declarations value ≡ home.size
+        sized =
+            size_of_value this.prepared.context.declarations value home.type home.size is_of
+              (home_size this index home listed)
+
+        in_context : {actual : ℕ → ℕ}
+            → Holds this.host.setting.program.declarations
+                (encoding_in this this.start.memory)
+                value actual
+            → Holds this.prepared.context.declarations
+                (encoding_in this this.start.memory)
+                value actual
+        in_context {actual} =
+            subst⁻¹ (λ d. Holds d (encoding_in this this.start.memory) value actual)
+              this.prepared.same_declarations
+
+        -- A slot holds either the argument bytes or the address of the caller's copy.
+        source_for : (by_word : Bool)
+            → is_word home.type ≡ by_word
+            → PassedAs by_word
+            → Source home value (elim by_word [
+              | true ↦ Words.copy home.size (below home.depth) (incoming index)
+              | false ↦ Words.copy home.size (below home.depth) (Words.load Bits64 (incoming index))
+            ])
+        unfolding CanCompute value_of
+        source_for true is has =
+            let d = this.prepared.context.declarations in
+            let small =
+              word_is_small (as_x86 d) refl home.type home.size is
+                (size_as_x86 d (on_arm64 this) home.type ∙ home_size this index home listed) in
+            record {
+              word = incoming index;
+              address = slot index;
+              is_copy = refl;
+              found = slot_is;
+              readable = reads_slot home.size small;
+              above = (slot_bounds index inside).0;
+              holds = holds_moves (bytes_from (slot index) s.bytes) (in_context has) λ i within.
+                  omega only (wf.has_bytes (slot index + i),
+                    word_bytes-load 8 (slot index) i s.bytes (omega only (within, sized, small)),
+                    ap (λ w. word_bytes w i) (received.slot_has_word index inside));
+            }
+        source_for false _ (caller, has) =
+            let order = is_ordered this in
+            let address = incoming_word index in
+            let actual_size : value_size this.host.setting.program.declarations value ≡ home.size =
+              ap (λ d. value_size d value) (sym this.prepared.same_declarations) ∙ sized in
+            let high : (the_start this).top ≤ address = omega only (same_top, caller.is_above.0) in
+            record {
+              word = Words.load Bits64 (incoming index);
+              address = address;
+              is_copy = refl;
+              found = record {
+                can_compute = (slot_is.can_compute, rw slot_is.has_value (reads_slot 8 omega));
+                has_value =
+                    ap (λ a. load 8 a s.bytes) slot_is.has_value
+                    ∙ received.slot_has_word index inside;
+              };
+              readable = λ a lo hi.
+                  let hidden = caller.each a (grind_qf only (lo, hi, actual_size)) in
+                  grind_qf only (lo, high, hidden, order.has_frame, order.has_return);
+              above = omega only (high, order.has_return);
+              holds =
+                  holds_moves (bytes_from address s.bytes) (in_context has)
+                    λ i _. received.above (address + i) (omega only high);
+            }
+
+      receive_one : (home : Home)
+          → this.prepared.plan.home index ≡ some home
+          → (pc : ℕ)
+          → AtArm64 this.host.setting.image (command_code this.host.places (receive index home)) pc
+          → {goal : GoalArm64 this} {tree : Computation}
+          → ((t : Cpu Registers)
+              → Receiving (suc index) t
+              → At this goal this.start.frames tree heap
+                  (past (command_code this.host.places (receive index home)) pc)
+                  t)
+          → At this goal this.start.frames tree heap pc s
+      unfolding receive
+      receive_one home listed pc placed {goal} {tree} next cur thread memory frames touched current
+            at_pc =
+          let ctx = this.prepared.context in
+          let (value, ty, has, declared, type_ok) =
+            typed_at ctx this.site.arguments this.prepared.f.parameters this.prepared.f.variables
+              index typed inside in
+          let (own, _, is_own, concrete, _, _, _, _) =
+            this.prepared.is_planned.is_home index home listed in
+          let is_of =
+            is_of_type ctx value ty home.type
+              (rw (some-injective ty own (sym declared ∙ is_own)) concrete) type_ok in
+          let passed = subst Starts same_signature this.is_entry.is_call.passes in
+          let Has = λ (passing : _) (n : ℕ).
+            HasArgumentArm64 this.host.setting signature (entry_cpu this)
+              (encoding_in this this.start.memory) (is_private this.host.setting this.start.memory)
+              passing value (taken_at n) in
+          let arg =
+            subst (λ kind. Has kind index)
+              (same_passing ctx.declarations value home.type is_of ∙ passing_of home.type)
+              (subst (Has (word_passing (type_of value))) {y = index} (omega only) (
+                argument_at
+                  (HasArgumentArm64 this.host.setting signature (entry_cpu this)
+                    (encoding_in this this.start.memory)
+                    (is_private this.host.setting this.start.memory))
+                  (HasArgumentsArm64 this.host.setting signature (entry_cpu this)
+                    (encoding_in this this.start.memory)
+                    (is_private this.host.setting this.start.memory))
+                  (λ _ _ _ all. all) this.site.arguments 0 index value passed.has_arguments has)) in
+          let source = source_for home listed value is_of (is_word home.type) refl arg in
+          let target = frame_pointer this - home.depth in
+          let room = bounds this index home listed in
+          let (changes, copied) =
+            copy_copies before (below home.depth) source.word target source.address home.size
+              (home_is this {h = heap} received.ready wf index home listed) source.found
+              (access this {h = heap} received.ready wf index home listed).1 source.readable
+              (inr (inl (omega only (room, source.above)))) in
+          let copy = Words.copy home.size (below home.depth) source.word in
+          let eq : receive index home ≡ copy = source.is_copy in
+          let frame = received.ready.frame.is_laid_out in
+          assumes λ valid.
+            command_finishes this {Goal = goal} {command = copy} {h = heap} cur memory touched
+              current at_pc valid frame received.ready.registers frame.has_image changes.can_run
+              (rw eq at placed)
+              λ later meta pc_l regs agree.
+                let unchanged : (a : ℕ)
+                    → is_temporary this a ≡ false
+                    → (a < target) ⊎ (target + home.size ≤ a)
+                    → later.cpu.bytes a ≡ s.bytes a =
+                  λ a outside apart. agree a outside ∙ changes.only a apart in
+                let order = is_ordered this in
+                let above : (a : ℕ)
+                    → frame_pointer this ≤ a + first_home
+                    → later.cpu.bytes a ≡ s.bytes a =
+                  λ a high.
+                    unchanged a (grind_qf only (high, order.has_plan, order.has_frame))
+                      (inr (omega only (high, room))) in
+                let local : HasValue this this.start.memory later.cpu.bytes index value = record {
+                  type = ty;
+                  home = home;
+                  has_type_listed = declared;
+                  is_home = listed;
+                  is_typed = type_ok;
+                  holds = holds_moves (bytes_from target later.cpu.bytes) source.holds λ i within.
+                      agree (target + i) (grind_qf only room)
+                      ∙ copied i (omega only (within, sized home listed value is_of));
+                } in
+                let updated =
+                  after_assignment this {h = heap} received.ready wf index home listed copy value
+                    later.cpu.bytes local unchanged in
+                let now : Receiving (suc index) later.cpu = record {
+                  ready = record {
+                    registers = regs;
+                    frame =
+                        subst
+                          (λ vs.
+                            IsFrame this (initial_scope this) vs this.start.memory later.cpu.bytes)
+                          (grows index value has) updated;
+                  };
+                  slot_has_word = λ i ok.
+                      same_load 8 (slot i) later.cpu.bytes s.bytes
+                        (λ a lo _. above a (omega only (lo, (slot_bounds i ok).0)))
+                      ∙ received.slot_has_word i ok;
+                  above = λ a lo. above a (omega only (lo, order.has_return)) ∙ received.above a lo;
+                } in
+                next later.cpu now later (meta.thread ∙ thread) (meta.memory ∙ memory)
+                  (meta.frames ∙ frames) (meta.touched ∙ touched) refl (rw eq pc_l)
+
+    mod _ (goal : GoalArm64 this) (tree : Computation) where
+      abbrev From : ℕ → Cpu Registers → Type 0
+      From = At this goal this.start.frames tree heap
+
+      receives : (count : ℕ) (cmd : Command) (pc : ℕ) (s : Cpu Registers)
+          → count ≤ length this.prepared.f.parameters
+          → receive_all this.prepared.plan count ≡ some cmd
+          → AtArm64 this.host.setting.image (command_code this.host.places cmd) pc
+          → Receiving 0 s
+          → ((later : Cpu Registers)
+              → Receiving count later
+              → From (past (command_code this.host.places cmd) pc) later)
+          → From pc s
+      unfolding receive_all command_code
+      receives zero cmd pc s _ found _ opened next =
+          let end_pc : past (command_code this.host.places cmd) pc ≡ pc =
+            rw (← some-injective skip cmd found) (omega only size_of-nothing) in
+          rw end_pc at (next s opened)
+      receives (suc index) cmd pc s fits found placed opened next =
+          let (first, earlier, rest) = bind_found (receive_all this.prepared.plan index) _ found in
+          let (home, is_home, same) = bind_found (this.prepared.plan.home index) _ rest in
+          let eq = some-injective (first ⨾ receive index home) cmd same in
+          let (before, last) =
+            split_arm64 _ _ (size_of_command_code_mod4 this.host.places first)
+              (rw (← eq) at placed) in
+          receives index first pc s (omega only fits) earlier before opened
+            λ mid current cur thread mem frames touched actual at_pc. assumes λ valid.
+              let wf =
+                subst (λ m. IsWellFormed this.host.setting m mid.bytes) mem
+                  (subst (λ (c : Cpu Registers). IsWellFormed this.host.setting cur.memory c.bytes)
+                    actual valid.0) in
+              receive_one index (omega only fits) mid current wf home is_home _ last {goal = goal}
+                {tree = tree}
+                (λ later received.
+                  let resume = rw (← eq) at (next later received) in
+                  rw (past-join _ _ pc) at resume)
+                cur thread mem frames touched actual at_pc
+
+      prologue_runs : (offset : ℕ)
+          → let count = length this.prepared.f.parameters in
+            let code = prologue this.host.places this.prepared.plan count offset in
+            AtArm64 this.host.setting.image code (image_base + offset)
+            → ((t : Cpu Registers)
+                → Ready this
+                    (initial_scope this)
+                    (get_elem? this.site.arguments)
+                    this.start.memory t
+                → From (past code (image_base + offset)) t)
+            → From (image_base + offset) (entry_cpu this)
+      unfolding prologue
+      prologue_runs offset placed next cur thread memory frames touched current at_pc =
+          let count = length this.prepared.f.parameters in
+          let (first, last) = split_arm64 _ _ (open_aligned count offset) placed in
+          let (code, found, at) = valid_code _ last in
+          let (cmd, is_command, same) = bind_found (receive_all this.prepared.plan count) _ found in
+          let is_code = some-injective _ code same in
+          let receives_code =
+            subst⁻¹
+              (λ c. AtArm64 this.host.setting.image c (
+                past (open_frame this.host.places this.prepared.plan count offset)
+                  (image_base + offset)))
+              is_code at in
+          let take_args = or_invalid (
+            bind (receive_all this.prepared.plan count)
+              λ it. some (command_code this.host.places it)) in
+          let exact : take_args ≡ command_code this.host.places cmd =
+            ap or_invalid found ∙ sym is_code in
+          let end_pc : past (prologue this.host.places this.prepared.plan count offset)
+                (image_base + offset)
+              ≡ past (command_code this.host.places cmd) (
+                  past (open_frame this.host.places this.prepared.plan count offset)
+                    (image_base + offset)) =
+            past-join _ _ _
+            ∙ ap
+                (λ c. past c (
+                  past (open_frame this.host.places this.prepared.plan count offset)
+                    (image_base + offset)))
+                exact in
+          opens count offset cur current memory first (rw current at_pc) λ mid meta after opened.
+            receives count cmd _ mid.cpu (omega only) is_command receives_code (first_slots opened)
+              (λ later received.
+                let ready : Ready this (initial_scope this) (get_elem? this.site.arguments)
+                    this.start.memory later =
+                  record {
+                    registers = received.ready.registers;
+                    frame = record {
+                      is_laid_out = received.ready.frame.is_laid_out;
+                      has_values = λ i v set.
+                          let inside : ltb i count ≡ true =
+                            grind_qf only (index_in_bounds this.site.arguments i v set,
+                              same_count this.prepared.context this.site.arguments
+                                this.prepared.f.parameters typed) in
+                          received.ready.frame.has_values i v (rw inside set);
+                    };
+                  } in
+                rw end_pc at (next later ready))
+              mid (meta.thread ∙ thread) (meta.memory ∙ memory) (meta.frames ∙ frames)
+              (meta.touched ∙ touched) refl after
+
+  prologue_aligned : (offset : ℕ)
+      → size_of (
+            prologue this.host.places this.prepared.plan (length this.prepared.f.parameters) offset)
+          % 4
+        ≡ 0
+  unfolding prologue
+  prologue_aligned offset = size_of_join_mod4 _ _ (open_aligned _ _) (aligned _)
+    where
+      aligned : (found : Option Command)
+          → size_of (or_invalid (bind found λ it. some (command_code this.host.places it))) % 4 ≡ 0
+      aligned none = refl
+      aligned (some cmd) = size_of_command_code_mod4 this.host.places cmd
+
+  abbrev body : Computation
+  body =
+      run_body this.prepared.context (local_types this.prepared.f) this.prepared.f.body
+        (get_elem? this.site.arguments)
+      >>= finish this
+
+  abbrev pub function_at : ℕ → Type 0
+  function_at offset =
+      AtArm64 this.host.setting.image
+        (prologue this.host.places this.prepared.plan (length this.prepared.f.parameters) offset
+          ++ compile_body this.host.places this.prepared.context this.prepared.plan
+              this.prepared.result this.prepared.f.body this.prepared.plan.homes_end [] 0)
+        (image_base + offset)
+
+  executes : (offset : ℕ)
+      → function_at offset
+      → RunsBody this
+      → have_types this.prepared.context this.site.arguments this.prepared.f.parameters ≡ true
+      → At this (Stop this) this.start.frames body heap (image_base + offset) (entry_cpu this)
+  executes offset placed correct typed =
+      let (first, rest) = split_arm64 _ _ (prologue_aligned offset) placed in
+      prologue_runs typed (Stop this) body offset first
+        λ s. correct _ rest (get_elem? this.site.arguments) heap s
+
+  -- MIR must take the same reservation steps even when the arguments are ill-typed.
+  mod _ (pc : ℕ) where
+    abbrev Here : Computation → Type 0
+    Here tree = At this (Stop this) this.start.frames tree heap pc (entry_cpu this)
+
+    check_arguments :
+        (have_types this.prepared.context this.site.arguments this.prepared.f.parameters ≡ true
+          → Here body)
+        → Here (run_function this.prepared.context this.prepared.f this.site.arguments)
+    check_arguments rest =
+        let check =
+          have_types this.prepared.context this.site.arguments this.prepared.f.parameters in
+        let locals = get_elem? this.site.arguments in
+        let run = λ (ls : Locals).
+          run_body this.prepared.context (local_types this.prepared.f) this.prepared.f.body ls
+          >>= finish this in
+        by_test check (λ typed. rw (typed, pure-bind locals run) (rest typed))
+          λ bad.
+            rw (bad, fault-bind run)
+              (faulted this (initial_scope this) (Stop this) heap pc (entry_cpu this))
+
+-- At entry MIR still offers a frame reservation, even when the callee has no
+-- compiled body. Both the startup check and the prologue can stop here.
+pub frame_offered : (program : Mir.Program) (invocation : Invocation) (callers : List Caller)
+    → runs_out (resumed (Mir.enter program invocation) callers) ≡ some stack_overflow
+frame_offered program (call callee args result) callers =
+    let (next, at_reserve) = offers (program.functions callee.id) in
+    ap runs_out (
+      ap (λ tree. resumed tree callers) at_reserve
+      ∙ ap (λ n. at_node n callers) (root-node (op (inl (reserve for_frame)) λ _. next)))
+  where
+    offers : (found : Option Function)
+        → (tree : Computation) × (Mir.tree_for program found (call callee args result)
+            ≡ reserving true for_frame tree)
+    offers (some _) = (_, refl)
+    offers none = (_, refl)
+
+mod _ {image_base : ℕ} (host : Host image_base) (site : CallSite)
+    (start : State (arm64 (mini_abi image_base host.places))) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base host.places)
+
+  abbrev done : State machine → Type 0
+  done = IsExit machine host.setting site start
+
+  mod _ {goal : State machine → Type 0} where
+    -- The function result is checked by MIR before the callee receives arguments.
+    abbrev Before : Computation → Type 0
+    Before tree =
+        (steps : ℕ)
+        → Reaches machine host.setting goal
+            (record start { thread = resumed tree site.callers; steps = steps })
+
+    reserve_next : (room : Room) (next : Computation)
+        → frames_after (at_builtin (reserve room) (λ _. next) site.callers) start.frames
+          ≡ start.frames
+        → Before next
+        → Before (reserving true room next)
+    reserve_next room next same rest steps =
+        let thread = resumed (reserving true room next) site.callers in
+        let from : thread ≡ at_builtin (reserve room) (λ _. next) site.callers =
+          ap (λ n. at_node n site.callers) (root-node (op (inl (reserve room)) λ _. next)) in
+        let step : ThreadStep (program_in host.setting) thread (resumed next site.callers) =
+          subst⁻¹ (λ t. ThreadStep (program_in host.setting) t (resumed next site.callers)) from
+            (reserves room (λ _. next) site.callers) in
+        by_step step (
+          subst⁻¹
+            (λ fs.
+              Reaches machine host.setting goal (record start {
+                thread = resumed next site.callers;
+                frames = fs;
+                steps = suc steps;
+              }))
+            (ap (λ t. frames_after t start.frames) from ∙ same) (rest (suc steps)))
+
+    reserve_tables : (needed : Bool) (next : Computation)
+        → Before next
+        → Before (reserving needed for_tables next)
+    reserve_tables true next rest = reserve_next for_tables next refl rest
+    reserve_tables false _ rest = rest
+
+    starts : (prepared : PreparedFunction host site.callee)
+        → IsOwnEntry machine host.setting site start
+        → (prepared.result ≡ site.result_type
+            → Before (run_function prepared.context prepared.f site.arguments))
+        → Reaches machine host.setting goal start
+    starts prepared entry rest =
+        let ctx = prepared.context in
+        let f = prepared.f in
+        let args = site.arguments in
+        let expected = site.result_type in
+        let entered =
+          ap (λ found. Mir.tree_for host.setting.program found (call site.callee args expected))
+            prepared.has_function in
+        let ready : goes_on ctx f args expected ≡ true = grind_qf only prepared.has_started in
+        let run = λ (_ : Unit {0}). run_function ctx f args in
+        let checked = or_fault (check_result ctx f expected) >>= run in
+        let begin = λ (c : Context).
+          cond (goes_on c f args expected)
+            (or_fault (check_result c f expected) >>= λ _. run_function c f args)
+            (aborting type_overflow) in
+        let inner =
+          or_fault (context_of host.setting.program.declarations f site.callee.generic_args)
+          >>= begin in
+        let checked_at : inner ≡ checked =
+          ap (λ opt. or_fault opt >>= begin) prepared.has_context
+          ∙ pure-bind ctx begin
+          ∙ ap (λ ok. cond ok checked (aborting type_overflow)) ready in
+        let passed : Before checked =
+          by_test (same_type prepared.result expected)
+            (λ matches.
+              rw (prepared.has_result, matches, pure-bind tt run)
+                (rest ((same_type_iff _ _).0 matches)))
+            λ wrong.
+              rw (prepared.has_result, wrong, fault-bind run)
+                λ _. faults (rw (root-node fault) tt) in
+        let entered_ok =
+          reserve_next for_frame (reserving (builds_tables f) for_tables inner) refl
+            (reserve_tables (builds_tables f) inner (subst⁻¹ Before checked_at passed)) in
+        subst⁻¹ (λ thread. Reaches machine host.setting goal (record start { thread = thread }))
+          (entry.has_entered ∙ ap (λ t. resumed t site.callers) entered) (entered_ok start.steps)
+
+  waiting : IsOwnEntry machine host.setting site start → runs_out start.thread ≡ some stack_overflow
+  waiting entered =
+      ap runs_out entered.has_entered
+      ∙ frame_offered host.setting.program (call site.callee site.arguments site.result_type)
+          site.callers
+
+  end_at_overflow : {goal : State machine → Type 0}
+      → IsOwnEntry machine host.setting site start
+      → OverflowLinked host
+      → (offset : ℕ) (cur : State machine) → cur.thread ≡ start.thread
+      → cur.cpu.registers.pc ≡ image_base + offset
+      → AtArm64 host.setting.image (stub host.places offset) (image_base + offset)
+      → Reaches machine host.setting goal cur
+  end_at_overflow entry linked offset cur thread pc placed =
+      stub_runs host offset _ cur refl linked placed pc
+        λ last same at. aborts at (inr (inl (ap runs_out (same ∙ thread) ∙ waiting entry)))
+
+  -- A stretch of execution ends on return, at a loop back edge or before a call.
+  simulation : (stop : State machine → Type 0)
+      → ((now : State machine)
+          → stop now
+          → done now
+            ⊎ Reaches machine host.setting
+                (λ next.
+                  BothMoved machine host.setting now next
+                  × (Reaches machine host.setting stop next
+                      ⊎ CallsThen machine host.setting (Reaches machine host.setting stop) next))
+                now)
+      → Reaches machine host.setting stop start
+      → Simulation machine host.setting start done
+  simulation stop proceed reaches = record {
+    Invariant = Reaches machine host.setting stop;
+    at_start = reaches;
+    is_kept = λ now run.
+        reaches_then now.steps now.instructions
+          (λ at steps instructions stopped. elim (proceed at stopped) [
+            | inl returned ↦ arrives (inl returned)
+            | inr again ↦
+                reaches_then 0 0
+                  (λ next _ _ moved. arrives (
+                    inr ((omega only (steps, moved.0.0), omega only (instructions, moved.0.1)),
+                      moved.1)))
+                  again (omega only) (omega only)
+          ])
+          run (omega only) (omega only);
+  }
+
+  pub stub_simulates : (offset : ℕ)
+      → IsOwnEntry machine host.setting site start
+      → OverflowLinked host
+      → start.cpu.registers.pc ≡ image_base + offset
+      → AtArm64 host.setting.image (stub host.places offset) (image_base + offset)
+      → Simulation machine host.setting start done
+  stub_simulates offset entry linked pc placed =
+      simulation done (λ _ arrived. inl arrived)
+        (end_at_overflow entry linked offset start refl pc placed)
+
+-- Only callers need evidence for the entries they use.
+abbrev pub SupportedFunction : {image_base : ℕ} {host : Host image_base} {callee : Callee}
+    → PreparedFunction host callee
+    → Type 0
+SupportedFunction {host} prepared =
+    (links : Linkage host) × (supports_body prepared.context prepared.plan links prepared.f.body
+      ≡ true)
+
+-- Recover the layout from the function at the entry address.
+pub compiled_simulates :
+    {image_base : ℕ} (host : Host image_base) (site : CallSite) (offset : ℕ)
+    (start : State (arm64 (mini_abi image_base host.places)))
+    (placed : AtArm64 host.setting.image
+      (compiled host.setting.program.declarations host.places
+        (host.setting.program.functions site.callee.id)
+        site.callee offset)
+      (image_base + offset))
+    → let prepared = (compiled_body host site.callee offset placed).0 in
+      IsOwnEntry (arm64 (mini_abi image_base host.places)) host.setting site start
+      → start.cpu.registers.pc ≡ image_base + offset
+      → site.way ≡ 1
+      → OverflowLinked host
+      → SupportedFunction prepared
+      → Simulation
+          (arm64 (mini_abi image_base host.places))
+          host.setting start
+          (IsExit (arm64 (mini_abi image_base host.places)) host.setting site start)
+unfolding prologue open_frame
+compiled_simulates {image_base} host site offset start placed entered pc way linked
+      (links, supported) =
+    let code = (compiled_body host site.callee offset placed).2 in
+    let regs = start.cpu.registers in
+    let limit = regs.x r_limit + 16 + prepared.plan.size + temporary_bytes in
+    simulation host site start stopped proceed (
+      by_test (ltb regs.sp limit)
+        (λ short.
+          guard_runs host prepared.plan offset start start.cpu refl entered.is_call.passes.words
+            prepared.is_planned.is_ordered.3 (first_arm64 (first_arm64 (first_arm64 code))) pc
+            (λ _. end_at_overflow host site start entered linked)
+            λ fits. absurd (grind_qf only (short, fits)))
+        λ fits. assumes λ valid. starts host site start prepared entered λ result steps.
+          let facts : Facts = (valid.0, result, grind_qf only fits) in
+          let this = active facts in
+          lift facts _ (
+            check_arguments this (image_base + offset)
+              (executes this offset code (body_runs this supported)) _ refl refl refl refl refl pc))
+  where
+    prepared : PreparedFunction host site.callee
+    prepared = (compiled_body host site.callee offset placed).0
+
+    -- Keep the entry checks with the loop state so the same frame and result
+    -- type are available each time execution resumes.
+    Facts : Type 0
+    Facts =
+        IsWellFormed host.setting start.memory start.cpu.bytes
+        × (prepared.result ≡ site.result_type)
+        × (start.cpu.registers.x r_limit + 16 + prepared.plan.size + temporary_bytes
+            ≤ start.cpu.registers.sp)
+
+    active : Facts → Activation image_base
+    active facts = record {
+      host = host;
+      links = links;
+      site = site;
+      prepared = prepared;
+      start = start;
+      is_entry = entered;
+      is_valid = facts.0;
+      by_words = way;
+      returns_expected_type = facts.1;
+      has_room = facts.2;
+    }
+
+    stopped : State (machine host site start) → Type 0
+    stopped now = (facts : Facts) × Stop (active facts) now
+
+    lift : (facts : Facts) (now : State (machine host site start))
+        → Reaches (machine host site start) host.setting (Stop (active facts)) now
+        → Reaches (machine host site start) host.setting stopped now
+    lift facts now run =
+        reaches_then 0 0 (λ _ _ _ stop. arrives (facts, stop)) run (omega only) (omega only)
+
+    proceed : (now : State (machine host site start))
+        → stopped now
+        → done host site start now
+          ⊎ Reaches
+              (machine host site start)
+              host.setting
+              (λ next.
+                BothMoved (machine host site start) host.setting now next
+                × (Reaches (machine host site start) host.setting stopped next
+                    ⊎ CallsThen
+                        (machine host site start)
+                        host.setting
+                        (Reaches (machine host site start) host.setting stopped)
+                        next))
+              now
+    proceed _ (_, inl returned) = inl returned
+    proceed now (facts, inr pause) = inr (
+        reaches_then 0 0
+          (λ next _ _ progress. arrives (progress.0,
+            elim progress.1 [
+              | inl more ↦ inl (lift facts next more)
+              | inr (called, entry, returns) ↦
+                  inr (called, entry, λ later exit. lift facts later (returns later exit))
+            ]))
+          (resume (active facts) now pause) (omega only) (omega only))
+
+-- The linker supplies the entry address and bytes. The statement restriction only
+-- applies to bodies that passed the compiler’s validity check.
+pub record LinkedEntry {image_base : ℕ} (host : Host image_base) (site : CallSite) (pc : ℕ)
+    : Type 0 where
+  pub offset : ℕ
+  pub address : pc ≡ image_base + offset
+  pub by_words : site.way ≡ 1
+  pub no_instances : host.setting.image.instance site.callee ≡ []
+  pub placed :
+      AtArm64 host.setting.image
+        (function_code host.setting.program.declarations host.places host.setting.program.functions
+          site.callee offset)
+        (image_base + offset)
+  pub supported :
+      is_valid (
+          compiled host.setting.program.declarations host.places
+            (host.setting.program.functions site.callee.id)
+            site.callee offset)
+        ≡ true
+      → (prepared : PreparedFunction host site.callee)
+      → plan_for prepared.context prepared.f ≡ some prepared.plan
+      → SupportedFunction prepared
+
+pub implements : {image_base : ℕ} (host : Host image_base) (id : FunctionId)
+    → OverflowLinked host
+    → ((site : CallSite) (pc : ℕ)
+        → site.callee.id ≡ id
+        → host.setting.image.entry (routine_of site) ≡ some pc
+        → LinkedEntry host site pc)
+    → Implements (arm64 (mini_abi image_base host.places)) host.setting id
+unfolding function_code or_stub
+implements {image_base} host id overflow_linked at site start same entry =
+    let linked = at site start.cpu.registers.pc same entry.is_call.is_at in
+    let own : IsOwnEntry (arm64 (mini_abi image_base host.places)) host.setting site start =
+      record {
+        has_entered =
+            entry.has_entered
+            ∙ ap
+                (λ instances.
+                  resumed
+                    (or_instance (program_in host.setting) instances
+                      (call site.callee site.arguments site.result_type))
+                    site.callers)
+                linked.no_instances;
+        is_call = entry.is_call;
+        has_frame = entry.has_frame;
+      } in
+    let code =
+      compiled host.setting.program.declarations host.places
+        (host.setting.program.functions site.callee.id) site.callee linked.offset in
+    let proc = arm64 (mini_abi image_base host.places) in
+    elim (is_valid code)
+        as (λ valid.
+          is_valid code ≡ valid
+          → Simulation proc host.setting start (IsExit proc host.setting site start)) [
+            | true ↦ λ valid.
+                let placed = rw valid at linked.placed in
+                let (prepared, planned, _) = compiled_body host site.callee linked.offset placed in
+                compiled_simulates host site linked.offset start placed own linked.address
+                  linked.by_words overflow_linked (linked.supported valid prepared planned)
+            | false ↦ λ invalid.
+                stub_simulates host site start linked.offset own overflow_linked linked.address
+                  (rw invalid at linked.placed)
+          ]
+      refl
+
+-- Check the statement restriction for the functions the directory actually names.
+-- If compilation failed, the checked linker emitted the overflow stub instead.
+mod _ (link : Loaded)
+    (tables : HasTables
+      (host link).setting.program.declarations
+      (image link)
+      (base link)
+      (places link.hints)) where
+  abbrev accepts : Entry → Bool
+  accepts (record { item = function_item callee; offset = offset }) =
+      let found = link.source.functions callee.id in
+      let code = compiled link.source.declarations (places link.hints) found callee offset in
+      is_some (
+        bind found λ f. bind (context_of link.source.declarations f callee.generic_args) λ context.
+          bind (plan_for context f)
+            λ plan. only_if (supports_body context plan (with_tables link tables) f.body) tt)
+      || not (is_valid code)
+  accepts _ = true
+
+  abbrev pub supported : Bool
+  supported = all accepts (all_entries link.hints)
+
+  pub linked_implements :
+      supported ≡ true → (id : FunctionId) → Implements (cpu link) (host link).setting id
+  linked_implements ok id =
+      let all_ok = All_of_all accepts (all_entries link.hints) ok in
+      implements (host link) id
+        (λ target placed. runtime_linked link overflow Runtime.Overflow target refl placed)
+        λ site pc _ found.
+          let (offset, at, way, listed) =
+            function_entry link site.callee site.result_type site.way pc found in
+          let item = function_item site.callee in
+          let accepted =
+            All-Contains (λ e. accepts e ≡ true) (all_entries link.hints)
+              (record { item = item; offset = offset }) all_ok
+              (placed_is_listed link.hints item offset listed) in
+          record {
+            offset = offset;
+            address = at;
+            by_words = way;
+            no_instances = refl;
+            placed = function_placed link site.callee offset listed;
+            supported = λ valid prepared planned.
+                let check =
+                  rw (valid, prepared.has_function, prepared.has_context, planned) at accepted in
+                (with_tables link tables, grind_qf only check);
+          }

@@ -1,0 +1,381 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pure bit-vector and flag identities connecting `RattleArm64.Words` to `RattleMiniProof.Machine.Meaning`.
+
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use sign_extend
+from Rattle.assembler.specs.Machine use bit, flip_sign, signed_shr, wrap
+from RattleArm64.Words use
+    bit_not, clz_op, cond_holds, rbit_op, sbfm_op, shift_asr, shift_lsl, shift_lsr, sub_with_borrow,
+    trunc, ubfm_op, udiv_op, umulh_op
+from RattleLemmas.Bits use count_leading_zeros, count_low_ones, count_trailing_zeros
+from RattleLemmas.Proofs.Bits.Counting use
+    count_leading_zeros-zero, count_leading_zeros_highest, count_leading_zeros_unique,
+    count_trailing_zeros-zero, count_trailing_zeros_even, count_trailing_zeros_odd
+from RattleLemmas.Proofs.Numbers use odd_or_even
+from native.Bits use
+    bit_and-eq-zero, bit_and_comm, bit_and_self, bit_and_step, bit_or-eq-add, two-pow-le-two-pow,
+    two-pow-pos
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt
+from native.Nat use div-add-mod, div-eq_of_lt-le, mod-eq_of_lt, mul-le-mul_right, pow-add, pow-succ'
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Zero and sign extension via `ubfm` / `sbfm`
+
+pub ubfm_zero_extend_8 : (x : ℕ) → x < 2 ^ 64 → ubfm_op 64 x 0 7 ≡ x % 2 ^ 8
+ubfm_zero_extend_8 _ lt = grind_qf only lt
+
+pub ubfm_zero_extend_16 : (x : ℕ) → x < 2 ^ 64 → ubfm_op 64 x 0 15 ≡ x % 2 ^ 16
+ubfm_zero_extend_16 _ lt = grind_qf only lt
+
+pub ubfm_zero_extend_32 : (x : ℕ) → x < 2 ^ 64 → ubfm_op 64 x 0 31 ≡ x % 2 ^ 32
+ubfm_zero_extend_32 _ lt = grind_qf only lt
+
+sbfm_sign_extend_bits : (k x : ℕ)
+    → (k ≡ 8) ⊎ (k ≡ 16) ⊎ (k ≡ 32)
+    → x < 2 ^ 64
+    → sbfm_op 64 x 0 (k - 1) ≡ sign_extend k x
+unfolding sign_extend
+sbfm_sign_extend_bits k x shape lt = elim shape [
+  | inl e ↦
+      let hi_eq : bit_or (x % 256) (2 ^ 64 - 256) ≡ x % 256 + (2 ^ 64 - 256) =
+        bit_or-eq-add _ _ (
+          bit_and_comm (x % 256) (2 ^ 64 - 256)
+          ∙ bit_and-eq-zero 8 (2 ^ 64 - 256) (x % 256) omega omega)
+        ∙ omega in
+      rw e (grind_qf only (lt, hi_eq))
+  | inr (inl e) ↦
+      let hi_eq : bit_or (x % 65536) (2 ^ 64 - 65536) ≡ x % 65536 + (2 ^ 64 - 65536) =
+        bit_or-eq-add _ _ (
+          bit_and_comm (x % 65536) (2 ^ 64 - 65536)
+          ∙ bit_and-eq-zero 16 (2 ^ 64 - 65536) (x % 65536) omega omega)
+        ∙ omega in
+      rw e (grind_qf only (lt, hi_eq))
+  | inr (inr e) ↦
+      let hi_eq : bit_or (x % 2 ^ 32) (2 ^ 64 - 2 ^ 32) ≡ x % 2 ^ 32 + (2 ^ 64 - 2 ^ 32) =
+        bit_or-eq-add _ _ (
+          bit_and_comm (x % 2 ^ 32) (2 ^ 64 - 2 ^ 32)
+          ∙ bit_and-eq-zero 32 (2 ^ 64 - 2 ^ 32) (x % 2 ^ 32) omega omega)
+        ∙ omega in
+      rw e (grind_qf only (lt, hi_eq))
+]
+
+pub sbfm_sign_extend_8 : (x : ℕ) → x < 2 ^ 64 → sbfm_op 64 x 0 7 ≡ sign_extend 8 x
+sbfm_sign_extend_8 x lt = sbfm_sign_extend_bits 8 x (inl refl) lt
+
+pub sbfm_sign_extend_16 : (x : ℕ) → x < 2 ^ 64 → sbfm_op 64 x 0 15 ≡ sign_extend 16 x
+sbfm_sign_extend_16 x lt = sbfm_sign_extend_bits 16 x (inr (inl refl)) lt
+
+pub sbfm_sign_extend_32 : (x : ℕ) → x < 2 ^ 64 → sbfm_op 64 x 0 31 ≡ sign_extend 32 x
+sbfm_sign_extend_32 x lt = sbfm_sign_extend_bits 32 x (inr (inr refl)) lt
+
+-- ---- Immediate and register shifts
+
+pow_split : (k : ℕ) → k < 64 → 2 ^ k * 2 ^ (64 - k) ≡ 2 ^ 64
+pow_split k k_lt =
+    let e : k + (64 - k) ≡ 64 = omega only k_lt in sym (pow-add 2 k (64 - k)) ∙ ap (λ n. 2 ^ n) e
+
+pub ubfm_shl : (x n : ℕ)
+    → x < 2 ^ 64
+    → ubfm_op 64 x ((64 - n % 64) % 64) (63 - n % 64) ≡ wrap (x * 2 ^ (n % 64))
+ubfm_shl x n lt =
+    let k = n % 64 in
+    elim (eqb k 0)
+        as (λ b. eqb k 0 ≡ b → ubfm_op 64 x ((64 - k) % 64) (63 - k) ≡ wrap (x * 2 ^ k)) [
+          | true ↦ λ h0. grind_qf only (lt, h0)
+          | false ↦ λ hne.
+              let k_pos : 0 < k = grind_qf only hne in
+              let k_lt : k < 64 = omega in
+              let p_eq = pow_split k k_lt in
+              let d = div-add-mod x (2 ^ (64 - k)) in
+              let whole : x * 2 ^ k ≡ (x % 2 ^ (64 - k)) * 2 ^ k + (x / 2 ^ (64 - k)) * 2 ^ 64 =
+                grind only (d, p_eq) in
+              let mod_eq : (x % 2 ^ (64 - k)) * 2 ^ k % 2 ^ 64 ≡ (x * 2 ^ k) % 2 ^ 64 =
+                sym (ap (λ t. t % 2 ^ 64) whole ∙ grind only) in
+              grind_qf only (lt, k_pos, k_lt, mod_eq)
+        ]
+      refl
+
+div_lt_of_lt_mul : (x a b : ℕ) → 0 < a → x < a * b → x / a < b
+div_lt_of_lt_mul x a b _ hlt = elim (dec_lt (x / a) b) [
+  | yes l ↦ l
+  | no ge ↦
+      let dm = div-add-mod x a in
+      let mul_ge : b * a ≤ x / a * a = mul-le-mul_right a (omega only ge) in
+      absurd (omega only (hlt, dm, mul_ge))
+]
+
+pub ubfm_shr : (x n : ℕ) → x < 2 ^ 64 → ubfm_op 64 x (n % 64) 63 ≡ x / 2 ^ (n % 64)
+ubfm_shr x n lt =
+    let k = n % 64 in
+    let k_lt : k < 64 = omega in
+    let k_mod : k % 64 ≡ k = mod-eq_of_lt k_lt in
+    let x_mod : x % 2 ^ 64 ≡ x = mod-eq_of_lt lt in
+    let p_eq = pow_split k k_lt in
+    let q_lt : x / 2 ^ k < 2 ^ (64 - k) =
+      div_lt_of_lt_mul x (2 ^ k) (2 ^ (64 - k)) (two-pow-pos k) (omega only (lt, p_eq)) in
+    let q_mod : x / 2 ^ k % 2 ^ (64 - k) ≡ x / 2 ^ k = mod-eq_of_lt q_lt in
+    grind_qf only (lt, k_lt, k_mod, x_mod, q_lt, q_mod)
+
+pub shift_lsl_eq : (x n : ℕ) → x < 2 ^ 64 → shift_lsl 64 x n ≡ wrap (x * 2 ^ (n % 64))
+shift_lsl_eq _ _ lt = grind_qf only lt
+
+pub shift_lsr_eq : (x n : ℕ) → x < 2 ^ 64 → shift_lsr 64 x n ≡ x / 2 ^ (n % 64)
+shift_lsr_eq _ _ lt = grind_qf only lt
+
+inv_div_64 : (x k : ℕ)
+    → x < 2 ^ 64
+    → k < 64
+    → (x / 2 ^ k < 2 ^ (64 - k)) × ((2 ^ 64 - 1 - x) / 2 ^ k ≡ 2 ^ (64 - k) - 1 - x / 2 ^ k)
+inv_div_64 x k lt k_lt =
+    let p_eq = pow_split k k_lt in
+    let pk : 0 < 2 ^ k = two-pow-pos k in
+    let q_lt : x / 2 ^ k < 2 ^ (64 - k) =
+      div_lt_of_lt_mul x (2 ^ k) (2 ^ (64 - k)) pk (omega only (lt, p_eq)) in
+    let dm = div-add-mod x (2 ^ k) in
+    let r_lt : x % 2 ^ k < 2 ^ k = omega only pk in
+    let inv_eq : (2 ^ (64 - k) - 1 - x / 2 ^ k) * 2 ^ k + (2 ^ k - 1 - x % 2 ^ k) ≡ 2 ^ 64 - 1 - x =
+      grind only (lt, p_eq, q_lt, r_lt, pk, dm) in
+    (q_lt, div-eq_of_lt-le (2 ^ k) (omega only inv_eq) (omega only (inv_eq, pk)))
+
+pub shift_asr_eq : (x n : ℕ) → x < 2 ^ 64 → shift_asr 64 x n ≡ signed_shr x (n % 64)
+unfolding signed_shr
+shift_asr_eq x n lt =
+    let k = n % 64 in
+    let k_lt : k < 64 = omega in
+    let (q_lt, inv_div) = inv_div_64 x k lt k_lt in
+    let pk'_le : 2 ^ (64 - k) ≤ 2 ^ 64 = two-pow-le-two-pow (64 - k) 64 (omega only k_lt) in
+    let neg_eq : 2 ^ 64 - 1 - (2 ^ 64 - 1 - x) / 2 ^ k ≡ x / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k)) =
+      omega only (inv_div, q_lt, pk'_le) in
+    let k_mod : k % 64 ≡ k = mod-eq_of_lt k_lt in
+    let x_mod : x % 2 ^ 64 ≡ x = mod-eq_of_lt lt in
+    let pos_mod : x / 2 ^ k % 2 ^ 64 ≡ x / 2 ^ k = mod-eq_of_lt (omega only (q_lt, pk'_le)) in
+    let neg_mod : (x / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k))) % 2 ^ 64
+        ≡ x / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k)) =
+      mod-eq_of_lt (omega only (q_lt, pk'_le)) in
+    grind_qf only (lt, k_lt, k_mod, x_mod, inv_div, neg_eq, pos_mod, neg_mod)
+
+pub sbfm_asr : (x n : ℕ) → x < 2 ^ 64 → sbfm_op 64 x (n % 64) 63 ≡ signed_shr x (n % 64)
+unfolding signed_shr
+sbfm_asr x n lt =
+    let k = n % 64 in
+    let k_lt : k < 64 = omega in
+    let base_eq = ubfm_shr x n lt in
+    let p_eq = pow_split k k_lt in
+    let (q_lt, inv_div) = inv_div_64 x k lt k_lt in
+    let pk'_le : 2 ^ (64 - k) ≤ 2 ^ 64 = two-pow-le-two-pow (64 - k) 64 (omega only k_lt) in
+    let top_eq : (x / 2 ^ 63) % 2 ≡ cond (ltb x (2 ^ 63)) 0 1 = grind_qf only lt in
+    let mask_val : bit_not 64 (2 ^ (64 - k) - 1) ≡ 2 ^ 64 - 2 ^ (64 - k) =
+      grind only (two-pow-pos (64 - k), pk'_le) in
+    let div_zero : (2 ^ 64 - 2 ^ (64 - k)) % 2 ^ (64 - k) ≡ 0 =
+      let w : 2 ^ 64 - 2 ^ (64 - k) ≡ (2 ^ k - 1) * 2 ^ (64 - k) =
+        grind only (p_eq, two-pow-pos k, two-pow-pos (64 - k)) in
+      ap (λ t. t % 2 ^ (64 - k)) w ∙ grind only (two-pow-pos (64 - k)) in
+    let hi_or : bit_or (x / 2 ^ k) (bit_not 64 (2 ^ (64 - k) - 1))
+        ≡ x / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k)) =
+      rw mask_val (
+        bit_or-eq-add _ _ (
+          bit_and_comm (x / 2 ^ k) (2 ^ 64 - 2 ^ (64 - k))
+          ∙ bit_and-eq-zero (64 - k) (2 ^ 64 - 2 ^ (64 - k)) (x / 2 ^ k) div_zero q_lt)
+        ∙ omega) in
+    let k_mod : k % 64 ≡ k = mod-eq_of_lt k_lt in
+    let x_mod : x % 2 ^ 64 ≡ x = mod-eq_of_lt lt in
+    let neg_mod : (x / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k))) % 2 ^ 64
+        ≡ x / 2 ^ k + (2 ^ 64 - 2 ^ (64 - k)) =
+      mod-eq_of_lt (omega only (q_lt, pk'_le)) in
+    grind_qf only (lt, k_lt, k_mod, x_mod, base_eq, inv_div, top_eq, hi_or, neg_mod)
+
+-- ---- Widening multiply, division, remainder, and comparisons
+
+pub umulh_eq : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → umulh_op a b ≡ a * b / 2 ^ 64
+umulh_eq _ _ ha hb = grind_qf only (ha, hb)
+
+pub udiv_eq : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → 0 < b → udiv_op 64 a b ≡ a / b
+udiv_eq _ _ ha hb pos = grind_qf only (ha, hb, pos)
+
+pub msub_rem : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → 0 < b
+    → trunc 64 (trunc 64 a + 2 ^ 64 - (trunc 64 (a / b) * trunc 64 b) % 2 ^ 64) ≡ a % b
+msub_rem a b ha hb pos =
+    let dm = div-add-mod a b in
+    let q_le : a / b ≤ a = grind only (pos, dm) in
+    let q_lt : a / b < 2 ^ 64 = omega only (ha, q_le) in
+    let prod_eq : a / b * b ≡ b * (a / b) = grind only in
+    let prod_le : a / b * b ≤ a = grind only (dm, prod_eq) in
+    let prod_lt : a / b * b < 2 ^ 64 = omega only (ha, prod_le) in
+    grind_qf only (ha, hb, q_lt, prod_lt, prod_le, prod_eq, dm)
+
+pub sub_flags_eq : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → bit (cond_holds RattleArm64.Words.eq (sub_with_borrow 64 a b true).1) ≡ bit (eqb a b)
+sub_flags_eq _ _ ha hb = grind_qf only (ha, hb)
+
+pub sub_flags_cc : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → bit (cond_holds RattleArm64.Words.cc (sub_with_borrow 64 a b true).1) ≡ bit (ltb a b)
+sub_flags_cc _ _ ha hb = grind_qf only (ha, hb)
+
+pub sub_flags_lt : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → bit (cond_holds RattleArm64.Words.lt (sub_with_borrow 64 a b true).1)
+      ≡ bit (ltb (flip_sign a) (flip_sign b))
+unfolding std.Bool.xor
+sub_flags_lt _ _ ha hb = grind_qf only (ha, hb)
+
+pub sub_fails_eq : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → cond_holds RattleArm64.Words.ne (sub_with_borrow 64 a b true).1 ≡ eqb (bit (eqb a b)) 0
+sub_fails_eq _ _ ha hb = grind_qf only (ha, hb)
+
+pub sub_fails_cs : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → cond_holds RattleArm64.Words.cs (sub_with_borrow 64 a b true).1 ≡ eqb (bit (ltb a b)) 0
+sub_fails_cs _ _ ha hb = grind_qf only (ha, hb)
+
+pub sub_fails_ge : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → cond_holds RattleArm64.Words.ge (sub_with_borrow 64 a b true).1
+      ≡ eqb (bit (ltb (flip_sign a) (flip_sign b))) 0
+unfolding std.Bool.xor
+sub_fails_ge _ _ ha hb = grind_qf only (ha, hb)
+
+-- ---- Counting: `clz_op`, `rbit_op`, and `x & (x - 1)` popcount step
+
+abbrev pub clz_loop : (left v : ℕ) → ℕ
+clz_loop zero _ = 0
+clz_loop (suc left) v = cond (leb (2 ^ left) v) 0 (suc (clz_loop left v))
+
+abbrev pub rbit_loop : (left v acc : ℕ) → ℕ
+rbit_loop zero _ acc = acc
+rbit_loop (suc left) v acc = rbit_loop left (v / 2) (2 * acc + v % 2)
+
+clz_loop_zero : (left : ℕ) → clz_loop left 0 ≡ left
+clz_loop_zero zero = refl
+clz_loop_zero (suc left) =
+    let p_pos : 0 < 2 ^ left = two-pow-pos left in grind_qf only (p_pos, clz_loop_zero left)
+
+clz_loop_eq : (left n : ℕ) → n < 2 ^ left → clz_loop left n ≡ count_leading_zeros left n
+clz_loop_eq zero n lt = let z : n ≡ 0 = omega only lt in rw (z, count_leading_zeros-zero 0) refl
+clz_loop_eq (suc left) zero _ = rw (count_leading_zeros-zero (suc left)) (clz_loop_zero (suc left))
+clz_loop_eq (suc left) (suc n) lt =
+    elim (leb (2 ^ left) (suc n))
+        as (λ b.
+          leb (2 ^ left) (suc n) ≡ b
+          → clz_loop (suc left) (suc n) ≡ count_leading_zeros (suc left) (suc n)) [
+            | true ↦ λ hge.
+                let (place, total, _, hi) =
+                  count_leading_zeros_highest (suc left) (suc n) omega lt in
+                let ge_v : 2 ^ left ≤ suc n = grind_qf only hge in
+                let p_eq : place ≡ left =
+                  let le1 : place ≤ left = omega only total in
+                  let ge1 : left ≤ place = elim (dec_lt place left) [
+                    | yes l ↦ absurd (omega only (ge_v, hi, two-pow-le-two-pow (suc place) left l))
+                    | no nl ↦ omega only nl
+                  ] in
+                  omega only (le1, ge1) in
+                grind_qf only (hge, total, p_eq)
+            | false ↦ λ hlt.
+                let v_lt : suc n < 2 ^ left = grind_qf only hlt in
+                let ih = clz_loop_eq left (suc n) v_lt in
+                let (p', t', lo', hi') = count_leading_zeros_highest left (suc n) omega v_lt in
+                let c_eq : count_leading_zeros (suc left) (suc n)
+                    ≡ suc (count_leading_zeros left (suc n)) =
+                  sym (
+                    count_leading_zeros_unique (suc left) (suc n)
+                      (suc (count_leading_zeros left (suc n))) (suc p') (omega only t') hi'
+                      (omega only (lo', pow-succ' 2 p'))) in
+                grind_qf only (hlt, ih, c_eq)
+          ]
+      refl
+
+pub clz_op_eq : (width n : ℕ) → n < 2 ^ width → clz_op width n ≡ count_leading_zeros width n
+clz_op_eq width n lt =
+    let tr : trunc width n ≡ n = grind only lt in ap (clz_loop width) tr ∙ clz_loop_eq width n lt
+
+rbit_loop_bound : (left k v acc : ℕ) → acc < 2 ^ k → rbit_loop left v acc < 2 ^ (left + k)
+rbit_loop_bound zero k _ acc lt = let h : 0 + k ≡ k = omega in subst (λ n. acc < 2 ^ n) (sym h) lt
+rbit_loop_bound (suc left) k v acc lt =
+    let step : 2 * acc + v % 2 < 2 ^ suc k = omega only (lt, pow-succ' 2 k) in
+    let h : left + suc k ≡ suc left + k = omega in
+    subst (λ n. rbit_loop left (v / 2) (2 * acc + v % 2) < 2 ^ n) h
+      (rbit_loop_bound left (suc k) (v / 2) (2 * acc + v % 2) step)
+
+rbit_loop_lt : (left v : ℕ) → rbit_loop left v 0 < 2 ^ left
+rbit_loop_lt left v =
+    let h : left + 0 ≡ left = omega in
+    subst (λ n. rbit_loop left v 0 < 2 ^ n) h (rbit_loop_bound left 0 v 0 omega)
+
+rbit_loop_step : (left v acc : ℕ) → rbit_loop left v acc ≡ acc * 2 ^ left + rbit_loop left v 0
+rbit_loop_step zero _ _ = omega
+rbit_loop_step (suc left) v acc =
+    let ih1 = rbit_loop_step left (v / 2) (2 * acc + v % 2) in
+    let ih2 = rbit_loop_step left (v / 2) (2 * 0 + v % 2) in grind only (ih1, ih2, pow-succ' 2 left)
+
+clz_rbit_loop :
+    (left v : ℕ) → v < 2 ^ left → clz_loop left (rbit_loop left v 0) ≡ count_trailing_zeros left v
+clz_rbit_loop zero v lt = let z : v ≡ 0 = omega only lt in rw (z, count_trailing_zeros-zero 0) refl
+clz_rbit_loop (suc left) v lt =
+    let step = rbit_loop_step left (v / 2) (2 * 0 + v % 2) in
+    elim (odd_or_even v) [
+      | inl odd ↦
+          let r_ge : 2 ^ left ≤ rbit_loop (suc left) v 0 = grind only (step, odd) in
+          grind_qf only (r_ge, count_trailing_zeros_odd left v odd)
+      | inr even ↦
+          let half_lt : v / 2 < 2 ^ left = omega only (lt, pow-succ' 2 left) in
+          let ih = clz_rbit_loop left (v / 2) half_lt in
+          let r_eq : rbit_loop (suc left) v 0 ≡ rbit_loop left (v / 2) 0 =
+            grind only (step, even) in
+          let r_lt : rbit_loop left (v / 2) 0 < 2 ^ left = rbit_loop_lt left (v / 2) in
+          grind_qf only (r_eq, r_lt, ih, count_trailing_zeros_even left v even)
+    ]
+
+pub clz_rbit_eq :
+    (width n : ℕ) → n < 2 ^ width → clz_op width (rbit_op width n) ≡ count_trailing_zeros width n
+clz_rbit_eq width n lt =
+    let tr : trunc width n ≡ n = grind only lt in
+    let r_eq : rbit_op width n ≡ rbit_loop width n 0 = ap (λ x. rbit_loop width x 0) tr in
+    let r_lt : rbit_op width n < 2 ^ width =
+      subst (λ x. x < 2 ^ width) (sym r_eq) (rbit_loop_lt width n) in
+    ap (clz_loop width) (mod-eq_of_lt r_lt ∙ r_eq) ∙ clz_rbit_loop width n lt
+
+-- Brian Kernighan step: clearing the lowest set bit strictly shrinks `n` and drops `count_low_ones` by 1.
+pub clear_lowest_step : (width n : ℕ)
+    → 0 < n
+    → n < 2 ^ width
+    → (bit_and n (n - 1) < n)
+      × (suc (count_low_ones width (bit_and n (n - 1))) ≡ count_low_ones width n)
+unfolding count_low_ones
+clear_lowest_step zero _ pos lt = absurd (omega only (pos, lt))
+clear_lowest_step (suc width) n pos lt = elim (odd_or_even n) [
+  | inl odd ↦
+      let half = n / 2 in
+      let hsub : (n - 1) / 2 ≡ half = omega only odd in
+      let and_eq : bit_and n (n - 1) ≡ 2 * half =
+        bit_and_step n (n - 1) ∙ rw (hsub, bit_and_self half) (omega only odd) in
+      let m1 : (2 * half) % 2 ≡ 0 = omega in
+      let d1 : (2 * half) / 2 ≡ half = omega in
+      (omega only (and_eq, pos, odd), rw (and_eq, m1, d1, odd) (omega only))
+  | inr even ↦
+      let half = n / 2 in
+      let h_pos : 0 < half = omega only (pos, even) in
+      let h_lt : half < 2 ^ width = omega only (lt, pow-succ' 2 width) in
+      let hsub : (n - 1) / 2 ≡ half - 1 = omega only (pos, even) in
+      let (ih_lt, ih_cnt) = clear_lowest_step width half h_pos h_lt in
+      let and_eq : bit_and n (n - 1) ≡ 2 * bit_and half (half - 1) =
+        bit_and_step n (n - 1) ∙ rw hsub (omega only (pos, even)) in
+      let m1 : (2 * bit_and half (half - 1)) % 2 ≡ 0 = omega in
+      let d1 : (2 * bit_and half (half - 1)) / 2 ≡ bit_and half (half - 1) = omega in
+      (omega only (and_eq, even, ih_lt), rw (and_eq, m1, d1, even) (omega only ih_cnt))
+]

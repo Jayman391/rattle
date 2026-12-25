@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 16 KiB-paged Darwin arm64 layout directory, reusing `RattleMini.Linker.Directory` trees/hashes.
+
+from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌/◌
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section
+from Rattle.object.types use
+    FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, PointersEnd, PointersStart,
+    symbol-Marker as Marker, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleLanguage.Options use is_some
+from RattleMini.Item use local_item, routine_item, static_item
+pub from RattleMini.Linker.Directory use
+    Batch, Batches, Entries, Entry, Hints, Sizes, batch, batches_before, compare_items,
+    compare_symbols, entries_before, entries_of, entry, entry_for, hash, is_defined, is_listed,
+    look_up, no_entries, place_or_zero, places, same_item, same_symbol, search, search_all,
+    search_entries, sections_for, split
+from std.Bool use Bool
+
+-- Round up strictly to a multiple of 16 KiB (so non-empty pages never alias neighbors).
+abbrev pub in_pages_16k : (size : ℕ) → ℕ
+in_pages_16k size = (size / darwin_page_size + 1) * darwin_page_size
+
+-- Layout of the 16 KiB-aligned Mach-O segments (file offsets; unslid `vmaddr = 0x1_0000_0000 + off`):
+--   __TEXT:       [0, text_end) = header (16 KiB) + Text
+--   __DATA_CONST: [text_end, data_const_end) = GOT (16 KiB) + Pointers + Rodata
+--   __DATA:       [data_const_end, end_of_image) = Data (file-backed) + Bss + Tables + ThreadLocals
+abbrev pub got_start : Sizes → ℕ
+got_start sizes = darwin_page_size + in_pages_16k sizes.text
+
+abbrev pub text_end : Sizes → ℕ
+text_end = got_start
+
+abbrev pub start_of : Sizes → Section → ℕ
+start_of sizes section =
+    let got = got_start sizes in
+    let pointers = got + darwin_page_size in
+    let rodata = pointers + in_pages_16k sizes.pointers in
+    let variables = rodata + in_pages_16k sizes.rodata in
+    let bss = variables + in_pages_16k sizes.variables in
+    let tables = bss + in_pages_16k sizes.bss in
+    elim section [
+      | Text ↦ darwin_page_size
+      | Pointers ↦ pointers
+      | Rodata ↦ rodata
+      | Data ↦ variables
+      | Bss ↦ bss
+      | Tables ↦ tables
+      | ThreadLocals ↦ tables + darwin_page_size
+    ]
+
+abbrev pub data_const_end : Sizes → ℕ
+data_const_end sizes = start_of sizes Data
+
+abbrev pub file_end : Sizes → ℕ
+file_end sizes = start_of sizes Bss
+
+abbrev pub end_of_image : Sizes → ℕ
+end_of_image sizes = start_of sizes ThreadLocals + in_pages_16k sizes.locals
+
+abbrev pub marker_offset : Sizes → Marker → ℕ
+marker_offset _ LoadAddress = 0
+marker_offset sizes PointersStart = start_of sizes Pointers
+marker_offset sizes PointersEnd = start_of sizes Pointers + sizes.pointers
+marker_offset sizes LocalsStart = start_of sizes ThreadLocals
+marker_offset sizes FirstLocal = start_of sizes ThreadLocals
+marker_offset sizes LocalsEnd = end_of_image sizes
+marker_offset _ LocalsAlign = darwin_page_size
+
+mod _ (hints : Hints) where
+  -- Whether the program makes the system call with this item id, that is, places its wrapper.
+  abbrev pub calls_made : ℕ → Bool
+  calls_made id = is_some (places hints (routine_item (Runtime.SystemCall id)))
+
+  abbrev pub claimed_offset : Symbol → ℕ
+  claimed_offset (Symbol.Function offset) = offset
+  claimed_offset (Symbol.Descriptors offset) = offset
+  claimed_offset (Symbol.Recipe offset) = offset
+  claimed_offset (Symbol.Static id) = place_or_zero hints (static_item id)
+  claimed_offset (Symbol.ThreadLocal id) = place_or_zero hints (local_item id)
+  claimed_offset (Symbol.Runtime routine) = place_or_zero hints (routine_item routine)
+  claimed_offset (Symbol.Marker it) = marker_offset hints.sizes it
+  claimed_offset _ = 0
+
+  unfoldable pub offset_of : Symbol → ℕ
+  offset_of symbol = min (claimed_offset symbol) (end_of_image hints.sizes)

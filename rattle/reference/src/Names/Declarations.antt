@@ -23,11 +23,11 @@ from RattleReference.Names.Macros use macro_named
 from RattleReference.Names.Outlines use
     Segment, fields_of, heading, levels_of, lone, parameters_of, unqualified, written_variants
 from RattleReference.Prelude use
-    Action, Bool, List, Option, Result, String, Text, [], after_prefix, any, expect, false, filter,
-    find, flat_map, get, is_empty, is_some, last_or, length, lift, list_of, map, modify, no_fuel,
-    none, not, numbered, pure, same_list, same_text, skip, some, spells, suc, take, text, true,
-    try_flat_map, try_map, undecided, unwrap_or, when, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌,
-    ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
+    Action, Bool, List, Option, Result, String, Text, [], after_prefix, all, any, done, expect,
+    false, filter, filter_map, find, flat_map, get, invalid, is_empty, is_some, last_or, length,
+    lift, list_of, map, modify, no_fuel, none, not, numbered, only_if, pure, require, same_list,
+    same_text, skip, some, spells, suc, take, text, true, try_flat_map, try_map, undecided,
+    unwrap_or, when, zero, ℕ, if◌then◌else◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌, ◌∷◌
 
 pub data ImportKind : Type 0 where
   named_import : (name : Text) → ImportKind  -- `use a::b as name`
@@ -181,6 +181,34 @@ without_sources members = pure (map (λ it. (it, [])) (list_of members), none)
 abbrev pub Files : Type 0
 Files = List (List Text × Result Inside)
 
+-- Literal and discriminant checking assume these platforms have 64-bit words.
+pub data Platform : Type 0 where
+  linux macos ios : Platform
+
+abbrev target_token : Platform → Text
+target_token linux = text "\"x86_64-linux\""
+target_token macos = text "\"aarch64-macos\""
+target_token ios = text "\"aarch64-ios\""
+
+abbrev targets_of : Written → Option (Ast (Sort.maybe Sort.expr) × Ast (Sort.many Sort.expr))
+targets_of
+      (Ast.declared _ _ _ (Ast.inner_attribute (Ast.attribute_named _ name value arguments)), _) =
+    only_if (spells "targets" name) (value, arguments)
+targets_of _ = none
+
+abbrev check_targets : Platform → List Written → Result Unit
+check_targets platform contents = elim (filter_map targets_of contents) [
+  | [] ↦ done
+  | [ (Ast.none, arguments) ] ↦ do
+    names ←
+        try_map (list_of arguments)
+          (elim [ Ast.literal token ↦ pure token | _ ↦ invalid "a target must be a string" ])
+    let known = map target_token [ linux, macos, ios ]
+    require (all (λ name. any (same_text name) known) names) "an unknown target"
+    require (any (same_text (target_token platform)) names) "the crate excludes this target"
+  | _ ↦ invalid "a malformed or repeated targets attribute"
+]
+
 abbrev pub parsed : List (List Text × Text) → Files
 parsed = map λ (path, source). (path, do pure ((← parse_items source), some (length source)))
 
@@ -289,12 +317,15 @@ mod _ (files : Files) where
   declare_text parent source = do
     try_flat_map (← lift (parse_items source)) (declare (length source) parent)
 
-  abbrev pub declare_file : Item → Action Items (List Pending)
-  declare_file here = do
+  abbrev pub declare_file : Platform → Item → Action Items (List Pending)
+  declare_file platform here = do
     (contents, file) ← lift (written_inside (← get) here)
+    let root = here.id == here.crate
+    when root (lift (check_targets platform contents))
     let around = with_dialect contents here
-    pending ← try_flat_map contents (declare (unwrap_or file 0) around)
-    pure (if here.id == here.crate then an_allocator around ∷ pending else pending)
+    pending ← try_flat_map contents λ it.
+        if root && is_some (targets_of it) then pure [] else declare (unwrap_or file 0) around it
+    pure (if root then an_allocator around ∷ pending else pending)
 
-  abbrev pub declare_crate : (root : Item) → Action Items (List Pending)
-  declare_crate root = modify (λ old. push old root) >> declare_file root
+  abbrev pub declare_crate : Platform → (root : Item) → Action Items (List Pending)
+  declare_crate platform root = modify (λ old. push old root) >> declare_file platform root

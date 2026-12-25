@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function's AArch64 code assumes of the Darwin executable around it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use
+    Holds, Passing, Signature, Slot, Taken, after_argument, after_arguments, by_address, bytes_from,
+    float_slot, in_float, in_many_words, in_two_words, in_word, next_slot, next_word, none_taken,
+    not_passed, padded, stack_slot, take_next, type_of, type_size, word_bytes, word_slot
+from Rattle.x64_refinement.specs.Interface use result_of
+from RattleArm64.Processor use Abi
+from RattleArm64.Step use Registers
+from RattleBehavior.Locals use layout_of_local
+from RattleFunction.Processor use Cpu, Encoding, Routine, Setting, function
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee, Value
+from RattleMini.Item use Item, Places, function_item, local_item, routine_item, static_item
+from RattleMiniArm64.A64 use r_limit, r_tp
+from RattleMiniArm64.Runtime use reserve
+from RattleMiniArm64.Statements.Calls use r_lr, r_xr
+from RattleMiniArm64Proof.A64.State use WordsWellFormed
+from RattleMiniProof.Host use HasTables, item_for, no_cache, signature_for
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- Stage 0 passes six words in X0–X5 and uses X8 for an indirect result.
+
+mod _ (setting : Setting) (signature : Signature) (start : Cpu Registers) where
+  abbrev pub slot_word_arm64 : Slot → ℕ
+  slot_word_arm64 (word_slot index) = start.registers.x index
+  slot_word_arm64 (float_slot index) = start.registers.v index % 2 ^ 64
+  slot_word_arm64 (stack_slot index) = load 8 (start.registers.sp + 8 * index) start.bytes
+
+  abbrev pub arguments_end_arm64 : ℕ
+  arguments_end_arm64 =
+      start.registers.sp + 8 * (after_arguments signature.parameters none_taken).stack
+
+  abbrev pub place_for_arm64 : Concrete → (address : ℕ) → Range
+  place_for_arm64 ty address = range address (padded (type_size setting.program.declarations ty))
+
+  abbrev pub result_place_arm64 : (result : Concrete) → Range
+  result_place_arm64 result = elim signature.result [
+    | by_address ↦ place_for_arm64 result (start.registers.x r_xr)
+    | _ ↦ range arguments_end_arm64 0
+  ]
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) where
+    pub record IsInCallerArm64 (part : Range) : Type 0 where
+      pub is_above : (arguments_end_arm64 ≤ part.start) × (end_of part ≤ end_of setting.stack)
+      pub each : (address : ℕ) → in_range part address ≡ true → is_private address ≡ true
+
+    abbrev pub HasArgumentArm64 : Passing → Value → Taken → Type 0
+    HasArgumentArm64 not_passed _ _ = Unit
+    HasArgumentArm64 in_two_words value taken = Holds setting.program.declarations Stands value (
+        word_bytes (
+          slot_word_arm64 (next_word taken)
+          + 2 ^ 64 * slot_word_arm64 (next_word (take_next in_word taken))))
+    HasArgumentArm64 by_address value taken =
+        let address = slot_word_arm64 (next_word taken) in
+        IsInCallerArm64 (place_for_arm64 (type_of value) address)
+        × Holds setting.program.declarations Stands value (bytes_from address start.bytes)
+    HasArgumentArm64 passing value taken =
+        Holds setting.program.declarations Stands value
+          (word_bytes (slot_word_arm64 (next_slot passing taken)))
+
+    abbrev pub HasArgumentsArm64 : List Passing → List Value → Taken → Type 0
+    HasArgumentsArm64 (passing ∷ others) (value ∷ rest) taken =
+        HasArgumentArm64 passing value taken
+        × HasArgumentsArm64 others rest (after_argument passing taken)
+    HasArgumentsArm64 [] [] _ = Unit
+    HasArgumentsArm64 _ _ _ = ⊥
+
+    pub record IsStartArm64 (arguments : List Value) (result : Concrete) : Type 0 where
+      pub words : WordsWellFormed start.registers
+      pub has_arguments : HasArgumentsArm64 signature.parameters arguments none_taken
+      pub has_result_place : IsInCallerArm64 (result_place_arm64 result)
+      pub can_return : (start.registers.x r_lr % 4 ≡ 0) × (start.registers.x r_lr < 2 ^ 47)
+      pub is_aligned : start.registers.sp % 16 ≡ 0
+      pub has_thread_pointer : start.registers.x r_tp ≡ setting.thread_pointer % 2 ^ 64
+      pub has_limit : setting.stack.start + reserve ≤ start.registers.x r_limit
+      pub is_above_limit : start.registers.x r_limit ≤ start.registers.sp
+
+  abbrev pub result_bytes_arm64 : Cpu Registers → ℕ → ℕ
+  result_bytes_arm64 s = elim signature.result [
+    | by_address ↦ bytes_from (start.registers.x r_xr) s.bytes
+    | in_float ↦ word_bytes (s.registers.v 0 % 2 ^ 64)
+    | in_two_words ↦ word_bytes (s.registers.x 0 + 2 ^ 64 * s.registers.x 1)
+    | in_many_words _ ↦ λ index. word_bytes (s.registers.x (index / 8)) (index % 8)
+    | _ ↦ word_bytes (s.registers.x 0)
+  ]
+
+  pub record HasReturnedArm64 (Stands : Encoding) (result : Value) (s : Cpu Registers)
+      : Type 0 where
+    pub words : WordsWellFormed s.registers
+    pub has_result : Holds setting.program.declarations Stands result (result_bytes_arm64 s)
+    pub is_back : (s.registers.pc ≡ start.registers.x r_lr) × (s.registers.sp ≡ start.registers.sp)
+    pub keeps_gpr : (i : ℕ) → 19 ≤ i → i ≤ 29 → s.registers.x i ≡ start.registers.x i
+    pub keeps_simd :
+        (i : ℕ) → 8 ≤ i → i ≤ 15 → s.registers.v i % 2 ^ 64 ≡ start.registers.v i % 2 ^ 64
+    pub keeps_tpidrro : s.registers.tpidrro ≡ start.registers.tpidrro
+
+abbrev pub mini_abi : (image_base : ℕ) → Places → Abi
+mini_abi image_base places = record {
+  Tables = Unit;
+  Passes = λ setting _ Stands is_private routine arguments start.
+      IsStartArm64 setting (signature_for setting routine arguments) start Stands is_private
+        arguments (result_of routine);
+  Returns = λ setting Stands routine arguments start result cpu.
+      HasReturnedArm64 setting (signature_for setting routine arguments) start Stands result cpu;
+  frame_top = λ setting routine arguments start.
+      arguments_end_arm64 setting (signature_for setting routine arguments) start;
+  is_lent = λ setting routine arguments start. in_range (
+      result_place_arm64 setting (signature_for setting routine arguments) start
+        (result_of routine));
+  cache = λ _ _. no_cache image_base places;
+}
+
+-- Addresses referenced by code must fit both the instruction sequence and the user address space.
+
+pub record Host (image_base : ℕ) : Type 1 where
+  pub places : Places
+  pub setting : Setting
+  pub is_for_arm64 : setting.program.declarations.target ≡ apple_arm64
+  pub is_not_null : 0 < image_base
+  pub places_fit : (item : Item) (offset : ℕ)
+      → places item ≡ some offset
+      → offset < 2 ^ 31 × image_base + offset + 8 < 2 ^ 47
+
+-- A direct call jumps to the linked way 1 entry for the selected function.
+abbrev pub DirectCallsLinked : {image_base : ℕ} → Host image_base → Type 0
+DirectCallsLinked {image_base} host =
+    (callee : Callee) (offset : ℕ)
+    → host.places (function_item callee) ≡ some offset
+    → (result : Concrete)
+    → host.setting.image.entry (function callee result 1) ≡ some (image_base + offset)
+
+abbrev pub RuntimeLinked : {image_base : ℕ} → Host image_base → Type 0
+RuntimeLinked {image_base} host =
+    (routine : Routine) (symbol : Runtime) (offset : ℕ)
+    → item_for routine ≡ some (routine_item symbol)
+    → host.places (routine_item symbol) ≡ some offset
+    → host.setting.image.entry routine ≡ some (image_base + offset)
+
+-- These are facts about the loaded image, supplied only for the references
+-- used by a function. Thread-local offsets are relative to X28.
+pub record Linkage {image_base : ℕ} (host : Host image_base) : Type 0 where
+  pub functions : Option (DirectCallsLinked host)
+  pub routines : Option (RuntimeLinked host)
+  pub statics : Option (
+      (id : StaticId) (offset : ℕ)
+      → host.places (static_item id) ≡ some offset
+      → host.setting.image.static_address id ≡ image_base + offset)
+  pub thread_locals : Option (
+      (id : StaticId) (offset : ℕ) (layout : Layout)
+      → host.places (local_item id) ≡ some offset
+      → layout_of_local host.setting.program.declarations id ≡ some layout
+      → host.setting.image.thread_local_offset id layout.size layout.align
+        ≡ some (image_base + offset))
+  pub tables :
+      Option (HasTables host.setting.program.declarations host.setting.image image_base host.places)

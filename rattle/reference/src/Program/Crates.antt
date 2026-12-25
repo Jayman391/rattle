@@ -9,32 +9,101 @@ from RattleDenotation.Program use Program
 from RattleLanguage.Limits use CompilationConfig
 use RattleLanguage.Syntax as Mir
 from RattleReference.Checks.Layouts use check_layouts
-from RattleReference.Names.Crates use Crate, add_crate, main_of
-from RattleReference.Names.Items use EffortConfig, a_function, own_arguments, since
-from RattleReference.Names.Queries use result_of
+from RattleReference.Encoding.BuiltIn use Definition
+from RattleReference.Names.Crates use Crate, add_crate, add_exports, main_of
+pub from RattleReference.Names.Declarations use Platform, ios, linux, macos
+from RattleReference.Names.Items use EffortConfig, Item, Items, a_function, own_arguments, since
+from RattleReference.Names.Queries use parameter_types, result_of
 from RattleReference.Prelude use
-    List, Option, Result, String, [], for_each, invalid, is_empty, none, not, pure, require,
-    try_flat_map, ◌&&◌, ◌++◌, ◌>>=◌, ◌>>◌, ◌∷◌
+    Bool, List, Option, Result, String, Text, [], all, false, for_each, invalid, is_empty, length,
+    none, not, pure, require, some, true, try_flat_map, try_map, ◌&&◌, ◌++◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌,
+    ◌≤◌
 from RattleReference.Program.Definitions use define
 from RattleReference.Program.Linking use Compiled, link, no_crates
 from RattleReference.Traits use normalize_fully, param_env
-from RattleReference.Types use leaf, of_scalar, same
+from RattleReference.Types use Ty, leaf, no_parts, node, of_scalar, of_tuple, same
 
-abbrev pub compile_crate : Compiled → Crate → Result Compiled
-compile_crate earlier crate = do
-  for_each crate.files λ file. require (not (has_forbidden file.1)) "a misleading character"
-  items ← add_crate earlier.items crate
-  own ← try_flat_map (since earlier.items.count items) (define items)
-  let crates : Compiled = record { items = items; definitions = own ++ earlier.definitions }
+abbrev check_source : Crate → Result Unit
+check_source crate =
+    for_each crate.files λ file. require (not (has_forbidden file.1)) "a misleading character"
+
+abbrev compile_items : Compiled → Items → Bool → Result Compiled
+compile_items earlier items prefer_registers = do
+  own ← try_flat_map (since earlier.items.count items) (define prefer_registers items)
+  let crates = record earlier { items = items; definitions = own ++ earlier.definitions }
   check_layouts (link (λ _. none) crates).declarations own
   pure crates
 
-abbrev pub main_id : Compiled → Result Mir.FunctionId
-main_id crates = do
-  main ← main_of crates.items
+abbrev pub compile_crate : Compiled → Crate → Result Compiled
+compile_crate earlier crate = do
+  check_source crate
+  compile_items earlier (← add_crate earlier.platform earlier.items crate) false
+
+abbrev is_c_int : Mir.IntTy → Bool
+is_c_int Mir.u128 = false
+is_c_int Mir.i128 = false
+is_c_int _ = true
+
+abbrev is_c_param : Mir.Ty → Bool
+is_c_param Mir.bool = true
+is_c_param Mir.usize = true
+is_c_param Mir.isize = true
+is_c_param (Mir.int ty) = is_c_int ty
+is_c_param _ = false
+
+abbrev is_c_result : Mir.Ty → Bool
+is_c_result Mir.unit = true
+is_c_result ty = is_c_param ty
+
+abbrev is_c_param_ty : Ty → Bool
+is_c_param_ty (node (of_scalar ty) no_parts) = is_c_param ty
+is_c_param_ty _ = false
+
+abbrev is_c_result_ty : Ty → Bool
+is_c_result_ty (node of_tuple no_parts) = true
+is_c_result_ty ty = is_c_param_ty ty
+
+-- Apple C exports take 0 to 8 scalar arguments and return a scalar or unit.
+abbrev pub export_ok : Mir.Function → Bool
+export_ok f =
+    f.generics.parameter_count == 0
+    && length f.parameters ≤ 8
+    && all is_c_param f.parameters
+    && is_c_result f.result
+
+abbrev check_export : Compiled → Items → Item → Result (Text × Mir.FunctionId)
+check_export crates items entry = do
+  let reason : String = "expected 0 to 8 integer/bool arguments and a scalar or unit result"
+  require
+      (elim ((link (λ _. none) crates).functions entry.id) [ some f ↦ export_ok f | none ↦ false ])
+      reason
+  -- Erasure makes `char` indistinguishable from `u32` in MIR.
+  env ← param_env items entry.generics
+  elim entry.kind [
+    | a_function f ↦ do
+      result ← normalize_fully env f.result
+      params ← try_map (parameter_types entry) (normalize_fully env)
+      require (is_c_result_ty result && all is_c_param_ty params) reason
+    | _ ↦ invalid reason
+  ]
+  pure (entry.name, entry.id)
+
+abbrev pub compile_exports :
+    Compiled → Crate → Result (List (Text × Mir.FunctionId) × List Definition)
+compile_exports earlier crate = do
+  check_source crate
+  require (is_empty crate.dependencies) "an export crate cannot depend on external crates"
+  (entries, items) ← add_exports earlier.platform earlier.items crate
+  crates ← compile_items earlier items true
+  exports ← try_map entries (check_export crates items)
+  pure (exports, crates.definitions)
+
+abbrev pub main_id : Items → Result Mir.FunctionId
+main_id items = do
+  main ← main_of items
   elim main.kind [
     | a_function f ↦ do
-      result ← normalize_fully (← param_env crates.items main.generics) (result_of main f)
+      result ← normalize_fully (← param_env items main.generics) (result_of main f)
       require
           (is_empty f.parameters
             && is_empty (own_arguments main)
@@ -45,16 +114,26 @@ main_id crates = do
     | _ ↦ invalid "main isn't a function"
   ]
 
+abbrev pub compile_main : Compiled → Crate → Result (Mir.FunctionId × List Definition)
+compile_main earlier crate = do
+  elim earlier.platform [ linux ↦ invalid "runtime main requires an Apple target" | _ ↦ pure tt ]
+  check_source crate
+  items ← add_crate earlier.platform earlier.items crate
+  id ← main_id items
+  compiled ← compile_items earlier items true
+  pure (id, compiled.definitions)
+
 abbrev compile_all : Compiled → List Crate → Result Compiled
 compile_all earlier [] = pure earlier
 compile_all earlier (first ∷ rest) = do compile_all (← compile_crate earlier first) rest
 
 -- Each crate comes after those that it uses. The first is core, and the last has `main`.
 abbrev pub compile :
-    CompilationConfig
+    Platform
+    → CompilationConfig
     → EffortConfig
     → (system_calls : String → Option SystemCall) → List Crate
     → Result (Program × Mir.FunctionId)
-compile limits effort system_calls sources = do
-  crates ← compile_all (no_crates limits effort) sources
-  pure (link system_calls crates, (← main_id crates))
+compile platform limits effort system_calls sources = do
+  crates ← compile_all (no_crates platform limits effort) sources
+  pure (link system_calls crates, (← main_id crates.items))

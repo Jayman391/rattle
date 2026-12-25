@@ -1,0 +1,510 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Invariance proofs for `darwin_calls`: refusal-independence and provenance-independence.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌^◌
+from Prim.Native.String use String
+from RattleDarwin.Rows use
+    DarwinRow, ParamKind, in_buf, in_fixed, in_iov, inout_fixed, out_buf, out_fixed, out_iov, path,
+    pollfds
+from RattleDarwin.SystemCalls use
+    arg_nat_at, build_param, collect_params, darwin_calls, darwin_row, extract_nat, is_path,
+    max_iosize, to_system_call
+from RattleDenotation.Platform use Buffer, Event, Exchange, Footprint, SystemCall, calls_in
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use only_if
+from RattleLanguage.Value use Value, ptr
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌≡◌
+
+-- A Darwin system call's allowed replies never depend on allocation/spawn refusals in the trace.
+pub darwin_ignores_refusals :
+    (name : String) (row : SystemCall) (trace : List Event) (ex : Exchange)
+    → darwin_calls name ≡ some row
+    → row.allows trace ex ≡ row.allows (calls_in trace) ex
+darwin_ignores_refusals name row trace ex found = go (darwin_row name) refl found
+  where
+    go : (opt : Option DarwinRow)
+        → darwin_row name ≡ opt
+        → darwin_calls name ≡ some row
+        → row.allows trace ex ≡ row.allows (calls_in trace) ex
+    go none eq_opt never = absurd (grind_qf only (eq_opt, never))
+    go (some r) eq_opt ok =
+        let eq_row : to_system_call r ≡ row = grind_qf only (eq_opt, ok) in
+        subst (λ (c : SystemCall). c.allows trace ex ≡ c.allows (calls_in trace) ex) eq_row refl
+
+-- Two operand values agree ignoring MIR pointer provenance (`BlockId`).
+abbrev pub SameAddrVal : Value → Value → Type 0
+SameAddrVal (ptr a) (ptr b) = a.address ≡ b.address
+SameAddrVal a b = a ≡ b
+
+abbrev pub SameAddresses : List Value → List Value → Type 0
+SameAddresses ops1 ops2 = (i : ℕ) → elim (get_elem? ops1 i) [
+  | none ↦ get_elem? ops2 i ≡ none
+  | some v1 ↦ elim (get_elem? ops2 i) [ none ↦ ⊥ | some v2 ↦ SameAddrVal v1 v2 ]
+]
+
+abbrev pub same_buf_addrs : List Buffer → List Buffer → Type 0
+same_buf_addrs [] [] = Unit {0}
+same_buf_addrs (b1 ∷ r1) (b2 ∷ r2) =
+    (b1.start.address ≡ b2.start.address) × (b1.size ≡ b2.size) × same_buf_addrs r1 r2
+same_buf_addrs _ _ = ⊥
+
+abbrev pub same_part :
+    Option (List ℕ × List Buffer × List Buffer)
+    → Option (List ℕ × List Buffer × List Buffer)
+    → Type 0
+same_part none none = Unit {0}
+same_part (some p1) (some p2) = (p1.0 ≡ p2.0) × same_buf_addrs p1.1 p2.1 × same_buf_addrs p1.2 p2.2
+same_part _ _ = ⊥
+
+abbrev pub same_fp_addrs : Option Footprint → Option Footprint → Type 0
+same_fp_addrs none none = Unit {0}
+same_fp_addrs (some f1) (some f2) =
+    (f1.arguments ≡ f2.arguments)
+    × same_buf_addrs f1.sent f2.sent
+    × same_buf_addrs f1.filled f2.filled
+same_fp_addrs _ _ = ⊥
+
+same_extract_nat : (v1 v2 : Value) → SameAddrVal v1 v2 → extract_nat v1 ≡ extract_nat v2
+same_extract_nat (ptr _) (ptr _) _ = refl
+same_extract_nat (ptr _) v2 eq = absurd (grind_qf only eq)
+same_extract_nat (Value.int _ _) (ptr _) eq = absurd (grind_qf only eq)
+same_extract_nat (Value.int _ _) v2 eq = ap extract_nat eq
+same_extract_nat v1 (ptr _) eq = elim v1 [
+  | ptr _ ↦ refl
+  | Value.int _ _ ↦ absurd (grind_qf only eq)
+  | _ ↦ absurd (grind_qf only eq)
+]
+same_extract_nat v1 v2 eq = ap extract_nat eq
+
+same_arg_nat_at : (ops1 ops2 : List Value) (idx : ℕ)
+    → SameAddresses ops1 ops2
+    → arg_nat_at ops1 idx ≡ arg_nat_at ops2 idx
+same_arg_nat_at ops1 ops2 idx same =
+    go (get_elem? ops1 idx) (get_elem? ops2 idx) refl refl (same idx)
+  where
+    go : (o1 o2 : Option Value)
+        → get_elem? ops1 idx ≡ o1
+        → get_elem? ops2 idx ≡ o2
+        → elim o1 [
+          | none ↦ o2 ≡ none
+          | some v1 ↦ elim o2 [ none ↦ ⊥ | some v2 ↦ SameAddrVal v1 v2 ]
+        ]
+        → arg_nat_at ops1 idx ≡ arg_nat_at ops2 idx
+    go none none e1 e2 _ = grind_qf only (e1, e2)
+    go none (some _) _ _ never = absurd (grind_qf only never)
+    go (some _) none _ _ never = absurd never
+    go (some v1) (some v2) e1 e2 eqv = grind_qf only (e1, e2, same_extract_nat v1 v2 eqv)
+
+refl_buf : (bs : List Buffer) → same_buf_addrs bs bs
+refl_buf [] = tt
+refl_buf (_ ∷ rest) = (refl, refl, refl_buf rest)
+
+refl_part : (o : Option (List ℕ × List Buffer × List Buffer)) → same_part o o
+refl_part none = tt
+refl_part (some (_, s, f)) = (refl, refl_buf s, refl_buf f)
+
+same_buf_append : (a1 a2 b1 b2 : List Buffer)
+    → same_buf_addrs a1 a2
+    → same_buf_addrs b1 b2
+    → same_buf_addrs (a1 ++ b1) (a2 ++ b2)
+same_buf_append [] [] _ _ _ hb = hb
+same_buf_append (_ ∷ r1) (_ ∷ r2) b1 b2 (ea, es, er) hb =
+    (ea, es, same_buf_append r1 r2 b1 b2 er hb)
+same_buf_append [] (_ ∷ _) _ _ never _ = absurd never
+same_buf_append (_ ∷ _) [] _ _ never _ = absurd never
+
+-- Helper: prove `build_param` agrees when given equal `arg_nat_at` and matching head values.
+with_head : (ops1 ops2 : List Value) (idx path_size : ℕ) (p : ParamKind)
+    → SameAddresses ops1 ops2
+    → same_part (build_param ops1 idx path_size p) (build_param ops2 idx path_size p)
+with_head ops1 ops2 idx path_size p same = go_p p
+  where
+    eq_nat : (j : ℕ) → arg_nat_at ops1 j ≡ arg_nat_at ops2 j
+    eq_nat j = same_arg_nat_at ops1 ops2 j same
+
+    with_ptr : (k : ℕ) (f : Value → Option (List ℕ × List Buffer × List Buffer))
+        → ((a b : RattleLanguage.Value.Pointer)
+            → a.address ≡ b.address
+            → same_part (f (ptr a)) (f (ptr b)))
+        → (o1 o2 : Option Value) → get_elem? ops1 k ≡ o1
+        → get_elem? ops2 k ≡ o2
+        → elim o1 [
+          | none ↦ o2 ≡ none
+          | some v1 ↦ elim o2 [ none ↦ ⊥ | some v2 ↦ SameAddrVal v1 v2 ]
+        ]
+        → same_part
+            (elim o1 [ some v ↦ f v | none ↦ none ])
+            (elim o2 [ some v ↦ f v | none ↦ none ])
+    with_ptr _ _ _ none none _ _ _ = tt
+    with_ptr _ _ _ none (some _) _ _ never = absurd (grind_qf only never)
+    with_ptr _ _ _ (some _) none _ _ never = absurd never
+    with_ptr _ f hp (some (ptr a)) (some (ptr b)) _ _ eq_a = hp a b eq_a
+    with_ptr _ _ _ (some (ptr _)) (some _) _ _ eq_v = absurd (grind_qf only eq_v)
+    with_ptr _ f _ (some v1) (some v2) _ _ eq_v =
+        subst (λ v. same_part (f v1) (f v)) eq_v (refl_part (f v1))
+
+    same_opt_buf :
+        (sz_o : Option ℕ)
+        (g : ℕ → RattleLanguage.Value.Pointer → Option (List ℕ × List Buffer × List Buffer))
+        → ((sz : ℕ) (a b : RattleLanguage.Value.Pointer)
+            → a.address ≡ b.address
+            → same_part (g sz a) (g sz b))
+        → (a b : RattleLanguage.Value.Pointer) → a.address ≡ b.address
+        → same_part
+            (elim sz_o [ some sz ↦ g sz a | none ↦ none ])
+            (elim sz_o [ some sz ↦ g sz b | none ↦ none ])
+    same_opt_buf none _ _ _ _ _ = tt
+    same_opt_buf (some sz) _ hg a b eq_a = hg sz a b eq_a
+
+    same_cond_buf :
+        (test : Bool)
+        (t_br f_br : RattleLanguage.Value.Pointer → Option (List ℕ × List Buffer × List Buffer))
+        → ((a b : RattleLanguage.Value.Pointer)
+            → a.address ≡ b.address
+            → same_part (t_br a) (t_br b))
+        → ((a b : RattleLanguage.Value.Pointer)
+            → a.address ≡ b.address
+            → same_part (f_br a) (f_br b))
+        → (a b : RattleLanguage.Value.Pointer) → a.address ≡ b.address
+        → same_part (cond test (t_br a) (f_br a)) (cond test (t_br b) (f_br b))
+    same_cond_buf true _ _ ht _ a b eq_a = ht a b eq_a
+    same_cond_buf false _ _ _ hf a b eq_a = hf a b eq_a
+
+    same_opt_eq :
+        (sz_idx : ℕ)
+        (g : ℕ → RattleLanguage.Value.Pointer → Option (List ℕ × List Buffer × List Buffer))
+        → ((sz : ℕ) (a b : RattleLanguage.Value.Pointer)
+            → a.address ≡ b.address
+            → same_part (g sz a) (g sz b))
+        → same_part
+            (elim (get_elem? ops1 idx) [
+              | some (ptr q) ↦ elim (arg_nat_at ops1 sz_idx) [ some sz ↦ g sz q | none ↦ none ]
+              | _ ↦ none
+            ])
+            (elim (get_elem? ops2 idx) [
+              | some (ptr q) ↦ elim (arg_nat_at ops2 sz_idx) [ some sz ↦ g sz q | none ↦ none ]
+              | _ ↦ none
+            ])
+    same_opt_eq sz_idx g hg =
+        let f : Value → Option (List ℕ × List Buffer × List Buffer) = λ v. elim v [
+          | ptr q ↦ elim (arg_nat_at ops1 sz_idx) [ some sz ↦ g sz q | none ↦ none ]
+          | _ ↦ none
+        ] in
+        let s1 =
+          with_ptr idx f (λ a b eq_a. same_opt_buf (arg_nat_at ops1 sz_idx) g hg a b eq_a)
+            (get_elem? ops1 idx) (get_elem? ops2 idx) refl refl (same idx) in
+        subst
+          (λ so.
+            same_part
+              (elim (get_elem? ops1 idx) [
+                | some (ptr q) ↦ elim (arg_nat_at ops1 sz_idx) [ some sz ↦ g sz q | none ↦ none ]
+                | _ ↦ none
+              ])
+              (elim (get_elem? ops2 idx) [
+                | some (ptr q) ↦ elim so [ some sz ↦ g sz q | none ↦ none ]
+                | _ ↦ none
+              ]))
+          (eq_nat sz_idx) s1
+
+    go_p : (pk : ParamKind)
+        → same_part (build_param ops1 idx path_size pk) (build_param ops2 idx path_size pk)
+    go_p ParamKind.narrow =
+        let body : Option ℕ → Option (List ℕ × List Buffer × List Buffer) = elim [
+          | some n ↦ cond (ltb n (2 ^ 32)) (some ([ n ], [], [])) none
+          | none ↦ none
+        ] in
+        subst⁻¹ (λ o. same_part (body o) (body (arg_nat_at ops2 idx))) (eq_nat idx)
+          (refl_part (body (arg_nat_at ops2 idx)))
+    go_p ParamKind.wide =
+        let body : Option ℕ → Option (List ℕ × List Buffer × List Buffer) = elim [
+          | some n ↦ cond (ltb n (2 ^ 64)) (some ([ n ], [], [])) none
+          | none ↦ none
+        ] in
+        subst⁻¹ (λ o. same_part (body o) (body (arg_nat_at ops2 idx))) (eq_nat idx)
+          (refl_part (body (arg_nat_at ops2 idx)))
+    go_p path =
+        same_opt_eq path_size
+          (λ sz q.
+            cond (ltb 0 sz && leb sz 4096)
+              (some ([ q.address ], [ record { start = q; size = sz } ], [])) none)
+          λ sz a b eq_a.
+            same_cond_buf (ltb 0 sz && leb sz 4096)
+              (λ q. some ([ q.address ], [ record { start = q; size = sz } ], [])) (λ _. none)
+              (λ _ _ e. (ap (λ x. [ x ]) e, (e, refl, tt), tt)) (λ _ _ _. tt) a b eq_a
+    go_p (in_buf size_idx _) =
+        same_opt_eq size_idx
+          (λ sz q. cond (eqb q.address 0) (some ([ 0 ], [], [])) (
+            cond (leb sz max_iosize) (some ([ q.address ], [ record { start = q; size = sz } ], []))
+              none))
+          λ sz a b eq_a.
+            subst⁻¹
+              (λ addr.
+                same_part
+                  (cond (eqb addr 0) (some ([ 0 ], [], [])) (
+                    cond (leb sz max_iosize)
+                      (some ([ addr ], [ record { start = a; size = sz } ], [])) none))
+                  (cond (eqb b.address 0) (some ([ 0 ], [], [])) (
+                    cond (leb sz max_iosize)
+                      (some ([ b.address ], [ record { start = b; size = sz } ], [])) none)))
+              eq_a
+              (same_cond_buf (eqb b.address 0) (λ _. some ([ 0 ], [], []))
+                (λ q.
+                  cond (leb sz max_iosize)
+                    (some ([ b.address ], [ record { start = q; size = sz } ], [])) none)
+                (λ _ _ _. (refl, tt, tt))
+                (λ a' b' e'.
+                  same_cond_buf (leb sz max_iosize)
+                    (λ q. some ([ b.address ], [ record { start = q; size = sz } ], [])) (λ _. none)
+                    (λ _ _ e. (refl, (e, refl, tt), tt)) (λ _ _ _. tt) a' b' e')
+                a b eq_a)
+    go_p (in_fixed bytes nullable) =
+        let f : Value → Option (List ℕ × List Buffer × List Buffer) = λ v. elim v [
+          | ptr q ↦
+              cond (eqb q.address 0) (cond nullable (some ([ 0 ], [], [])) none)
+                (some ([ q.address ], [ record { start = q; size = bytes } ], []))
+          | _ ↦ none
+        ] in
+        with_ptr idx f
+          (λ a b eq_a.
+            subst⁻¹
+              (λ addr.
+                same_part
+                  (cond (eqb addr 0) (cond nullable (some ([ 0 ], [], [])) none)
+                    (some ([ addr ], [ record { start = a; size = bytes } ], [])))
+                  (cond (eqb b.address 0) (cond nullable (some ([ 0 ], [], [])) none)
+                    (some ([ b.address ], [ record { start = b; size = bytes } ], []))))
+              eq_a
+              (same_cond_buf (eqb b.address 0) (λ _. cond nullable (some ([ 0 ], [], [])) none)
+                (λ q. some ([ b.address ], [ record { start = q; size = bytes } ], []))
+                (λ _ _ _. refl_part _) (λ _ _ e. (refl, (e, refl, tt), tt)) a b eq_a))
+          (get_elem? ops1 idx) (get_elem? ops2 idx) refl refl (same idx)
+    go_p (out_buf size_idx _) =
+        same_opt_eq size_idx
+          (λ sz q. cond (eqb q.address 0) (some ([ 0 ], [], [])) (
+            cond (leb sz max_iosize) (some ([ q.address ], [], [ record { start = q; size = sz } ]))
+              none))
+          λ sz a b eq_a.
+            subst⁻¹
+              (λ addr.
+                same_part
+                  (cond (eqb addr 0) (some ([ 0 ], [], [])) (
+                    cond (leb sz max_iosize)
+                      (some ([ addr ], [], [ record { start = a; size = sz } ])) none))
+                  (cond (eqb b.address 0) (some ([ 0 ], [], [])) (
+                    cond (leb sz max_iosize)
+                      (some ([ b.address ], [], [ record { start = b; size = sz } ])) none)))
+              eq_a
+              (same_cond_buf (eqb b.address 0) (λ _. some ([ 0 ], [], []))
+                (λ q.
+                  cond (leb sz max_iosize)
+                    (some ([ b.address ], [], [ record { start = q; size = sz } ])) none)
+                (λ _ _ _. (refl, tt, tt))
+                (λ a' b' e'.
+                  same_cond_buf (leb sz max_iosize)
+                    (λ q. some ([ b.address ], [], [ record { start = q; size = sz } ])) (λ _. none)
+                    (λ _ _ e. (refl, tt, (e, refl, tt))) (λ _ _ _. tt) a' b' e')
+                a b eq_a)
+    go_p (out_fixed bytes nullable) =
+        let f : Value → Option (List ℕ × List Buffer × List Buffer) = λ v. elim v [
+          | ptr q ↦
+              cond (eqb q.address 0) (cond nullable (some ([ 0 ], [], [])) none)
+                (some ([ q.address ], [], [ record { start = q; size = bytes } ]))
+          | _ ↦ none
+        ] in
+        with_ptr idx f
+          (λ a b eq_a.
+            subst⁻¹
+              (λ addr.
+                same_part
+                  (cond (eqb addr 0) (cond nullable (some ([ 0 ], [], [])) none)
+                    (some ([ addr ], [], [ record { start = a; size = bytes } ])))
+                  (cond (eqb b.address 0) (cond nullable (some ([ 0 ], [], [])) none)
+                    (some ([ b.address ], [], [ record { start = b; size = bytes } ]))))
+              eq_a
+              (same_cond_buf (eqb b.address 0) (λ _. cond nullable (some ([ 0 ], [], [])) none)
+                (λ q. some ([ b.address ], [], [ record { start = q; size = bytes } ]))
+                (λ _ _ _. refl_part _) (λ _ _ e. (refl, tt, (e, refl, tt))) a b eq_a))
+          (get_elem? ops1 idx) (get_elem? ops2 idx) refl refl (same idx)
+    go_p (inout_fixed bytes nullable) =
+        let f : Value → Option (List ℕ × List Buffer × List Buffer) = λ v. elim v [
+          | ptr q ↦ cond (eqb q.address 0) (cond nullable (some ([ 0 ], [], [])) none) (
+              some ([ q.address ], [ record { start = q; size = bytes } ],
+                [ record { start = q; size = bytes } ]))
+          | _ ↦ none
+        ] in
+        with_ptr idx f
+          (λ a b eq_a.
+            subst⁻¹
+              (λ addr.
+                same_part
+                  (cond (eqb addr 0) (cond nullable (some ([ 0 ], [], [])) none) (
+                    some ([ addr ], [ record { start = a; size = bytes } ],
+                      [ record { start = a; size = bytes } ])))
+                  (cond (eqb b.address 0) (cond nullable (some ([ 0 ], [], [])) none) (
+                    some ([ b.address ], [ record { start = b; size = bytes } ],
+                      [ record { start = b; size = bytes } ]))))
+              eq_a
+              (same_cond_buf (eqb b.address 0) (λ _. cond nullable (some ([ 0 ], [], [])) none)
+                (λ q. some ([ b.address ], [ record { start = q; size = bytes } ],
+                  [ record { start = q; size = bytes } ]))
+                (λ _ _ _. refl_part _) (λ _ _ e. (refl, (e, refl, tt), (e, refl, tt))) a b eq_a))
+          (get_elem? ops1 idx) (get_elem? ops2 idx) refl refl (same idx)
+    go_p (in_iov cnt_idx) =
+        same_opt_eq cnt_idx
+          (λ cnt q.
+            cond (leb cnt 1024)
+              (some ([ q.address ], [ record { start = q; size = cnt * 16 } ], [])) none)
+          λ cnt a b eq_a.
+            same_cond_buf (leb cnt 1024)
+              (λ q. some ([ q.address ], [ record { start = q; size = cnt * 16 } ], [])) (λ _. none)
+              (λ _ _ e. (ap (λ x. [ x ]) e, (e, refl, tt), tt)) (λ _ _ _. tt) a b eq_a
+    go_p (out_iov cnt_idx) =
+        same_opt_eq cnt_idx
+          (λ cnt q.
+            cond (leb cnt 1024)
+              (some ([ q.address ], [ record { start = q; size = cnt * 16 } ], [])) none)
+          λ cnt a b eq_a.
+            same_cond_buf (leb cnt 1024)
+              (λ q. some ([ q.address ], [ record { start = q; size = cnt * 16 } ], [])) (λ _. none)
+              (λ _ _ e. (ap (λ x. [ x ]) e, (e, refl, tt), tt)) (λ _ _ _. tt) a b eq_a
+    go_p (pollfds cnt_idx) =
+        same_opt_eq cnt_idx
+          (λ cnt q.
+            cond (leb cnt 1024)
+              (let buf : Buffer = record { start = q; size = cnt * 8 } in
+                some ([ q.address ], [ buf ], [ buf ]))
+              none)
+          λ cnt a b eq_a.
+            same_cond_buf (leb cnt 1024)
+              (λ q.
+                let buf : Buffer = record { start = q; size = cnt * 8 } in
+                some ([ q.address ], [ buf ], [ buf ]))
+              (λ _. none) (λ _ _ e. (ap (λ x. [ x ]) e, (e, refl, tt), (e, refl, tt))) (λ _ _ _. tt)
+              a b eq_a
+
+same_length : (ops1 ops2 : List Value) → SameAddresses ops1 ops2 → length ops1 ≡ length ops2
+same_length [] [] _ = refl
+same_length [] (_ ∷ _) same = absurd (none-ne-some _ (sym (same 0)))
+same_length (_ ∷ _) [] same = absurd (same 0)
+same_length (_ ∷ r1) (_ ∷ r2) same = ap suc (same_length r1 r2 λ i. same (suc i))
+
+empty_fp_addrs : (b : Bool)
+    → same_fp_addrs
+        (only_if b (record { arguments = []; sent = []; filled = [] }))
+        (only_if b (record { arguments = []; sent = []; filled = [] }))
+empty_fp_addrs true = (refl, tt, tt)
+empty_fp_addrs false = tt
+
+pub collect_params_ignores_block_ids :
+    (ops1 ops2 : List Value) (idx size_idx : ℕ) (ps : List ParamKind)
+    → SameAddresses ops1 ops2
+    → same_fp_addrs (collect_params ops1 idx size_idx ps) (collect_params ops2 idx size_idx ps)
+collect_params_ignores_block_ids ops1 ops2 _ size_idx [] same =
+    rw (same_length ops1 ops2 same) (empty_fp_addrs (eqb (length ops2) size_idx))
+collect_params_ignores_block_ids ops1 ops2 idx size_idx (p ∷ rest) same =
+    go (build_param ops1 idx size_idx p) (build_param ops2 idx size_idx p) refl refl
+      (with_head ops1 ops2 idx size_idx p same)
+      (collect_params ops1 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest)
+      (collect_params ops2 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest) refl refl
+      (collect_params_ignores_block_ids ops1 ops2 (idx + 1)
+        (cond (is_path p) (size_idx + 1) size_idx) rest same)
+  where
+    go : (o1 o2 : Option (List ℕ × List Buffer × List Buffer))
+        → build_param ops1 idx size_idx p ≡ o1
+        → build_param ops2 idx size_idx p ≡ o2
+        → same_part o1 o2
+        → (f1 f2 : Option Footprint)
+        → collect_params ops1 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest ≡ f1
+        → collect_params ops2 (idx + 1) (cond (is_path p) (size_idx + 1) size_idx) rest ≡ f2
+        → same_fp_addrs f1 f2
+        → same_fp_addrs
+            (collect_params ops1 idx size_idx (p ∷ rest))
+            (collect_params ops2 idx size_idx (p ∷ rest))
+    go none none e1 e2 _ _ _ _ _ _ = grind_qf only (e1, e2)
+    go none (some _) _ _ never _ _ _ _ _ = absurd never
+    go (some _) none _ _ never _ _ _ _ _ = absurd never
+    go (some _) (some _) e1 e2 _ none none ef1 ef2 _ = grind_qf only (e1, e2, ef1, ef2)
+    go (some _) (some _) _ _ _ none (some _) _ _ never = absurd never
+    go (some _) (some _) _ _ _ (some _) none _ _ never = absurd never
+    go (some (a1, s1, l1)) (some (a2, s2, l2)) e1 e2 (ea, es, el) (some fp1) (some fp2) ef1 ef2
+          (eaf, esf, elf) =
+        let eq1 : collect_params ops1 idx size_idx (p ∷ rest)
+            ≡ some (record {
+              arguments = a1 ++ fp1.arguments;
+              sent = s1 ++ fp1.sent;
+              filled = l1 ++ fp1.filled;
+            }) =
+          grind_qf only (e1, ef1) in
+        let eq2 : collect_params ops2 idx size_idx (p ∷ rest)
+            ≡ some (record {
+              arguments = a2 ++ fp2.arguments;
+              sent = s2 ++ fp2.sent;
+              filled = l2 ++ fp2.filled;
+            }) =
+          grind_qf only (e2, ef2) in
+        subst⁻¹ (λ x. same_fp_addrs x (collect_params ops2 idx size_idx (p ∷ rest))) eq1
+          (subst⁻¹
+            (λ y.
+              same_fp_addrs
+                (some (record {
+                  arguments = a1 ++ fp1.arguments;
+                  sent = s1 ++ fp1.sent;
+                  filled = l1 ++ fp1.filled;
+                }))
+                y)
+            eq2 (grind_qf only (ea, eaf), same_buf_append s1 s2 fp1.sent fp2.sent es esf,
+              same_buf_append l1 l2 fp1.filled fp2.filled el elf))
+
+pub darwin_header_ignores_block_ids : (name : String) (row : SystemCall) (ops1 ops2 : List Value)
+    → darwin_calls name ≡ some row
+    → row.header ops1 ≡ row.header ops2
+darwin_header_ignores_block_ids name row ops1 ops2 found = go (darwin_row name) refl found
+  where
+    go : (opt : Option DarwinRow)
+        → darwin_row name ≡ opt
+        → darwin_calls name ≡ some row
+        → row.header ops1 ≡ row.header ops2
+    go none eq_opt never = absurd (grind_qf only (eq_opt, never))
+    go (some r) eq_opt ok =
+        let eq_row : to_system_call r ≡ row = grind_qf only (eq_opt, ok) in
+        subst (λ (c : SystemCall). c.header ops1 ≡ c.header ops2) eq_row refl
+
+pub darwin_list_ignores_block_ids :
+    (name : String) (row : SystemCall) (h1 h2 : Bytes) (ops1 ops2 : List Value)
+    → darwin_calls name ≡ some row
+    → row.list h1 ops1 ≡ row.list h2 ops2
+darwin_list_ignores_block_ids name row h1 h2 ops1 ops2 found = go (darwin_row name) refl found
+  where
+    go : (opt : Option DarwinRow)
+        → darwin_row name ≡ opt
+        → darwin_calls name ≡ some row
+        → row.list h1 ops1 ≡ row.list h2 ops2
+    go none eq_opt never = absurd (grind_qf only (eq_opt, never))
+    go (some r) eq_opt ok =
+        let eq_row : to_system_call r ≡ row = grind_qf only (eq_opt, ok) in
+        subst (λ (c : SystemCall). c.list h1 ops1 ≡ c.list h2 ops2) eq_row refl
+
+pub darwin_footprint_ignores_block_ids :
+    (name : String) (row : SystemCall) (h1 h2 l1 l2 : Bytes) (ops1 ops2 : List Value)
+    → darwin_calls name ≡ some row
+    → SameAddresses ops1 ops2
+    → same_fp_addrs (row.footprint h1 l1 ops1) (row.footprint h2 l2 ops2)
+darwin_footprint_ignores_block_ids name row h1 h2 l1 l2 ops1 ops2 found same =
+    go (darwin_row name) refl found
+  where
+    go : (opt : Option DarwinRow)
+        → darwin_row name ≡ opt
+        → darwin_calls name ≡ some row
+        → same_fp_addrs (row.footprint h1 l1 ops1) (row.footprint h2 l2 ops2)
+    go none eq_opt never = absurd (grind_qf only (eq_opt, never))
+    go (some r) eq_opt ok =
+        let eq_row : to_system_call r ≡ row = grind_qf only (eq_opt, ok) in
+        subst (λ (c : SystemCall). same_fp_addrs (c.footprint h1 l1 ops1) (c.footprint h2 l2 ops2))
+          eq_row (collect_params_ignores_block_ids ops1 ops2 0 (length r.params) r.params same)

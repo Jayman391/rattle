@@ -11,7 +11,6 @@ from Rattle.assembler.specs.Lemmas.Running use Goal, use_memory
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core
 from Rattle.x64_refinement.specs.Lemmas.Values use cond_found
-from RattleBehavior.Locals use layout_of_local
 from RattleDenotation.Constants use Held, by_static, by_table, constant_of
 from RattleDenotation.Context use
     Action, as_usize, concrete, gives, performs, type_layout, usize_value, with_layout
@@ -31,7 +30,7 @@ from RattleLanguage.Proofs.Options use bind_found
 use RattleLanguage.Syntax as Mir
 from RattleLanguage.Syntax use GenericArg, Local, Operand, Place, StaticId, TraitId, u32, u64
 from RattleLanguage.Target use int_align, unsigned_word
-from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate, lookup
+from RattleLanguage.Types use Concrete, instantiate, lookup
 from RattleLanguage.Value use Pointer, Value, int, ptr
 from RattleMachine.Thread use Computation
 from RattleMemory.Memory use Memory, block_id, mark_exposed
@@ -59,12 +58,13 @@ from RattleMiniProof.Objects.Addresses use points_of_is, sum_is
 from RattleMiniProof.Objects.Layouts use size_found
 from RattleMiniProof.Objects.Scalars use gives_of_denotes
 from RattleMiniProof.Objects.Variants use variant_has_layout, variant_of_tag
-from RattleMiniProof.Operands.Places use by_option, located, number_value, on_x86, still_points
+from RattleMiniProof.Operands.Places use
+    by_option, located, number_value, on_x86, places_in, still_points
 from RattleMiniProof.Operands.Reading use item_found, local_found, reads
 from RattleMiniProof.Simple.Claims use Evaluates, IsSimple
 from RattleMiniProof.Simple.Memory.Steps use
-    after_exposing, after_static, as_action, gives_word, layout_found, loads_into, sets_home,
-    touching
+    after_exposing, after_static, as_action, gives_word, layout_found, loads_into, local_layout,
+    sets_home, touching
 from RattleMiniProof.Simple.Memory.Stores use stores
 from RattleTrees.Proofs.Tree use bind_assoc, node-bind, pure-bind, trigger-bind
 from RattleTrees.Tree use pure, ◌>>=◌
@@ -98,7 +98,7 @@ evaluates_load from target home command is_home found goal locals h pc s next no
         layout.decode in
     let action =
       λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer) in
-    elim (located (view_of now) from own is_place) [
+    elim (located (places_in (view_of now)) from own is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
@@ -107,7 +107,8 @@ evaluates_load from target home command is_home found goal locals h pc s next no
               (home_facts this target home is_home) (rw (some-injective own it same) moves)
               has_layout is_public
               (λ touched.
-                still_points (view_of (touching now touched)) from own pointer is_place finds)
+                still_points (places_in (view_of (touching now touched))) from own pointer is_place
+                  finds)
               rest)
     ]
 
@@ -117,7 +118,7 @@ evaluates_address_of name target home command is_home found goal locals h pc s n
     let (it, is_place, sets) =
       bind_found (place this.context this.plan this.host.places name) _ found in
     let action = λ (pointer : Pointer) (_ : Concrete). gives (ptr pointer) in
-    elim (located (view_of now) name it is_place) [
+    elim (located (places_in (view_of now)) name it is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, points, is_public) ↦ as_action now next (finds action) (
           giving next (ptr pointer) (
@@ -155,7 +156,7 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
       bind (shape_of this.context.declarations ty) (with_shape pointer) in
     let action =
       λ (pointer : Pointer) (ty : Concrete). with_layout this.context ty (then pointer ty) in
-    elim (located (view_of now) name it is_place) [
+    elim (located (places_in (view_of now)) name it is_place) [
       | inl faults ↦ as_action now next (faults action) (no_action next)
       | inr (pointer, finds, _, is_public) ↦
           as_action now next
@@ -177,7 +178,7 @@ evaluates_variant_at name target home command is_home found goal locals h pc s n
                       variant_of_tag this.context.declarations (on_x86 this) described h.memory
                         (scene_at later) it word pointer.address variant shape loaded is_variant
                         has_shape reads_it
-                        (still_points (view_of later) name it pointer is_place finds)
+                        (still_points (places_in (view_of later)) name it pointer is_place finds)
                         (λ positive. omega only (has.is_low positive))
                         (λ a low high.
                           let is_low = has.is_low (omega only (low, high)) in
@@ -208,26 +209,6 @@ evaluates_static_pointer id target home command is_home found goal locals h pc s
                 ap (λ n. n % 256 ^ 8)
                   (here.has_value
                     ∙ sym (is_placed ∙ this.host.static_address id address is_at)))))))
-
-local_layout :
-    (declarations : Declarations) (id : StaticId) (item : Mir.ThreadLocal)
-    (environment : Environment) (layout : Layout)
-    → declarations.thread_locals id ≡ some item
-    → instantiate declarations (record { parameter_count = 0; terms = item.terms }) []
-      ≡ some environment
-    → type_layout (record { declarations = declarations; environment = environment }) item.type
-      ≡ some layout
-    → layout_of_local declarations id ≡ some layout
-local_layout declarations _ item _ _ has_item has_environment has_layout =
-    let typed = λ (it : Mir.ThreadLocal) (terms : Environment).
-      type_layout (record { declarations = declarations; environment = terms }) it.type in
-    ap
-      (λ found. bind found λ (it : Mir.ThreadLocal).
-        bind (instantiate declarations (record { parameter_count = 0; terms = it.terms }) [])
-          (typed it))
-      has_item
-    ∙ ap (λ found. bind found (typed item)) has_environment
-    ∙ has_layout
 
 pub evaluates_thread_local_pointer :
     (id : StaticId) → Evaluates this scope (Mir.thread_local_pointer id)

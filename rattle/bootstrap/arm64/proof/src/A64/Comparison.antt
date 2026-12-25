@@ -1,0 +1,1310 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Byte-slice comparison loop (`RattleMiniArm64.A64.comparison`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, load-one
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleArm64.Processor use Abi, arm64
+from RattleArm64.Step use Registers, all_read, exec_instr
+from RattleArm64.Syntax use
+    a1, a8, add_sub_imm, add_sub_shift, load_store, load_u, mov_wide, movz, unsigned_off
+from RattleArm64.Words use Condition, cond_holds, lsl, sub_with_borrow
+from RattleFunction.Processor use Cpu, Image, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State, plain_rights
+from RattleMini.Code use nothing, size_of, ◌++◌
+from RattleMiniArm64.A64 use
+    cmp_next_byte, cmp_next_word, comparison, comparison_step, skip_equal_words, until_zero
+from RattleMiniArm64.Code use
+    assemble, emit, jump_back, jump_if, jump_if_size, jump_size, load_at, mov64, mov_reg
+from RattleMiniArm64Proof.A64.Division use Spares, mk_spares, spares_refl, spares_trans
+from RattleMiniArm64Proof.A64.State use all_read_of_in, may_read_at
+from RattleMiniArm64Proof.Decode use rt_add_sub_imm, rt_add_sub_shift64, rt_movz
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, first_arm64, jump_back_at, jump_if_at, moved_arm64,
+    size_of_assemble_mod4, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
+    size_of_mov64_mod4, split_arm64
+from RattleMiniArm64Proof.Step use
+    Runs, SameMeta, emit_runs, jump_back_runs, jump_if_runs, load_at_runs, mov64_runs, mov_reg_runs,
+    plain_rights_same, same_meta_refl, same_meta_trans
+from RattleMiniProof.Machine.Meaning use AllIn, compared
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-join, size_of-nothing
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, not, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub SameOn : (start count : ℕ) (a b : ℕ → ℕ) → Type 0
+SameOn start count a b =
+    (address : ℕ) → start ≤ address → address < start + count → a address ≡ b address
+
+mod _ (count left right : ℕ) (bytes : ℕ → ℕ) where
+  is_below :
+      ltb (bytes left) (bytes right) ≡ true → compared (suc count) left right bytes ≡ 2 ^ 64 - 1
+  unfolding compared
+  is_below holds = rw holds refl
+
+  is_above :
+      ltb (bytes left) (bytes right) ≡ false
+      → ltb (bytes right) (bytes left) ≡ true
+      → compared (suc count) left right bytes ≡ 1
+  unfolding compared
+  is_above first second = rw (first, second) refl
+
+  is_same :
+      ltb (bytes left) (bytes right) ≡ false
+      → ltb (bytes right) (bytes left) ≡ false
+      → compared (suc count) left right bytes ≡ compared count (left + 1) (right + 1) bytes
+  unfolding compared
+  is_same first second = rw (first, second) refl
+
+is_empty : (left right : ℕ) (bytes : ℕ → ℕ) → compared 0 left right bytes ≡ 0
+unfolding compared
+is_empty _ _ _ = refl
+
+skips_equal : (k count left right : ℕ) (bytes : ℕ → ℕ)
+    → ((i : ℕ) → i < k → bytes (left + i) ≡ bytes (right + i))
+    → compared (k + count) left right bytes ≡ compared count (left + k) (right + k) bytes
+skips_equal zero count left right bytes _ =
+    let (a, b, c) : (0 + count ≡ count) × (left ≡ left + 0) × (right ≡ right + 0) = omega only in
+    λ i. compared (a i) (b i) (c i) bytes
+skips_equal (suc k) count left right bytes same =
+    let (a, b, c) : (suc k + count ≡ suc (k + count))
+        × (left + 1 + k ≡ left + suc k)
+        × (right + 1 + k ≡ right + suc k) =
+      omega only in
+    let first : bytes left ≡ bytes right = grind_qf only (same 0 (omega only)) in
+    ap (λ n. compared n left right bytes) a
+    ∙ is_same (k + count) left right bytes (grind_qf only first) (grind_qf only first)
+    ∙ skips_equal k count (left + 1) (right + 1) bytes
+        (λ i inside. grind_qf only (same (suc i) (omega only inside)))
+    ∙ λ i. compared count (b i) (c i) bytes
+
+equal_words : (left right : ℕ) (actual : ℕ → ℕ)
+    → ((address : ℕ) → actual address < 256)
+    → load 8 left actual ≡ load 8 right actual
+    → (i : ℕ) → i < 8
+    → actual (left + i) ≡ actual (right + i)
+equal_words left right actual are_bytes same i inside =
+    omega only (word_bytes-load 8 left i actual inside, word_bytes-load 8 right i actual inside,
+      ap (λ n. word_bytes n i) same, are_bytes (left + i), are_bytes (right + i))
+
+size_of_cmp_next_byte_mod4 : size_of cmp_next_byte % 4 ≡ 0
+size_of_cmp_next_byte_mod4 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+        (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing))))
+
+size_of_cmp_next_word_mod4 : size_of cmp_next_word % 4 ≡ 0
+size_of_cmp_next_word_mod4 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing)))
+
+size_of_skip_equal_words_at : {image : Image} {from : ℕ}
+    → AtArm64 image skip_equal_words from
+    → size_of skip_equal_words % 4 ≡ 0
+unfolding skip_equal_words
+size_of_skip_equal_words_at placed =
+    let ld_l = load_store a8 load_u (unsigned_off 0) 4 2 in
+    let ld_r = load_store a8 load_u (unsigned_off 0) 3 5 in
+    let cmp_w = add_sub_shift true true true lsl 5 0 2 31 in
+    let reads = assemble [ ld_l, ld_r, cmp_w ] in
+    let jif_ne = jump_if Condition.ne (size_of cmp_next_word + jump_size) in
+    let body = reads ++ jif_ne ++ cmp_next_word in
+    let jb =
+      jump_back
+        (size_of (emit (add_sub_imm 1 1 1 0 8 1 31)) + jump_if_size + size_of body + jump_size) in
+    let (_, r1) = split_arm64 (emit (add_sub_imm 1 1 1 0 8 1 31)) _ (size_of_emit_mod4 _) placed in
+    let (_, _, sz_cc, _, _) = jump_if_at Condition.cc _ (first_arm64 r1) in
+    let (_, r2) = split_arm64 (jump_if Condition.cc _) _ (omega only sz_cc) r1 in
+    let p_body = first_arm64 r2 in
+    let reads_mod4 : size_of reads % 4 ≡ 0 = size_of_assemble_mod4 [ ld_l, ld_r, cmp_w ] in
+    let (_, r5) = split_arm64 reads (jif_ne ++ cmp_next_word) reads_mod4 p_body in
+    let (_, _, sz_ne, _, _) = jump_if_at Condition.ne _ (first_arm64 r5) in
+    let (_, _) = split_arm64 jif_ne cmp_next_word (omega only sz_ne) r5 in
+    let body_mod4 : size_of body % 4 ≡ 0 =
+      size_of_join_mod4 _ _ reads_mod4
+        (size_of_join_mod4 _ _ (omega only sz_ne) size_of_cmp_next_word_mod4) in
+    let (_, p_jb) = split_arm64 body jb body_mod4 r2 in
+    let (_, _, _, sz_jb, _) = jump_back_at _ p_jb in
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (omega only sz_cc) (size_of_join_mod4 _ _ body_mod4 (omega only sz_jb)))
+
+mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
+  abbrev skip_end : ℕ → ℕ
+  skip_end from = past skip_equal_words from
+
+  -- Execute `step` updates `x4 += step, x3 += step, x1 -= step` preserving `x0`, bytes, and spares.
+  step_ptrs_runs : (step_n from : ℕ) (now : State (arm64 abi))
+      → now.cpu.registers.x 4 + step_n < 2 ^ 64
+      → now.cpu.registers.x 3 + step_n < 2 ^ 64
+      → step_n ≤ now.cpu.registers.x 1
+      → now.cpu.registers.x 1 < 2 ^ 64
+      → step_n < 4096
+      → AtArm64 setting.image
+          (emit (add_sub_imm 1 0 0 0 step_n 4 4)
+            ++ emit (add_sub_imm 1 0 0 0 step_n 3 3)
+            ++ emit (add_sub_imm 1 1 0 0 step_n 1 1)
+            ++ nothing)
+          from
+      → Runs {setting = setting} {Goal = Goal}
+          (emit (add_sub_imm 1 0 0 0 step_n 4 4)
+            ++ emit (add_sub_imm 1 0 0 0 step_n 3 3)
+            ++ emit (add_sub_imm 1 1 0 0 step_n 1 1)
+            ++ nothing)
+          from now
+          λ cpu.
+            (cpu.bytes ≡ now.cpu.bytes)
+            × (cpu.registers.x 4 ≡ now.cpu.registers.x 4 + step_n)
+            × (cpu.registers.x 3 ≡ now.cpu.registers.x 3 + step_n)
+            × (cpu.registers.x 1 ≡ now.cpu.registers.x 1 - step_n)
+            × (cpu.registers.x 0 ≡ now.cpu.registers.x 0)
+            × Spares now.cpu.registers cpu.registers
+  step_ptrs_runs step_n from now lf rf ge cf sn_lt placed at_pc next =
+      let i0 = add_sub_imm 1 0 0 0 step_n 4 4 in
+      let i1 = add_sub_imm 1 0 0 0 step_n 3 3 in
+      let i2 = add_sub_imm 1 1 0 0 step_n 1 1 in
+      let (p0, r0) = split_arm64 (emit i0) _ (size_of_emit_mod4 _) placed in
+      let (p1, r1) = split_arm64 (emit i1) _ (size_of_emit_mod4 _) r0 in
+      let (p2, _) = split_arm64 (emit i2) nothing (size_of_emit_mod4 _) r1 in
+      let sz0 : size_of (emit i0) ≡ 4 = size_of_emit_valid _ p0.placed.is_valid in
+      let sz1 : size_of (emit i1) ≡ 4 = size_of_emit_valid _ p1.placed.is_valid in
+      let sz2 : size_of (emit i2) ≡ 4 = size_of_emit_valid _ p2.placed.is_valid in
+      let c0 : Cpu Registers = record now.cpu {
+        registers = record now.cpu.registers {
+          pc = from + 4;
+          x = λ i. cond (eqb i 4) (now.cpu.registers.x 4 + step_n) (now.cpu.registers.x i);
+        };
+      } in
+      let ok0 : exec_instr (plain_rights (arm64 abi) setting now) i0 now.cpu ≡ some c0 =
+        grind_qf only (at_pc, ends_low_arm64 p0, lf, sn_lt) in
+      emit_runs i0 from now c0 p0 (rt_add_sub_imm 1 0 0 0 step_n 4 4) (λ _ x. x) ok0 refl at_pc
+        λ st1 m1 pc1 eq1.
+          let c1 : Cpu Registers = record c0 {
+            registers = record c0.registers {
+              pc = past (emit i0) from + 4;
+              x = λ i. cond (eqb i 3) (now.cpu.registers.x 3 + step_n) (c0.registers.x i);
+            };
+          } in
+          let ok1 : exec_instr (plain_rights (arm64 abi) setting st1) i1 st1.cpu ≡ some c1 =
+            grind_qf only (eq1, pc1, ends_low_arm64 p1, sz0, rf, sn_lt) in
+          emit_runs i1 _ st1 c1 p1 (rt_add_sub_imm 1 0 0 0 step_n 3 3) (λ _ x. x) ok1 refl pc1
+            λ st2 m2 pc2 eq2.
+              let c2 : Cpu Registers = record c1 {
+                registers = record c1.registers {
+                  pc = past (emit i1) (past (emit i0) from) + 4;
+                  x = λ i. cond (eqb i 1) (now.cpu.registers.x 1 - step_n) (c1.registers.x i);
+                };
+              } in
+              let ok2 : exec_instr (plain_rights (arm64 abi) setting st2) i2 st2.cpu ≡ some c2 =
+                grind_qf only (eq2, pc2, ends_low_arm64 p2, sz0, sz1, ge, cf, sn_lt) in
+              emit_runs i2 _ st2 c2 p2 (rt_add_sub_imm 1 1 0 0 step_n 1 1) (λ _ x. x) ok2 refl pc2
+                λ st3 m3 pc3 eq3.
+                  let end_eq : past (emit i0 ++ emit i1 ++ emit i2 ++ nothing) from
+                      ≡ past (emit i2) (past (emit i1) (past (emit i0) from)) =
+                    past-join (emit i0) _ from
+                    ∙ past-join (emit i1) _ _
+                    ∙ past-join (emit i2) nothing _
+                    ∙ omega only (sz0, sz1, sz2, size_of-nothing) in
+                  next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                    (subst (λ x. st3.cpu.registers.pc ≡ x) (sym end_eq) pc3)
+                    (ap (λ (cp : Cpu Registers). cp.bytes) eq3, grind_qf only eq3,
+                      grind_qf only eq3, grind_qf only eq3, grind_qf only eq3,
+                      mk_spares (λ i hi _ _. grind_qf only (eq3, hi)) (grind_qf only eq3)
+                        (grind_qf only eq3) (grind_qf only eq3) (grind_qf only eq3)
+                        (grind_qf only eq3) λ i _ hi. grind_qf only (eq3, hi, lf, rf, cf, sn_lt))
+
+  load_cmp_pair_runs :
+      (size : RattleArm64.Syntax.AtomicSize) (nb from : ℕ) (now : State (arm64 abi))
+      → (size ≡ a1 × nb ≡ 1) ⊎ (size ≡ a8 × nb ≡ 8)
+      → now.cpu.registers.x 4 < 2 ^ 64
+      → now.cpu.registers.x 3 < 2 ^ 64
+      → all_read (plain_rights (arm64 abi) setting now) (now.cpu.registers.x 4) nb ≡ true
+      → all_read (plain_rights (arm64 abi) setting now) (now.cpu.registers.x 3) nb ≡ true
+      → AtArm64 setting.image
+          (emit (load_store size load_u (unsigned_off 0) 4 2)
+            ++ emit (load_store size load_u (unsigned_off 0) 3 5)
+            ++ emit (add_sub_shift true true true lsl 5 0 2 31)
+            ++ nothing)
+          from
+      → Runs {setting = setting} {Goal = Goal}
+          (emit (load_store size load_u (unsigned_off 0) 4 2)
+            ++ emit (load_store size load_u (unsigned_off 0) 3 5)
+            ++ emit (add_sub_shift true true true lsl 5 0 2 31)
+            ++ nothing)
+          from now
+          λ cpu.
+            let vl = load nb (now.cpu.registers.x 4) now.cpu.bytes in
+            let vr = load nb (now.cpu.registers.x 3) now.cpu.bytes in
+            (cpu.bytes ≡ now.cpu.bytes)
+            × (cpu.registers.nzcv ≡ (sub_with_borrow 64 vl vr true).1)
+            × (cpu.registers.x 4 ≡ now.cpu.registers.x 4)
+            × (cpu.registers.x 3 ≡ now.cpu.registers.x 3)
+            × (cpu.registers.x 1 ≡ now.cpu.registers.x 1)
+            × (cpu.registers.x 0 ≡ now.cpu.registers.x 0)
+            × Spares now.cpu.registers cpu.registers
+  unfolding load_at
+  load_cmp_pair_runs size nb from now shape lfit rfit ok_l ok_r placed at_pc next =
+      let i0 = load_store size load_u (unsigned_off 0) 4 2 in
+      let i1 = load_store size load_u (unsigned_off 0) 3 5 in
+      let i2 = add_sub_shift true true true lsl 5 0 2 31 in
+      let (p0, r0) = split_arm64 (emit i0) _ (size_of_emit_mod4 _) placed in
+      let (p1, r1) = split_arm64 (emit i1) _ (size_of_emit_mod4 _) r0 in
+      let (p2, _) = split_arm64 (emit i2) nothing (size_of_emit_mod4 _) r1 in
+      let sz0 : size_of (emit i0) ≡ 4 = size_of_emit_valid _ p0.placed.is_valid in
+      let sz1 : size_of (emit i1) ≡ 4 = size_of_emit_valid _ p1.placed.is_valid in
+      let sz2 : size_of (emit i2) ≡ 4 = size_of_emit_valid _ p2.placed.is_valid in
+      let vl = load nb (now.cpu.registers.x 4) now.cpu.bytes in
+      let vr = load nb (now.cpu.registers.x 3) now.cpu.bytes in
+      let run_ld : (base rd : ℕ) (st : State (arm64 abi))
+          → base < 31
+          → rd < 31
+          → base ≢ rd
+          → base ≢ 16
+          → rd ≢ 16
+          → st.cpu.registers.x base < 2 ^ 64
+          → all_read (plain_rights (arm64 abi) setting st) (st.cpu.registers.x base) nb ≡ true
+          → AtArm64 setting.image (emit (load_store size load_u (unsigned_off 0) base rd))
+              st.cpu.registers.pc
+          → Runs {setting = setting} {Goal = Goal}
+              (emit (load_store size load_u (unsigned_off 0) base rd)) st.cpu.registers.pc st
+              λ cpu.
+                (cpu.bytes ≡ st.cpu.bytes)
+                × (cpu.registers.x rd ≡ load nb (st.cpu.registers.x base) st.cpu.bytes)
+                × ((i : ℕ) → i ≢ rd → i ≢ 16 → cpu.registers.x i ≡ st.cpu.registers.x i)
+                × (st.cpu.registers.x 16 < 2 ^ 64 → cpu.registers.x 16 < 2 ^ 64)
+                × (cpu.registers.sp ≡ st.cpu.registers.sp)
+                × (cpu.registers.v ≡ st.cpu.registers.v)
+                × (cpu.registers.tpidrro ≡ st.cpu.registers.tpidrro)
+                × (cpu.registers.fpcr ≡ st.cpu.registers.fpcr)
+                × (cpu.registers.fpsr ≡ st.cpu.registers.fpsr) =
+        λ base rd st base_lt rd_lt _ ne_b _ bfit rok p_ld pc_s cont. elim shape [
+          | inl (s1, n1) ↦
+              let rok1 : all_read (plain_rights (arm64 abi) setting st)
+                    (RattleArm64.Words.trunc 64
+                      (RattleArm64.Step.read_sp st.cpu.registers base + 0))
+                    1
+                  ≡ true =
+                grind_qf only (base_lt, bfit, n1, rok) in
+              load_at_runs Bits8 base 0 rd _ st (omega only base_lt) rd_lt ne_b
+                (λ h. absurd (omega only (base_lt, h))) rok1 (rw s1 at p_ld) pc_s
+                λ l m lp (bl, rl).
+                  cont l m (subst (λ x. l.cpu.registers.pc ≡ x) (rw s1 refl) lp) (bl,
+                    grind_qf only (rl.rd_val rd_lt, base_lt, bfit, n1),
+                    λ i ner nes. grind_qf only (rl.x i nes, ner, rd_lt), rl.tmp_word,
+                    rl.sp ∙ grind_qf only rd_lt, rl.base.v, rl.base.tpidrro, rl.base.fpcr,
+                    rl.base.fpsr)
+          | inr (s8, n8) ↦
+              let rok8 : all_read (plain_rights (arm64 abi) setting st)
+                    (RattleArm64.Words.trunc 64
+                      (RattleArm64.Step.read_sp st.cpu.registers base + 0))
+                    8
+                  ≡ true =
+                grind_qf only (base_lt, bfit, n8, rok) in
+              load_at_runs Bits64 base 0 rd _ st (omega only base_lt) rd_lt ne_b
+                (λ h. absurd (omega only (base_lt, h))) rok8 (rw s8 at p_ld) pc_s
+                λ l m lp (bl, rl).
+                  cont l m (subst (λ x. l.cpu.registers.pc ≡ x) (rw s8 refl) lp) (bl,
+                    grind_qf only (rl.rd_val rd_lt, base_lt, bfit, n8),
+                    λ i ner nes. grind_qf only (rl.x i nes, ner, rd_lt), rl.tmp_word,
+                    rl.sp ∙ grind_qf only rd_lt, rl.base.v, rl.base.tpidrro, rl.base.fpcr,
+                    rl.base.fpsr)
+        ] in
+      run_ld 4 2 now omega omega omega omega omega lfit ok_l
+        (subst (λ p. AtArm64 setting.image (emit i0) p) (sym at_pc) p0) refl
+        λ st1 m1 pc1 (b1, x2_1, xo1, tw1, sp1, v1, tp1, fc1, fs1).
+          let pc1' : st1.cpu.registers.pc ≡ past (emit i0) from = pc1 ∙ ap (past (emit i0)) at_pc in
+          let ok_r1 : all_read (plain_rights (arm64 abi) setting st1) (st1.cpu.registers.x 3) nb
+              ≡ true =
+            subst (λ x. all_read (plain_rights (arm64 abi) setting st1) x nb ≡ true)
+              (sym (xo1 3 omega omega))
+              (subst (λ pr. all_read pr (now.cpu.registers.x 3) nb ≡ true)
+                (sym (plain_rights_same {setting = setting} m1)) ok_r) in
+          run_ld 3 5 st1 omega omega omega omega omega
+            (subst (λ x. x < 2 ^ 64) (sym (xo1 3 omega omega)) rfit) ok_r1
+            (subst (λ p. AtArm64 setting.image (emit i1) p) (sym pc1') p1) refl
+            λ st2 m2 pc2 (b2, x5_2, xo2, tw2, sp2, v2, tp2, fc2, fs2).
+              let pc2' : st2.cpu.registers.pc ≡ past (emit i1) (past (emit i0) from) =
+                pc2 ∙ ap (past (emit i1)) pc1' in
+              let (_, f_w) = sub_with_borrow 64 vl vr true in
+              let c2 : Cpu Registers = record st2.cpu {
+                registers = record st2.cpu.registers {
+                  pc = past (emit i1) (past (emit i0) from) + 4;
+                  nzcv = f_w;
+                };
+              } in
+              let ok2 : exec_instr (plain_rights (arm64 abi) setting st2) i2 st2.cpu ≡ some c2 =
+                grind_qf only (pc2', ends_low_arm64 p2, sz0, sz1, b1, x2_1, xo1 3 omega omega, x5_2,
+                  xo2 2 omega omega) in
+              emit_runs i2 _ st2 c2 p2 (rt_add_sub_shift64 true true 5 2 31) (λ _ x. x) ok2 refl
+                pc2'
+                λ st3 m3 pc3 eq3.
+                  let end_eq : past (emit i0 ++ emit i1 ++ emit i2 ++ nothing) from
+                      ≡ past (emit i2) (past (emit i1) (past (emit i0) from)) =
+                    past-join (emit i0) _ from
+                    ∙ past-join (emit i1) _ _
+                    ∙ past-join (emit i2) nothing _
+                    ∙ omega only (sz0, sz1, sz2, size_of-nothing) in
+                  let (vl_lt, vr_lt) : (vl < 2 ^ 64) × (vr < 2 ^ 64) = elim shape [
+                    | inl (_, n1) ↦
+                        (rw n1 (omega only (load-lt 1 (now.cpu.registers.x 4) now.cpu.bytes)),
+                          rw n1 (omega only (load-lt 1 (now.cpu.registers.x 3) now.cpu.bytes)))
+                    | inr (_, n8) ↦
+                        (rw n8 (omega only (load-lt 8 (now.cpu.registers.x 4) now.cpu.bytes)),
+                          rw n8 (omega only (load-lt 8 (now.cpu.registers.x 3) now.cpu.bytes)))
+                  ] in
+                  next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                    (subst (λ x. st3.cpu.registers.pc ≡ x) (sym end_eq) pc3)
+                    (ap (λ (cp : Cpu Registers). cp.bytes) eq3 ∙ b2 ∙ b1, grind_qf only eq3,
+                      grind_qf only (eq3, xo2 4 omega omega, xo1 4 omega omega),
+                      grind_qf only (eq3, xo2 3 omega omega, xo1 3 omega omega),
+                      grind_qf only (eq3, xo2 1 omega omega, xo1 1 omega omega),
+                      grind_qf only (eq3, xo2 0 omega omega, xo1 0 omega omega),
+                      mk_spares
+                        (λ i hi ns0 _.
+                          grind_qf only
+                            (eq3, hi, xo2 i (grind_qf only hi) ns0, xo1 i (grind_qf only hi) ns0))
+                        (grind_qf only (eq3, sp2, sp1)) (grind_qf only (eq3, v2, v1))
+                        (grind_qf only (eq3, tp2, tp1)) (grind_qf only (eq3, fc2, fc1))
+                        (grind_qf only (eq3, fs2, fs1))
+                        λ i _ hi.
+                          by_test (eqb i 16)
+                            (λ e16.
+                              let i_eq : i ≡ 16 = grind_qf only e16 in
+                              let x16_eq : st3.cpu.registers.x 16 ≡ st2.cpu.registers.x 16 =
+                                grind_qf only eq3 in
+                              subst (λ k. st3.cpu.registers.x k < 2 ^ 64) (sym i_eq)
+                                (subst (λ v. v < 2 ^ 64) (sym x16_eq)
+                                  (tw2 (tw1
+                                      (subst (λ k. now.cpu.registers.x k < 2 ^ 64) i_eq hi)))))
+                            λ ne16.
+                              by_test (eqb i 5)
+                                (λ e5.
+                                  let i_eq : i ≡ 5 = grind_qf only e5 in
+                                  let x5_eq : st3.cpu.registers.x 5 ≡ vr =
+                                    grind_qf only (eq3, x5_2, xo1 3 omega omega, b1) in
+                                  subst (λ k. st3.cpu.registers.x k < 2 ^ 64) (sym i_eq)
+                                    (subst (λ v. v < 2 ^ 64) (sym x5_eq) vr_lt))
+                                λ ne5.
+                                  by_test (eqb i 2)
+                                    (λ e2.
+                                      let i_eq : i ≡ 2 = grind_qf only e2 in
+                                      let x2_eq : st3.cpu.registers.x 2 ≡ vl =
+                                        grind_qf only (eq3, xo2 2 omega omega, x2_1) in
+                                      subst (λ k. st3.cpu.registers.x k < 2 ^ 64) (sym i_eq)
+                                        (subst (λ v. v < 2 ^ 64) (sym x2_eq) vl_lt))
+                                    λ ne2.
+                                      subst (λ v. v < 2 ^ 64)
+                                        (sym (
+                                          grind_qf only (eq3,
+                                            xo2 i (grind_qf only ne5) (grind_qf only ne16),
+                                            xo1 i (grind_qf only ne2) (grind_qf only ne16))))
+                                        hi)
+
+  skip_equal_words_runs : (bytes : ℕ → ℕ) (fuel count left right from : ℕ) (now : State (arm64 abi))
+      → count < fuel
+      → (now.cpu.registers.x 4 ≡ left)
+      → (now.cpu.registers.x 3 ≡ right)
+      → (now.cpu.registers.x 1 ≡ count)
+      → (now.cpu.registers.x 0 ≡ 0)
+      → left + count < 2 ^ 64
+      → right + count < 2 ^ 64
+      → count < 2 ^ 64
+      → ((a : ℕ) → now.cpu.bytes a < 256)
+      → AllIn (may_read_at setting now) left count
+      → AllIn (may_read_at setting now) right count
+      → SameOn left count now.cpu.bytes bytes
+      → SameOn right count now.cpu.bytes bytes
+      → AtArm64 setting.image skip_equal_words from
+      → Runs {setting = setting} {Goal = Goal} skip_equal_words from now λ cpu.
+        (skipped : ℕ) × (skipped ≤ count)
+        × (compared count left right bytes
+            ≡ compared (count - skipped) (left + skipped) (right + skipped) bytes)
+        × (cpu.registers.x 4 ≡ left + skipped)
+        × (cpu.registers.x 3 ≡ right + skipped)
+        × (cpu.registers.x 1 ≡ count - skipped)
+        × (cpu.registers.x 0 ≡ 0)
+        × Spares now.cpu.registers cpu.registers
+        × (cpu.bytes ≡ now.cpu.bytes)
+  unfolding skip_equal_words
+  skip_equal_words_runs bytes fuel count left right from now bound h4 h3 h1 h0 lfit rfit cfit
+        are_bytes rleft rright sleft sright placed at_pc next =
+      let test_i = add_sub_imm 1 1 1 0 8 1 31 in
+      let ld_l = load_store a8 load_u (unsigned_off 0) 4 2 in
+      let ld_r = load_store a8 load_u (unsigned_off 0) 3 5 in
+      let cmp_w = add_sub_shift true true true lsl 5 0 2 31 in
+      let reads = assemble [ ld_l, ld_r, cmp_w ] in
+      let jif_ne = jump_if Condition.ne (size_of cmp_next_word + jump_size) in
+      let body = reads ++ jif_ne ++ cmp_next_word in
+      let jif_cc = jump_if Condition.cc (size_of body + jump_size) in
+      let jb = jump_back (size_of (emit test_i) + jump_if_size + size_of body + jump_size) in
+      let (p_test, r1) = split_arm64 (emit test_i) _ (size_of_emit_mod4 _) placed in
+      let (_, _, sz_cc, _, _) = jump_if_at Condition.cc _ (first_arm64 r1) in
+      let (p_jcc, r2) = split_arm64 jif_cc _ (omega only sz_cc) r1 in
+      let reads_mod4 : size_of reads % 4 ≡ 0 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+        size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+          (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing))) in
+      let p_body = first_arm64 r2 in
+      let (p_reads, r3) = split_arm64 reads (jif_ne ++ cmp_next_word) reads_mod4 p_body in
+      let (_, _, sz_ne, _, _) = jump_if_at Condition.ne _ (first_arm64 r3) in
+      let (p_jne, p_next) = split_arm64 jif_ne cmp_next_word (omega only sz_ne) r3 in
+      let body_mod4 : size_of body % 4 ≡ 0 =
+        size_of_join_mod4 _ _ reads_mod4
+          (size_of_join_mod4 _ _ (omega only sz_ne) size_of_cmp_next_word_mod4) in
+      let (_, p_jb) = split_arm64 body jb body_mod4 r2 in
+      let sz_test : size_of (emit test_i) ≡ 4 = size_of_emit_valid _ p_test.placed.is_valid in
+      let (_, _, _, sz_jb, _) = jump_back_at _ p_jb in
+      let (p_ld0, rr0) = split_arm64 (emit ld_l) _ (size_of_emit_mod4 _) p_reads in
+      let (p_ld1, rr1) = split_arm64 (emit ld_r) _ (size_of_emit_mod4 _) rr0 in
+      let (p_cw0, _) = split_arm64 (emit cmp_w) nothing (size_of_emit_mod4 _) rr1 in
+      let sz_reads : size_of reads ≡ 12 =
+        omega only (size_of-join (emit ld_l) (emit ld_r ++ emit cmp_w ++ nothing),
+          size_of-join (emit ld_r) (emit cmp_w ++ nothing), size_of-join (emit cmp_w) nothing,
+          size_of_emit_valid _ p_ld0.placed.is_valid, size_of_emit_valid _ p_ld1.placed.is_valid,
+          size_of_emit_valid _ p_cw0.placed.is_valid, size_of-nothing) in
+      let (p_n0, nr0) =
+        split_arm64 (emit (add_sub_imm 1 0 0 0 8 4 4)) _ (size_of_emit_mod4 _) p_next in
+      let (p_n1, nr1) =
+        split_arm64 (emit (add_sub_imm 1 0 0 0 8 3 3)) _ (size_of_emit_mod4 _) nr0 in
+      let (p_n2, _) =
+        split_arm64 (emit (add_sub_imm 1 1 0 0 8 1 1)) nothing (size_of_emit_mod4 _) nr1 in
+      let sz_next : size_of cmp_next_word ≡ 12 =
+        omega only
+          (size_of-join (emit (add_sub_imm 1 0 0 0 8 4 4))
+              (emit (add_sub_imm 1 0 0 0 8 3 3) ++ emit (add_sub_imm 1 1 0 0 8 1 1) ++ nothing),
+            size_of-join (emit (add_sub_imm 1 0 0 0 8 3 3))
+              (emit (add_sub_imm 1 1 0 0 8 1 1) ++ nothing),
+            size_of-join (emit (add_sub_imm 1 1 0 0 8 1 1)) nothing,
+            size_of_emit_valid _ p_n0.placed.is_valid, size_of_emit_valid _ p_n1.placed.is_valid,
+            size_of_emit_valid _ p_n2.placed.is_valid, size_of-nothing) in
+      let sz_body : size_of body ≡ 24 + jump_if_size =
+        omega only (size_of-join reads (jif_ne ++ cmp_next_word), size_of-join jif_ne cmp_next_word,
+          sz_reads, sz_ne, sz_next) in
+      let end_eq : past skip_equal_words from ≡ from + 4 + jump_if_size + size_of body + jump_size =
+        omega only (size_of-join (emit test_i) (jif_cc ++ body ++ jb),
+          size_of-join jif_cc (body ++ jb), size_of-join body jb, sz_test, sz_cc, sz_body, sz_jb) in
+      let p_jb' =
+        moved_arm64
+          (past-join reads (jif_ne ++ cmp_next_word) (past jif_cc (past (emit test_i) from))
+            ∙ past-join jif_ne cmp_next_word (past reads (past jif_cc (past (emit test_i) from))))
+          p_jb in
+      turns p_test p_jcc p_reads p_jne p_next p_jb' sz_test sz_cc sz_reads sz_ne sz_next sz_jb
+        sz_body end_eq fuel count left right now same_meta_refl refl at_pc bound h4 h3 h1 h0 lfit
+        rfit cfit rleft rright sleft sright (spares_refl _)
+        λ sk st m b_st pc_st sk_le cm_eq e4 e3 e1 e0 sp_st.
+          next st m pc_st (sk, sk_le, cm_eq, e4, e3, e1, e0, sp_st, b_st)
+    where
+      turns :
+          let test_i = add_sub_imm 1 1 1 0 8 1 31 in
+          let reads = assemble [ load_store a8 load_u (unsigned_off 0) 4 2,
+            load_store a8 load_u (unsigned_off 0) 3 5,
+            add_sub_shift true true true lsl 5 0 2 31 ] in
+          let jif_ne = jump_if Condition.ne (size_of cmp_next_word + jump_size) in
+          let body = reads ++ jif_ne ++ cmp_next_word in
+          let jif_cc = jump_if Condition.cc (size_of body + jump_size) in
+          let jb = jump_back (size_of (emit test_i) + jump_if_size + size_of body + jump_size) in
+          AtArm64 setting.image (emit test_i) from
+          → AtArm64 setting.image jif_cc (past (emit test_i) from)
+          → AtArm64 setting.image reads (past jif_cc (past (emit test_i) from))
+          → AtArm64 setting.image jif_ne (past reads (past jif_cc (past (emit test_i) from)))
+          → AtArm64 setting.image cmp_next_word
+              (past jif_ne (past reads (past jif_cc (past (emit test_i) from))))
+          → AtArm64 setting.image jb (
+              past cmp_next_word (past jif_ne (past reads (past jif_cc (past (emit test_i) from)))))
+          → size_of (emit test_i) ≡ 4
+          → size_of jif_cc ≡ jump_if_size
+          → size_of reads ≡ 12
+          → size_of jif_ne ≡ jump_if_size
+          → size_of cmp_next_word ≡ 12
+          → size_of jb ≡ jump_size
+          → size_of body ≡ 24 + jump_if_size
+          → past skip_equal_words from ≡ from + 4 + jump_if_size + size_of body + jump_size
+          → (f c l r : ℕ) (st : State (arm64 abi)) → SameMeta now st
+          → st.cpu.bytes ≡ now.cpu.bytes
+          → st.cpu.registers.pc ≡ from
+          → c < f
+          → st.cpu.registers.x 4 ≡ l
+          → st.cpu.registers.x 3 ≡ r
+          → st.cpu.registers.x 1 ≡ c
+          → st.cpu.registers.x 0 ≡ 0
+          → l + c < 2 ^ 64
+          → r + c < 2 ^ 64
+          → c < 2 ^ 64
+          → AllIn (may_read_at setting now) l c
+          → AllIn (may_read_at setting now) r c
+          → SameOn l c now.cpu.bytes bytes
+          → SameOn r c now.cpu.bytes bytes
+          → Spares now.cpu.registers st.cpu.registers
+          → ((sk : ℕ) (fin : State (arm64 abi))
+              → SameMeta now fin
+              → fin.cpu.bytes ≡ now.cpu.bytes
+              → fin.cpu.registers.pc ≡ past skip_equal_words from
+              → sk ≤ c
+              → compared c l r bytes ≡ compared (c - sk) (l + sk) (r + sk) bytes
+              → fin.cpu.registers.x 4 ≡ l + sk
+              → fin.cpu.registers.x 3 ≡ r + sk
+              → fin.cpu.registers.x 1 ≡ c - sk
+              → fin.cpu.registers.x 0 ≡ 0
+              → Spares now.cpu.registers fin.cpu.registers
+              → Reaches (arm64 abi) setting Goal fin)
+          → Reaches (arm64 abi) setting Goal st
+      turns _ _ _ _ _ _ _ _ _ _ _ _ _ _ zero _ _ _ _ _ _ _ never _ _ _ _ _ _ _ _ _ _ _ _ _ =
+          absurd (omega only never)
+      turns p_test p_jcc p_reads p_jne p_next p_jb sz_test sz_cc sz_reads sz_ne sz_next sz_jb
+            sz_body end_eq (suc f) c l r st m b_eq pc_st bd q4 q3 q1 q0 lf rf cf rl rr sl sr sp
+            cont =
+          let test_i = add_sub_imm 1 1 1 0 8 1 31 in
+          let reads = assemble [ load_store a8 load_u (unsigned_off 0) 4 2,
+            load_store a8 load_u (unsigned_off 0) 3 5,
+            add_sub_shift true true true lsl 5 0 2 31 ] in
+          let jif_ne = jump_if Condition.ne (size_of cmp_next_word + jump_size) in
+          let body = reads ++ jif_ne ++ cmp_next_word in
+          let jif_cc = jump_if Condition.cc (size_of body + jump_size) in
+          let (_, f_cc) = sub_with_borrow 64 (st.cpu.registers.x 1) 8 true in
+          let c_t : Cpu Registers = record st.cpu {
+            registers = record st.cpu.registers { pc = from + 4; nzcv = f_cc };
+          } in
+          let ok_t : exec_instr (plain_rights (arm64 abi) setting st) test_i st.cpu ≡ some c_t =
+            grind_qf only (pc_st, ends_low_arm64 p_test) in
+          emit_runs test_i from st c_t p_test (rt_add_sub_imm 1 1 1 0 8 1 31) (λ _ x. x) ok_t refl
+            pc_st
+            λ st1 m1 pc1 eq1.
+              let cc_eq : cond_holds Condition.cc st1.cpu.registers.nzcv ≡ ltb c 8 =
+                grind_qf only (eq1, q1, cf) in
+              jump_if_runs Condition.cc (size_of body + jump_size) _ st1 (λ h. absurd (cc only h))
+                (λ h. absurd (cc only h)) p_jcc pc1
+                (λ _ st2 m2 b2 r2.
+                  let (a, b, d) : (c ≡ c - 0) × (l ≡ l + 0) × (r ≡ r + 0) = omega only in
+                  let sp12 : Spares st.cpu.registers st2.cpu.registers =
+                    mk_spares (λ i hi _ _. grind_qf only (eq1, r2, hi)) (grind_qf only (eq1, r2))
+                      (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                      (grind_qf only (eq1, r2)) λ i _ hi. grind_qf only (eq1, r2, hi) in
+                  cont 0 st2 (same_meta_trans m (same_meta_trans m1 m2))
+                    (b2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1 ∙ b_eq)
+                    (subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (end_eq, sz_test, sz_cc))
+                      (ap (λ (rg : Registers). rg.pc) r2))
+                    omega (λ i. compared (a i) (b i) (d i) bytes) (grind_qf only (eq1, r2, q4, b))
+                    (grind_qf only (eq1, r2, q3, d)) (grind_qf only (eq1, r2, q1, a))
+                    (grind_qf only (eq1, r2, q0)) (spares_trans sp sp12))
+                λ cc_false st2 m2 b2 r2.
+                  let ge8 : 8 ≤ c = grind_qf only (cc_false, cc_eq) in
+                  let m_now2 = same_meta_trans m (same_meta_trans m1 m2) in
+                  let b_st2 : st2.cpu.bytes ≡ now.cpu.bytes =
+                    b2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1 ∙ b_eq in
+                  let q4_eq : st2.cpu.registers.x 4 ≡ l = grind_qf only (eq1, r2, q4) in
+                  let q3_eq : st2.cpu.registers.x 3 ≡ r = grind_qf only (eq1, r2, q3) in
+                  let ok_rl : all_read (plain_rights (arm64 abi) setting st2)
+                        (st2.cpu.registers.x 4) 8
+                      ≡ true =
+                    rw q4_eq (
+                      subst (λ pr. all_read pr l 8 ≡ true)
+                        (sym (plain_rights_same {setting = setting} m_now2))
+                        (all_read_of_in {abi = abi} {setting = setting} {now = now} l 8
+                          λ a lo hi. rl a lo (omega only (hi, ge8)))) in
+                  let ok_rr : all_read (plain_rights (arm64 abi) setting st2)
+                        (st2.cpu.registers.x 3) 8
+                      ≡ true =
+                    rw q3_eq (
+                      subst (λ pr. all_read pr r 8 ≡ true)
+                        (sym (plain_rights_same {setting = setting} m_now2))
+                        (all_read_of_in {abi = abi} {setting = setting} {now = now} r 8
+                          λ a lo hi. rr a lo (omega only (hi, ge8)))) in
+                  load_cmp_pair_runs a8 8 _ st2 (inr (refl, refl)) (grind_qf only (eq1, r2, q4, lf))
+                    (grind_qf only (eq1, r2, q3, rf)) ok_rl ok_rr p_reads
+                    (subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (sz_test, sz_cc))
+                      (ap (λ (rg : Registers). rg.pc) r2))
+                    λ st3 m3 pc3 (b3, nz3, q4_3, q3_3, q1_3, q0_3, sp3).
+                      let wl = load 8 l now.cpu.bytes in
+                      let wr = load 8 r now.cpu.bytes in
+                      let wl_eq : load 8 (st2.cpu.registers.x 4) st2.cpu.bytes ≡ wl =
+                        grind_qf only (eq1, r2, q4, b_st2) in
+                      let wr_eq : load 8 (st2.cpu.registers.x 3) st2.cpu.bytes ≡ wr =
+                        grind_qf only (eq1, r2, q3, b_st2) in
+                      let ne_eq : cond_holds Condition.ne st3.cpu.registers.nzcv ≡ not (eqb wl wr) =
+                        grind_qf only (nz3, wl_eq, wr_eq, load-lt 8 l now.cpu.bytes,
+                          load-lt 8 r now.cpu.bytes) in
+                      let sp12 : Spares st.cpu.registers st2.cpu.registers =
+                        mk_spares (λ i hi _ _. grind_qf only (eq1, r2, hi))
+                          (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                          (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                          (grind_qf only (eq1, r2)) λ i _ hi. grind_qf only (eq1, r2, hi) in
+                      let sp_now3 = spares_trans sp (spares_trans sp12 sp3) in
+                      jump_if_runs Condition.ne (size_of cmp_next_word + jump_size) _ st3
+                        (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_jne pc3
+                        (λ _ st4 m4 b4 r4.
+                          let (a, b, d) : (c ≡ c - 0) × (l ≡ l + 0) × (r ≡ r + 0) = omega only in
+                          let sp34 : Spares st3.cpu.registers st4.cpu.registers =
+                            mk_spares (λ i hi _ _. grind_qf only (r4, hi)) (grind_qf only r4)
+                              (grind_qf only r4) (grind_qf only r4) (grind_qf only r4)
+                              (grind_qf only r4) λ i _ hi. grind_qf only (r4, hi) in
+                          cont 0 st4 (same_meta_trans m_now2 (same_meta_trans m3 m4))
+                            (b4 ∙ b3 ∙ b_st2)
+                            (subst (λ x. st4.cpu.registers.pc ≡ x)
+                              (omega only
+                                (end_eq, sz_test, sz_cc, sz_body, sz_reads, sz_ne, sz_next))
+                              (ap (λ (rg : Registers). rg.pc) r4))
+                            omega (λ i. compared (a i) (b i) (d i) bytes)
+                            (grind_qf only (r4, q4_3, eq1, r2, q4, b))
+                            (grind_qf only (r4, q3_3, eq1, r2, q3, d))
+                            (grind_qf only (r4, q1_3, eq1, r2, q1, a))
+                            (grind_qf only (r4, q0_3, eq1, r2, q0)) (spares_trans sp_now3 sp34))
+                        λ ne_false st4 m4 b4 r4.
+                          let eq_w : wl ≡ wr = grind_qf only (ne_false, ne_eq) in
+                          let whole : c ≡ 8 + (c - 8) = omega only ge8 in
+                          let skipped =
+                            ap (λ n. compared n l r bytes) whole
+                            ∙ skips_equal 8 (c - 8) l r bytes λ i inside.
+                              sym (sl (l + i) (omega only) (omega only (inside, ge8)))
+                              ∙ equal_words l r now.cpu.bytes are_bytes eq_w i inside
+                              ∙ sr (r + i) (omega only) (omega only (inside, ge8)) in
+                          step_ptrs_runs 8 _ st4 (grind_qf only (r4, q4_3, eq1, r2, q4, lf, ge8))
+                            (grind_qf only (r4, q3_3, eq1, r2, q3, rf, ge8))
+                            (grind_qf only (r4, q1_3, eq1, r2, q1, ge8))
+                            (grind_qf only (r4, q1_3, eq1, r2, q1, cf)) omega p_next
+                            (subst (λ x. st4.cpu.registers.pc ≡ x) (omega only sz_ne)
+                              (ap (λ (rg : Registers). rg.pc) r4))
+                            λ st5 m5 pc5 (b5, q4_5, q3_5, q1_5, q0_5, sp5).
+                              jump_back_runs
+                                (size_of (emit test_i) + jump_if_size + size_of body + jump_size)
+                                (past cmp_next_word (
+                                  past jif_ne (past reads (past jif_cc (past (emit test_i) from)))))
+                                st5 (omega only (sz_test, sz_cc, sz_body, sz_reads, sz_ne, sz_next))
+                                p_jb pc5
+                                λ st6 m6 b6 r6.
+                                  let sp34 : Spares st3.cpu.registers st4.cpu.registers =
+                                    mk_spares (λ i hi _ _. grind_qf only (r4, hi))
+                                      (grind_qf only r4) (grind_qf only r4) (grind_qf only r4)
+                                      (grind_qf only r4) (grind_qf only r4)
+                                      λ i _ hi. grind_qf only (r4, hi) in
+                                  let sp56 : Spares st5.cpu.registers st6.cpu.registers =
+                                    mk_spares (λ i hi _ _. grind_qf only (r6, hi))
+                                      (grind_qf only r6) (grind_qf only r6) (grind_qf only r6)
+                                      (grind_qf only r6) (grind_qf only r6)
+                                      λ i _ hi. grind_qf only (r6, hi) in
+                                  turns p_test p_jcc p_reads p_jne p_next p_jb sz_test sz_cc
+                                    sz_reads sz_ne sz_next sz_jb sz_body end_eq f (c - 8) (l + 8)
+                                    (r + 8) st6
+                                    (same_meta_trans m_now2 (
+                                      same_meta_trans m3
+                                        (same_meta_trans m4 (same_meta_trans m5 m6))))
+                                    (b6 ∙ b5 ∙ b4 ∙ b3 ∙ b_st2)
+                                    (subst (λ x. st6.cpu.registers.pc ≡ x)
+                                      (omega only
+                                        (sz_test, sz_cc, sz_body, sz_reads, sz_ne, sz_next, sz_jb))
+                                      (ap (λ (rg : Registers). rg.pc) r6))
+                                    (omega only (bd, ge8))
+                                    (grind_qf only (r6, q4_5, r4, q4_3, eq1, r2, q4))
+                                    (grind_qf only (r6, q3_5, r4, q3_3, eq1, r2, q3))
+                                    (grind_qf only (r6, q1_5, r4, q1_3, eq1, r2, q1))
+                                    (grind_qf only (r6, q0_5, r4, q0_3, eq1, r2, q0))
+                                    (omega only (lf, ge8)) (omega only (rf, ge8)) (omega only cf)
+                                    (λ a lo hi. rl a (omega only lo) (omega only (hi, ge8)))
+                                    (λ a lo hi. rr a (omega only lo) (omega only (hi, ge8)))
+                                    (λ a lo hi. sl a (omega only lo) (omega only (hi, ge8)))
+                                    (λ a lo hi. sr a (omega only lo) (omega only (hi, ge8)))
+                                    (spares_trans sp_now3
+                                      (spares_trans sp34 (spares_trans sp5 sp56)))
+                                    λ more fin m_fin b_fin pc_fin more_le cm_more e4 e3 e1 e0
+                                        sp_fin.
+                                      let (a, b, d) : (c - 8 - more ≡ c - (8 + more))
+                                          × (l + 8 + more ≡ l + (8 + more))
+                                          × (r + 8 + more ≡ r + (8 + more)) =
+                                        omega only in
+                                      cont (8 + more) fin m_fin b_fin pc_fin
+                                        (omega only (more_le, ge8))
+                                        (skipped ∙ cm_more ∙ λ i. compared (a i) (b i) (d i) bytes)
+                                        (e4 ∙ b) (e3 ∙ d) (e1 ∙ a) e0 sp_fin
+
+  byte_loop_runs : (bytes : ℕ → ℕ) (count left right from : ℕ) (now : State (arm64 abi))
+      → now.cpu.registers.x 4 ≡ left
+      → now.cpu.registers.x 3 ≡ right
+      → now.cpu.registers.x 1 ≡ count
+      → now.cpu.registers.x 0 ≡ 0
+      → left + count < 2 ^ 64
+      → right + count < 2 ^ 64
+      → count < 2 ^ 64
+      → ((a : ℕ) → now.cpu.bytes a < 256)
+      → AllIn (may_read_at setting now) left count
+      → AllIn (may_read_at setting now) right count
+      → SameOn left count now.cpu.bytes bytes
+      → SameOn right count now.cpu.bytes bytes
+      → AtArm64 setting.image (until_zero 1 comparison_step) from
+      → Runs {setting = setting} {Goal = Goal} (until_zero 1 comparison_step) from now λ cpu.
+        (cpu.registers.x 0 ≡ compared count left right bytes)
+        × Spares now.cpu.registers cpu.registers
+        × (cpu.bytes ≡ now.cpu.bytes)
+  unfolding until_zero comparison_step
+  byte_loop_runs bytes count left right from now h4 h3 h1 h0 lfit rfit cfit are_bytes rleft rright
+        sleft sright placed at_pc next =
+      let test_i = add_sub_imm 1 1 1 0 0 1 31 in
+      let ld_l = load_store a1 load_u (unsigned_off 0) 4 2 in
+      let ld_r = load_store a1 load_u (unsigned_off 0) 3 5 in
+      let cmp_b = add_sub_shift true true true lsl 5 0 2 31 in
+      let reads = assemble [ ld_l, ld_r, cmp_b ] in
+      let mov_neg1 = mov64 0 (2 ^ 64 - 1) in
+      let mov_one = emit (mov_wide true movz 0 1 0) in
+      let jif_hi = jump_if Condition.hi (size_of cmp_next_byte + jump_size) in
+      let ub = mov_one ++ jif_hi ++ cmp_next_byte in
+      let jif_cc = jump_if Condition.cc (size_of ub + jump_size) in
+      let body = reads ++ mov_neg1 ++ jif_cc ++ ub in
+      let jif_eq = jump_if Condition.eq (size_of body + jump_size) in
+      let jb = jump_back (size_of (emit test_i) + jump_if_size + size_of body + jump_size) in
+      let (p_test, r1) = split_arm64 (emit test_i) _ (size_of_emit_mod4 _) placed in
+      let (_, _, sz_eq, _, _) = jump_if_at Condition.eq _ (first_arm64 r1) in
+      let (p_jeq, r2) = split_arm64 jif_eq _ (omega only sz_eq) r1 in
+      let reads_mod4 : size_of reads % 4 ≡ 0 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+        size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+          (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing))) in
+      let p_body = first_arm64 r2 in
+      let (p_reads, r3) = split_arm64 reads (mov_neg1 ++ jif_cc ++ ub) reads_mod4 p_body in
+      let (p_mneg, r4) = split_arm64 mov_neg1 (jif_cc ++ ub) (size_of_mov64_mod4 _ _) r3 in
+      let (_, _, sz_cc, _, _) = jump_if_at Condition.cc _ (first_arm64 r4) in
+      let (p_jcc, r5) = split_arm64 jif_cc ub (omega only sz_cc) r4 in
+      let (p_mone, r6) = split_arm64 mov_one (jif_hi ++ cmp_next_byte) (size_of_emit_mod4 _) r5 in
+      let (_, _, sz_hi, _, _) = jump_if_at Condition.hi _ (first_arm64 r6) in
+      let (p_jhi, p_cnb) = split_arm64 jif_hi cmp_next_byte (omega only sz_hi) r6 in
+      let step_mod4 : size_of body % 4 ≡ 0 = size_of_join_mod4 _ _ reads_mod4 (
+        size_of_join_mod4 _ _ (size_of_mov64_mod4 _ _) (
+          size_of_join_mod4 _ _ (omega only sz_cc) (
+            size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+              (size_of_join_mod4 _ _ (omega only sz_hi) size_of_cmp_next_byte_mod4)))) in
+      let (_, p_jb) = split_arm64 body jb step_mod4 r2 in
+      let (p_m0, p_next) =
+        split_arm64 (emit (mov_wide true movz 0 0 0)) _ (size_of_emit_mod4 _) p_cnb in
+      let sz_test : size_of (emit test_i) ≡ 4 = size_of_emit_valid _ p_test.placed.is_valid in
+      let sz_m0 : size_of (emit (mov_wide true movz 0 0 0)) ≡ 4 =
+        size_of_emit_valid _ p_m0.placed.is_valid in
+      let sz_mone : size_of mov_one ≡ 4 = size_of_emit_valid _ p_mone.placed.is_valid in
+      let (_, _, _, sz_jb, _) = jump_back_at _ p_jb in
+      let (p_ld0, rr0) = split_arm64 (emit ld_l) _ (size_of_emit_mod4 _) p_reads in
+      let (p_ld1, rr1) = split_arm64 (emit ld_r) _ (size_of_emit_mod4 _) rr0 in
+      let (p_cw0, _) = split_arm64 (emit cmp_b) nothing (size_of_emit_mod4 _) rr1 in
+      let sz_reads : size_of reads ≡ 12 =
+        omega only (size_of-join (emit ld_l) (emit ld_r ++ emit cmp_b ++ nothing),
+          size_of-join (emit ld_r) (emit cmp_b ++ nothing), size_of-join (emit cmp_b) nothing,
+          size_of_emit_valid _ p_ld0.placed.is_valid, size_of_emit_valid _ p_ld1.placed.is_valid,
+          size_of_emit_valid _ p_cw0.placed.is_valid, size_of-nothing) in
+      let (p_n0, nr0) =
+        split_arm64 (emit (add_sub_imm 1 0 0 0 1 4 4)) _ (size_of_emit_mod4 _) p_next in
+      let (p_n1, nr1) =
+        split_arm64 (emit (add_sub_imm 1 0 0 0 1 3 3)) _ (size_of_emit_mod4 _) nr0 in
+      let (p_n2, _) =
+        split_arm64 (emit (add_sub_imm 1 1 0 0 1 1 1)) nothing (size_of_emit_mod4 _) nr1 in
+      let sz_next : size_of (
+            emit (add_sub_imm 1 0 0 0 1 4 4)
+            ++ emit (add_sub_imm 1 0 0 0 1 3 3)
+            ++ emit (add_sub_imm 1 1 0 0 1 1 1)
+            ++ nothing)
+          ≡ 12 =
+        omega only
+          (size_of-join (emit (add_sub_imm 1 0 0 0 1 4 4))
+              (emit (add_sub_imm 1 0 0 0 1 3 3) ++ emit (add_sub_imm 1 1 0 0 1 1 1) ++ nothing),
+            size_of-join (emit (add_sub_imm 1 0 0 0 1 3 3))
+              (emit (add_sub_imm 1 1 0 0 1 1 1) ++ nothing),
+            size_of-join (emit (add_sub_imm 1 1 0 0 1 1 1)) nothing,
+            size_of_emit_valid _ p_n0.placed.is_valid, size_of_emit_valid _ p_n1.placed.is_valid,
+            size_of_emit_valid _ p_n2.placed.is_valid, size_of-nothing) in
+      let sz_cnb : size_of cmp_next_byte ≡ 16 =
+        omega only
+          (size_of-join (emit (mov_wide true movz 0 0 0)) (
+              emit (add_sub_imm 1 0 0 0 1 4 4)
+              ++ emit (add_sub_imm 1 0 0 0 1 3 3)
+              ++ emit (add_sub_imm 1 1 0 0 1 1 1)
+              ++ nothing),
+            sz_m0, sz_next) in
+      let sz_ub : size_of ub ≡ 20 + jump_if_size =
+        omega only (size_of-join mov_one (jif_hi ++ cmp_next_byte),
+          size_of-join jif_hi cmp_next_byte, sz_mone, sz_hi, sz_cnb) in
+      let sz_body : size_of body ≡ 12 + size_of mov_neg1 + jump_if_size + size_of ub =
+        omega only (size_of-join reads (mov_neg1 ++ jif_cc ++ ub),
+          size_of-join mov_neg1 (jif_cc ++ ub), size_of-join jif_cc ub, sz_reads, sz_cc) in
+      let end_eq : past (until_zero 1 comparison_step) from
+          ≡ from + 4 + jump_if_size + size_of body + jump_size =
+        omega only (size_of-join (emit test_i) (jif_eq ++ body ++ jb),
+          size_of-join jif_eq (body ++ jb), size_of-join body jb, sz_test, sz_eq, sz_body, sz_jb) in
+      let p_jb' =
+        moved_arm64
+          (past-join reads (mov_neg1 ++ jif_cc ++ ub) (past jif_eq (past (emit test_i) from))
+            ∙ past-join mov_neg1 (jif_cc ++ ub) (past reads (past jif_eq (past (emit test_i) from)))
+            ∙ past-join jif_cc ub
+                (past mov_neg1 (past reads (past jif_eq (past (emit test_i) from))))
+            ∙ past-join mov_one (jif_hi ++ cmp_next_byte)
+                (past jif_cc (past mov_neg1 (past reads (past jif_eq (past (emit test_i) from)))))
+            ∙ past-join jif_hi cmp_next_byte (
+                past mov_one (
+                  past jif_cc
+                    (past mov_neg1 (past reads (past jif_eq (past (emit test_i) from)))))))
+          p_jb in
+      turns p_test p_jeq p_reads p_mneg p_jcc p_mone p_jhi p_m0 p_next p_jb' sz_test sz_eq sz_reads
+        sz_cc sz_mone sz_hi sz_m0 sz_next sz_cnb sz_ub sz_body sz_jb end_eq count left right now
+        same_meta_refl refl at_pc h4 h3 h1 h0 lfit rfit cfit rleft rright sleft sright refl
+        (spares_refl _)
+    where
+      turns :
+          let test_i = add_sub_imm 1 1 1 0 0 1 31 in
+          let reads = assemble [ load_store a1 load_u (unsigned_off 0) 4 2,
+            load_store a1 load_u (unsigned_off 0) 3 5,
+            add_sub_shift true true true lsl 5 0 2 31 ] in
+          let mov_neg1 = mov64 0 (2 ^ 64 - 1) in
+          let mov_one = emit (mov_wide true movz 0 1 0) in
+          let jif_hi = jump_if Condition.hi (size_of cmp_next_byte + jump_size) in
+          let ub = mov_one ++ jif_hi ++ cmp_next_byte in
+          let jif_cc = jump_if Condition.cc (size_of ub + jump_size) in
+          let body = reads ++ mov_neg1 ++ jif_cc ++ ub in
+          let jif_eq = jump_if Condition.eq (size_of body + jump_size) in
+          let jb = jump_back (size_of (emit test_i) + jump_if_size + size_of body + jump_size) in
+          let p0 = past (emit test_i) from in
+          let p1 = past jif_eq p0 in
+          let p2 = past reads p1 in
+          let p3 = past mov_neg1 p2 in
+          let p4 = past jif_cc p3 in
+          let p5 = past mov_one p4 in
+          let p6 = past jif_hi p5 in
+          let p7 = past (emit (mov_wide true movz 0 0 0)) p6 in
+          let next_c =
+            emit (add_sub_imm 1 0 0 0 1 4 4)
+            ++ emit (add_sub_imm 1 0 0 0 1 3 3)
+            ++ emit (add_sub_imm 1 1 0 0 1 1 1)
+            ++ nothing in
+          AtArm64 setting.image (emit test_i) from
+          → AtArm64 setting.image jif_eq p0
+          → AtArm64 setting.image reads p1
+          → AtArm64 setting.image mov_neg1 p2
+          → AtArm64 setting.image jif_cc p3
+          → AtArm64 setting.image mov_one p4
+          → AtArm64 setting.image jif_hi p5
+          → AtArm64 setting.image (emit (mov_wide true movz 0 0 0)) p6
+          → AtArm64 setting.image next_c p7
+          → AtArm64 setting.image jb (past cmp_next_byte p6)
+          → size_of (emit test_i) ≡ 4
+          → size_of jif_eq ≡ jump_if_size
+          → size_of reads ≡ 12
+          → size_of jif_cc ≡ jump_if_size
+          → size_of mov_one ≡ 4
+          → size_of jif_hi ≡ jump_if_size
+          → size_of (emit (mov_wide true movz 0 0 0)) ≡ 4
+          → size_of next_c ≡ 12
+          → size_of cmp_next_byte ≡ 16
+          → size_of ub ≡ 20 + jump_if_size
+          → size_of body ≡ 12 + size_of mov_neg1 + jump_if_size + size_of ub
+          → size_of jb ≡ jump_size
+          → past (until_zero 1 comparison_step) from
+            ≡ from + 4 + jump_if_size + size_of body + jump_size
+          → (c l r : ℕ) (st : State (arm64 abi)) → SameMeta now st
+          → st.cpu.bytes ≡ now.cpu.bytes
+          → st.cpu.registers.pc ≡ from
+          → st.cpu.registers.x 4 ≡ l
+          → st.cpu.registers.x 3 ≡ r
+          → st.cpu.registers.x 1 ≡ c
+          → st.cpu.registers.x 0 ≡ 0
+          → l + c < 2 ^ 64
+          → r + c < 2 ^ 64
+          → c < 2 ^ 64
+          → AllIn (may_read_at setting now) l c
+          → AllIn (may_read_at setting now) r c
+          → SameOn l c now.cpu.bytes bytes
+          → SameOn r c now.cpu.bytes bytes
+          → compared count left right bytes ≡ compared c l r bytes
+          → Spares now.cpu.registers st.cpu.registers
+          → Reaches (arm64 abi) setting Goal st
+      turns p_test p_jeq _ _ _ _ _ _ _ _ sz_test sz_eq _ _ _ _ _ _ _ _ _ _ end_eq zero l r st m b_eq
+            pc_st _ _ q1 q0 _ _ _ _ _ _ _ cm_eq sp =
+          let test_i = add_sub_imm 1 1 1 0 0 1 31 in
+          let reads = assemble [ load_store a1 load_u (unsigned_off 0) 4 2,
+            load_store a1 load_u (unsigned_off 0) 3 5,
+            add_sub_shift true true true lsl 5 0 2 31 ] in
+          let mov_neg1 = mov64 0 (2 ^ 64 - 1) in
+          let mov_one = emit (mov_wide true movz 0 1 0) in
+          let jif_hi = jump_if Condition.hi (size_of cmp_next_byte + jump_size) in
+          let ub = mov_one ++ jif_hi ++ cmp_next_byte in
+          let jif_cc = jump_if Condition.cc (size_of ub + jump_size) in
+          let body = reads ++ mov_neg1 ++ jif_cc ++ ub in
+          let (_, f_z) = sub_with_borrow 64 (st.cpu.registers.x 1) 0 true in
+          let c_t : Cpu Registers = record st.cpu {
+            registers = record st.cpu.registers { pc = from + 4; nzcv = f_z };
+          } in
+          let ok_t : exec_instr (plain_rights (arm64 abi) setting st) test_i st.cpu ≡ some c_t =
+            grind_qf only (pc_st, ends_low_arm64 p_test) in
+          emit_runs test_i from st c_t p_test (rt_add_sub_imm 1 1 1 0 0 1 31) (λ _ x. x) ok_t refl
+            pc_st
+            λ st1 m1 pc1 eq1.
+              let eq_true : cond_holds Condition.eq st1.cpu.registers.nzcv ≡ true =
+                grind_qf only (eq1, q1) in
+              jump_if_runs Condition.eq (size_of body + jump_size) _ st1 (λ h. absurd (cc only h))
+                (λ h. absurd (cc only h)) p_jeq pc1
+                (λ _ st2 m2 b2 r2.
+                  let sp12 : Spares st.cpu.registers st2.cpu.registers =
+                    mk_spares (λ i hi _ _. grind_qf only (eq1, r2, hi)) (grind_qf only (eq1, r2))
+                      (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                      (grind_qf only (eq1, r2)) λ i _ hi. grind_qf only (eq1, r2, hi) in
+                  next st2 (same_meta_trans m (same_meta_trans m1 m2))
+                    (subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (end_eq, sz_test, sz_eq))
+                      (ap (λ (rg : Registers). rg.pc) r2))
+                    (grind_qf only (eq1, r2, q0) ∙ sym (is_empty l r bytes) ∙ sym cm_eq,
+                      spares_trans sp sp12, b2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1 ∙ b_eq))
+                λ eq_false _ _ _ _. absurd (cc only (sym eq_false ∙ eq_true))
+      turns p_test p_jeq p_reads p_mneg p_jcc p_mone p_jhi p_m0 p_next p_jb sz_test sz_eq sz_reads
+            sz_cc sz_mone sz_hi sz_m0 sz_next sz_cnb sz_ub sz_body sz_jb end_eq (suc c) l r st m
+            b_eq pc_st q4 q3 q1 q0 lf rf cf rl rr sl sr cm_eq sp =
+          let test_i = add_sub_imm 1 1 1 0 0 1 31 in
+          let reads = assemble [ load_store a1 load_u (unsigned_off 0) 4 2,
+            load_store a1 load_u (unsigned_off 0) 3 5,
+            add_sub_shift true true true lsl 5 0 2 31 ] in
+          let mov_neg1 = mov64 0 (2 ^ 64 - 1) in
+          let mov_one = emit (mov_wide true movz 0 1 0) in
+          let jif_hi = jump_if Condition.hi (size_of cmp_next_byte + jump_size) in
+          let ub = mov_one ++ jif_hi ++ cmp_next_byte in
+          let jif_cc = jump_if Condition.cc (size_of ub + jump_size) in
+          let body = reads ++ mov_neg1 ++ jif_cc ++ ub in
+          let jif_eq = jump_if Condition.eq (size_of body + jump_size) in
+          let (_, f_nz) = sub_with_borrow 64 (st.cpu.registers.x 1) 0 true in
+          let c_t : Cpu Registers = record st.cpu {
+            registers = record st.cpu.registers { pc = from + 4; nzcv = f_nz };
+          } in
+          let ok_t : exec_instr (plain_rights (arm64 abi) setting st) test_i st.cpu ≡ some c_t =
+            grind_qf only (pc_st, ends_low_arm64 p_test) in
+          emit_runs test_i from st c_t p_test (rt_add_sub_imm 1 1 1 0 0 1 31) (λ _ x. x) ok_t refl
+            pc_st
+            λ st1 m1 pc1 eq1.
+              let eq_false : cond_holds Condition.eq st1.cpu.registers.nzcv ≡ false =
+                grind_qf only (eq1, q1, cf) in
+              jump_if_runs Condition.eq (size_of body + jump_size) _ st1 (λ h. absurd (cc only h))
+                (λ h. absurd (cc only h)) p_jeq pc1
+                (λ eq_true _ _ _ _. absurd (cc only (sym eq_true ∙ eq_false)))
+                λ _ st2 m2 b2 r2.
+                  let m_now2 = same_meta_trans m (same_meta_trans m1 m2) in
+                  let b_st2 : st2.cpu.bytes ≡ now.cpu.bytes =
+                    b2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1 ∙ b_eq in
+                  let q4_eq : st2.cpu.registers.x 4 ≡ l = grind_qf only (eq1, r2, q4) in
+                  let q3_eq : st2.cpu.registers.x 3 ≡ r = grind_qf only (eq1, r2, q3) in
+                  let ok_rl : all_read (plain_rights (arm64 abi) setting st2)
+                        (st2.cpu.registers.x 4) 1
+                      ≡ true =
+                    rw q4_eq (
+                      subst (λ pr. all_read pr l 1 ≡ true)
+                        (sym (plain_rights_same {setting = setting} m_now2))
+                        (all_read_of_in {abi = abi} {setting = setting} {now = now} l 1
+                          λ a lo hi. rl a lo (omega only hi))) in
+                  let ok_rr : all_read (plain_rights (arm64 abi) setting st2)
+                        (st2.cpu.registers.x 3) 1
+                      ≡ true =
+                    rw q3_eq (
+                      subst (λ pr. all_read pr r 1 ≡ true)
+                        (sym (plain_rights_same {setting = setting} m_now2))
+                        (all_read_of_in {abi = abi} {setting = setting} {now = now} r 1
+                          λ a lo hi. rr a lo (omega only hi))) in
+                  load_cmp_pair_runs a1 1 _ st2 (inl (refl, refl)) (grind_qf only (eq1, r2, q4, lf))
+                    (grind_qf only (eq1, r2, q3, rf)) ok_rl ok_rr p_reads
+                    (subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (sz_test, sz_eq))
+                      (ap (λ (rg : Registers). rg.pc) r2))
+                    λ st3 m3 pc3 (b3, nz3, q4_3, q3_3, q1_3, _, sp3).
+                      let va = bytes l in
+                      let vb = bytes r in
+                      let va_eq : load 1 (st2.cpu.registers.x 4) st2.cpu.bytes ≡ va =
+                        grind_qf only (eq1, r2, q4, b_st2, load-one l now.cpu.bytes, are_bytes l,
+                          sl l omega omega) in
+                      let vb_eq : load 1 (st2.cpu.registers.x 3) st2.cpu.bytes ≡ vb =
+                        grind_qf only (eq1, r2, q3, b_st2, load-one r now.cpu.bytes, are_bytes r,
+                          sr r omega omega) in
+                      let va_lt : va < 256 =
+                        subst (λ x. x < 256) (sl l omega omega) (are_bytes l) in
+                      let vb_lt : vb < 256 =
+                        subst (λ x. x < 256) (sr r omega omega) (are_bytes r) in
+                      let cc_eq : cond_holds Condition.cc st3.cpu.registers.nzcv ≡ ltb va vb =
+                        grind_qf only (nz3, va_eq, vb_eq, va_lt, vb_lt) in
+                      let hi_eq : cond_holds Condition.hi st3.cpu.registers.nzcv ≡ ltb vb va =
+                        grind_qf only (nz3, va_eq, vb_eq, va_lt, vb_lt) in
+                      let sp12 : Spares st.cpu.registers st2.cpu.registers =
+                        mk_spares (λ i hi _ _. grind_qf only (eq1, r2, hi))
+                          (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                          (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                          (grind_qf only (eq1, r2)) λ i _ hi. grind_qf only (eq1, r2, hi) in
+                      let sp_now3 = spares_trans sp (spares_trans sp12 sp3) in
+                      mov64_runs 0 (2 ^ 64 - 1) _ st3 omega p_mneg pc3 λ st4 m4 pc4 (b4, rm4).
+                        let sp34 : Spares st3.cpu.registers st4.cpu.registers =
+                          mk_spares (λ i hi _ _. grind_qf only (rm4, hi)) (grind_qf only rm4)
+                            (grind_qf only rm4) (grind_qf only rm4) (grind_qf only rm4)
+                            (grind_qf only rm4) λ i _ hi. grind_qf only (rm4, hi) in
+                        let sp_now4 = spares_trans sp_now3 sp34 in
+                        let cc_eq4 : cond_holds Condition.cc st4.cpu.registers.nzcv ≡ ltb va vb =
+                          grind_qf only (rm4, cc_eq) in
+                        let hi_eq4 : cond_holds Condition.hi st4.cpu.registers.nzcv ≡ ltb vb va =
+                          grind_qf only (rm4, hi_eq) in
+                        jump_if_runs Condition.cc (size_of ub + jump_size) _ st4
+                          (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_jcc pc4
+                          (λ cc_true st5 m5 b5 r5.
+                            let lt_ab : ltb va vb ≡ true = sym cc_eq4 ∙ cc_true in
+                            let sp45 : Spares st4.cpu.registers st5.cpu.registers =
+                              mk_spares (λ i hi _ _. grind_qf only (r5, hi)) (grind_qf only r5)
+                                (grind_qf only r5) (grind_qf only r5) (grind_qf only r5)
+                                (grind_qf only r5) λ i _ hi. grind_qf only (r5, hi) in
+                            next st5
+                              (same_meta_trans m_now2 (same_meta_trans m3 (same_meta_trans m4 m5)))
+                              (subst (λ x. st5.cpu.registers.pc ≡ x)
+                                (omega only
+                                  (end_eq, sz_body, sz_ub, sz_test, sz_eq, sz_reads, sz_cc))
+                                (ap (λ (rg : Registers). rg.pc) r5))
+                              (grind_qf only (r5, rm4)
+                                  ∙ sym (is_below c l r bytes lt_ab)
+                                  ∙ sym cm_eq,
+                                spares_trans sp_now4 sp45, b5 ∙ b4 ∙ b3 ∙ b_st2))
+                          λ cc_false st5 m5 b5 r5.
+                            let not_lt : ltb va vb ≡ false = sym cc_eq4 ∙ cc_false in
+                            let pc5 : st5.cpu.registers.pc ≡ past jif_cc (
+                                  past mov_neg1
+                                    (past reads (past jif_eq (past (emit test_i) from)))) =
+                              subst (λ x. st5.cpu.registers.pc ≡ x) (omega only sz_cc)
+                                (ap (λ (rg : Registers). rg.pc) r5) in
+                            let c_one' : Cpu Registers = record st5.cpu {
+                              registers = record st5.cpu.registers {
+                                pc = st5.cpu.registers.pc + 4;
+                                x = λ i. cond (eqb i 0) 1 (st5.cpu.registers.x i);
+                              };
+                            } in
+                            let ok_one : exec_instr (plain_rights (arm64 abi) setting st5)
+                                  (mov_wide true movz 0 1 0) st5.cpu
+                                ≡ some c_one' =
+                              grind_qf only (ends_low_arm64 p_mone, pc5) in
+                            emit_runs (mov_wide true movz 0 1 0) _ st5 c_one' p_mone (rt_movz 0 1 0)
+                              (λ _ x. x) ok_one (ap (◌+ 4) pc5) pc5
+                              λ st6 m6 pc6 eq6.
+                                let hi_eq6 : cond_holds Condition.hi st6.cpu.registers.nzcv
+                                    ≡ ltb vb va =
+                                  grind_qf only (eq6, r5, hi_eq4) in
+                                jump_if_runs Condition.hi (size_of cmp_next_byte + jump_size) _ st6
+                                  (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_jhi pc6
+                                  (λ hi_true st7 m7 b7 r7.
+                                    let gt_ab : ltb vb va ≡ true = sym hi_eq6 ∙ hi_true in
+                                    let sp47 : Spares st4.cpu.registers st7.cpu.registers =
+                                      mk_spares (λ i hi _ _. grind_qf only (r7, eq6, r5, hi))
+                                        (grind_qf only (r7, eq6, r5)) (grind_qf only (r7, eq6, r5))
+                                        (grind_qf only (r7, eq6, r5)) (grind_qf only (r7, eq6, r5))
+                                        (grind_qf only (r7, eq6, r5))
+                                        λ i _ hi. grind_qf only (r7, eq6, r5, hi) in
+                                    next st7
+                                      (same_meta_trans m_now2 (
+                                        same_meta_trans m3 (
+                                          same_meta_trans m4
+                                            (same_meta_trans m5 (same_meta_trans m6 m7)))))
+                                      (subst (λ x. st7.cpu.registers.pc ≡ x)
+                                        (omega only (end_eq, sz_body, sz_ub, sz_test, sz_eq,
+                                          sz_reads, sz_cc, sz_mone, sz_hi, sz_cnb))
+                                        (ap (λ (rg : Registers). rg.pc) r7))
+                                      (grind_qf only (r7, eq6)
+                                          ∙ sym (is_above c l r bytes not_lt gt_ab)
+                                          ∙ sym cm_eq,
+                                        spares_trans sp_now4 sp47,
+                                        b7
+                                          ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq6
+                                          ∙ b5
+                                          ∙ b4
+                                          ∙ b3
+                                          ∙ b_st2))
+                                  λ hi_false st7 m7 b7 r7.
+                                    let not_gt : ltb vb va ≡ false = sym hi_eq6 ∙ hi_false in
+                                    let pc7 : st7.cpu.registers.pc ≡ past jif_hi (
+                                          past mov_one (
+                                            past jif_cc (
+                                              past mov_neg1 (
+                                                past reads
+                                                  (past jif_eq (past (emit test_i) from)))))) =
+                                      subst (λ x. st7.cpu.registers.pc ≡ x) (omega only sz_hi)
+                                        (ap (λ (rg : Registers). rg.pc) r7) in
+                                    let c_z : Cpu Registers = record st7.cpu {
+                                      registers = record st7.cpu.registers {
+                                        pc = st7.cpu.registers.pc + 4;
+                                        x = λ i. cond (eqb i 0) 0 (st7.cpu.registers.x i);
+                                      };
+                                    } in
+                                    let ok_z : exec_instr (plain_rights (arm64 abi) setting st7)
+                                          (mov_wide true movz 0 0 0) st7.cpu
+                                        ≡ some c_z =
+                                      grind_qf only (ends_low_arm64 p_m0, pc7) in
+                                    emit_runs (mov_wide true movz 0 0 0) _ st7 c_z p_m0
+                                      (rt_movz 0 0 0) (λ _ x. x) ok_z (ap (◌+ 4) pc7) pc7
+                                      λ st8 m8 pc8 eq8.
+                                        step_ptrs_runs 1 _ st8
+                                          (grind_qf only
+                                            (eq8, r7, eq6, r5, rm4, q4_3, eq1, r2, q4, lf))
+                                          (grind_qf only
+                                            (eq8, r7, eq6, r5, rm4, q3_3, eq1, r2, q3, rf))
+                                          (grind_qf only (eq8, r7, eq6, r5, rm4, q1_3, eq1, r2, q1))
+                                          (grind_qf only
+                                            (eq8, r7, eq6, r5, rm4, q1_3, eq1, r2, q1, cf))
+                                          omega p_next pc8
+                                          λ st9 m9 pc9 (b9, q4_9, q3_9, q1_9, q0_9, sp9).
+                                            jump_back_runs
+                                              (size_of (emit test_i)
+                                                + jump_if_size
+                                                + size_of body
+                                                + jump_size)
+                                              (past cmp_next_byte (
+                                                past jif_hi (
+                                                  past mov_one (
+                                                    past jif_cc (
+                                                      past mov_neg1 (
+                                                        past reads (
+                                                          past jif_eq
+                                                            (past (emit test_i) from))))))))
+                                              st9
+                                              (omega only (sz_body, sz_ub, sz_test, sz_eq, sz_reads,
+                                                sz_cc, sz_mone, sz_hi, sz_m0, sz_next, sz_cnb))
+                                              p_jb
+                                              (subst (λ x. st9.cpu.registers.pc ≡ x)
+                                                (omega only (sz_m0, sz_next, sz_cnb)) pc9)
+                                              λ st10 m10 b10 r10.
+                                                let sp48 : Spares st4.cpu.registers
+                                                    st8.cpu.registers =
+                                                  mk_spares
+                                                    (λ i hi _ _.
+                                                      grind_qf only (eq8, r7, eq6, r5, hi))
+                                                    (grind_qf only (eq8, r7, eq6, r5))
+                                                    (grind_qf only (eq8, r7, eq6, r5))
+                                                    (grind_qf only (eq8, r7, eq6, r5))
+                                                    (grind_qf only (eq8, r7, eq6, r5))
+                                                    (grind_qf only (eq8, r7, eq6, r5))
+                                                    λ i _ hi.
+                                                      grind_qf only (eq8, r7, eq6, r5, hi) in
+                                                let sp910 : Spares st9.cpu.registers
+                                                    st10.cpu.registers =
+                                                  mk_spares (λ i hi _ _. grind_qf only (r10, hi))
+                                                    (grind_qf only r10) (grind_qf only r10)
+                                                    (grind_qf only r10) (grind_qf only r10)
+                                                    (grind_qf only r10)
+                                                    λ i _ hi. grind_qf only (r10, hi) in
+                                                turns p_test p_jeq p_reads p_mneg p_jcc p_mone p_jhi
+                                                  p_m0 p_next p_jb sz_test sz_eq sz_reads sz_cc
+                                                  sz_mone sz_hi sz_m0 sz_next sz_cnb sz_ub sz_body
+                                                  sz_jb end_eq c (l + 1) (r + 1) st10
+                                                  (same_meta_trans m_now2 (
+                                                    same_meta_trans m3 (
+                                                      same_meta_trans m4 (
+                                                        same_meta_trans m5 (
+                                                          same_meta_trans m6 (
+                                                            same_meta_trans m7 (
+                                                            same_meta_trans m8
+                                                            (same_meta_trans m9 m10))))))))
+                                                  (b10
+                                                    ∙ b9
+                                                    ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq8
+                                                    ∙ b7
+                                                    ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq6
+                                                    ∙ b5
+                                                    ∙ b4
+                                                    ∙ b3
+                                                    ∙ b_st2)
+                                                  (subst (λ x. st10.cpu.registers.pc ≡ x)
+                                                    (omega only (sz_body, sz_ub, sz_test, sz_eq,
+                                                      sz_reads, sz_cc, sz_mone, sz_hi, sz_m0,
+                                                      sz_next, sz_cnb, sz_jb))
+                                                    (ap (λ (rg : Registers). rg.pc) r10))
+                                                  (grind_qf only (r10, q4_9, eq8, r7, eq6, r5, rm4,
+                                                    q4_3, eq1, r2, q4))
+                                                  (grind_qf only (r10, q3_9, eq8, r7, eq6, r5, rm4,
+                                                    q3_3, eq1, r2, q3))
+                                                  (grind_qf only (r10, q1_9, eq8, r7, eq6, r5, rm4,
+                                                    q1_3, eq1, r2, q1))
+                                                  (grind_qf only (r10, q0_9, eq8)) (omega only lf)
+                                                  (omega only rf) (omega only cf)
+                                                  (λ a lo hi. rl a (omega only lo) (omega only hi))
+                                                  (λ a lo hi. rr a (omega only lo) (omega only hi))
+                                                  (λ a lo hi. sl a (omega only lo) (omega only hi))
+                                                  (λ a lo hi. sr a (omega only lo) (omega only hi))
+                                                  (cm_eq ∙ is_same c l r bytes not_lt not_gt)
+                                                  (spares_trans sp_now4
+                                                    (spares_trans sp48 (spares_trans sp9 sp910)))
+
+  pub comparison_runs : (bytes : ℕ → ℕ) (from : ℕ) (now : State (arm64 abi))
+      → let left = now.cpu.registers.x 0 in
+        let right = now.cpu.registers.x 3 in
+        let count = now.cpu.registers.x 1 in
+        left + count < 2 ^ 64
+        → right + count < 2 ^ 64
+        → count < 2 ^ 64
+        → ((a : ℕ) → now.cpu.bytes a < 256)
+        → AllIn (may_read_at setting now) left count
+        → AllIn (may_read_at setting now) right count
+        → SameOn left count now.cpu.bytes bytes
+        → SameOn right count now.cpu.bytes bytes
+        → AtArm64 setting.image comparison from
+        → Runs {setting = setting} {Goal = Goal} comparison from now λ cpu.
+          (cpu.registers.x 0 ≡ compared count left right bytes)
+          × Spares now.cpu.registers cpu.registers
+          × (cpu.bytes ≡ now.cpu.bytes)
+  unfolding comparison
+  comparison_runs bytes from now lfit rfit cfit are_bytes rleft rright sleft sright placed at_pc
+        next =
+      let left = now.cpu.registers.x 0 in
+      let right = now.cpu.registers.x 3 in
+      let count = now.cpu.registers.x 1 in
+      let (p_mv, r1) = split_arm64 (mov_reg 4 0) _ (size_of_emit_mod4 _) placed in
+      let (p_z, r2) = split_arm64 (emit (mov_wide true movz 0 0 0)) _ (size_of_emit_mod4 _) r1 in
+      let (p_skip, p_loop) =
+        split_arm64 skip_equal_words _ (size_of_skip_equal_words_at (first_arm64 r2)) r2 in
+      mov_reg_runs 4 0 from now omega omega p_mv at_pc λ st1 m1 pc1 (b1, rg1).
+        let c_z : Cpu Registers = record st1.cpu {
+          registers = record st1.cpu.registers {
+            pc = past (mov_reg 4 0) from + 4;
+            x = λ i. cond (eqb i 0) 0 (st1.cpu.registers.x i);
+          };
+        } in
+        let ok_z : exec_instr (plain_rights (arm64 abi) setting st1) (mov_wide true movz 0 0 0)
+              st1.cpu
+            ≡ some c_z =
+          grind_qf only (pc1, ends_low_arm64 p_z) in
+        emit_runs (mov_wide true movz 0 0 0) _ st1 c_z p_z (rt_movz 0 0 0) (λ _ x. x) ok_z refl pc1
+          λ st2 m2 pc2 eq2.
+            let m_now2 = same_meta_trans m1 m2 in
+            let b_st2 : st2.cpu.bytes ≡ now.cpu.bytes =
+              ap (λ (cp : Cpu Registers). cp.bytes) eq2 ∙ b1 in
+            let sp_now2 : Spares now.cpu.registers st2.cpu.registers =
+              mk_spares (λ i hi _ _. grind_qf only (eq2, rg1, hi)) (grind_qf only (eq2, rg1))
+                (grind_qf only (eq2, rg1)) (grind_qf only (eq2, rg1)) (grind_qf only (eq2, rg1))
+                (grind_qf only (eq2, rg1)) λ i _ hi. grind_qf only (eq2, rg1, hi) in
+            skip_equal_words_runs bytes (suc count) count left right _ st2 omega
+              (grind_qf only (eq2, rg1, lfit)) (grind_qf only (eq2, rg1)) (grind_qf only (eq2, rg1))
+              (grind_qf only eq2) lfit rfit cfit
+              (λ a. subst (λ x. x < 256) (sym (ap (λ f. f a) b_st2)) (are_bytes a))
+              (λ a lo hi.
+                RattleMiniArm64Proof.A64.State.may_read_same {setting = setting} m_now2 a
+                ∙ rleft a lo hi)
+              (λ a lo hi.
+                RattleMiniArm64Proof.A64.State.may_read_same {setting = setting} m_now2 a
+                ∙ rright a lo hi)
+              (λ a lo hi. ap (λ f. f a) b_st2 ∙ sleft a lo hi)
+              (λ a lo hi. ap (λ f. f a) b_st2 ∙ sright a lo hi) p_skip pc2
+              λ st3 m3 pc3 (sk, sk_le, cm_eq, e4, e3, e1, e0, sp3, b3).
+                byte_loop_runs bytes (count - sk) (left + sk) (right + sk) _ st3 e4 e3 e1 e0
+                  (omega only (lfit, sk_le)) (omega only (rfit, sk_le)) (omega only cfit)
+                  (λ a. subst (λ x. x < 256) (sym (ap (λ f. f a) (b3 ∙ b_st2))) (are_bytes a))
+                  (λ a lo hi.
+                    RattleMiniArm64Proof.A64.State.may_read_same {setting = setting} m3 a
+                    ∙ RattleMiniArm64Proof.A64.State.may_read_same {setting = setting} m_now2 a
+                    ∙ rleft a (omega only lo) (omega only (hi, sk_le)))
+                  (λ a lo hi.
+                    RattleMiniArm64Proof.A64.State.may_read_same {setting = setting} m3 a
+                    ∙ RattleMiniArm64Proof.A64.State.may_read_same {setting = setting} m_now2 a
+                    ∙ rright a (omega only lo) (omega only (hi, sk_le)))
+                  (λ a lo hi.
+                    ap (λ f. f a) (b3 ∙ b_st2) ∙ sleft a (omega only lo) (omega only (hi, sk_le)))
+                  (λ a lo hi.
+                    ap (λ f. f a) (b3 ∙ b_st2) ∙ sright a (omega only lo) (omega only (hi, sk_le)))
+                  p_loop pc3
+                  λ st4 m4 pc4 (res_eq, sp4, b4).
+                    let end_eq : past comparison from
+                        ≡ past (until_zero 1 comparison_step) (
+                            past skip_equal_words
+                              (past (emit (mov_wide true movz 0 0 0)) (past (mov_reg 4 0) from))) =
+                      past-join (mov_reg 4 0) _ from
+                      ∙ past-join (emit (mov_wide true movz 0 0 0)) _ _
+                      ∙ past-join skip_equal_words _ _ in
+                    next st4 (same_meta_trans m_now2 (same_meta_trans m3 m4))
+                      (subst (λ x. st4.cpu.registers.pc ≡ x) (sym end_eq) pc4) (res_eq ∙ sym cm_eq,
+                        spares_trans sp_now2 (spares_trans sp3 sp4), b4 ∙ b3 ∙ b_st2)

@@ -42,8 +42,8 @@ pub record Target : Type 0 where
   pub has_threads : Bool
   pub has_thread_locals : Bool
 
-abbrev pub x86_64 : Target
-x86_64 = record {
+abbrev pub little_endian_64 : (page_size : ℕ) → Target
+little_endian_64 page_size = record {
   pointer_size = bits64;
   pointer_align = 8;
   int_max_align = 16;
@@ -51,12 +51,19 @@ x86_64 = record {
   endianness = little_endian;
   max_atomic_size = 8;
   has_fetch = λ _ _. false;
-  page_size = 4096;
+  page_size = page_size;
   has_system_calls = true;
   has_mapping = true;
   has_threads = true;
   has_thread_locals = true;
 }
+
+abbrev pub x86_64 : Target
+x86_64 = little_endian_64 4096
+
+-- macOS and iOS on arm64 with 16 KiB pages.
+abbrev pub apple_arm64 : Target
+apple_arm64 = little_endian_64 16384
 
 mod _ (target : Target) where
   abbrev pub word_bytes : ℕ

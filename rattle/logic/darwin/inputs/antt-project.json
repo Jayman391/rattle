@@ -1,0 +1,16 @@
+{
+  "name": "RattleDarwinInputs",
+  "mounts": {
+    "RattleGuarantees": "../../guarantees",
+    "RattleLanguage": "../../semantics/language",
+    "RattleMachine": "../../semantics/machine",
+    "RattleMemory": "../../semantics/memory",
+    "native": "../../../antt/lib/native",
+    "std": "../../../antt/lib"
+  },
+  "native-extensions": [
+    "nat",
+    "char",
+    "string"
+  ]
+}

@@ -1,0 +1,572 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Darwin entry after the pointer relocations. The scan walks the environment
+-- vector, then only the last string in the argument and environment block.
+
+from Prim.Native.Nat use bit_or-bitwise, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Code use little_endian
+from RattleArm64.Decode use decode
+from RattleArm64.Memory use empty_arm64_memory, plain_store
+from RattleArm64.Step use Registers, advance, read_xzr, write_xzr
+from RattleArm64.Syntax use
+    a1, a8, add_sub_imm, add_sub_shift, branch_cond, branch_imm, cond_select, csel, load_store,
+    load_u, logical_shift, mov_wide, movz, op_orr, store_m, unsigned_off
+from RattleArm64.Words use lsl, ne, read_congr, read_le, sub_with_borrow, write_le, write_le_outside
+from RattleDarwinInputs.Inputs use terminated
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, Reachable, image_of_process, stays, step_then
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use end_of
+from RattleMini.Code use bytes_before
+from RattleMiniArm64.Code use add_imm, emit, jump, jump_back, jump_if, load_at, store_at, sub_imm
+from RattleMiniArm64.Runtime use input_bounds
+from RattleMiniArm64Proof.InputBounds use
+    FinalString, Inputs, Vector, arg_last, env_start, last, last_argument, last_start, middle, past,
+    strings, vectors_end
+from RattleMiniArm64Proof.RelocationLoop use
+    Kept, Located, Same, at_regs, execute, flush, kept_then, next, opcode
+from RattleMiniArm64Proof.Startup use continue_from
+from native.Bool use all_below, all_below_of_forall, eqb, ltb
+from native.List use length, length-append, length-eq-zero_iff
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- The GOT occupies the first page after the code.
+abbrev pub Intact : DarwinLaunch → DarwinProcess → (ℕ → ℕ) → Type 0
+Intact l p bytes =
+    Same p (end_of (image_of_process p).code + darwin_page_size) bytes
+    × ((a : ℕ) → l.sp_init ≤ a → a < l.stack_top → bytes a ≡ p.mem.ram a)
+
+abbrev pub recorded : DarwinLaunch → (address : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+recorded l address bytes =
+    let argv = write_le 8 l.argv_addr (address + 24) bytes in
+    let envp = write_le 8 l.envp_addr (address + 32) argv in
+    let vectors = write_le 8 (vectors_end l) (address + 40) envp in
+    let end = write_le 8 (past l) (address + 16) vectors in
+    let env = write_le 8 (middle l) (address + 8) end in write_le 8 (strings l) (address + 0) env
+
+pub outside_bounds : (l : DarwinLaunch) (address : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → (a < address) ⊎ (address + 48 ≤ a)
+    → recorded l address bytes a ≡ bytes a
+outside_bounds l address bytes a outside = grind_qf only outside
+
+pub record Slot (l : DarwinLaunch) (p : DarwinProcess) (address : ℕ) : Type 0 where
+  pub low : end_of (image_of_process p).code + darwin_page_size ≤ address
+  pub high : address + 48 < 2 ^ 47
+  pub apart : (address + 48 ≤ l.sp_init) ⊎ (l.stack_top ≤ address)
+  pub writable : (a : ℕ) → address ≤ a → a < address + 48 → (p.perms a).writable ≡ true
+
+mod _ (l : DarwinLaunch) (p : DarwinProcess) (pc : ℕ) (inputs : Inputs l p)
+    (code : Located p pc input_bounds 148) where
+  abbrev At : Registers → (ℕ → ℕ) → DarwinProcess
+  At = at_regs p
+
+  mod _ (bytes : ℕ → ℕ) (kept : Intact l p bytes) where
+    read_word : (a : ℕ)
+        → l.sp_init ≤ a
+        → a + 8 ≤ l.stack_top
+        → (read_le 8 bytes a ≡ read_le 8 p.mem.ram a)
+          × (all_below 8 (λ i. (p.perms (a + i)).readable) ≡ true)
+    read_word a lo hi =
+        (read_congr 8 a bytes p.mem.ram
+            λ i inside. kept.1 _ (omega only lo) (omega only (inside, hi)),
+          all_below_of_forall 8 (λ i. (p.perms (a + i)).readable)
+            λ i inside. inputs.readable _ (omega only lo) (omega only (inside, hi)))
+
+    abbrev tested : Registers → ℕ → Registers
+    tested r value =
+        let ptr = advance (write_xzr true 16 value r) in
+        let inc = advance (write_xzr true 24 (r.x 24 + 8) ptr) in
+        let flags = (sub_with_borrow 64 value 0 true).1 in
+        let cmp = record inc { pc = pc + 52; nzcv = flags } in
+        advance (write_xzr true 25 (cond (eqb value 0) (r.x 25) value) cmp)
+
+    probe : (r : Registers) (value : ℕ)
+        → r.pc ≡ pc + 40
+        → l.sp_init ≤ r.x 24
+        → r.x 24 + 8 ≤ l.stack_top
+        → value < 2 ^ 47
+        → r.x 25 < 2 ^ 47
+        → read_le 8 p.mem.ram (r.x 24) ≡ value
+        → Reachable (At r bytes) (At (tested r value) bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    probe r value here lo hi small prev has =
+        let (same, may) = read_word (r.x 24) lo hi in
+        let ptr = advance (write_xzr true 16 value r) in
+        let inc = advance (write_xzr true 24 (r.x 24 + 8) ptr) in
+        let flags = (sub_with_borrow 64 value 0 true).1 in
+        let cmp = record inc { pc = pc + 52; nzcv = flags } in
+        let read =
+          next (omega only) code bytes kept.0 r 40 (load_store a8 load_u (unsigned_off 0) 24 16) ptr
+            here refl omega refl (grind_qf only (hi, inputs.high, may, same, has)) refl in
+        let move =
+          next (omega only) code bytes kept.0 ptr 44 (add_sub_imm 1 0 0 0 8 24 24) inc
+            (omega only (here, code.low)) refl omega refl (grind_qf only (hi, inputs.high)) refl in
+        let test =
+          next (omega only) code bytes kept.0 inc 48 (add_sub_imm 1 1 1 0 0 16 31) cmp
+            (omega only (here, code.low)) refl omega refl (grind_qf only (here, code.low, small))
+            refl in
+        let keep =
+          next (omega only) code bytes kept.0 cmp 52 (cond_select true csel 25 ne 16 25)
+            (tested r value) refl refl omega refl (grind_qf only (small, prev)) refl in
+        step_then read (step_then move (step_then test (step_then keep stays)))
+
+    scan_env : (xs : List (List ℕ)) (start cursor previous : ℕ) (r : Registers)
+        → Vector p.mem.ram cursor start xs
+        → l.sp_init ≤ cursor
+        → cursor + 8 * (length xs + 1) ≤ l.stack_top
+        → 0 < start
+        → start + length (terminated xs) ≤ l.stack_top
+        → previous < 2 ^ 47
+        → r.pc ≡ pc + 40
+        → r.x 24 ≡ cursor
+        → r.x 25 ≡ previous
+        → (s : Registers) × (s.pc ≡ pc + 68)
+          × Kept r s
+          × (s.x 23 ≡ r.x 23)
+          × (s.x 24 ≡ cursor + 8 * (length xs + 1))
+          × (s.x 25 ≡ last_start start previous xs)
+          × Reachable (At r bytes) (At s bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    scan_env [] start cursor prev r vector lo hi pos stops small here at last =
+        let t = tested r 0 in
+        let branch = record t { pc = pc + 60 } in
+        let s = record branch { pc = pc + 68 } in
+        let read =
+          probe r 0 here (omega only (at, lo)) (omega only (at, hi)) omega
+            (omega only (last, small)) (rw at vector) in
+        let exit =
+          next (omega only) code bytes kept.0 t 56 (branch_cond 2 ne) branch (omega only code.low)
+            refl omega refl (grind_qf only code.low) refl in
+        let skip =
+          next (omega only) code bytes kept.0 branch 60 (branch_imm false 2) s refl refl omega refl
+            (grind_qf only code.low) refl in
+        (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+          grind_qf only (inputs.high, at, hi), grind_qf only (last, small),
+          continue_from read (step_then exit (step_then skip stays)))
+    scan_env (x ∷ xs) start cursor prev r vector lo hi pos stops small here at last =
+        let t = tested r start in
+        let branch = record t { pc = pc + 64 } in
+        let s = record branch { pc = pc + 40 } in
+        let read =
+          probe r start here (omega only (at, lo)) (omega only (at, hi))
+            (omega only (inputs.high, stops)) (omega only (last, small)) (rw at vector.0) in
+        let taken =
+          next (omega only) code bytes kept.0 t 56 (branch_cond 2 ne) branch (omega only code.low)
+            refl omega refl (grind_qf only (code.low, pos, stops, inputs.high)) refl in
+        let back =
+          next (omega only) code bytes kept.0 branch 64 (branch_imm false (2 ^ 64 - 6)) s refl refl
+            omega refl (grind_qf only code.low) refl in
+        let (out, done, regs, bound, ends, value, more) =
+          scan_env xs (start + length x + 1) (cursor + 8) start s vector.1 (omega only lo)
+            (omega only hi) (omega only pos)
+            (omega only (stops, length-append x (0 ∷ terminated xs)))
+            (omega only (stops, inputs.high)) refl (grind_qf only (at, hi, inputs.high))
+            (grind_qf only (pos, stops, inputs.high)) in
+        (out, done, kept_then r s out (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+          bound, omega only ends, value, continue_from read (step_then taken (step_then back more)))
+
+    abbrev byte_test : Registers → ℕ → Registers
+    byte_test r value =
+        let read = advance (write_xzr true 16 value r) in
+        let step = advance (write_xzr true 25 (r.x 25 + 1) read) in
+        record step { pc = pc + 100; nzcv = (sub_with_borrow 64 value 0 true).1 }
+
+    probe_byte : (r : Registers) (value : ℕ)
+        → r.pc ≡ pc + 88
+        → l.sp_init ≤ r.x 25
+        → r.x 25 < l.stack_top
+        → p.mem.ram (r.x 25) ≡ value
+        → value < 256
+        → Reachable (At r bytes) (At (byte_test r value) bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    probe_byte r value here lo hi has small =
+        let ptr = advance (write_xzr true 16 value r) in
+        let inc = advance (write_xzr true 25 (r.x 25 + 1) ptr) in
+        let same = kept.1 _ lo hi ∙ has in
+        let may = inputs.readable _ lo hi in
+        let read =
+          next (omega only) code bytes kept.0 r 88 (load_store a1 load_u (unsigned_off 0) 25 16) ptr
+            here refl omega refl (grind_qf only (hi, inputs.high, may, same, small)) refl in
+        let move =
+          next (omega only) code bytes kept.0 ptr 92 (add_sub_imm 1 0 0 0 1 25 25) inc
+            (omega only (here, code.low)) refl omega refl (grind_qf only (hi, inputs.high)) refl in
+        let test =
+          next (omega only) code bytes kept.0 inc 96 (add_sub_imm 1 1 1 0 0 16 31)
+            (byte_test r value) (omega only (here, code.low)) refl omega refl
+            (grind_qf only (here, code.low, small)) refl in
+        step_then read (step_then move (step_then test stays))
+
+    scan_string : (left : ℕ) (r : Registers)
+        → FinalString p.mem.ram (last l) (past l)
+        → l.sp_init ≤ last l
+        → r.pc ≡ pc + 88
+        → last l ≤ r.x 25
+        → r.x 25 < past l
+        → r.x 25 + left ≡ past l
+        → (s : Registers) × (s.pc ≡ pc + 112)
+          × Kept r s
+          × (s.x 23 ≡ r.x 23)
+          × (s.x 25 ≡ past l)
+          × Reachable (At r bytes) (At s bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    scan_string zero _ _ _ _ _ inside done = absurd (omega only (inside, done))
+    scan_string (suc n) r valid lo here first inside len =
+        by_test (ltb (r.x 25 + 1) (past l))
+          (λ more.
+            let value = p.mem.ram (r.x 25) in
+            let small = valid.3 _ first (grind_qf only more) in
+            let t = byte_test r value in
+            let branch = record t { pc = pc + 108 } in
+            let again = record branch { pc = pc + 88 } in
+            let read =
+              probe_byte r value here (omega only (lo, first)) (omega only (inside, inputs.high))
+                refl small.1 in
+            let through =
+              next (omega only) code bytes kept.0 t 100 (branch_cond 2 ne) branch refl refl omega
+                refl (grind_qf only (code.low, small)) refl in
+            let back =
+              next (omega only) code bytes kept.0 branch 108 (branch_imm false (2 ^ 64 - 5)) again
+                refl refl omega refl (grind_qf only code.low) refl in
+            let at : again.x 25 ≡ r.x 25 + 1 = grind_qf only (inside, inputs.high) in
+            let (s, pc_s, regs, slot, end, rest) =
+              scan_string n again valid lo refl (omega only (at, first)) (grind_qf only (at, more))
+                (omega only (at, len)) in
+            (s, pc_s,
+              kept_then r again s (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+              slot, end, continue_from read (step_then through (step_then back rest))))
+          λ stop.
+            let t = byte_test r 0 in
+            let branch = record t { pc = pc + 104 } in
+            let s = record branch { pc = pc + 112 } in
+            let read =
+              probe_byte r 0 here (omega only (lo, first)) (omega only (inside, inputs.high))
+                (grind_qf only (stop, inside, valid.2)) (omega only) in
+            let fall =
+              next (omega only) code bytes kept.0 t 100 (branch_cond 2 ne) branch refl refl omega
+                refl (grind_qf only code.low) refl in
+            let exit =
+              next (omega only) code bytes kept.0 branch 104 (branch_imm false 2) s refl refl omega
+                refl (grind_qf only code.low) refl in
+            (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+              grind_qf only (inside, inputs.high, stop),
+              continue_from read (step_then fall (step_then exit stays)))
+
+    find_end : (r : Registers)
+        → r.pc ≡ pc + 72
+        → r.x 24 ≡ vectors_end l
+        → r.x 25 ≡ last l
+        → (s : Registers) × (s.pc ≡ pc + 112)
+          × Kept r s
+          × (s.x 23 ≡ r.x 23)
+          × (s.x 25 ≡ past l)
+          × Reachable (At r bytes) (At s bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    find_end r here table string =
+        let test = record r { pc = pc + 76; nzcv = (sub_with_borrow 64 (last l) 0 true).1 } in
+        let select =
+          advance (write_xzr true 25 (cond (eqb (last l) 0) (vectors_end l) (last l)) test) in
+        let bounded : last l < 2 ^ 47 = omega only (inputs.high, inputs.tail) in
+        let cmp =
+          next (omega only) code bytes kept.0 r 72 (add_sub_imm 1 1 1 0 0 25 31) test here refl
+            omega refl (grind_qf only (here, string, code.low, bounded)) refl in
+        let pick =
+          next (omega only) code bytes kept.0 test 76 (cond_select true csel 24 ne 25 25) select
+            refl refl omega refl
+            (grind_qf only (string, bounded, table, inputs.high, inputs.pointers)) refl in
+        elim inputs.tail [
+          | inl (empty, ends) ↦
+              let branch = record select { pc = pc + 84 } in
+              let s = record select { pc = pc + 112 } in
+              let fall =
+                next (omega only) code bytes kept.0 select 80 (branch_cond 2 ne) branch
+                  (omega only code.low) refl omega refl (grind_qf only (empty, code.low)) refl in
+              let jump =
+                next (omega only) code bytes kept.0 branch 84 (branch_imm false 7) s refl refl omega
+                  refl (grind_qf only code.low) refl in
+              (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+                grind_qf only (empty, ends, inputs.high),
+                step_then cmp (step_then pick (step_then fall (step_then jump stays))))
+          | inr (lo, valid) ↦
+              let branch = record select { pc = pc + 88 } in
+              let taken =
+                next (omega only) code bytes kept.0 select 80 (branch_cond 2 ne) branch
+                  (omega only code.low) refl omega refl (grind_qf only (valid.0, bounded, code.low))
+                  refl in
+              let at : branch.x 25 ≡ last l = grind_qf only (valid.0, bounded) in
+              let (s, done, regs, bound, end, more) =
+                scan_string (past l - last l) branch valid
+                  (omega only (lo, inputs.low, inputs.pointers)) refl (omega only at)
+                  (omega only (at, valid.1)) (omega only (at, valid.1)) in
+              (s, done,
+                kept_then r branch s (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+                bound, end, step_then cmp (step_then pick (step_then taken more)))
+        ]
+
+    -- envp[-2] is the last argument only when argc is nonzero.
+    final_arg : (r : Registers)
+        → r.pc ≡ pc + 12
+        → r.x 19 ≡ length l.args
+        → r.x 21 ≡ l.envp_addr
+        → (s : Registers) × (s.pc ≡ pc + 36)
+          × Kept r s
+          × (s.x 23 ≡ r.x 23)
+          × (s.x 25 ≡ arg_last l)
+          × Reachable (At r bytes) (At s bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    final_arg r here count ptr =
+        let empty = advance (write_xzr true 25 0 r) in
+        let flags = (sub_with_borrow 64 (length l.args) 0 true).1 in
+        let cmp = record empty { pc = pc + 20; nzcv = flags } in
+        let clear =
+          next (omega only) code bytes kept.0 r 12 (mov_wide true movz 0 0 25) empty here refl omega
+            refl refl refl in
+        let test =
+          next (omega only) code bytes kept.0 empty 16 (add_sub_imm 1 1 1 0 0 19 31) cmp
+            (omega only (here, code.low)) refl omega refl
+            (grind_qf only (here, code.low, count, inputs.pointers, inputs.high)) refl in
+        by_test (eqb (length l.args) 0)
+          (λ none.
+            let no_args = (length-eq-zero_iff l.args).0 (grind_qf only none) in
+            let fall = record cmp { pc = pc + 24 } in
+            let s = record cmp { pc = pc + 36 } in
+            let passed =
+              next (omega only) code bytes kept.0 cmp 20 (branch_cond 2 ne) fall refl refl omega
+                refl (grind_qf only (none, code.low)) refl in
+            let jump =
+              next (omega only) code bytes kept.0 fall 24 (branch_imm false 3) s refl refl omega
+                refl (grind_qf only code.low) refl in
+            (s, refl, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+              rw no_args refl,
+              step_then clear (step_then test (step_then passed (step_then jump stays)))))
+          λ present.
+            let has : 0 < length l.args = grind_qf only present in
+            let at = l.envp_addr - 16 in
+            let branch = record cmp { pc = pc + 28 } in
+            let addr = advance (write_xzr true 25 at branch) in
+            let s = advance (write_xzr true 25 (arg_last l) addr) in
+            let pointer : read_le 8 p.mem.ram at ≡ arg_last l =
+              rw (← inputs.pointers.0)
+                (last_argument p.mem.ram l.argv_addr l.strings_addr l.args inputs.args has) in
+            let (read, may) =
+              read_word at (omega only (inputs.pointers, has, inputs.low))
+                (omega only (inputs.pointers, inputs.high)) in
+            let taken =
+              next (omega only) code bytes kept.0 cmp 20 (branch_cond 2 ne) branch refl refl omega
+                refl (grind_qf only (has, inputs.high, inputs.pointers, code.low)) refl in
+            let sub =
+              next (omega only) code bytes kept.0 branch 28 (add_sub_imm 1 1 0 0 16 21 25) addr refl
+                refl omega refl (grind_qf only (ptr, has, inputs.high, inputs.pointers)) refl in
+            let load =
+              next (omega only) code bytes kept.0 addr 32
+                (load_store a8 load_u (unsigned_off 0) 25 25) s (omega only code.low) refl omega
+                refl (grind_qf only (inputs.high, inputs.pointers, read, pointer, may)) refl in
+            (s, omega only code.low, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), refl,
+              grind_qf only inputs.arg_fits,
+              step_then clear
+                (step_then test (step_then taken (step_then sub (step_then load stays)))))
+
+    find_vectors : (r : Registers)
+        → r.pc ≡ pc + 12
+        → r.x 19 ≡ length l.args
+        → r.x 21 ≡ l.envp_addr
+        → (s : Registers) × (s.pc ≡ pc + 68)
+          × Kept r s
+          × (s.x 23 ≡ r.x 23)
+          × (s.x 24 ≡ vectors_end l)
+          × (s.x 25 ≡ last l)
+          × Reachable (At r bytes) (At s bytes)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    find_vectors r here count address =
+        let (a, at, kept_a, table, ptr, first) = final_arg r here count address in
+        let b = advance (write_xzr true 24 (read_xzr a 21) a) in
+        let move =
+          next (omega only) code bytes kept.0 a 36 (logical_shift true op_orr false lsl 21 0 31 24)
+            b at refl omega refl (grind_qf only (bit_or-bitwise 0 (read_xzr a 21))) refl in
+        let (s, done, kept_s, slot, limit, last, more) =
+          scan_env l.env (env_start l) l.envp_addr (arg_last l) b inputs.env
+            (omega only (inputs.pointers, inputs.low)) (omega only (inputs.pointers, inputs.high))
+            (omega only (inputs.low, inputs.pointers)) inputs.high.0 inputs.arg_fits
+            (omega only (at, code.low))
+            (grind_qf only (kept_a, address, inputs.high, inputs.pointers)) ptr in
+        (s, done, (kept_s.0 ∙ kept_a.0, kept_s.1 ∙ kept_a.1, kept_s.2 ∙ kept_a.2,
+            kept_s.3 ∙ kept_a.3, kept_s.4 ∙ kept_a.4,
+            λ i ok. kept_s.5 i (grind_qf only (kept_a.5 i ok))),
+          slot ∙ table, limit, last, continue_from first (step_then move more))
+
+  mod _ (address : ℕ) (slot : Slot l p address) where
+    put : (bytes : ℕ → ℕ) (r : Registers) (i word reg value : ℕ)
+        → Intact l p bytes
+        → r.pc ≡ pc + i
+        → i % 4 ≡ 0
+        → i < 148
+        → word < 6
+        → reg < 31
+        → r.x 23 ≡ address
+        → r.x reg ≡ value
+        → value < 2 ^ 47
+        → decode (opcode input_bounds i) ≡ some (load_store a8 store_m (unsigned_off word) 23 reg)
+        → let changed = write_le 8 value (address + word * 8) bytes in
+          Intact l p changed × Reachable (At r bytes) (At (advance r) changed)
+    put bytes r i word reg value old at aligned within inside valid pointer writes small decoded =
+        let place = address + word * 8 in
+        let changed = write_le 8 value place bytes in
+        let may =
+          all_below_of_forall 8 (λ j. (p.perms (place + j)).writable)
+            λ j low. slot.writable _ (omega only) (omega only (inside, low)) in
+        let step =
+          execute (omega only) code bytes old.0 r i
+            (load_store a8 store_m (unsigned_off word) 23 reg) (advance r) changed
+            (plain_store (empty_arm64_memory bytes) 0 place 8 value) at aligned within decoded
+            (grind_qf only (slot.high, valid, inside, pointer, writes, small, may))
+            (grind_qf only (slot.high, valid, inside, pointer, writes, small)) in
+        ((λ a low.
+              write_le_outside 8 value place a bytes (inl (omega only (slot.low, low)))
+              ∙ old.0 a low,
+            λ a lo hi.
+              write_le_outside 8 value place a bytes (omega only (lo, hi, slot.apart, inside))
+              ∙ old.1 a lo hi),
+          step_then step (step_then (flush p code.live (advance r) bytes place value) stays))
+
+    -- A null first pointer means that the empty range begins at its end.
+    strings_at : (bytes : ℕ → ℕ) (r : Registers)
+        → Intact l p bytes
+        → r.pc ≡ pc + 116
+        → r.x 20 ≡ l.argv_addr
+        → r.x 21 ≡ l.envp_addr
+        → r.x 23 ≡ address
+        → r.x 25 ≡ past l
+        → let changed = write_le 8 (middle l) (address + 8) bytes in
+          let final = write_le 8 (strings l) (address + 0) changed in
+          (s : Registers) × (s.pc ≡ pc + 148)
+          × Kept r s
+          × Intact l p final
+          × Reachable (At r bytes) (At s final)
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    strings_at bytes r intact here argv envp table end =
+        let env = read_le 8 p.mem.ram l.envp_addr in
+        let arg = read_le 8 p.mem.ram l.argv_addr in
+        let lo = code.low in
+        let (same, may) =
+          read_word bytes intact l.envp_addr (omega only (inputs.low, inputs.pointers))
+            (omega only (inputs.pointers, inputs.high)) in
+        let r1 = advance (write_xzr true 16 env r) in
+        let r2 = record r1 { pc = pc + 124; nzcv = (sub_with_borrow 64 env 0 true).1 } in
+        let r3 = advance (write_xzr true 16 (middle l) r2) in
+        let load_env =
+          next (omega only) code bytes intact.0 r 116 (load_store a8 load_u (unsigned_off 0) 21 16)
+            r1 here refl omega refl (grind_qf only (may, same, envp, inputs.pointers, inputs.high))
+            refl in
+        let cmp_env =
+          next (omega only) code bytes intact.0 r1 120 (add_sub_imm 1 1 1 0 0 16 31) r2
+            (omega only (here, lo)) refl omega refl
+            (grind_qf only (here, lo, inputs.first_env, inputs.high)) refl in
+        let pick_env =
+          next (omega only) code bytes intact.0 r2 124 (cond_select true csel 25 ne 16 16) r3 refl
+            refl omega refl (grind_qf only (inputs.first_env, inputs.high, end)) refl in
+        let (protected, write_env) =
+          put bytes r3 128 1 16 (middle l) intact (omega only lo) refl omega omega omega table
+            (grind_qf only inputs.high) (omega only inputs.high) refl in
+        let changed = write_le 8 (middle l) (address + 8) bytes in
+        let (read, can) =
+          read_word changed protected l.argv_addr inputs.low.1
+            (omega only (inputs.pointers, inputs.high)) in
+        let r4 = advance r3 in
+        let r5 = advance (write_xzr true 17 arg r4) in
+        let r6 = record r5 { pc = pc + 140; nzcv = (sub_with_borrow 64 arg 0 true).1 } in
+        let r7 = advance (write_xzr true 17 (strings l) r6) in
+        let load_arg =
+          next (omega only) code changed protected.0 r4 132
+            (load_store a8 load_u (unsigned_off 0) 20 17) r5 (omega only lo) refl omega refl
+            (grind_qf only (can, read, argv, inputs.pointers, inputs.high)) refl in
+        let cmp_arg =
+          next (omega only) code changed protected.0 r5 136 (add_sub_imm 1 1 1 0 0 17 31) r6
+            (omega only lo) refl omega refl (grind_qf only (lo, inputs.first_arg, inputs.high))
+            refl in
+        let pick_arg =
+          next (omega only) code changed protected.0 r6 140 (cond_select true csel 16 ne 17 17) r7
+            refl refl omega refl (grind_qf only (inputs.first_arg, inputs.high)) refl in
+        let (kept, write_arg) =
+          put changed r7 144 0 17 (strings l) protected (omega only lo) refl omega omega omega table
+            (grind_qf only inputs.high) (omega only inputs.high) refl in
+        (advance r7, omega only lo, (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok), kept,
+          step_then load_env (
+            step_then cmp_env (
+              step_then pick_env (
+                continue_from write_env
+                  (step_then load_arg (step_then cmp_arg (step_then pick_arg write_arg)))))))
+
+    pub run : (r : Registers) (bytes : ℕ → ℕ)
+        → Intact l p bytes
+        → r.pc ≡ pc
+        → r.x 19 ≡ length l.args
+        → r.x 20 ≡ l.argv_addr
+        → r.x 21 ≡ l.envp_addr
+        → r.x 22 + r.x 23 ≡ address
+        → (s : Registers) × (s.pc ≡ pc + 148)
+          × Kept r s
+          × Intact l p (recorded l address bytes)
+          × Reachable (At r bytes) (At s (recorded l address bytes))
+    unfolding emit load_at store_at jump_if jump jump_back add_imm sub_imm bytes_before
+        little_endian RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+        RattleMini.Code.given
+    run r bytes old here count argv envp start =
+        let r1 = advance (write_xzr true 23 address r) in
+        let low = code.low in
+        let top = inputs.high in
+        let table : r1.x 23 ≡ address = grind_qf only slot.high in
+        let add =
+          next (omega only) code bytes old.0 r 0 (add_sub_shift true false false lsl 22 0 23 23) r1
+            (omega only here) refl omega refl (grind_qf only (slot.high, start)) refl in
+        let first = write_le 8 l.argv_addr (address + 24) bytes in
+        let (holds1, store1) =
+          put bytes r1 4 3 20 l.argv_addr old (omega only (here, low)) refl omega omega omega table
+            argv (omega only (top, inputs.pointers)) refl in
+        let second = write_le 8 l.envp_addr (address + 32) first in
+        let (holds2, store2) =
+          put first (advance r1) 8 4 21 l.envp_addr holds1 (omega only (here, low)) refl omega omega
+            omega table envp (omega only (top, inputs.pointers)) refl in
+        let (v, done, vr, addr, past_vectors, last_ptr, scan) =
+          find_vectors second holds2 (advance (advance r1)) (omega only (here, low)) count envp in
+        let third = write_le 8 (vectors_end l) (address + 40) second in
+        let (holds3, store3) =
+          put second v 68 5 24 (vectors_end l) holds2 done refl omega omega omega (addr ∙ table)
+            past_vectors (omega only (top, inputs.pointers)) refl in
+        let (t, at, tr, location, text_end, ends) =
+          find_end third holds3 (advance v) (omega only (done, low)) past_vectors last_ptr in
+        let fourth = write_le 8 (past l) (address + 16) third in
+        let (holds4, store4) =
+          put third t 112 2 25 (past l) holds3 at refl omega omega omega (location ∙ addr ∙ table)
+            text_end (omega only top) refl in
+        let (s, latest, sr, intact, writes) =
+          strings_at fourth (advance t) holds4 (omega only (at, low)) (tr.2 ∙ vr.2 ∙ argv)
+            (tr.3 ∙ vr.3 ∙ envp) (location ∙ addr ∙ table) text_end in
+        (s, latest, (sr.0 ∙ tr.0 ∙ vr.0, sr.1 ∙ tr.1 ∙ vr.1, sr.2 ∙ tr.2 ∙ vr.2, sr.3 ∙ tr.3 ∙ vr.3,
+            sr.4 ∙ tr.4 ∙ vr.4, λ i ok. sr.5 i (tr.5 i (vr.5 i (grind_qf only ok)))),
+          intact,
+          step_then add (
+            continue_from store1 (
+              continue_from store2 (
+                continue_from scan
+                  (continue_from store3 (continue_from ends (continue_from store4 writes)))))))

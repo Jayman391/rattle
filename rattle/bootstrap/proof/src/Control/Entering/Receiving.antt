@@ -8,8 +8,8 @@ from Rattle.assembler.specs.Instructions use Bits64, Rsp
 from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load
 from Rattle.x64_refinement.specs.Convention use
-    HasArgument, Holds, IsStart, Signature, arguments_end, by_address, bytes_from, in_word,
-    next_word, signature_by, slot_word, type_of, word_bytes, word_passing
+    HasArgument, HasArguments, Holds, IsStart, Signature, arguments_end, by_address, bytes_from,
+    in_word, next_word, signature_by, slot_word, type_of, word_bytes, word_passing
 from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size, word_bytes-load
 from RattleDenotation.Context use have_types
 from RattleFunction.Agreement use IsWellFormed, is_private
@@ -284,8 +284,14 @@ mod _ {linked : Linked} (this : Activation linked)
           subst (λ passing. Has passing index)
             (same_passing this.context.declarations value home.type is_of ∙ passing_of home.type)
             (subst (Has (word_passing (type_of value))) {y = index} (omega only) (
-              argument_at this.host.setting signature (entry_core this) _ _ this.site.arguments 0
-                index value passed.has_arguments found)) in
+              argument_at
+                (HasArgument this.host.setting signature (entry_core this)
+                  (encoding_in this this.start.memory)
+                  (is_private this.host.setting this.start.memory))
+                (HasArguments this.host.setting signature (entry_core this)
+                  (encoding_in this this.start.memory)
+                  (is_private this.host.setting this.start.memory))
+                (λ _ _ _ all. all) this.site.arguments 0 index value passed.has_arguments found)) in
         let source = by_passing home facts value is_of (is_word home.type) refl has in
         let target = home_address this home in
         let command = Words.copy home.size (below home.depth) source.word in

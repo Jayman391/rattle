@@ -1,0 +1,1603 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Single-step and composite execution lemmas for `RattleMiniArm64.Code` on `RattleArm64.Step`.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_or-bitwise, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use byte_count, load, stored
+from RattleArm64.Decode use decode, encode
+from RattleArm64.Processor use Abi, arm64
+from RattleArm64.Step use
+    MayRun, Registers, all_read, all_write, exec_instr, fetch_word, is_stxr_fail, read_sp, read_xzr,
+    step_outcome, write_sp, write_xzr
+from RattleArm64.Syntax use
+    Instr, MovWideKind, add_sub_ext, add_sub_imm, atomic_size_bytes, branch_cond, branch_imm,
+    load_store, load_u, logical_shift, mov_wide, movk, movz, op_orr, store_m, unsigned_off
+from RattleArm64.Words use
+    Condition, Flags, add_with_carry, bit_not, cond_holds, lsl, read_le, sign_extend,
+    sub_with_borrow, trunc, uxtx, write_le
+from RattleFunction.Processor use Cpu, Image, Rights, Setting
+from RattleFunction.Simulation use Reaches, State, after_instruction, by_instruction, plain_rights
+from RattleMini.Code use Code, mention, nothing, size_of, ◌++◌
+from RattleMini.Item use Item
+from RattleMiniArm64.Code use
+    add_imm, alloc_temporaries, emit, free_temporaries, invert_cond, jump, jump_back, jump_if,
+    jump_if_size, jump_size, lea_above, lea_below, load_above, load_at, load_below, mov64,
+    mov64_fixed, mov_from_sp, mov_reg, mov_to_sp, scratch0, store_above, store_at, store_below,
+    sub_imm, width_size
+from RattleMiniArm64Proof.Decode use
+    rt_add_sub_ext64, rt_add_sub_imm, rt_branch_cond, rt_branch_imm, rt_load_u_uoff,
+    rt_logical_shift64, rt_movk, rt_movz, rt_store_uoff
+from RattleMiniArm64Proof.Placed use
+    AtArm64, emit_at, ends_low_arm64, jump_at, jump_back_at, jump_if_at, moved_arm64,
+    size_of_add_imm_mod4, size_of_emit_mod4, size_of_emit_some, size_of_emit_valid, size_of_mention,
+    size_of_mov64_fixed, size_of_mov64_mod4, size_of_sub_imm_mod4, split_arm64
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-nothing
+from native.Bits use
+    digit_laws, eq_of_test_bit-eq, mul-two-pow-bit_or, test_bit, test_bit-two-pow-sub-one,
+    test_bit_of_lt-two-pow
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, xor, ◌&&◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Byte load/store bridge between `RattleArm64.Words` and `Rattle.assembler.specs.Machine`
+
+pub read_le_eq_load : (n addr : ℕ) (bytes : ℕ → ℕ) → read_le n bytes addr ≡ load n addr bytes
+unfolding load
+read_le_eq_load zero _ _ = refl
+read_le_eq_load (suc n) addr bytes =
+    let sa : suc addr ≡ addr + 1 = omega in
+    let ih : read_le n bytes (suc addr) ≡ load n (addr + 1) bytes =
+      subst (λ a. read_le n bytes (suc addr) ≡ load n a bytes) sa
+        (read_le_eq_load n (suc addr) bytes) in
+    ap (λ x. bytes addr % 256 + 256 * x) ih
+
+pub write_le_eq_stored :
+    (n val addr : ℕ) (bytes : ℕ → ℕ) → write_le n val addr bytes ≡ stored n addr val bytes
+unfolding stored
+write_le_eq_stored zero _ _ _ = refl
+write_le_eq_stored (suc n) val addr bytes = fun_ext λ a.
+    let sa : suc addr ≡ addr + 1 = omega in
+    let ih : write_le n (val / 256) (suc addr) bytes a ≡ stored n (addr + 1) (val / 256) bytes a =
+      subst (λ x. write_le n (val / 256) (suc addr) bytes a ≡ stored n x (val / 256) bytes a) sa
+        (ap (λ (f : ℕ → ℕ). f a) (write_le_eq_stored n (val / 256) (suc addr) bytes)) in
+    ap (cond (eqb a addr) (val % 256)) ih
+
+pub atomic_size_bytes_eq : (w : Width) → atomic_size_bytes (width_size w) ≡ byte_count w
+atomic_size_bytes_eq Bits8 = refl
+atomic_size_bytes_eq Bits16 = refl
+atomic_size_bytes_eq Bits32 = refl
+atomic_size_bytes_eq Bits64 = refl
+
+pub load_lt_2_64 : (w : Width) (addr : ℕ) (bytes : ℕ → ℕ) → load (byte_count w) addr bytes < 2 ^ 64
+load_lt_2_64 Bits8 addr bytes = omega only (load-lt 1 addr bytes)
+load_lt_2_64 Bits16 addr bytes = omega only (load-lt 2 addr bytes)
+load_lt_2_64 Bits32 addr bytes = omega only (load-lt 4 addr bytes)
+load_lt_2_64 Bits64 addr bytes = omega only (load-lt 8 addr bytes)
+
+-- ---- Register & arithmetic helpers
+
+pub trunc64_id : (n : ℕ) → n < 2 ^ 64 → trunc 64 n ≡ n
+trunc64_id _ lt = omega only lt
+
+pub add_with_carry_val : (a b : ℕ) → (add_with_carry 64 a b false).0 ≡ (a + b) % 2 ^ 64
+add_with_carry_val _ _ = omega
+
+pub sub_with_borrow_val :
+    (a b : ℕ) → (sub_with_borrow 64 a b true).0 ≡ (a + (2 ^ 64 - b % 2 ^ 64)) % 2 ^ 64
+sub_with_borrow_val _ _ = omega
+
+pub sub_with_borrow_exact : (a b : ℕ) → b ≤ a → a < 2 ^ 64 → (sub_with_borrow 64 a b true).0 ≡ a - b
+sub_with_borrow_exact _ _ le lt = omega only (le, lt)
+
+pub write_xzr_same :
+    (r v : ℕ) (regs : Registers) → r < 31 → (write_xzr true r v regs).x r ≡ v % 2 ^ 64
+write_xzr_same _ _ _ lt = grind_qf only lt
+
+pub write_xzr_other :
+    (r i v : ℕ) (regs : Registers) → i ≢ r → (write_xzr true r v regs).x i ≡ regs.x i
+write_xzr_other _ _ _ _ ne = grind_qf only ne
+
+pub write_xzr_sp : (r v : ℕ) (regs : Registers) → (write_xzr true r v regs).sp ≡ regs.sp
+write_xzr_sp _ _ _ = grind_qf
+
+pub write_sp_same_gpr :
+    (r v : ℕ) (regs : Registers) → r < 31 → (write_sp true r v regs).x r ≡ v % 2 ^ 64
+write_sp_same_gpr _ _ _ lt = grind_qf only lt
+
+pub write_sp_same_sp : (v : ℕ) (regs : Registers) → (write_sp true 31 v regs).sp ≡ v % 2 ^ 64
+write_sp_same_sp _ _ = refl
+
+pub write_sp_other_gpr :
+    (r i v : ℕ) (regs : Registers) → i ≢ r → (write_sp true r v regs).x i ≡ regs.x i
+write_sp_other_gpr _ _ _ _ ne = grind_qf only ne
+
+pub write_sp_other_sp :
+    (r v : ℕ) (regs : Registers) → r < 31 → (write_sp true r v regs).sp ≡ regs.sp
+write_sp_other_sp _ _ _ lt = grind_qf only lt
+
+-- ---- 4-halfword `movz`/`movk` reconstruction
+
+movk_bit : (old h sh i : ℕ)
+    → old < 2 ^ 64
+    → h < 65536
+    → test_bit (bit_or (bit_and old (bit_not 64 (0xffff * 2 ^ sh))) (h * 2 ^ sh)) i
+      ≡ test_bit
+          (bit_or (old / 2 ^ (sh + 16) * 2 ^ (sh + 16)) (bit_or (h * 2 ^ sh) (old % 2 ^ sh)))
+          i
+movk_bit old h sh i old_lt h_lt =
+    let m_eq : test_bit 0xffff (i - sh) ≡ ltb (i - sh) 16 = test_bit-two-pow-sub-one 16 (i - sh) in
+    let old_hi : 64 ≤ i → test_bit old i ≡ false = test_bit_of_lt-two-pow 64 old i old_lt in
+    let h_hi : 16 ≤ i - sh → test_bit h (i - sh) ≡ false =
+      test_bit_of_lt-two-pow 16 h (i - sh) h_lt in
+    let old_same : sh + 16 ≤ i → test_bit old (sh + 16 + (i - (sh + 16))) ≡ test_bit old i =
+      λ ge. ap (test_bit old) (omega only ge) in
+    simp digit_laws (grind_qf only (m_eq, old_hi, h_hi, old_same))
+
+movk_step_at : (old h sh : ℕ)
+    → old < 2 ^ 64
+    → h < 65536
+    → old % 2 ^ sh < 2 ^ sh
+    → h * 2 ^ sh + old % 2 ^ sh < 2 ^ (sh + 16)
+    → bit_or (bit_and old (bit_not 64 (0xffff * 2 ^ sh))) (h * 2 ^ sh)
+      ≡ old % 2 ^ sh + h * 2 ^ sh + old / 2 ^ (sh + 16) * 2 ^ (sh + 16)
+movk_step_at old h sh old_lt h_lt lo_lt mid_lt =
+    let lo = old % 2 ^ sh in
+    let hi = old / 2 ^ (sh + 16) in
+    let rhs_or : bit_or (hi * 2 ^ (sh + 16)) (bit_or (h * 2 ^ sh) lo)
+        ≡ lo + h * 2 ^ sh + hi * 2 ^ (sh + 16) =
+      ap (bit_or (hi * 2 ^ (sh + 16))) (mul-two-pow-bit_or sh h lo lo_lt)
+      ∙ mul-two-pow-bit_or (sh + 16) hi (h * 2 ^ sh + lo) mid_lt
+      ∙ omega in
+    eq_of_test_bit-eq _ _ (λ i. movk_bit old h sh i old_lt h_lt) ∙ rhs_or
+
+movk_step : (old h sh : ℕ)
+    → old < 2 ^ 64
+    → h < 65536
+    → (sh ≡ 16) ⊎ (sh ≡ 32) ⊎ (sh ≡ 48)
+    → bit_or (bit_and old (bit_not 64 (0xffff * 2 ^ sh))) (h * 2 ^ sh)
+      ≡ old % 2 ^ sh + h * 2 ^ sh + old / 2 ^ (sh + 16) * 2 ^ (sh + 16)
+movk_step old h sh old_lt h_lt shape = elim shape [
+  | inl e16 ↦ rw e16 (movk_step_at old h 16 old_lt h_lt omega (omega only h_lt))
+  | inr (inl e32) ↦ rw e32 (movk_step_at old h 32 old_lt h_lt omega (omega only h_lt))
+  | inr (inr e48) ↦ rw e48 (movk_step_at old h 48 old_lt h_lt omega (omega only h_lt))
+]
+
+cond_mod4 : (b : Bool) (c : Code) → size_of c % 4 ≡ 0 → size_of (cond b nothing c) % 4 ≡ 0
+cond_mod4 true _ _ = omega only size_of-nothing
+cond_mod4 false _ hc = hc
+
+-- ---- Branch offset & condition inversion helpers
+
+pub cond_holds_invert : (c : Condition) (f : Flags)
+    → c ≢ Condition.al
+    → c ≢ Condition.nv
+    → cond_holds (invert_cond c) f ≡ not (cond_holds c f)
+unfolding xor
+cond_holds_invert Condition.eq _ _ _ = grind_qf
+cond_holds_invert Condition.ne _ _ _ = grind_qf
+cond_holds_invert Condition.cs _ _ _ = grind_qf
+cond_holds_invert Condition.cc _ _ _ = grind_qf
+cond_holds_invert Condition.mi _ _ _ = grind_qf
+cond_holds_invert Condition.pl _ _ _ = grind_qf
+cond_holds_invert Condition.vs _ _ _ = grind_qf
+cond_holds_invert Condition.vc _ _ _ = grind_qf
+cond_holds_invert Condition.hi _ _ _ = grind_qf
+cond_holds_invert Condition.ls _ _ _ = grind_qf
+cond_holds_invert Condition.ge _ _ _ = grind_qf
+cond_holds_invert Condition.lt _ _ _ = grind_qf
+cond_holds_invert Condition.gt _ _ _ = grind_qf
+cond_holds_invert Condition.le _ _ _ = grind_qf
+cond_holds_invert Condition.al _ ne _ = absurd (ne refl)
+cond_holds_invert Condition.nv _ _ ne = absurd (ne refl)
+
+pub target_fwd : (pc distance : ℕ)
+    → pc < 2 ^ 47
+    → distance % 4 ≡ 0
+    → distance + 4 < 2 ^ 27
+    → trunc 64 (pc + trunc 64 (sign_extend 26 64 ((distance + 4) / 4) * 4)) ≡ pc + 4 + distance
+target_fwd _ _ pc_lt aligned near = grind_qf only (pc_lt, aligned, near)
+
+pub target_cond_skip :
+    (pc : ℕ) → pc < 2 ^ 47 → trunc 64 (pc + trunc 64 (sign_extend 19 64 2 * 4)) ≡ pc + 8
+target_cond_skip _ pc_lt = grind_qf only pc_lt
+
+pub target_back : (pc distance : ℕ)
+    → pc < 2 ^ 47
+    → 4 ≤ distance
+    → distance % 4 ≡ 0
+    → distance < 2 ^ 27
+    → distance ≤ pc + 4
+    → trunc 64 (pc + trunc 64 (sign_extend 26 64 ((2 ^ 64 - (distance - 4) / 4) % 2 ^ 64) * 4))
+      ≡ pc + 4 - distance
+target_back _ _ pc_lt ge4 aligned near inside = grind_qf only (pc_lt, ge4, aligned, near, inside)
+
+-- ---- Simulation `Runs` combinators on `arm64 abi`
+
+pub record SameMeta {abi : Abi} (now later : State (arm64 abi)) : Type 0 where
+  pub thread : later.thread ≡ now.thread
+  pub memory : later.memory ≡ now.memory
+  pub frames : later.frames ≡ now.frames
+  pub touched : later.touched ≡ now.touched
+  pub steps : later.steps ≡ now.steps
+  pub tables : later.tables ≡ now.tables
+
+pub same_meta_refl : {abi : Abi} {now : State (arm64 abi)} → SameMeta now now
+same_meta_refl = record {
+  thread = refl;
+  memory = refl;
+  frames = refl;
+  touched = refl;
+  steps = refl;
+  tables = refl;
+}
+
+pub same_meta_trans :
+    {abi : Abi} {a b c : State (arm64 abi)} → SameMeta a b → SameMeta b c → SameMeta a c
+same_meta_trans ab bc = record {
+  thread = bc.thread ∙ ab.thread;
+  memory = bc.memory ∙ ab.memory;
+  frames = bc.frames ∙ ab.frames;
+  touched = bc.touched ∙ ab.touched;
+  steps = bc.steps ∙ ab.steps;
+  tables = bc.tables ∙ ab.tables;
+}
+
+pub plain_rights_same : {abi : Abi} {setting : Setting} {now later : State (arm64 abi)}
+    → SameMeta now later
+    → plain_rights (arm64 abi) setting later ≡ plain_rights (arm64 abi) setting now
+plain_rights_same m = rw (m.memory, m.touched, m.tables) refl
+
+pub record SameGprBase (s t : Registers) : Type 0 where
+  pub v : t.v ≡ s.v
+  pub tpidrro : t.tpidrro ≡ s.tpidrro
+  pub nzcv : t.nzcv ≡ s.nzcv
+  pub fpcr : t.fpcr ≡ s.fpcr
+  pub fpsr : t.fpsr ≡ s.fpsr
+
+pub same_gpr_refl : {s : Registers} → SameGprBase s s
+same_gpr_refl = record { v = refl; tpidrro = refl; nzcv = refl; fpcr = refl; fpsr = refl }
+
+pub same_gpr_trans : {a b c : Registers} → SameGprBase a b → SameGprBase b c → SameGprBase a c
+same_gpr_trans ab bc = record {
+  v = bc.v ∙ ab.v;
+  tpidrro = bc.tpidrro ∙ ab.tpidrro;
+  nzcv = bc.nzcv ∙ ab.nzcv;
+  fpcr = bc.fpcr ∙ ab.fpcr;
+  fpsr = bc.fpsr ∙ ab.fpsr;
+}
+
+pub record SetsSpAllowing (rd tmp val : ℕ) (s t : Registers) : Type 0 where
+  pub sp : t.sp ≡ (write_sp true rd val s).sp
+  pub x : (i : ℕ) → i ≢ tmp → t.x i ≡ (write_sp true rd val s).x i
+  pub rd_val : rd < 31 → t.x rd ≡ val
+  pub tmp_word : s.x tmp < 2 ^ 64 → t.x tmp < 2 ^ 64
+  pub base : SameGprBase s t
+
+-- The function simulation and Darwin startup use the same four register writes.
+pub constant_steps : (image : Image) (rd val from : ℕ) (regs : Registers)
+    → rd < 31
+    → AtArm64 image (mov64_fixed rd val) from
+    → regs.pc ≡ from
+    → (P : Registers → Type 0)
+    → ((op : MovWideKind) (hw value address : ℕ) (r s : Registers)
+        → let instr = mov_wide true op hw value rd in
+          AtArm64 image (emit instr) address
+          → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some instr))
+          → ((rights : Rights) (bytes : ℕ → ℕ)
+              → exec_instr rights instr (record { registers = r; bytes = bytes })
+                ≡ some (record { registers = s; bytes = bytes }))
+          → r.pc ≡ address
+          → P s
+          → P r)
+    → P (record (write_xzr true rd (val % 2 ^ 64) regs) { pc = from + 16 })
+    → P regs
+unfolding mov64_fixed
+constant_steps image rd val from regs rd_lt placed at_pc P step last =
+    let v = val % 2 ^ 64 in
+    let h0 = v % 65536 in
+    let h1 = v / 65536 % 65536 in
+    let h2 = v / 2 ^ 32 % 65536 in
+    let h3 = v / 2 ^ 48 % 65536 in
+    let i0 = mov_wide true movz 0 h0 rd in
+    let i1 = mov_wide true movk 1 h1 rd in
+    let i2 = mov_wide true movk 2 h2 rd in
+    let i3 = mov_wide true movk 3 h3 rd in
+    let (p0, p123) =
+      split_arm64 (emit i0) (emit i1 ++ emit i2 ++ emit i3) (size_of_emit_mod4 i0) placed in
+    let (p1, p23) = split_arm64 (emit i1) (emit i2 ++ emit i3) (size_of_emit_mod4 i1) p123 in
+    let (p2, p3) = split_arm64 (emit i2) (emit i3) (size_of_emit_mod4 i2) p23 in
+    let s0 = size_of_emit_valid i0 p0.placed.is_valid in
+    let s1 = size_of_emit_valid i1 p1.placed.is_valid in
+    let s2 = size_of_emit_valid i2 p2.placed.is_valid in
+    let sz16 = size_of_mov64_fixed rd val placed.placed.is_valid in
+    let low : from + 16 < 2 ^ 47 = omega only (ends_low_arm64 placed, sz16) in
+    let c1_eq = movk_step h0 h1 16 omega omega (inl refl) in
+    let c2_eq = movk_step (h0 + h1 * 2 ^ 16) h2 32 omega omega (inr (inl refl)) in
+    let c3_eq = movk_step (h0 + h1 * 2 ^ 16 + h2 * 2 ^ 32) h3 48 omega omega (inr (inr refl)) in
+    let r0 = record (write_xzr true rd h0 regs) { pc = from + 4 } in
+    let r1 = record (write_xzr true rd (h0 + h1 * 2 ^ 16) regs) { pc = from + 8 } in
+    let r2 = record (write_xzr true rd (h0 + h1 * 2 ^ 16 + h2 * 2 ^ 32) regs) { pc = from + 12 } in
+    let r3 = record (write_xzr true rd v regs) { pc = from + 16 } in
+    let m1 = moved_arm64 {other = from + 4} (omega only s0) p1 in
+    let m2 = moved_arm64 {other = from + 8} (omega only (s0, s1)) p2 in
+    let m3 = moved_arm64 {other = from + 12} (omega only (s0, s1, s2)) p3 in
+    step movz 0 h0 from regs r0 p0 (rt_movz 0 h0 rd) (λ _ _. grind_qf only (at_pc, low, rd_lt))
+      at_pc
+      (step movk 1 h1 (from + 4) r0 r1 m1 (rt_movk 1 h1 rd)
+        (λ _ _. grind_qf only (low, rd_lt, c1_eq)) refl
+        (step movk 2 h2 (from + 8) r1 r2 m2 (rt_movk 2 h2 rd)
+          (λ _ _. grind_qf only (low, rd_lt, c2_eq)) refl
+          (step movk 3 h3 (from + 12) r2 r3 m3 (rt_movk 3 h3 rd)
+            (λ _ _. grind_qf only (low, rd_lt, c3_eq)) refl last)))
+
+pub checked_opcode : {image : Image} {pc : ℕ} (instr decoded : Instr)
+    → AtArm64 image (emit instr) pc
+    → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some decoded))
+    → (w : ℕ) × (fetch_word image pc ≡ some w) × (decode w ≡ some decoded)
+checked_opcode instr decoded placed round_trip =
+    let (w, encoded, fetched) = emit_at instr placed in
+    let (small, back) = round_trip w encoded in
+    let exact : w % 2 ^ 32 ≡ w = omega only small in (w, rw exact at fetched, back)
+
+mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
+  same_meta_after : {now : State (arm64 abi)} {after : Cpu Registers}
+      → SameMeta now (after_instruction (arm64 abi) setting now after)
+  same_meta_after = record {
+    thread = refl;
+    memory = refl;
+    frames = refl;
+    touched = refl;
+    steps = refl;
+    tables = refl;
+  }
+
+  abbrev pub Runs : Code → (from : ℕ) → State (arm64 abi) → (Cpu Registers → Type 0) → Type 0
+  Runs code from now Then =
+      now.cpu.registers.pc ≡ from
+      → ((later : State (arm64 abi))
+          → SameMeta now later
+          → later.cpu.registers.pc ≡ past code from
+          → Then later.cpu
+          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal now
+
+  pub runs_nothing :
+      (from : ℕ) (now : State (arm64 abi)) → Runs nothing from now λ cpu. cpu ≡ now.cpu
+  runs_nothing from now at_pc next =
+      next now same_meta_refl (omega only (at_pc, size_of-nothing)) refl
+
+  pub runs_mention : (item : Item) (from : ℕ) (now : State (arm64 abi))
+      → Runs (mention item) from now λ cpu. cpu ≡ now.cpu
+  runs_mention item from now at_pc next =
+      next now same_meta_refl (omega only (at_pc, size_of_mention item)) refl
+
+  pub runs_join :
+      (a b : Code) (from : ℕ) (now : State (arm64 abi)) (Mid Then : Cpu Registers → Type 0)
+      → Runs a from now Mid
+      → ((mid : State (arm64 abi)) → SameMeta now mid → Mid mid.cpu → Runs b (past a from) mid Then)
+      → Runs (a ++ b) from now Then
+  runs_join a b from now _ _ first second at_pc next = first at_pc λ mid m1 mid_pc mid_ok.
+      second mid m1 mid_ok mid_pc λ last m2 last_pc last_ok.
+        next last (same_meta_trans m1 m2)
+          (subst (λ x. last.cpu.registers.pc ≡ x) (sym (past-join a b from)) last_pc) last_ok
+
+  pub runs_conseq :
+      (code : Code) (from : ℕ) (now : State (arm64 abi)) (P Q : Cpu Registers → Type 0)
+      → Runs code from now P
+      → ((cpu : Cpu Registers) → P cpu → Q cpu)
+      → Runs code from now Q
+  runs_conseq _ _ _ _ _ run imp at_pc next =
+      run at_pc λ later m pc ok. next later m pc (imp later.cpu ok)
+
+  pub step_det :
+      (instr decoded : Instr) (from : ℕ) (now : State (arm64 abi)) (after : Cpu Registers)
+      → AtArm64 setting.image (emit instr) from
+      → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some decoded))
+      → ((b : Cpu Registers) → is_stxr_fail decoded now.cpu b → ⊥)
+      → exec_instr (plain_rights (arm64 abi) setting now) decoded now.cpu ≡ some after
+      → now.cpu.registers.pc ≡ from
+      → Reaches (arm64 abi) setting Goal (after_instruction (arm64 abi) setting now after)
+      → Reaches (arm64 abi) setting Goal now
+  step_det instr decoded from now after placed rt no_fail ok at_pc rest =
+      let (w, at, dec) = checked_opcode instr decoded placed rt in
+      let fetched : fetch_word setting.image now.cpu.registers.pc ≡ some w = rw at_pc at in
+      let may : MayRun setting.image (plain_rights (arm64 abi) setting now) now.cpu = record {
+        word = w;
+        instr = decoded;
+        fetched = fetched;
+        decoded = dec;
+        runs = grind_qf only ok;
+      } in
+      by_instruction may λ cpu step. elim (step_outcome fetched dec step) [
+        | inl result ↦
+            let same = some-injective cpu after (sym result ∙ ok) in
+            subst
+              (λ c. Reaches (arm64 abi) setting Goal (after_instruction (arm64 abi) setting now c))
+              (sym same) rest
+        | inr failure ↦ absurd (no_fail cpu failure)
+      ]
+
+  pub emit_runs : (instr : Instr) (from : ℕ) (now : State (arm64 abi)) (after : Cpu Registers)
+      → AtArm64 setting.image (emit instr) from
+      → ((w : ℕ) → encode instr ≡ some w → (w < 2 ^ 32) × (decode w ≡ some instr))
+      → ((b : Cpu Registers) → is_stxr_fail instr now.cpu b → ⊥)
+      → exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some after
+      → after.registers.pc ≡ from + 4
+      → Runs (emit instr) from now λ cpu. cpu ≡ after
+  emit_runs instr from now after placed rt no_fail ok after_pc at_pc next =
+      let (w, enc, _) = emit_at instr placed in
+      let sz : size_of (emit instr) ≡ 4 = size_of_emit_some instr w enc in
+      step_det instr instr from now after placed rt no_fail ok at_pc (
+        next (after_instruction (arm64 abi) setting now after) same_meta_after
+          (after_pc ∙ sym (ap (from +◌) sz)) refl)
+
+  -- ---- Register moves
+
+  pub mov_reg_runs : (rd rn from : ℕ) (now : State (arm64 abi))
+      → rd < 32
+      → rn < 32
+      → AtArm64 setting.image (mov_reg rd rn) from
+      → Runs (mov_reg rd rn) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (cpu.registers ≡ record (write_xzr true rd
+              (read_xzr now.cpu.registers rn)
+              now.cpu.registers) { pc = from + 4 })
+  mov_reg_runs rd rn from now rd_lt rn_lt placed at_pc next =
+      let instr = logical_shift true op_orr false lsl rn 0 31 rd in
+      let next_cpu : Cpu Registers = record now.cpu {
+        registers = record (write_xzr true rd (read_xzr now.cpu.registers rn) now.cpu.registers) {
+          pc = from + 4;
+        };
+      } in
+      let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+        grind_qf only (at_pc, ends_low_arm64 placed, rn_lt, rd_lt,
+          bit_or-bitwise 0 (read_xzr now.cpu.registers rn)) in
+      emit_runs instr from now next_cpu placed (rt_logical_shift64 op_orr rn 31 rd) (λ _ f. f) ok
+        refl at_pc
+        λ later m pc eq.
+          next later m pc
+            (ap (λ (c : Cpu Registers). c.bytes) eq, ap (λ (c : Cpu Registers). c.registers) eq)
+
+  pub mov_from_sp_runs : (rd from : ℕ) (now : State (arm64 abi))
+      → rd < 32
+      → AtArm64 setting.image (mov_from_sp rd) from
+      → Runs (mov_from_sp rd) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (cpu.registers ≡ record (write_sp true rd
+              (trunc 64 now.cpu.registers.sp)
+              now.cpu.registers) { pc = from + 4 })
+  mov_from_sp_runs rd from now rd_lt placed at_pc next =
+      let instr = add_sub_imm 1 0 0 0 0 31 rd in
+      let next_cpu : Cpu Registers = record now.cpu {
+        registers = record (write_sp true rd (trunc 64 now.cpu.registers.sp) now.cpu.registers) {
+          pc = from + 4;
+        };
+      } in
+      let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+        grind_qf only (at_pc, ends_low_arm64 placed, rd_lt) in
+      emit_runs instr from now next_cpu placed (rt_add_sub_imm 1 0 0 0 0 31 rd) (λ _ f. f) ok refl
+        at_pc
+        λ later m pc eq.
+          next later m pc
+            (ap (λ (c : Cpu Registers). c.bytes) eq, ap (λ (c : Cpu Registers). c.registers) eq)
+
+  pub mov_to_sp_runs : (rn from : ℕ) (now : State (arm64 abi))
+      → rn < 32
+      → AtArm64 setting.image (mov_to_sp rn) from
+      → Runs (mov_to_sp rn) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (cpu.registers ≡ record (write_sp true 31
+              (read_sp now.cpu.registers rn)
+              now.cpu.registers) { pc = from + 4 })
+  mov_to_sp_runs rn from now rn_lt placed at_pc next =
+      let instr = add_sub_imm 1 0 0 0 0 rn 31 in
+      let next_cpu : Cpu Registers = record now.cpu {
+        registers = record (write_sp true 31 (read_sp now.cpu.registers rn) now.cpu.registers) {
+          pc = from + 4;
+        };
+      } in
+      let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+        grind_qf only (at_pc, ends_low_arm64 placed, rn_lt) in
+      emit_runs instr from now next_cpu placed (rt_add_sub_imm 1 0 0 0 0 rn 31) (λ _ f. f) ok refl
+        at_pc
+        λ later m pc eq.
+          next later m pc
+            (ap (λ (c : Cpu Registers). c.bytes) eq, ap (λ (c : Cpu Registers). c.registers) eq)
+
+  -- ---- 64-bit constant loading (`mov64_fixed` and `mov64`; `++` is right-associative)
+
+  movk_slot_runs : (rd sh h cur p : ℕ) (st : State (arm64 abi))
+      → rd < 31
+      → cur < 2 ^ sh
+      → h < 65536
+      → (sh ≡ 16) ⊎ (sh ≡ 32) ⊎ (sh ≡ 48)
+      → st.cpu.registers.x rd ≡ cur
+      → AtArm64 setting.image (cond (eqb h 0) nothing (emit (mov_wide true movk (sh / 16) h rd))) p
+      → Runs (cond (eqb h 0) nothing (emit (mov_wide true movk (sh / 16) h rd))) p st λ cpu.
+        (cpu.bytes ≡ st.cpu.bytes)
+        × (cpu.registers ≡ record (write_xzr true rd
+              (cur % 2 ^ sh + h * 2 ^ sh + cur / 2 ^ (sh + 16) * 2 ^ (sh + 16))
+              st.cpu.registers) {
+                pc = past (cond (eqb h 0) nothing (emit (mov_wide true movk (sh / 16) h rd))) p;
+              })
+  movk_slot_runs rd sh h cur p st rd_lt cur_lt h_lt shape hx pl = go (eqb h 0) refl pl
+    where
+      go : (b : Bool)
+          → eqb h 0 ≡ b
+          → AtArm64 setting.image (cond b nothing (emit (mov_wide true movk (sh / 16) h rd))) p
+          → Runs (cond b nothing (emit (mov_wide true movk (sh / 16) h rd))) p st λ cpu.
+            (cpu.bytes ≡ st.cpu.bytes)
+            × (cpu.registers ≡ record (write_xzr true rd
+                  (cur % 2 ^ sh + h * 2 ^ sh + cur / 2 ^ (sh + 16) * 2 ^ (sh + 16))
+                  st.cpu.registers) {
+                    pc = past (cond b nothing (emit (mov_wide true movk (sh / 16) h rd))) p;
+                  })
+      go true hz _ pc' k' =
+          let h0 : h ≡ 0 = grind_qf only hz in
+          let cur64 : cur < 2 ^ 64 = elim shape [
+            | inl e ↦ let h' : cur < 2 ^ 16 = subst (λ s. cur < 2 ^ s) e cur_lt in omega only h'
+            | inr (inl e) ↦
+                let h' : cur < 2 ^ 32 = subst (λ s. cur < 2 ^ s) e cur_lt in omega only h'
+            | inr (inr e) ↦
+                let h' : cur < 2 ^ 48 = subst (λ s. cur < 2 ^ s) e cur_lt in omega only h'
+          ] in
+          let same_x : cur % 2 ^ sh + h * 2 ^ sh + cur / 2 ^ (sh + 16) * 2 ^ (sh + 16) ≡ cur =
+            elim shape [
+              | inl e ↦
+                  let h' : cur < 2 ^ 16 = subst (λ s. cur < 2 ^ s) e cur_lt in
+                  rw e (omega only (h0, h'))
+              | inr (inl e) ↦
+                  let h' : cur < 2 ^ 32 = subst (λ s. cur < 2 ^ s) e cur_lt in
+                  rw e (omega only (h0, h'))
+              | inr (inr e) ↦
+                  let h' : cur < 2 ^ 48 = subst (λ s. cur < 2 ^ s) e cur_lt in
+                  rw e (omega only (h0, h'))
+            ] in
+          let tr_cur : cur % 2 ^ 64 ≡ cur = mod-eq_of_lt cur64 in
+          k' st same_meta_refl (omega only (pc', size_of-nothing))
+            (refl, grind_qf only (rd_lt, hx, cur64, tr_cur, same_x, pc', size_of-nothing))
+      go false _ pl' pc' k' =
+          let cur64 : cur < 2 ^ 64 = elim shape [
+            | inl e ↦ let h' : cur < 2 ^ 16 = subst (λ s. cur < 2 ^ s) e cur_lt in omega only h'
+            | inr (inl e) ↦
+                let h' : cur < 2 ^ 32 = subst (λ s. cur < 2 ^ s) e cur_lt in omega only h'
+            | inr (inr e) ↦
+                let h' : cur < 2 ^ 48 = subst (λ s. cur < 2 ^ s) e cur_lt in omega only h'
+          ] in
+          let c_eq = movk_step cur h sh cur64 h_lt shape in
+          let tr_cur : cur % 2 ^ 64 ≡ cur = mod-eq_of_lt cur64 in
+          let rd_eq : RattleArm64.Step.read_gpr_w true st.cpu.registers rd ≡ cur =
+            grind_qf only (rd_lt, hx, tr_cur) in
+          let next_cpu : Cpu Registers = record st.cpu {
+            registers =
+                record (write_xzr true rd
+                  (cur % 2 ^ sh + h * 2 ^ sh + cur / 2 ^ (sh + 16) * 2 ^ (sh + 16))
+                  st.cpu.registers) { pc = p + 4 };
+          } in
+          let ok_k : exec_instr (plain_rights (arm64 abi) setting st)
+                (mov_wide true movk (sh / 16) h rd) st.cpu
+              ≡ some next_cpu =
+            elim shape [
+              | inl e ↦
+                  let val_eq : bit_or (bit_and cur (bit_not 64 (0xffff * 2 ^ (16 / 16 * 16))))
+                        (h * 2 ^ (16 / 16 * 16))
+                      ≡ cur % 2 ^ 16 + h * 2 ^ 16 + cur / 2 ^ (16 + 16) * 2 ^ (16 + 16) =
+                    rw e at c_eq in
+                  rw e (grind_qf only (pc', ends_low_arm64 pl', rd_lt, rd_eq, val_eq))
+              | inr (inl e) ↦
+                  let val_eq : bit_or (bit_and cur (bit_not 64 (0xffff * 2 ^ (32 / 16 * 16))))
+                        (h * 2 ^ (32 / 16 * 16))
+                      ≡ cur % 2 ^ 32 + h * 2 ^ 32 + cur / 2 ^ (32 + 16) * 2 ^ (32 + 16) =
+                    rw e at c_eq in
+                  rw e (grind_qf only (pc', ends_low_arm64 pl', rd_lt, rd_eq, val_eq))
+              | inr (inr e) ↦
+                  let val_eq : bit_or (bit_and cur (bit_not 64 (0xffff * 2 ^ (48 / 16 * 16))))
+                        (h * 2 ^ (48 / 16 * 16))
+                      ≡ cur % 2 ^ 48 + h * 2 ^ 48 + cur / 2 ^ (48 + 16) * 2 ^ (48 + 16) =
+                    rw e at c_eq in
+                  rw e (grind_qf only (pc', ends_low_arm64 pl', rd_lt, rd_eq, val_eq))
+            ] in
+          emit_runs (mov_wide true movk (sh / 16) h rd) p st next_cpu pl' (rt_movk (sh / 16) h rd)
+            (λ _ f. f) ok_k refl pc'
+            λ l m lp le. k' l m lp (ap (λ (c : Cpu Registers). c.bytes) le,
+              ap (λ (c : Cpu Registers). c.registers) le
+                ∙ grind_qf only (size_of_emit_valid _ pl'.placed.is_valid))
+
+  pub mov64_fixed_runs : (rd val from : ℕ) (now : State (arm64 abi))
+      → rd < 31
+      → AtArm64 setting.image (mov64_fixed rd val) from
+      → Runs (mov64_fixed rd val) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (cpu.registers ≡ record (write_xzr true rd (val % 2 ^ 64) now.cpu.registers) {
+          pc = from + 16;
+        })
+  mov64_fixed_runs rd val from now rd_lt placed at_pc next =
+      let cpu = λ (r : Registers). record now.cpu { registers = r } in
+      let at = λ (r : Registers) (count : ℕ). record now { cpu = cpu r; instructions = count } in
+      constant_steps setting.image rd val from now.cpu.registers rd_lt placed at_pc
+        (λ r. (count : ℕ) → Reaches (arm64 abi) setting Goal (at r count))
+        (λ op hw value address r s code decoded does here then count.
+          let instr = mov_wide true op hw value rd in
+          step_det instr instr address (at r count) (cpu s) code decoded (λ _ never. never)
+            (does (plain_rights (arm64 abi) setting (at r count)) now.cpu.bytes) here
+            (then (suc count)))
+        (λ count.
+          next _
+            (record {
+              thread = refl;
+              memory = refl;
+              frames = refl;
+              touched = refl;
+              steps = refl;
+              tables = refl;
+            })
+            (omega only (size_of_mov64_fixed rd val placed.placed.is_valid)) (refl, refl))
+        now.instructions
+
+  pub mov64_runs : (rd val from : ℕ) (now : State (arm64 abi))
+      → rd < 31
+      → AtArm64 setting.image (mov64 rd val) from
+      → Runs (mov64 rd val) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (cpu.registers ≡ record (write_xzr true rd (val % 2 ^ 64) now.cpu.registers) {
+          pc = past (mov64 rd val) from;
+        })
+  unfolding mov64
+  mov64_runs rd val from now rd_lt placed at_pc next =
+      let v = val % 2 ^ 64 in
+      let h0 = v % 65536 in
+      let h1 = v / 65536 % 65536 in
+      let h2 = v / 2 ^ 32 % 65536 in
+      let h3 = v / 2 ^ 48 % 65536 in
+      let i0 = emit (mov_wide true movz 0 h0 rd) in
+      let k1 = cond (eqb h1 0) nothing (emit (mov_wide true movk 1 h1 rd)) in
+      let k2 = cond (eqb h2 0) nothing (emit (mov_wide true movk 2 h2 rd)) in
+      let k3 = cond (eqb h3 0) nothing (emit (mov_wide true movk 3 h3 rd)) in
+      let (p0, p123) =
+        split_arm64 i0 (k1 ++ k2 ++ k3) (size_of_emit_mod4 (mov_wide true movz 0 h0 rd)) placed in
+      let (p1, p23) =
+        split_arm64 k1 (k2 ++ k3)
+          (cond_mod4 (eqb h1 0) (emit (mov_wide true movk 1 h1 rd))
+            (size_of_emit_mod4 (mov_wide true movk 1 h1 rd)))
+          p123 in
+      let (p2, p3) =
+        split_arm64 k2 k3
+          (cond_mod4 (eqb h2 0) (emit (mov_wide true movk 2 h2 rd))
+            (size_of_emit_mod4 (mov_wide true movk 2 h2 rd)))
+          p23 in
+      let r0 : Cpu Registers = record now.cpu {
+        registers = record (write_xzr true rd h0 now.cpu.registers) { pc = from + 4 };
+      } in
+      let ok0 : exec_instr (plain_rights (arm64 abi) setting now) (mov_wide true movz 0 h0 rd)
+            now.cpu
+          ≡ some r0 =
+        grind_qf only (at_pc, ends_low_arm64 p0, rd_lt) in
+      emit_runs (mov_wide true movz 0 h0 rd) from now r0 p0 (rt_movz 0 h0 rd) (λ _ f. f) ok0 refl
+        at_pc
+        λ st0 m0 pc0 eq0.
+          let r0_reg : st0.cpu.registers ≡ record (write_xzr true rd h0 now.cpu.registers) {
+            pc = from + 4;
+          } =
+            ap (λ (c : Cpu Registers). c.registers) eq0 in
+          movk_slot_runs rd 16 h1 h0 (past i0 from) st0 rd_lt omega omega (inl refl)
+            (grind_qf only (r0_reg, rd_lt)) p1 pc0
+            λ st1 m1 pc1 (b1, r1).
+              let v1 = h0 + h1 * 2 ^ 16 in
+              let r1' : st1.cpu.registers ≡ record (write_xzr true rd v1 now.cpu.registers) {
+                pc = past k1 (past i0 from);
+              } =
+                grind_qf only (r1, r0_reg, rd_lt, pc1) in
+              movk_slot_runs rd 32 h2 v1 (past k1 (past i0 from)) st1 rd_lt omega omega
+                (inr (inl refl)) (grind_qf only (r1', rd_lt)) p2 pc1
+                λ st2 m2 pc2 (b2, r2).
+                  let v2 = v1 + h2 * 2 ^ 32 in
+                  let r2' : st2.cpu.registers ≡ record (write_xzr true rd v2 now.cpu.registers) {
+                    pc = past k2 (past k1 (past i0 from));
+                  } =
+                    grind_qf only (r2, r1', rd_lt, pc2) in
+                  movk_slot_runs rd 48 h3 v2 (past k2 (past k1 (past i0 from))) st2 rd_lt omega
+                    omega (inr (inr refl)) (grind_qf only (r2', rd_lt)) p3 pc2
+                    λ st3 m3 pc3 (b3, r3).
+                      let end_eq : st3.cpu.registers.pc ≡ past (i0 ++ k1 ++ k2 ++ k3) from =
+                        pc3
+                        ∙ sym (past-join k2 k3 (past k1 (past i0 from)))
+                        ∙ sym (past-join k1 (k2 ++ k3) (past i0 from))
+                        ∙ sym (past-join i0 (k1 ++ k2 ++ k3) from) in
+                      next st3 (same_meta_trans m0 (same_meta_trans m1 (same_meta_trans m2 m3)))
+                        end_eq (b3 ∙ b2 ∙ b1 ∙ ap (λ (c : Cpu Registers). c.bytes) eq0,
+                          grind_qf only (r3, r2', rd_lt, end_eq))
+
+  -- ---- Add/sub immediate & frame address helpers
+
+  pub add_imm_runs : (rd rn offset tmp from : ℕ) (now : State (arm64 abi))
+      → rd < 32
+      → rn < 32
+      → tmp < 31
+      → rn ≢ tmp
+      → (eqb offset 0 && eqb rd rn ≡ false)
+        ⊎ (cond (eqb rn 31) now.cpu.registers.sp (now.cpu.registers.x rn) < 2 ^ 64)
+      → AtArm64 setting.image (add_imm rd rn offset tmp) from
+      → Runs (add_imm rd rn offset tmp) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd tmp
+            (trunc 64 (read_sp now.cpu.registers rn + offset))
+            now.cpu.registers cpu.registers
+  unfolding add_imm
+  add_imm_runs rd rn offset tmp from now rd_lt rn_lt tmp_lt ne_tmp ok_nop placed at_pc next =
+      go1 (ltb offset 4096) refl placed
+    where
+      val : ℕ
+      val = trunc 64 (read_sp now.cpu.registers rn + offset)
+
+      go2 : (b : Bool)
+          → ltb offset 4096 ≡ false
+          → (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) ≡ b
+          → AtArm64 setting.image
+              (elim b [
+                | true ↦ emit (add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+                | false ↦ mov64 tmp offset ++ emit (add_sub_ext true false false tmp uxtx 0 rn rd)
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go2 true h1 hb pl =
+          let instr = add_sub_imm 1 0 0 1 (offset / 4096) rn rd in
+          let imm_lt : offset / 4096 < 4096 = grind_qf only hb in
+          let imm_eq : offset / 4096 * 4096 ≡ offset = grind_qf only hb in
+          let next_cpu : Cpu Registers = record now.cpu {
+            registers = record (write_sp true rd val now.cpu.registers) { pc = from + 4 };
+          } in
+          let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+            grind_qf only (at_pc, ends_low_arm64 pl, rd_lt, rn_lt, imm_lt, imm_eq) in
+          emit_runs instr from now next_cpu pl (rt_add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+            (λ _ f. f) ok refl at_pc
+            λ l m lp le.
+              let code_eq : add_imm rd rn offset tmp ≡ emit instr = rw (h1, hb) refl in
+              next l m (subst (λ x. l.cpu.registers.pc ≡ past x from) (sym code_eq) lp)
+                (ap (λ (c : Cpu Registers). c.bytes) le,
+                  record {
+                    sp = ap (λ (c : Cpu Registers). c.registers.sp) le;
+                    x = λ i _. ap (λ (c : Cpu Registers). c.registers.x i) le;
+                    rd_val = λ r31. grind_qf only (le, r31);
+                    tmp_word = λ h. grind_qf only (le, h, rd_lt);
+                    base = grind_qf only le;
+                  })
+      go2 false h1 h2 pl =
+          let (p_mov, p_add) = split_arm64 _ _ (size_of_mov64_mod4 tmp offset) pl in
+          mov64_runs tmp offset from now tmp_lt p_mov at_pc λ mid m1 mid_pc (bm, rm).
+            let r_rn : read_sp mid.cpu.registers rn ≡ read_sp now.cpu.registers rn =
+              grind_qf only (rm, rn_lt, tmp_lt, ne_tmp) in
+            let r_tmp : read_xzr mid.cpu.registers tmp ≡ offset % 2 ^ 64 =
+              grind_qf only (rm, tmp_lt) in
+            let instr = add_sub_ext true false false tmp uxtx 0 rn rd in
+            let next_cpu : Cpu Registers = record mid.cpu {
+              registers = record (write_sp true rd val mid.cpu.registers) {
+                pc = past (mov64 tmp offset) from + 4;
+              };
+            } in
+            let ok : exec_instr (plain_rights (arm64 abi) setting mid) instr mid.cpu
+                ≡ some next_cpu =
+              grind_qf only (mid_pc, ends_low_arm64 p_add, rd_lt, rn_lt, tmp_lt, r_rn, r_tmp) in
+            emit_runs instr (past (mov64 tmp offset) from) mid next_cpu p_add
+              (rt_add_sub_ext64 false false tmp rn rd) (λ _ f. f) ok refl mid_pc
+              λ l m2 lp le.
+                let code_eq : add_imm rd rn offset tmp ≡ mov64 tmp offset ++ emit instr =
+                  rw (h1, h2) refl in
+                next l (same_meta_trans m1 m2)
+                  (subst (λ x. l.cpu.registers.pc ≡ x)
+                    (sym (
+                      ap (λ c. past c from) code_eq
+                      ∙ past-join (mov64 tmp offset) (emit instr) from))
+                    lp)
+                  (ap (λ (c : Cpu Registers). c.bytes) le ∙ bm,
+                    record {
+                      sp = grind_qf only (le, rm, tmp_lt);
+                      x = λ i ne_i. grind_qf only (le, rm, ne_i, rd_lt, tmp_lt);
+                      rd_val = λ r31. grind_qf only (le, r31);
+                      tmp_word = λ _. grind_qf only (le, rm, rd_lt, tmp_lt);
+                      base = grind_qf only (le, rm);
+                    })
+
+      go1 : (b : Bool)
+          → ltb offset 4096 ≡ b
+          → AtArm64 setting.image
+              (elim b [
+                | true ↦ elim (eqb offset 0 && eqb rd rn) [
+                  | true ↦ nothing
+                  | false ↦ emit (add_sub_imm 1 0 0 0 offset rn rd)
+                ]
+                | false ↦ elim (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) [
+                  | true ↦ emit (add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+                  | false ↦ mov64 tmp offset ++ emit (add_sub_ext true false false tmp uxtx 0 rn rd)
+                ]
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go1 false hf pl = go2 (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) hf refl pl
+      go1 true ht pl =
+          elim (eqb offset 0 && eqb rd rn)
+              as (λ c.
+                (eqb offset 0 && eqb rd rn) ≡ c
+                → AtArm64 setting.image
+                    (elim c [ true ↦ nothing | false ↦ emit (add_sub_imm 1 0 0 0 offset rn rd) ])
+                    from
+                → Reaches (arm64 abi) setting Goal now) [
+                  | true ↦ λ hc _.
+                      let rn_lt64 : cond (eqb rn 31) now.cpu.registers.sp (now.cpu.registers.x rn)
+                          < 2 ^ 64 =
+                        elim ok_nop [ inl bad ↦ absurd (cc only (hc, bad)) | inr ok ↦ ok ] in
+                      let code_eq : add_imm rd rn offset tmp ≡ nothing = rw (ht, hc) refl in
+                      next now same_meta_refl
+                        (subst (λ x. now.cpu.registers.pc ≡ past x from) (sym code_eq)
+                          (omega only (at_pc, size_of-nothing)))
+                        (refl,
+                          record {
+                            sp = grind_qf only (hc, rn_lt, rd_lt, rn_lt64);
+                            x = λ i _. grind_qf only (hc, rn_lt, rd_lt, rn_lt64);
+                            rd_val = λ r31. grind_qf only (hc, rn_lt, r31, rn_lt64);
+                            tmp_word = λ h. h;
+                            base = same_gpr_refl;
+                          })
+                  | false ↦ λ hc pl'.
+                      let instr = add_sub_imm 1 0 0 0 offset rn rd in
+                      let next_cpu : Cpu Registers = record now.cpu {
+                        registers = record (write_sp true rd val now.cpu.registers) {
+                          pc = from + 4;
+                        };
+                      } in
+                      let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu
+                          ≡ some next_cpu =
+                        grind_qf only (at_pc, ends_low_arm64 pl', rd_lt, rn_lt, ht) in
+                      emit_runs instr from now next_cpu pl' (rt_add_sub_imm 1 0 0 0 offset rn rd)
+                        (λ _ f. f) ok refl at_pc
+                        λ l m lp le.
+                          let code_eq : add_imm rd rn offset tmp ≡ emit instr = rw (ht, hc) refl in
+                          next l m (subst (λ x. l.cpu.registers.pc ≡ past x from) (sym code_eq) lp)
+                            (ap (λ (c : Cpu Registers). c.bytes) le,
+                              record {
+                                sp = ap (λ (c : Cpu Registers). c.registers.sp) le;
+                                x = λ i _. ap (λ (c : Cpu Registers). c.registers.x i) le;
+                                rd_val = λ r31. grind_qf only (le, r31);
+                                tmp_word = λ h. grind_qf only (le, h, rd_lt);
+                                base = grind_qf only le;
+                              })
+                ]
+            refl pl
+
+  pub sub_imm_runs : (rd rn offset tmp from : ℕ) (now : State (arm64 abi))
+      → rd < 32
+      → rn < 32
+      → tmp < 31
+      → rn ≢ tmp
+      → (eqb offset 0 && eqb rd rn ≡ false)
+        ⊎ (cond (eqb rn 31) now.cpu.registers.sp (now.cpu.registers.x rn) < 2 ^ 64)
+      → AtArm64 setting.image (sub_imm rd rn offset tmp) from
+      → Runs (sub_imm rd rn offset tmp) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd tmp
+            (trunc 64 (read_sp now.cpu.registers rn + (2 ^ 64 - offset % 2 ^ 64)))
+            now.cpu.registers cpu.registers
+  unfolding sub_imm
+  sub_imm_runs rd rn offset tmp from now rd_lt rn_lt tmp_lt ne_tmp ok_nop placed at_pc next =
+      go1 (ltb offset 4096) refl placed
+    where
+      val : ℕ
+      val = trunc 64 (read_sp now.cpu.registers rn + (2 ^ 64 - offset % 2 ^ 64))
+
+      go2 : (b : Bool)
+          → ltb offset 4096 ≡ false
+          → (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) ≡ b
+          → AtArm64 setting.image
+              (elim b [
+                | true ↦ emit (add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+                | false ↦ mov64 tmp offset ++ emit (add_sub_ext true true false tmp uxtx 0 rn rd)
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go2 true h1 hb pl =
+          let instr = add_sub_imm 1 1 0 1 (offset / 4096) rn rd in
+          let imm_lt : offset / 4096 < 4096 = grind_qf only hb in
+          let imm_eq : offset / 4096 * 4096 ≡ offset = grind_qf only hb in
+          let next_cpu : Cpu Registers = record now.cpu {
+            registers = record (write_sp true rd val now.cpu.registers) { pc = from + 4 };
+          } in
+          let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+            grind_qf only (at_pc, ends_low_arm64 pl, rd_lt, rn_lt, imm_lt, imm_eq) in
+          emit_runs instr from now next_cpu pl (rt_add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+            (λ _ f. f) ok refl at_pc
+            λ l m lp le.
+              let code_eq : sub_imm rd rn offset tmp ≡ emit instr = rw (h1, hb) refl in
+              next l m (subst (λ x. l.cpu.registers.pc ≡ past x from) (sym code_eq) lp)
+                (ap (λ (c : Cpu Registers). c.bytes) le,
+                  record {
+                    sp = ap (λ (c : Cpu Registers). c.registers.sp) le;
+                    x = λ i _. ap (λ (c : Cpu Registers). c.registers.x i) le;
+                    rd_val = λ r31. grind_qf only (le, r31);
+                    tmp_word = λ h. grind_qf only (le, h, rd_lt);
+                    base = grind_qf only le;
+                  })
+      go2 false h1 h2 pl =
+          let (p_mov, p_sub) = split_arm64 _ _ (size_of_mov64_mod4 tmp offset) pl in
+          mov64_runs tmp offset from now tmp_lt p_mov at_pc λ mid m1 mid_pc (bm, rm).
+            let r_rn : read_sp mid.cpu.registers rn ≡ read_sp now.cpu.registers rn =
+              grind_qf only (rm, rn_lt, tmp_lt, ne_tmp) in
+            let r_tmp : read_xzr mid.cpu.registers tmp ≡ offset % 2 ^ 64 =
+              grind_qf only (rm, tmp_lt) in
+            let instr = add_sub_ext true true false tmp uxtx 0 rn rd in
+            let next_cpu : Cpu Registers = record mid.cpu {
+              registers = record (write_sp true rd val mid.cpu.registers) {
+                pc = past (mov64 tmp offset) from + 4;
+              };
+            } in
+            let ok : exec_instr (plain_rights (arm64 abi) setting mid) instr mid.cpu
+                ≡ some next_cpu =
+              grind_qf only (mid_pc, ends_low_arm64 p_sub, rd_lt, rn_lt, tmp_lt, r_rn, r_tmp) in
+            emit_runs instr (past (mov64 tmp offset) from) mid next_cpu p_sub
+              (rt_add_sub_ext64 true false tmp rn rd) (λ _ f. f) ok refl mid_pc
+              λ l m2 lp le.
+                let code_eq : sub_imm rd rn offset tmp ≡ mov64 tmp offset ++ emit instr =
+                  rw (h1, h2) refl in
+                next l (same_meta_trans m1 m2)
+                  (subst (λ x. l.cpu.registers.pc ≡ x)
+                    (sym (
+                      ap (λ c. past c from) code_eq
+                      ∙ past-join (mov64 tmp offset) (emit instr) from))
+                    lp)
+                  (ap (λ (c : Cpu Registers). c.bytes) le ∙ bm,
+                    record {
+                      sp = grind_qf only (le, rm, tmp_lt);
+                      x = λ i ne_i. grind_qf only (le, rm, ne_i, rd_lt, tmp_lt);
+                      rd_val = λ r31. grind_qf only (le, r31);
+                      tmp_word = λ _. grind_qf only (le, rm, rd_lt, tmp_lt);
+                      base = grind_qf only (le, rm);
+                    })
+
+      go1 : (b : Bool)
+          → ltb offset 4096 ≡ b
+          → AtArm64 setting.image
+              (elim b [
+                | true ↦ elim (eqb offset 0 && eqb rd rn) [
+                  | true ↦ nothing
+                  | false ↦ emit (add_sub_imm 1 1 0 0 offset rn rd)
+                ]
+                | false ↦ elim (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) [
+                  | true ↦ emit (add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+                  | false ↦ mov64 tmp offset ++ emit (add_sub_ext true true false tmp uxtx 0 rn rd)
+                ]
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go1 false hf pl = go2 (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) hf refl pl
+      go1 true ht pl =
+          elim (eqb offset 0 && eqb rd rn)
+              as (λ c.
+                (eqb offset 0 && eqb rd rn) ≡ c
+                → AtArm64 setting.image
+                    (elim c [ true ↦ nothing | false ↦ emit (add_sub_imm 1 1 0 0 offset rn rd) ])
+                    from
+                → Reaches (arm64 abi) setting Goal now) [
+                  | true ↦ λ hc _.
+                      let rn_lt64 : cond (eqb rn 31) now.cpu.registers.sp (now.cpu.registers.x rn)
+                          < 2 ^ 64 =
+                        elim ok_nop [ inl bad ↦ absurd (cc only (hc, bad)) | inr ok ↦ ok ] in
+                      let code_eq : sub_imm rd rn offset tmp ≡ nothing = rw (ht, hc) refl in
+                      next now same_meta_refl
+                        (subst (λ x. now.cpu.registers.pc ≡ past x from) (sym code_eq)
+                          (omega only (at_pc, size_of-nothing)))
+                        (refl,
+                          record {
+                            sp = grind_qf only (hc, rn_lt, rd_lt, rn_lt64);
+                            x = λ i _. grind_qf only (hc, rn_lt, rd_lt, rn_lt64);
+                            rd_val = λ r31. grind_qf only (hc, rn_lt, r31, rn_lt64);
+                            tmp_word = λ h. h;
+                            base = same_gpr_refl;
+                          })
+                  | false ↦ λ hc pl'.
+                      let instr = add_sub_imm 1 1 0 0 offset rn rd in
+                      let next_cpu : Cpu Registers = record now.cpu {
+                        registers = record (write_sp true rd val now.cpu.registers) {
+                          pc = from + 4;
+                        };
+                      } in
+                      let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu
+                          ≡ some next_cpu =
+                        grind_qf only (at_pc, ends_low_arm64 pl', rd_lt, rn_lt, ht) in
+                      emit_runs instr from now next_cpu pl' (rt_add_sub_imm 1 1 0 0 offset rn rd)
+                        (λ _ f. f) ok refl at_pc
+                        λ l m lp le.
+                          let code_eq : sub_imm rd rn offset tmp ≡ emit instr = rw (ht, hc) refl in
+                          next l m (subst (λ x. l.cpu.registers.pc ≡ past x from) (sym code_eq) lp)
+                            (ap (λ (c : Cpu Registers). c.bytes) le,
+                              record {
+                                sp = ap (λ (c : Cpu Registers). c.registers.sp) le;
+                                x = λ i _. ap (λ (c : Cpu Registers). c.registers.x i) le;
+                                rd_val = λ r31. grind_qf only (le, r31);
+                                tmp_word = λ h. grind_qf only (le, h, rd_lt);
+                                base = grind_qf only le;
+                              })
+                ]
+            refl pl
+
+  pub lea_below_runs : (base depth rd from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rd < 32
+      → base ≢ scratch0
+      → cond (eqb base 31) now.cpu.registers.sp (now.cpu.registers.x base) < 2 ^ 64
+      → AtArm64 setting.image (lea_below base depth rd) from
+      → Runs (lea_below base depth rd) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd scratch0
+            (trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)))
+            now.cpu.registers cpu.registers
+  lea_below_runs base depth rd from now base_lt rd_lt ne base_lt64 =
+      sub_imm_runs rd base depth scratch0 from now rd_lt base_lt omega ne (inr base_lt64)
+
+  pub lea_above_runs : (base offset rd from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rd < 32
+      → base ≢ scratch0
+      → cond (eqb base 31) now.cpu.registers.sp (now.cpu.registers.x base) < 2 ^ 64
+      → AtArm64 setting.image (lea_above base offset rd) from
+      → Runs (lea_above base offset rd) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd scratch0
+            (trunc 64 (read_sp now.cpu.registers base + offset))
+            now.cpu.registers cpu.registers
+  lea_above_runs base offset rd from now base_lt rd_lt ne base_lt64 =
+      add_imm_runs rd base offset scratch0 from now rd_lt base_lt omega ne (inr base_lt64)
+
+  -- ---- Load / store helpers (`load_at` with `signed = false`, `store_at`, `*_below`, `*_above`)
+
+  write_xzr_load_width : (w : Width) (rd ea : ℕ) (bytes : ℕ → ℕ) (regs : Registers)
+      → rd < 31
+      → write_xzr (eqb (byte_count w) 8) rd (load (byte_count w) ea bytes) regs
+        ≡ write_xzr true rd (load (byte_count w) ea bytes) regs
+  write_xzr_load_width w rd ea bytes regs rd_lt =
+      let val = load (byte_count w) ea bytes in
+      let lt_v : val < 2 ^ 64 = load_lt_2_64 w ea bytes in
+      let lt_32 : eqb (byte_count w) 8 ≡ false → val < 2 ^ 32 = λ ne8.
+        elim w as (λ ww. eqb (byte_count ww) 8 ≡ false → load (byte_count ww) ea bytes < 2 ^ 32) [
+          | Bits8 ↦ λ _. omega only (load-lt 1 ea bytes)
+          | Bits16 ↦ λ _. omega only (load-lt 2 ea bytes)
+          | Bits32 ↦ λ _. omega only (load-lt 4 ea bytes)
+          | Bits64 ↦ λ bad. absurd (cc only bad)
+        ]
+          ne8 in
+      grind_qf only (rd_lt, lt_v, lt_32)
+
+  pub load_at_runs : (w : Width) (base offset rd from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rd < 31
+      → base ≢ scratch0
+      → (base ≡ 31 → now.cpu.registers.sp % 16 ≡ 0)
+      → all_read
+          (plain_rights (arm64 abi) setting now)
+          (trunc 64 (read_sp now.cpu.registers base + offset))
+          (byte_count w)
+        ≡ true
+      → AtArm64 setting.image (load_at w false base offset rd) from
+      → Runs (load_at w false base offset rd) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd scratch0
+            (load (byte_count w) (trunc 64 (read_sp now.cpu.registers base + offset)) now.cpu.bytes)
+            now.cpu.registers cpu.registers
+  unfolding load_at
+  load_at_runs w base offset rd from now base_lt rd_lt ne_s sp_ok r_ok placed at_pc next =
+      go (eqb (offset % byte_count w) 0 && ltb (offset / byte_count w) 4096) refl placed
+    where
+      sz : RattleArm64.Syntax.AtomicSize
+      sz = width_size w
+
+      nb : ℕ
+      nb = byte_count w
+
+      ea : ℕ
+      ea = trunc 64 (read_sp now.cpu.registers base + offset)
+
+      val : ℕ
+      val = load (byte_count w) ea now.cpu.bytes
+
+      go : (b : Bool)
+          → (eqb (offset % nb) 0 && ltb (offset / nb) 4096) ≡ b
+          → AtArm64 setting.image
+              (elim b [
+                | true ↦ emit (load_store sz load_u (unsigned_off (offset / nb)) base rd)
+                | false ↦
+                    add_imm scratch0 base offset scratch0
+                    ++ emit (load_store sz load_u (unsigned_off 0) scratch0 rd)
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go true hb pl =
+          let instr = load_store sz load_u (unsigned_off (offset / nb)) base rd in
+          let ea_eq : trunc 64
+                (read_sp now.cpu.registers base + (offset / nb) * atomic_size_bytes sz)
+              ≡ ea =
+            grind_qf only (hb, atomic_size_bytes_eq w) in
+          let next_cpu : Cpu Registers = record now.cpu {
+            registers = record (write_xzr true rd val now.cpu.registers) { pc = from + 4 };
+          } in
+          let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+            grind_qf only (at_pc, ends_low_arm64 pl, base_lt, rd_lt, sp_ok, ea_eq, r_ok,
+              read_le_eq_load (byte_count w) ea now.cpu.bytes, atomic_size_bytes_eq w,
+              write_xzr_load_width w rd ea now.cpu.bytes now.cpu.registers rd_lt) in
+          emit_runs instr from now next_cpu pl (rt_load_u_uoff sz (offset / nb) base rd) (λ _ f. f)
+            ok refl at_pc
+            λ l m lp le.
+              let code_eq : load_at w false base offset rd ≡ emit instr = rw hb refl in
+              next l m (subst (λ x. l.cpu.registers.pc ≡ past x from) (sym code_eq) lp)
+                (ap (λ (c : Cpu Registers). c.bytes) le,
+                  record {
+                    sp = grind_qf only (le, rd_lt);
+                    x = λ i _. ap (λ (c : Cpu Registers). c.registers.x i) le ∙ grind_qf only rd_lt;
+                    rd_val = λ r31. grind_qf only (le, r31, load_lt_2_64 w ea now.cpu.bytes);
+                    tmp_word = λ h. grind_qf only (le, h, rd_lt, load_lt_2_64 w ea now.cpu.bytes);
+                    base = grind_qf only le;
+                  })
+      go false hb pl =
+          let (p_add, p_ld) = split_arm64 _ _ (size_of_add_imm_mod4 _ base offset _) pl in
+          add_imm_runs scratch0 base offset scratch0 from now omega base_lt omega ne_s
+            (inl (grind_qf only ne_s)) p_add at_pc
+            λ mid m1 mid_pc (bm, rm).
+              let s0_eq : mid.cpu.registers.x scratch0 ≡ ea = rm.rd_val omega in
+              let instr = load_store sz load_u (unsigned_off 0) scratch0 rd in
+              let r_ok' : all_read (plain_rights (arm64 abi) setting mid) ea (byte_count w) ≡ true =
+                subst (λ r. all_read r ea (byte_count w) ≡ true)
+                  (sym (plain_rights_same {setting = setting} m1)) r_ok in
+              let next_cpu : Cpu Registers = record mid.cpu {
+                registers = record (write_xzr true rd val mid.cpu.registers) {
+                  pc = past (add_imm scratch0 base offset scratch0) from + 4;
+                };
+              } in
+              let ok : exec_instr (plain_rights (arm64 abi) setting mid) instr mid.cpu
+                  ≡ some next_cpu =
+                grind_qf only (mid_pc, ends_low_arm64 p_ld, rd_lt, s0_eq, bm, r_ok',
+                  read_le_eq_load (byte_count w) ea now.cpu.bytes, atomic_size_bytes_eq w,
+                  write_xzr_load_width w rd ea now.cpu.bytes mid.cpu.registers rd_lt) in
+              emit_runs instr (past (add_imm scratch0 base offset scratch0) from) mid next_cpu p_ld
+                (rt_load_u_uoff sz 0 scratch0 rd) (λ _ f. f) ok refl mid_pc
+                λ l m2 lp le.
+                  let code_eq : load_at w false base offset rd
+                      ≡ add_imm scratch0 base offset scratch0 ++ emit instr =
+                    rw hb refl in
+                  next l (same_meta_trans m1 m2)
+                    (subst (λ x. l.cpu.registers.pc ≡ x)
+                      (sym (
+                        ap (λ c. past c from) code_eq
+                        ∙ past-join (add_imm scratch0 base offset scratch0) (emit instr) from))
+                      lp)
+                    (ap (λ (c : Cpu Registers). c.bytes) le ∙ bm,
+                      record {
+                        sp = grind_qf only (le, rm.sp, rd_lt);
+                        x = λ i ne_i. grind_qf only (le, rm.x i ne_i, ne_i, rd_lt);
+                        rd_val = λ r31. grind_qf only (le, r31, load_lt_2_64 w ea now.cpu.bytes);
+                        tmp_word = λ h.
+                            grind_qf only
+                              (le, rm.tmp_word h, rd_lt, load_lt_2_64 w ea now.cpu.bytes);
+                        base = same_gpr_trans rm.base (grind_qf only le);
+                      })
+
+  pub store_at_runs : (w : Width) (base offset rs from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rs < 31
+      → base ≢ scratch0
+      → rs ≢ scratch0
+      → (base ≡ 31 → now.cpu.registers.sp % 16 ≡ 0)
+      → all_write
+          (plain_rights (arm64 abi) setting now)
+          (trunc 64 (read_sp now.cpu.registers base + offset))
+          (byte_count w)
+        ≡ true
+      → AtArm64 setting.image (store_at w base offset rs) from
+      → Runs (store_at w base offset rs) from now λ cpu.
+        (cpu.bytes ≡ stored
+            (byte_count w)
+            (trunc 64 (read_sp now.cpu.registers base + offset))
+            (trunc (8 * byte_count w) (now.cpu.registers.x rs))
+            now.cpu.bytes)
+        × (cpu.registers.sp ≡ now.cpu.registers.sp)
+        × ((i : ℕ) → i ≢ scratch0 → cpu.registers.x i ≡ now.cpu.registers.x i)
+        × (now.cpu.registers.x scratch0 < 2 ^ 64 → cpu.registers.x scratch0 < 2 ^ 64)
+        × SameGprBase now.cpu.registers cpu.registers
+  unfolding store_at
+  store_at_runs w base offset rs from now base_lt rs_lt ne_s ne_r sp_ok w_ok placed at_pc next =
+      go (eqb (offset % byte_count w) 0 && ltb (offset / byte_count w) 4096) refl placed
+    where
+      sz : RattleArm64.Syntax.AtomicSize
+      sz = width_size w
+
+      nb : ℕ
+      nb = byte_count w
+
+      ea : ℕ
+      ea = trunc 64 (read_sp now.cpu.registers base + offset)
+
+      new_bytes : ℕ → ℕ
+      new_bytes =
+          stored (byte_count w) ea (trunc (8 * byte_count w) (now.cpu.registers.x rs)) now.cpu.bytes
+
+      go : (b : Bool)
+          → (eqb (offset % nb) 0 && ltb (offset / nb) 4096) ≡ b
+          → AtArm64 setting.image
+              (elim b [
+                | true ↦ emit (load_store sz store_m (unsigned_off (offset / nb)) base rs)
+                | false ↦
+                    add_imm scratch0 base offset scratch0
+                    ++ emit (load_store sz store_m (unsigned_off 0) scratch0 rs)
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go true hb pl =
+          let instr = load_store sz store_m (unsigned_off (offset / nb)) base rs in
+          let ea_eq : trunc 64
+                (read_sp now.cpu.registers base + (offset / nb) * atomic_size_bytes sz)
+              ≡ ea =
+            grind_qf only (hb, atomic_size_bytes_eq w) in
+          let next_cpu : Cpu Registers = record {
+            registers = record now.cpu.registers { pc = from + 4 };
+            bytes = new_bytes;
+          } in
+          let ok : exec_instr (plain_rights (arm64 abi) setting now) instr now.cpu ≡ some next_cpu =
+            grind_qf only (at_pc, ends_low_arm64 pl, base_lt, rs_lt, sp_ok, ea_eq, w_ok,
+              write_le_eq_stored (byte_count w) (trunc (8 * byte_count w) (now.cpu.registers.x rs))
+                ea now.cpu.bytes,
+              atomic_size_bytes_eq w) in
+          emit_runs instr from now next_cpu pl (rt_store_uoff sz (offset / nb) base rs) (λ _ f. f)
+            ok refl at_pc
+            λ l m lp le.
+              let code_eq : store_at w base offset rs ≡ emit instr = rw hb refl in
+              next l m (subst (λ x. l.cpu.registers.pc ≡ past x from) (sym code_eq) lp)
+                (ap (λ (c : Cpu Registers). c.bytes) le,
+                  ap (λ (c : Cpu Registers). c.registers.sp) le,
+                  λ i _. ap (λ (c : Cpu Registers). c.registers.x i) le,
+                  λ h.
+                    subst (λ x. x < 2 ^ 64)
+                      (sym (ap (λ (c : Cpu Registers). c.registers.x scratch0) le)) h,
+                  grind_qf only le)
+      go false hb pl =
+          let (p_add, p_st) = split_arm64 _ _ (size_of_add_imm_mod4 _ base offset _) pl in
+          add_imm_runs scratch0 base offset scratch0 from now omega base_lt omega ne_s
+            (inl (grind_qf only ne_s)) p_add at_pc
+            λ mid m1 mid_pc (bm, rm).
+              let s0_eq : mid.cpu.registers.x scratch0 ≡ ea = rm.rd_val omega in
+              let rs_eq : mid.cpu.registers.x rs ≡ now.cpu.registers.x rs =
+                grind_qf only (rm.x rs ne_r, ne_r) in
+              let instr = load_store sz store_m (unsigned_off 0) scratch0 rs in
+              let w_ok' : all_write (plain_rights (arm64 abi) setting mid) ea (byte_count w)
+                  ≡ true =
+                subst (λ r. all_write r ea (byte_count w) ≡ true)
+                  (sym (plain_rights_same {setting = setting} m1)) w_ok in
+              let next_cpu : Cpu Registers = record {
+                registers = record mid.cpu.registers {
+                  pc = past (add_imm scratch0 base offset scratch0) from + 4;
+                };
+                bytes = new_bytes;
+              } in
+              let ok : exec_instr (plain_rights (arm64 abi) setting mid) instr mid.cpu
+                  ≡ some next_cpu =
+                grind_qf only (mid_pc, ends_low_arm64 p_st, rs_lt, s0_eq, rs_eq, bm, w_ok',
+                  write_le_eq_stored (byte_count w)
+                    (trunc (8 * byte_count w) (now.cpu.registers.x rs)) ea now.cpu.bytes,
+                  atomic_size_bytes_eq w) in
+              emit_runs instr (past (add_imm scratch0 base offset scratch0) from) mid next_cpu p_st
+                (rt_store_uoff sz 0 scratch0 rs) (λ _ f. f) ok refl mid_pc
+                λ l m2 lp le.
+                  let code_eq : store_at w base offset rs
+                      ≡ add_imm scratch0 base offset scratch0 ++ emit instr =
+                    rw hb refl in
+                  next l (same_meta_trans m1 m2)
+                    (subst (λ x. l.cpu.registers.pc ≡ x)
+                      (sym (
+                        ap (λ c. past c from) code_eq
+                        ∙ past-join (add_imm scratch0 base offset scratch0) (emit instr) from))
+                      lp)
+                    (ap (λ (c : Cpu Registers). c.bytes) le, grind_qf only (le, rm.sp),
+                      λ i ne_i. grind_qf only (le, rm.x i ne_i, ne_i),
+                      λ h. grind_qf only (le, rm.tmp_word h),
+                      same_gpr_trans rm.base (grind_qf only le))
+
+  pub load_below_runs : (w : Width) (base depth rd from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rd < 31
+      → base ≢ scratch0
+      → all_read
+          (plain_rights (arm64 abi) setting now)
+          (trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)))
+          (byte_count w)
+        ≡ true
+      → AtArm64 setting.image (load_below w base depth rd) from
+      → Runs (load_below w base depth rd) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd scratch0
+            (load
+              (byte_count w)
+              (trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)))
+              now.cpu.bytes)
+            now.cpu.registers cpu.registers
+  unfolding load_below
+  load_below_runs w base depth rd from now base_lt rd_lt ne_s r_ok placed at_pc next =
+      let (p_sub, p_ld) = split_arm64 _ _ (size_of_sub_imm_mod4 _ base depth _) placed in
+      let ea = trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)) in
+      sub_imm_runs scratch0 base depth scratch0 from now omega base_lt omega ne_s
+        (inl (grind_qf only ne_s)) p_sub at_pc
+        λ mid m1 mid_pc (bm, rm).
+          let s0_eq : mid.cpu.registers.x scratch0 ≡ ea = rm.rd_val omega in
+          let r_ok' : all_read (plain_rights (arm64 abi) setting mid) ea (byte_count w) ≡ true =
+            subst (λ r. all_read r ea (byte_count w) ≡ true)
+              (sym (plain_rights_same {setting = setting} m1)) r_ok in
+          let val = load (byte_count w) ea now.cpu.bytes in
+          let instr = load_store (width_size w) load_u (unsigned_off 0) scratch0 rd in
+          let next_cpu : Cpu Registers = record mid.cpu {
+            registers = record (write_xzr true rd val mid.cpu.registers) {
+              pc = past (sub_imm scratch0 base depth scratch0) from + 4;
+            };
+          } in
+          let ok : exec_instr (plain_rights (arm64 abi) setting mid) instr mid.cpu ≡ some next_cpu =
+            grind_qf only (mid_pc, ends_low_arm64 p_ld, rd_lt, s0_eq, bm, r_ok',
+              read_le_eq_load (byte_count w) ea now.cpu.bytes, atomic_size_bytes_eq w,
+              write_xzr_load_width w rd ea now.cpu.bytes mid.cpu.registers rd_lt) in
+          emit_runs instr (past (sub_imm scratch0 base depth scratch0) from) mid next_cpu p_ld
+            (rt_load_u_uoff (width_size w) 0 scratch0 rd) (λ _ f. f) ok refl mid_pc
+            λ l m2 lp le.
+              next l (same_meta_trans m1 m2)
+                (subst (λ x. l.cpu.registers.pc ≡ x)
+                  (sym (past-join (sub_imm scratch0 base depth scratch0) (emit instr) from)) lp)
+                (ap (λ (c : Cpu Registers). c.bytes) le ∙ bm,
+                  record {
+                    sp = grind_qf only (le, rm.sp, rd_lt);
+                    x = λ i ne_i. grind_qf only (le, rm.x i ne_i, ne_i, rd_lt);
+                    rd_val = λ r31. grind_qf only (le, r31, load_lt_2_64 w ea now.cpu.bytes);
+                    tmp_word = λ h.
+                        grind_qf only (le, rm.tmp_word h, rd_lt, load_lt_2_64 w ea now.cpu.bytes);
+                    base = same_gpr_trans rm.base (grind_qf only le);
+                  })
+
+  pub store_below_runs : (w : Width) (base depth rs from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rs < 31
+      → base ≢ scratch0
+      → rs ≢ scratch0
+      → all_write
+          (plain_rights (arm64 abi) setting now)
+          (trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)))
+          (byte_count w)
+        ≡ true
+      → AtArm64 setting.image (store_below w base depth rs) from
+      → Runs (store_below w base depth rs) from now λ cpu.
+        (cpu.bytes ≡ stored
+            (byte_count w)
+            (trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)))
+            (trunc (8 * byte_count w) (now.cpu.registers.x rs))
+            now.cpu.bytes)
+        × (cpu.registers.sp ≡ now.cpu.registers.sp)
+        × ((i : ℕ) → i ≢ scratch0 → cpu.registers.x i ≡ now.cpu.registers.x i)
+        × (now.cpu.registers.x scratch0 < 2 ^ 64 → cpu.registers.x scratch0 < 2 ^ 64)
+        × SameGprBase now.cpu.registers cpu.registers
+  unfolding store_below
+  store_below_runs w base depth rs from now base_lt rs_lt ne_b ne_r w_ok placed at_pc next =
+      let (p_sub, p_st) = split_arm64 _ _ (size_of_sub_imm_mod4 _ base depth _) placed in
+      let ea = trunc 64 (read_sp now.cpu.registers base + (2 ^ 64 - depth % 2 ^ 64)) in
+      sub_imm_runs scratch0 base depth scratch0 from now omega base_lt omega ne_b
+        (inl (grind_qf only ne_b)) p_sub at_pc
+        λ mid m1 mid_pc (bm, rm).
+          let s0_eq : mid.cpu.registers.x scratch0 ≡ ea = rm.rd_val omega in
+          let rs_eq : mid.cpu.registers.x rs ≡ now.cpu.registers.x rs =
+            grind_qf only (rm.x rs ne_r, ne_r) in
+          let w_ok' : all_write (plain_rights (arm64 abi) setting mid) ea (byte_count w) ≡ true =
+            subst (λ r. all_write r ea (byte_count w) ≡ true)
+              (sym (plain_rights_same {setting = setting} m1)) w_ok in
+          let new_bytes =
+            stored (byte_count w) ea (trunc (8 * byte_count w) (now.cpu.registers.x rs))
+              now.cpu.bytes in
+          let instr = load_store (width_size w) store_m (unsigned_off 0) scratch0 rs in
+          let next_cpu : Cpu Registers = record {
+            registers = record mid.cpu.registers {
+              pc = past (sub_imm scratch0 base depth scratch0) from + 4;
+            };
+            bytes = new_bytes;
+          } in
+          let ok : exec_instr (plain_rights (arm64 abi) setting mid) instr mid.cpu ≡ some next_cpu =
+            grind_qf only (mid_pc, ends_low_arm64 p_st, rs_lt, s0_eq, rs_eq, bm, w_ok',
+              write_le_eq_stored (byte_count w) (trunc (8 * byte_count w) (now.cpu.registers.x rs))
+                ea now.cpu.bytes,
+              atomic_size_bytes_eq w) in
+          emit_runs instr (past (sub_imm scratch0 base depth scratch0) from) mid next_cpu p_st
+            (rt_store_uoff (width_size w) 0 scratch0 rs) (λ _ f. f) ok refl mid_pc
+            λ l m2 lp le.
+              next l (same_meta_trans m1 m2)
+                (subst (λ x. l.cpu.registers.pc ≡ x)
+                  (sym (past-join (sub_imm scratch0 base depth scratch0) (emit instr) from)) lp)
+                (ap (λ (c : Cpu Registers). c.bytes) le, grind_qf only (le, rm.sp),
+                  λ i ne_i. grind_qf only (le, rm.x i ne_i, ne_i),
+                  λ h. grind_qf only (le, rm.tmp_word h), same_gpr_trans rm.base (grind_qf only le))
+
+  pub load_above_runs : (w : Width) (base offset rd from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rd < 31
+      → base ≢ scratch0
+      → (base ≡ 31 → now.cpu.registers.sp % 16 ≡ 0)
+      → all_read
+          (plain_rights (arm64 abi) setting now)
+          (trunc 64 (read_sp now.cpu.registers base + offset))
+          (byte_count w)
+        ≡ true
+      → AtArm64 setting.image (load_above w base offset rd) from
+      → Runs (load_above w base offset rd) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing rd scratch0
+            (load (byte_count w) (trunc 64 (read_sp now.cpu.registers base + offset)) now.cpu.bytes)
+            now.cpu.registers cpu.registers
+  unfolding load_above load_at
+  load_above_runs = load_at_runs
+
+  pub store_above_runs : (w : Width) (base offset rs from : ℕ) (now : State (arm64 abi))
+      → base < 32
+      → rs < 31
+      → base ≢ scratch0
+      → rs ≢ scratch0
+      → (base ≡ 31 → now.cpu.registers.sp % 16 ≡ 0)
+      → all_write
+          (plain_rights (arm64 abi) setting now)
+          (trunc 64 (read_sp now.cpu.registers base + offset))
+          (byte_count w)
+        ≡ true
+      → AtArm64 setting.image (store_above w base offset rs) from
+      → Runs (store_above w base offset rs) from now λ cpu.
+        (cpu.bytes ≡ stored
+            (byte_count w)
+            (trunc 64 (read_sp now.cpu.registers base + offset))
+            (trunc (8 * byte_count w) (now.cpu.registers.x rs))
+            now.cpu.bytes)
+        × (cpu.registers.sp ≡ now.cpu.registers.sp)
+        × ((i : ℕ) → i ≢ scratch0 → cpu.registers.x i ≡ now.cpu.registers.x i)
+        × (now.cpu.registers.x scratch0 < 2 ^ 64 → cpu.registers.x scratch0 < 2 ^ 64)
+        × SameGprBase now.cpu.registers cpu.registers
+  unfolding store_above store_at
+  store_above_runs = store_at_runs
+
+  pub alloc_temporaries_runs : (bytes from : ℕ) (now : State (arm64 abi))
+      → now.cpu.registers.sp < 2 ^ 64
+      → AtArm64 setting.image (alloc_temporaries bytes) from
+      → Runs (alloc_temporaries bytes) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing 31 scratch0
+            (trunc 64 (trunc 64 now.cpu.registers.sp + (2 ^ 64 - bytes % 2 ^ 64)))
+            now.cpu.registers cpu.registers
+  alloc_temporaries_runs bytes from now sp_lt =
+      sub_imm_runs 31 31 bytes scratch0 from now omega omega omega omega (inr sp_lt)
+
+  pub free_temporaries_runs : (bytes from : ℕ) (now : State (arm64 abi))
+      → now.cpu.registers.sp < 2 ^ 64
+      → AtArm64 setting.image (free_temporaries bytes) from
+      → Runs (free_temporaries bytes) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × SetsSpAllowing 31 scratch0
+            (trunc 64 (trunc 64 now.cpu.registers.sp + bytes))
+            now.cpu.registers cpu.registers
+  free_temporaries_runs bytes from now sp_lt =
+      add_imm_runs 31 31 bytes scratch0 from now omega omega omega omega (inr sp_lt)
+
+  -- ---- Branch helpers (`jump`, `jump_if`, `jump_back`)
+
+  pub jump_runs : (distance from : ℕ) (now : State (arm64 abi))
+      → AtArm64 setting.image (jump distance) from
+      → now.cpu.registers.pc ≡ from
+      → ((later : State (arm64 abi))
+          → SameMeta now later
+          → later.cpu.bytes ≡ now.cpu.bytes
+          → later.cpu.registers ≡ record now.cpu.registers { pc = from + jump_size + distance }
+          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal now
+  jump_runs distance from now placed at_pc next =
+      let (aligned, near, _, em) = jump_at distance placed in
+      let imm = (distance + 4) / 4 in
+      let target = target_fwd from distance (omega only (ends_low_arm64 em)) aligned near in
+      let after_cpu : Cpu Registers = record now.cpu {
+        registers = record now.cpu.registers { pc = from + jump_size + distance };
+      } in
+      let ok : exec_instr (plain_rights (arm64 abi) setting now)
+            (branch_imm false (sign_extend 26 64 imm)) now.cpu
+          ≡ some after_cpu =
+        grind_qf only (at_pc, target) in
+      step_det (branch_imm false imm) (branch_imm false (sign_extend 26 64 imm)) from now after_cpu
+        em (rt_branch_imm false imm) (λ _ f. f) ok at_pc
+        (next (after_instruction (arm64 abi) setting now after_cpu) same_meta_after refl refl)
+
+  pub jump_if_runs : (c : Condition) (distance from : ℕ) (now : State (arm64 abi))
+      → c ≢ Condition.al
+      → c ≢ Condition.nv
+      → AtArm64 setting.image (jump_if c distance) from
+      → now.cpu.registers.pc ≡ from
+      → (cond_holds c now.cpu.registers.nzcv ≡ true
+          → (later : State (arm64 abi)) → SameMeta now later
+          → later.cpu.bytes ≡ now.cpu.bytes
+          → later.cpu.registers ≡ record now.cpu.registers { pc = from + jump_if_size + distance }
+          → Reaches (arm64 abi) setting Goal later)
+      → (cond_holds c now.cpu.registers.nzcv ≡ false
+          → (later : State (arm64 abi)) → SameMeta now later
+          → later.cpu.bytes ≡ now.cpu.bytes
+          → later.cpu.registers ≡ record now.cpu.registers { pc = from + jump_if_size }
+          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal now
+  jump_if_runs c distance from now not_al not_nv placed at_pc taken not_taken =
+      let (_, _, _, br_at, j_at) = jump_if_at c distance placed in
+      let inv = invert_cond c in
+      let inv_eq = cond_holds_invert c now.cpu.registers.nzcv not_al not_nv in
+      let skip_t = target_cond_skip from (omega only (ends_low_arm64 placed)) in
+      elim (cond_holds c now.cpu.registers.nzcv)
+          as (λ b. cond_holds c now.cpu.registers.nzcv ≡ b → Reaches (arm64 abi) setting Goal now) [
+            | true ↦ λ ht.
+                let after_br : Cpu Registers = record now.cpu {
+                  registers = record now.cpu.registers { pc = from + 4 };
+                } in
+                let ok : exec_instr (plain_rights (arm64 abi) setting now)
+                      (branch_cond (sign_extend 19 64 2) inv) now.cpu
+                    ≡ some after_br =
+                  grind_qf only (at_pc, ends_low_arm64 br_at, inv_eq, ht) in
+                step_det (branch_cond 2 inv) (branch_cond (sign_extend 19 64 2) inv) from now
+                  after_br br_at (rt_branch_cond 2 inv) (λ _ f. f) ok at_pc
+                  (jump_runs distance (from + 4)
+                    (after_instruction (arm64 abi) setting now after_br) j_at refl
+                    λ l m b_eq r_eq.
+                      let pc_eq : from + 4 + jump_size + distance ≡ from + jump_if_size + distance =
+                        omega only in
+                      taken ht l (same_meta_trans same_meta_after m) b_eq (
+                        subst (λ p. l.cpu.registers ≡ record now.cpu.registers { pc = p }) pc_eq
+                          r_eq))
+            | false ↦ λ hf.
+                let after_br : Cpu Registers = record now.cpu {
+                  registers = record now.cpu.registers { pc = from + 8 };
+                } in
+                let ok : exec_instr (plain_rights (arm64 abi) setting now)
+                      (branch_cond (sign_extend 19 64 2) inv) now.cpu
+                    ≡ some after_br =
+                  grind_qf only (at_pc, ends_low_arm64 br_at, inv_eq, hf, skip_t) in
+                step_det (branch_cond 2 inv) (branch_cond (sign_extend 19 64 2) inv) from now
+                  after_br br_at (rt_branch_cond 2 inv) (λ _ f. f) ok at_pc
+                  (not_taken hf (after_instruction (arm64 abi) setting now after_br) same_meta_after
+                    refl refl)
+          ]
+        refl
+
+  pub jump_back_step : (distance from : ℕ) (now : State (arm64 abi))
+      → distance ≤ from + jump_size
+      → AtArm64 setting.image (jump_back distance) from
+      → now.cpu.registers.pc ≡ from
+      → Reaches (arm64 abi) setting Goal (
+          after_instruction (arm64 abi) setting now (record now.cpu {
+            registers = record now.cpu.registers { pc = from + jump_size - distance };
+          }))
+      → Reaches (arm64 abi) setting Goal now
+  jump_back_step distance from now inside placed at_pc next =
+      let (ge4, aligned, near, _, em) = jump_back_at distance placed in
+      let imm = (2 ^ 64 - (distance - 4) / 4) % 2 ^ 64 in
+      let target =
+        target_back from distance (omega only (ends_low_arm64 em)) ge4 aligned near inside in
+      let after_cpu : Cpu Registers = record now.cpu {
+        registers = record now.cpu.registers { pc = from + jump_size - distance };
+      } in
+      let ok : exec_instr (plain_rights (arm64 abi) setting now)
+            (branch_imm false (sign_extend 26 64 imm)) now.cpu
+          ≡ some after_cpu =
+        grind_qf only (at_pc, target) in
+      step_det (branch_imm false imm) (branch_imm false (sign_extend 26 64 imm)) from now after_cpu
+        em (rt_branch_imm false imm) (λ _ f. f) ok at_pc next
+
+  pub jump_back_runs : (distance from : ℕ) (now : State (arm64 abi))
+      → distance ≤ from + jump_size
+      → AtArm64 setting.image (jump_back distance) from
+      → now.cpu.registers.pc ≡ from
+      → ((later : State (arm64 abi))
+          → SameMeta now later
+          → later.cpu.bytes ≡ now.cpu.bytes
+          → later.cpu.registers ≡ record now.cpu.registers { pc = from + jump_size - distance }
+          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal now
+  jump_back_runs distance from now inside placed at_pc next =
+      jump_back_step distance from now inside placed at_pc (next _ same_meta_after refl refl)

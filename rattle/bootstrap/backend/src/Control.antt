@@ -17,7 +17,7 @@ from RattleLanguage.Syntax use
     AbortKind, Arms, Body, Function, FunctionId, FunctionRef, IntTy, Intrinsic, Operand, Rvalue,
     Statement, Ty, abort, arm, assign, atomic_load, atomic_store, block, call, compare_exchange,
     constant, copy, exit, fence, fetch, int, intrinsic, label, local_types, loop, map_pages,
-    otherwise, remap_pages, return, skip, spawn, swap, switch, system_call, unmap_pages,
+    otherwise, remap_pages, return, skip, spawn, swap, switch, system_call, u32, u64, unmap_pages,
     unreachable, user_abort, wait, wake, with_storage, with_witness, ◌⨾◌
 from RattleLanguage.Types use Concrete, Declarations, scalar
 from RattleLanguage.Value use Callee, is_signed, unsigned_of, width
@@ -34,15 +34,16 @@ use RattleMini.Operands
 use RattleMini.Simple
 from RattleMini.Statements.Atomics use exchange_code, fence_code, fetch_code, load_code, update_code
 from RattleMini.Statements.Calls use
-    Passed, a_number, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
+    Passed, as_word, function_call, go_to, keep_result, or_invalid, prologue, return_code,
     routine_call, stub
 from RattleMini.Statements.Floats use float_code
-from RattleMini.Words use Word, below, binary, choose, is_equal, number, remainder, store, subtract
+from RattleMini.Words use
+    Command, Word, below, binary, choose, is_equal, number, remainder, store, subtract
 from RattleMini.X64 use jump_if_zero
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length, take
 from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 
 -- ---- The frame
@@ -125,6 +126,19 @@ mod _ (context : Context) where
       let needed = body_needs f.body homes.1 in
       plan_with homes.0 homes.1 needed.0 (round_up (needed.0 + 8 * (needed.1 - 6)) 16)
 
+-- The code that sets the pointer, and the depth that the storage reaches.
+unfoldable pub begin_storage :
+    (encode : Command → Code) (context : Context) (plan : Plan) (pointer : ℕ)
+    → Ty
+    → (top : ℕ) → Option (Code × ℕ)
+begin_storage encode context plan pointer ty top = do
+  home ← plan.home pointer
+  own ← concrete context ty
+  bytes ← size context.declarations own
+  align ← alignment context.declarations own
+  let at = storage_at context top bytes align
+  only_if (leb at.0 plan.limit && ltb 0 align) (encode (store Bits64 (below home.depth) at.1), at.0)
+
 abbrev pub trap_for : AbortKind → Item
 trap_for user_abort = routine_item Runtime.Panic
 trap_for _ = routine_item Runtime.Overflow
@@ -159,6 +173,39 @@ integer_type _ = none
 unfoldable pub without_sign : IntTy → Number → Number
 without_sign ty it = elim (is_signed ty) [ true ↦ extended (unsigned_of ty) it | false ↦ it ]
 
+-- Runtime routines use the same words on both targets. In particular, a
+-- two-argument wait passes a false timeout flag and zero nanoseconds.
+unfoldable pub in_words :
+    Context
+    → Plan
+    → (Runtime → List Passed → Home → Code)
+    → Home
+    → Runtime
+    → List Operand
+    → Option Code
+in_words context plan emit home routine operands =
+    bind (traverse (as_word context plan) operands) λ passed. some (emit routine passed home)
+
+mod _ (send : Runtime → List Operand → Option Code)
+    (other : Intrinsic → List Operand → Option Code) where
+  abbrev pub runtime_code : Intrinsic → List Operand → Option Code
+  runtime_code map_pages [ a ] = send Runtime.MapPages [ a ]
+  runtime_code unmap_pages [ a, b ] = send Runtime.UnmapPages [ a, b ]
+  runtime_code remap_pages [ a, b, c ] = send Runtime.RemapPages [ a, b, c ]
+  runtime_code spawn [ a, b, c ] = send Runtime.Spawn [ a, b, c ]
+  runtime_code wait [ a, b ] = send Runtime.Wait [ a, b, constant Ty.bool 0, constant (int u64) 0 ]
+  runtime_code wait [ a, b, c ] = send Runtime.Wait [ a, b, constant Ty.bool 1, c ]
+  runtime_code wake [ a ] = send Runtime.Wake [ a, constant (int u32) (2 ^ 32 - 1) ]
+  runtime_code wake [ a, b ] = send Runtime.Wake [ a, b ]
+  runtime_code (system_call name) operands = send (routine_named name) (take 6 operands)
+  runtime_code map_pages _ = none
+  runtime_code unmap_pages _ = none
+  runtime_code remap_pages _ = none
+  runtime_code spawn _ = none
+  runtime_code wait _ = none
+  runtime_code wake _ = none
+  runtime_code name operands = other name operands
+
 mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) where
   -- An integer's bits, and whether they may need two words.
   unfoldable pub bits_of : Operand → Option (Bool × Number)
@@ -174,33 +221,19 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
   abbrev pub before : (second : Code) (position : ℕ) → ℕ
   before second position = position + size_of second + size_of (jump_over (size_of second))
 
-  unfoldable pub in_words : Runtime → List Operand → (more : List Passed) → Home → Option Code
-  in_words routine operands more home =
-      bind (traverse (as_word context plan) operands)
-        λ passed. some (routine_call context plan places routine (append passed more) home)
+  abbrev pub inline_code : Home → Intrinsic → List Operand → Option Code
+  inline_code home (atomic_load _ ty) [ a ] = load_code context plan ty home a
+  inline_code home (atomic_store _ ty) [ a, b ] = update_code context plan ty home LockedOp.Swap a b
+  inline_code home (swap _ ty) [ a, b ] = update_code context plan ty home LockedOp.Swap a b
+  inline_code home (compare_exchange _ ty) [ a, b, c ] = exchange_code context plan ty home a b c
+  inline_code home (fetch op _ ty) [ a, b ] = fetch_code context plan ty home op a b
+  inline_code home fence [] = some (fence_code ++ keep_result home)
+  inline_code _ _ _ = none
 
   abbrev pub intrinsic_code : Intrinsic → List Operand → Home → (top : ℕ) → Option Code
-  intrinsic_code map_pages [ a ] home _ = in_words Runtime.MapPages [ a ] [] home
-  intrinsic_code unmap_pages [ a, b ] home _ = in_words Runtime.UnmapPages [ a, b ] [] home
-  intrinsic_code remap_pages [ a, b, c ] home _ = in_words Runtime.RemapPages [ a, b, c ] [] home
-  intrinsic_code spawn [ a, b, c ] home _ = in_words Runtime.Spawn [ a, b, c ] [] home
-  intrinsic_code wait [ a, b ] home _ =
-      in_words Runtime.Wait [ a, b ] [ a_number 0, a_number 0 ] home
-  intrinsic_code wait [ a, b, c ] home _ =
-      in_words Runtime.Wait [ a, b, constant Ty.bool 1, c ] [] home
-  intrinsic_code wake [ a ] home _ = in_words Runtime.Wake [ a ] [ a_number (2 ^ 32 - 1) ] home
-  intrinsic_code wake [ a, b ] home _ = in_words Runtime.Wake [ a, b ] [] home
-  intrinsic_code (system_call name) operands home _ =
-      in_words (routine_named name) (take 6 operands) [] home
-  intrinsic_code (atomic_load _ ty) [ a ] home _ = load_code context plan ty home a
-  intrinsic_code (atomic_store _ ty) [ a, b ] home _ =
-      update_code context plan ty home LockedOp.Swap a b
-  intrinsic_code (swap _ ty) [ a, b ] home _ = update_code context plan ty home LockedOp.Swap a b
-  intrinsic_code (compare_exchange _ ty) [ a, b, c ] home _ =
-      exchange_code context plan ty home a b c
-  intrinsic_code (fetch op _ ty) [ a, b ] home _ = fetch_code context plan ty home op a b
-  intrinsic_code fence [] home _ = some (fence_code ++ keep_result home)
-  intrinsic_code _ _ _ _ = none
+  intrinsic_code name operands home _ =
+      runtime_code (in_words context plan (routine_call context plan places) home)
+        (inline_code home) name operands
 
   abbrev pub special : Rvalue → Home → (top : ℕ) → Option Code
   special (intrinsic name operands) home top = intrinsic_code name operands home top
@@ -218,17 +251,6 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     target ← Operands.callee_code context plan places name
     function_call context plan places target arguments home top
 
-  -- The code that sets the pointer, and the depth that the storage reaches.
-  unfoldable pub begin_storage : (pointer : ℕ) → Ty → (top : ℕ) → Option (Code × ℕ)
-  begin_storage pointer ty top = do
-    home ← plan.home pointer
-    own ← concrete context ty
-    bytes ← size context.declarations own
-    align ← alignment context.declarations own
-    let at = storage_at context top bytes align
-    only_if (leb at.0 plan.limit && ltb 0 align)
-        (command_code places (store Bits64 (below home.depth) at.1), at.0)
-
   -- Code is made from the end backward, and every `exit` jumps forward. So a position is the size
   -- of the code after it. `top` is the depth where the frame's free space starts.
   unfoldable mutual
@@ -238,7 +260,7 @@ mod _ (places : Places) (context : Context) (plan : Plan) (result : Concrete) wh
     run_statement (call to name arguments) top _ _ =
         or_invalid (call_statement to name arguments top)
     run_statement (with_storage pointer ty body) top exits position =
-        elim (begin_storage pointer ty top) [
+        elim (begin_storage (command_code places) context plan pointer ty top) [
           | some it ↦ it.0 ++ run_body body it.1 exits position
           | none ↦ invalid
         ]

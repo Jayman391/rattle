@@ -15,9 +15,14 @@ FLAGS = RUSTC_FLAGS + [
     "-Coverflow-checks=on",
     # As in MODULE.bazel, whose flags count only where this module is the root.
     "-Copt-level=3",
-    "-Clink-arg=-fuse-ld=bfd",
-    "-Clink-arg=-Wl,--build-id=sha1",
-]
+] + select({
+    # Apple's linker has neither flag.
+    "@platforms//os:macos": [],
+    "//conditions:default": [
+        "-Clink-arg=-fuse-ld=bfd",
+        "-Clink-arg=-Wl,--build-id=sha1",
+    ],
+})
 
 LIBRARIES = {
     "appendvec": ["//third_party/libc"],

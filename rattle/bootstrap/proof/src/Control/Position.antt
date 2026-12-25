@@ -135,10 +135,10 @@ mod _ {linked : Linked} (this : Activation linked) where
             (position + jump_size)
             λ flow. again (turn_of body) (after_iteration flow) >>= rest
     storage_ends :
-        (here : Position) (ty : Ty) (it : Inside this here.scope ty) (position : ℕ)
+        (here : Position) (ty : Ty) (it : Inside this.context here.scope ty) (position : ℕ)
         (rest : Flow → Computation)
         → Continuation here position rest
-        → Continuation (record here { scope = it.inner }) position (ending this it rest)
+        → Continuation (record here { scope = it.inner }) position (ending this.context it rest)
 
   pub data Invariant : State (the_processor (runner_of this.host)) → Type 0 where
     at_loop : (here : Position) (body : Body) (from position : ℕ) (rest : Flow → Computation)

@@ -1,0 +1,250 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The placement used by MIR comes from the linked definitions and the two
+-- arrays that Darwin puts on the initial stack.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Lemmas.Alignment use aligned-add, aligned_for_less
+from Rattle.link.types use Rodata, Text
+from Rattle.object.specs.Contents use align_of, size_of
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.runtime_theory.specs.Lemmas.Memory.Statics use Each, each_weaken
+from RattleDarwinInputs.Inputs use input_bounds_id
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Static, StaticId
+from RattleLemmas.Proofs.Quantifiers use All-append
+from RattleLemmas.Quantifiers use AllPairs
+from RattleMachine.Statics use Placement, position_of
+from RattleMini.Item use Item, Places, static_item
+from RattleMini.Linker.Directory use Entry, Hints, places
+from RattleMini.Program use has_static, is_among
+from RattleMiniArm64.Directory use end_of_image, offset_of, start_of
+from RattleMiniArm64.Program use define, is_complete, runtime_or_nothing
+from RattleMiniArm64Proof.Linker use
+    Loaded, base, checked, complete, entry, fits, host, of_static, places_fit, static_location
+from RattleMiniProof.Data.Loaded use address_in, is_at_address
+from RattleMiniProof.Data.Statics use StaticValue, are_right, placement, static_value
+from RattleMiniProof.Link.Directory use placed_is_listed
+from RattleMiniProof.Link.Entries use all_entries, entries_in
+from RattleMiniProof.Link.Items use size_in
+from RattleMiniProof.Link.Origins use origin
+from RattleMiniProof.Link.Slots use AllPairs-append, Precedes, contents_at, in_order_append
+from RattleMiniProof.Theorem.Checks use IsKept, each_is_kept, listed
+from native.Bool use eqb
+from native.List use get_or, get_or_irrel
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (link : Loaded) where
+  abbrev program : Program
+  program = (host link).setting.program
+
+  abbrev hints : Hints
+  hints = link.hints
+
+  abbrev known : Places
+  known = places hints
+
+  abbrev runtime : Unit {0} → List Definition
+  runtime = runtime_or_nothing link.source link.ids hints
+
+  abbrev make : Item → ℕ → Option Contents
+  make = define link.source link.ids known
+
+  abbrev pub own : StaticId → Bool
+  own = is_among link.ids
+
+  abbrev pub place : Placement program.declarations.target
+  place = placement program (base link) known (of_static link)
+
+  abbrev slot : StaticId → ℕ → Entry
+  slot id offset = record { item = static_item id; offset = offset }
+
+  abbrev pub contents : StaticId → ℕ → Contents
+  contents id offset = contents_at hints runtime make (slot id offset)
+
+  kept : all (has_static link.source link.ids known) link.ids ≡ true
+  unfolding is_complete
+  kept = grind_qf only (complete link.source link.ids hints link.dest link.pieces link.built)
+
+  pub in_program : (id : StaticId) → own id ≡ true → is_some (position_of id program.statics) ≡ true
+  in_program = listed link.source link.ids known link.ids kept
+
+  -- The runtime owns the input bounds. Each program-defined static has its own initializer.
+  pub record Emitted (item : Static) : Type 0 where
+    pub offset : ℕ
+    pub found : known (static_item item.id) ≡ some offset
+    pub is_own : eqb item.id input_bounds_id ≡ false
+    pub address : of_static link item.id ≡ base link + offset
+    pub value :
+        StaticValue program
+          (base link)
+          known
+          (of_static link)
+          (offset_of hints)
+          item offset
+          (contents item.id offset)
+
+  emitted : (item : Static) → IsKept link.source link.ids known item.id item → Emitted item
+  unfolding define
+  emitted item proof =
+      let id = item.id in
+      let offset = proof.offset in
+      let at = slot id offset in
+      let laid =
+        entry link.source link.ids hints link.dest (checked link) at.item offset proof.is_placed in
+      let named = origin hints runtime make at _ laid.is_fine.is_defined in
+      let address = address_in (base link) known in
+      let mapped = λ (it : Item) (present : is_some (known it) ≡ true).
+        let (n, has, here) = is_at_address (base link) known it present in
+        let low : 0 < base link = grind_qf only link.valid in
+        let bounded : (0 < address it) × (address it < 2 ^ 47) =
+          omega only (here, low, places_fit link it n has) in
+        bounded in
+      let right =
+        are_right program (base link) known (of_static link) (rw link.arm) own mapped in_program
+          (λ _ among _. rw among) id in
+      elim named [
+        | inl taken ↦ absurd (cc only (proof.is_own, taken.0))
+        | inr (_, _, made, same) ↦
+            let (_, _, init) = bind_found (only_if (own id) tt) _ made in
+            let value =
+              static_value program (base link) known (of_static link) (offset_of hints)
+                (λ it n there.
+                  rw (there,
+                    (fits link.source link.ids hints link.dest (checked link) it n there).0))
+                own item offset (contents id offset) right
+                ((rw proof.is_found at init) ∙ ap (λ (d : Definition). some d.contents) same) in
+            record {
+              offset = offset;
+              found = proof.is_placed;
+              is_own = proof.is_own;
+              address = static_location link id offset proof.is_placed;
+              value = value;
+            }
+      ]
+
+  pub statics : Each Emitted program.statics
+  statics =
+      each_weaken _ Emitted emitted program.statics
+        (each_is_kept link.source link.ids known link.ids kept)
+
+  -- The directory lists Rodata first. Mach-O places Text before it.
+  -- All remaining sections are in ascending address order on both sides.
+  abbrev Separate : Entry → Entry → Type 0
+  Separate a b = let before = Precedes hints runtime make in before a b ⊎ before b a
+
+  pub ordered : AllPairs Separate (all_entries hints)
+  ordered =
+      let sections = checked link in
+      let ro = sections.rodata.1.in_order in
+      let text = sections.text.1.in_order in
+      let payload =
+        in_order_append hints runtime make _ _ sections.variables.1.in_order
+          (in_order_append hints runtime make _ _ sections.bss.in_order sections.locals.in_order
+            omega)
+          omega in
+      let others = in_order_append hints runtime make _ _ text payload omega in
+      AllPairs-append Separate (entries_in hints Rodata) _
+        (λ i j default before later. inl (ro.ascend i j default before later))
+        (λ i j default before later. inl (others.ascend i j default before later))
+        λ i e inside.
+          let here = ro.within i e inside in
+          All-append (Separate (get_or (entries_in hints Rodata) i e)) (entries_in hints Text) _
+            (λ j f valid. inr (omega only (here, text.within j f valid)))
+            λ j f valid. inl (omega only (here, payload.within j f valid))
+
+  pub places_differ :
+      (a b : Item) (offset : ℕ) → known a ≡ some offset → known b ≡ some offset → a ≡ b
+  places_differ a b offset first second =
+      let left : Entry = record { item = a; offset = offset } in
+      let right : Entry = record { item = b; offset = offset } in
+      let entries = all_entries hints in
+      let (i, low, is_left) = placed_is_listed hints a offset first in
+      let (j, high, found) = placed_is_listed hints b offset second in
+      let is_right = get_or_irrel entries left right high ∙ found in
+      let order : (i < j) ⊎ (j < i) ⊎ (i ≡ j) = omega in
+      elim order [
+        | inl earlier ↦
+            let apart : Separate left right =
+              rw (is_left, is_right) at (ordered i j left earlier high) in
+            absurd (elim apart [ inl one ↦ omega only one.1 | inr two ↦ omega only two.1 ])
+        | inr (inl later) ↦
+            let apart : Separate right left =
+              rw (is_right, is_left) at (ordered j i left later low) in
+            absurd (elim apart [ inl one ↦ omega only one.1 | inr two ↦ omega only two.1 ])
+        | inr (inr same) ↦
+            ap (λ (at : Entry). at.item)
+              (sym is_left ∙ ap (λ k. get_or entries k left) same ∙ is_right)
+      ]
+
+  pub items_disjoint : (a b : Item) (x y : ℕ)
+      → known a ≡ some x
+      → known b ≡ some y
+      → ¬ (a ≡ b)
+      → (x + size_of (contents_at hints runtime make (record { item = a; offset = x })) ≤ y)
+        ⊎ (y + size_of (contents_at hints runtime make (record { item = b; offset = y })) ≤ x)
+  items_disjoint a b x y first second differ =
+      let left : Entry = record { item = a; offset = x } in
+      let right : Entry = record { item = b; offset = y } in
+      let entries = all_entries hints in
+      let (i, low, is_left) = placed_is_listed hints a x first in
+      let (j, high, found) = placed_is_listed hints b y second in
+      let is_right = get_or_irrel entries left right high ∙ found in
+      let compare : (i < j) ⊎ (j < i) ⊎ (i ≡ j) = omega in
+      let apart : Separate left right = elim compare [
+        | inl earlier ↦ rw (is_left, is_right) at (ordered i j left earlier high)
+        | inr (inl later) ↦
+            let rev : Separate right left =
+              rw (is_right, is_left) at (ordered j i left later low) in
+            elim rev [ inl one ↦ inr one | inr two ↦ inl two ]
+        | inr (inr same) ↦
+            let equal = sym is_left ∙ ap (λ k. get_or entries k left) same ∙ is_right in
+            absurd (differ (ap (λ (at : Entry). at.item) equal))
+      ] in
+      elim apart [ inl one ↦ inl one.0 | inr two ↦ inr two.0 ]
+
+  pub disjoint : (a b x y : ℕ)
+      → known (static_item a) ≡ some x
+      → known (static_item b) ≡ some y
+      → ¬ (a ≡ b)
+      → (x + size_of (contents a x) ≤ y) ⊎ (y + size_of (contents b y) ≤ x)
+  disjoint a b x y first second differ =
+      items_disjoint (static_item a) (static_item b) x y first second λ eq. differ (cc only eq)
+
+  pub in_image : (id offset : ℕ)
+      → known (static_item id) ≡ some offset
+      → let payload = contents id offset in
+        (darwin_page_size ≤ base link + offset)
+        × (base link + offset + size_of payload + darwin_page_size ≤ 2 ^ 47)
+        × ((base link + offset) % align_of payload ≡ 0)
+        × ((base link + offset + size_of payload ≤ (host link).setting.stack.start)
+            ⊎ (link.launch.stack_top ≤ base link + offset))
+  in_image id offset there =
+      let laid =
+        entry link.source link.ids hints link.dest (checked link) (static_item id) offset there in
+      let (positive, divides, small, aligned, _) = laid.is_fine.is_aligned in
+      let align = align_of (contents id offset) in
+      let limit = end_of_image hints.sizes in
+      let bounds : (darwin_page_size ≤ base link)
+          × (base link + limit + darwin_page_size ≤ 2 ^ 47)
+          × ((base link + limit ≤ (host link).setting.stack.start)
+              ⊎ (link.launch.stack_top ≤ base link))
+          × (base link % darwin_page_size ≡ 0) =
+        grind_qf only link.valid in
+      let upper : start_of hints.sizes laid.section + size_in hints laid.section ≤ limit =
+        grind_qf only in
+      (omega only bounds, omega only (bounds, laid.is_within, upper),
+        aligned-add (base link) offset align
+          (aligned_for_less (base link) align darwin_page_size (positive, divides) (omega, refl)
+            small bounds.3)
+          aligned,
+        omega only (bounds, laid.is_within, upper))

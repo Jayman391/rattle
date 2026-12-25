@@ -1,0 +1,460 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The guard and the overflow stub run before a function can use its frame.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleArm64.Decode use decode, encode
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use MayRun, Registers, exec_instr, fetch_word, write_xzr
+from RattleArm64.Syntax use
+    Instr, add_sub_ext, add_sub_imm, add_sub_shift, adr, br, branch_cond, branch_reg, brk, mov_wide,
+    movz, trap, udf
+from RattleArm64.Words use Condition, lsl, sub_with_borrow, uxtx
+from RattleBehavior.Behavior use overflowed, panicked
+from RattleDarwinProcess.Process use DarwinProcess, DarwinStep, advancing, fetch_exec_word, ready
+from RattleFunction.Processor use Cpu, Image, Rights, overflow, panic
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use IsAt, Reaches, State, after_instruction, plain_rights
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use Callee
+from RattleMemory.Memory use ThreadId
+from RattleMini.Code use is_valid, mention, size_of, ◌++◌
+from RattleMini.Frames use Plan, temporary_bytes
+from RattleMini.Item use Places, function_item, routine_item
+from RattleMini.Statements.Calls use or_invalid
+from RattleMiniArm64.A64 use r_limit, r_sp
+from RattleMiniArm64.Code use emit, mov64, mov64_fixed, scratch0, scratch1, sub_imm
+from RattleMiniArm64.Control use compiled, function_code, or_stub
+from RattleMiniArm64.Statements.Calls use
+    image_base_at, open_frame, overflow_delta, overflow_jump, prologue, stack_guard, stub
+from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.A64.State use WordsWellFormed, wf_after_set_gpr
+from RattleMiniArm64Proof.Decode use rt_add_sub_ext64, rt_add_sub_imm, rt_add_sub_shift64, rt_movz
+from RattleMiniArm64Proof.Host use Host, mini_abi
+from RattleMiniArm64Proof.Invariant use compiled_body
+from RattleMiniArm64Proof.Linker use
+    Loaded, Present, base, core, function_placed, host, image, loaded_at, runtime_linked
+from RattleMiniArm64Proof.Placed use
+    AtArm64, emit_at, ends_low_arm64, first_arm64, moved_arm64, size_of_emit_mod4,
+    size_of_emit_valid, size_of_join_mod4, size_of_mention, size_of_mov64_fixed,
+    size_of_sub_imm_mod4, split_arm64, valid_code
+from RattleMiniArm64Proof.Step use
+    Runs, SameMeta, checked_opcode, emit_runs, mov64_fixed_runs, same_meta_trans, step_det,
+    sub_imm_runs
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-join
+from native.Bool use eqb, ltb
+from std.Bool use false, true, ◌&&◌
+from std.Logic use inl, ◌≢◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub image_aligned : (offset : ℕ) → size_of (image_base_at scratch1 scratch0 offset) % 4 ≡ 0
+unfolding image_base_at
+image_aligned _ =
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+      (size_of_join_mod4 _ _ (size_of_mov64_fixed_mod4 _ _) (size_of_emit_mod4 _))
+
+stub_aligned : (places : Places) (start : ℕ) → size_of (stub places start) % 4 ≡ 0
+unfolding stub
+stub_aligned places start = size_of_join_mod4 _ _ (omega only (size_of_mention _)) (aligned _)
+  where
+    aligned : (found : Option ℕ)
+        → size_of (or_invalid (bind found λ target. some (overflow_jump start target))) % 4 ≡ 0
+    aligned none = refl
+    aligned (some _) = size_of_join_mod4 _ _ (image_aligned _) (size_of_emit_mod4 _)
+
+pub guard_aligned :
+    (places : Places) (plan : Plan) (start : ℕ) → size_of (stack_guard places plan start) % 4 ≡ 0
+unfolding stack_guard
+guard_aligned _ _ _ = size_of_join_mod4 _ _ (size_of_sub_imm_mod4 _ _ _ _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+        size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+          (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (stub_aligned _ _)))))
+
+mod _ {image : Image} {places : Places} {pc : ℕ} where
+  stub_target : (start : ℕ)
+      → AtArm64 image (stub places start) pc
+      → (target : ℕ) × (places (routine_item Runtime.Overflow) ≡ some target)
+        × AtArm64 image (overflow_jump start target) pc
+        × (size_of (stub places start) ≡ 28)
+  unfolding stub image_base_at
+  stub_target start placed =
+      let item = routine_item Runtime.Overflow in
+      let (_, rest) = split_arm64 (mention item) _ (omega only (size_of_mention item)) placed in
+      let (code, found, at) = valid_code _ rest in
+      let (target, located, same) = bind_found (places item) _ found in
+      let eq = some-injective (overflow_jump start target) code same in
+      let dest : AtArm64 image (overflow_jump start target) pc =
+        moved_arm64 (omega only (size_of_mention item))
+          (subst⁻¹ (λ c. AtArm64 image c (past (mention item) pc)) eq at) in
+      let (base, jump) = split_arm64 _ _ (image_aligned _) dest in
+      let (get, more) = split_arm64 _ _ (size_of_emit_mod4 _) base in
+      let (mov, sub) = split_arm64 _ _ (size_of_mov64_fixed_mod4 _ _) more in
+      let bytes : size_of (overflow_jump start target) ≡ 28 =
+        size_of-join _ _
+        ∙ omega only
+            (size_of-join (emit (adr false 0 scratch1)) (
+                mov64_fixed scratch0 (overflow_delta start target)
+                ++ emit (add_sub_shift true true false lsl scratch0 0 scratch1 scratch1)),
+              size_of-join (mov64_fixed scratch0 (overflow_delta start target))
+                (emit (add_sub_shift true true false lsl scratch0 0 scratch1 scratch1)),
+              size_of_emit_valid _ get.placed.is_valid, size_of_mov64_fixed _ _ mov.placed.is_valid,
+              size_of_emit_valid _ sub.placed.is_valid,
+              size_of_emit_valid _ jump.placed.is_valid) in
+      (target, located, dest,
+        size_of-join _ _
+          ∙ ap (λ c. size_of (mention item) + size_of c) (ap or_invalid found ∙ sym eq)
+          ∙ omega only (size_of_mention item, bytes))
+
+-- The first instruction is independent of memory permissions. Large
+-- frames start by loading the size. An overflow stub starts with ADR.
+mod _ (image : Image) (rights : Rights) (before : Cpu Registers) where
+  first : (instr : Instr)
+      → AtArm64 image (emit instr) before.registers.pc
+      → ((word : ℕ) → encode instr ≡ some word → (word < 2 ^ 32) × (decode word ≡ some instr))
+      → is_some (exec_instr rights instr before) ≡ true
+      → MayRun image rights before
+  first instr code round_trip runs =
+      let (w, fetched, decoded) = checked_opcode instr instr code round_trip in
+      record { word = w; instr = instr; fetched = fetched; decoded = decoded; runs = runs }
+
+  subtract : (n : ℕ)
+      → AtArm64 image (sub_imm scratch0 r_sp n scratch1) before.registers.pc
+      → MayRun image rights before
+  unfolding sub_imm mov64
+  subtract n placed =
+      by_test (ltb n 4096)
+        (λ small.
+          let emits : eqb n 0 && eqb scratch0 r_sp ≡ false = grind_qf only in
+          first (add_sub_imm 1 1 0 0 n r_sp scratch0) (rw (small, emits) at placed)
+            (rt_add_sub_imm 1 1 0 0 n r_sp scratch0) refl)
+        λ large.
+          by_test (ltb n (4096 * 4096) && eqb (n % 4096) 0)
+            (λ pages.
+              first (add_sub_imm 1 1 0 1 (n / 4096) r_sp scratch0) (rw (large, pages) at placed)
+                (rt_add_sub_imm 1 1 0 1 (n / 4096) r_sp scratch0) refl)
+            λ full.
+              let part = n % 2 ^ 64 % 65536 in
+              let mov = first_arm64 (first_arm64 (rw (large, full) at placed)) in
+              first (mov_wide true movz 0 part scratch1) mov (rt_movz 0 part scratch1) refl
+
+pub can_enter :
+    (link : Loaded) (callee : Callee) (offset : ℕ) (rights : Rights) (before : Cpu Registers)
+    → (host link).places (function_item callee) ≡ some offset
+    → before.registers.pc ≡ base link + offset
+    → MayRun (image link) rights before
+unfolding function_code or_stub prologue open_frame stack_guard image_base_at
+can_enter link callee offset rights before found pc =
+    let h = host link in
+    let program = h.setting.program in
+    let code = compiled program.declarations h.places (program.functions callee.id) callee offset in
+    let placed = function_placed link callee offset found in
+    by_test (is_valid code)
+      (λ valid.
+        let (prepared, _, body) = compiled_body h callee offset (rw valid at placed) in
+        let guard = first_arm64 (first_arm64 (first_arm64 body)) in
+        subtract (image link) rights before (16 + prepared.plan.size + temporary_bytes)
+          (moved_arm64 (sym pc) (first_arm64 guard)))
+      λ invalid.
+        let (_, _, jump, _) = stub_target offset (rw invalid at placed) in
+        first (image link) rights before (adr false 0 scratch1)
+          (moved_arm64 (sym pc) (first_arm64 (first_arm64 jump)))
+          (λ w encoded. rw (← some-injective _ w encoded) (omega, refl)) refl
+
+-- Image-base recovery and the overflow transfer both subtract a fixed delta from PC.
+pub record Addressed (source target : Cpu Registers) (address : ℕ) : Type 0 where
+  pub there : target.registers.x scratch1 ≡ address
+  pub bytes : target.bytes ≡ source.bytes
+  pub words : WordsWellFormed source.registers → WordsWellFormed target.registers
+  pub sp : target.registers.sp ≡ source.registers.sp
+  pub x : (i : ℕ) → i ≢ scratch0 → i ≢ scratch1 → target.registers.x i ≡ source.registers.x i
+  pub v : target.registers.v ≡ source.registers.v
+  pub tp : target.registers.tpidrro ≡ source.registers.tpidrro
+
+pub record Guarded (plan : Plan) (entry s : Cpu Registers) : Type 0 where
+  pub words : WordsWellFormed s.registers
+  pub bytes : s.bytes ≡ entry.bytes
+  pub sp : s.registers.sp ≡ entry.registers.sp
+  pub new_sp : s.registers.x scratch0 ≡ entry.registers.sp - 16 - plan.size - temporary_bytes
+  pub x : (i : ℕ) → i ≢ scratch0 → i ≢ scratch1 → s.registers.x i ≡ entry.registers.x i
+  pub v : s.registers.v ≡ entry.registers.v
+  pub tp : s.registers.tpidrro ≡ entry.registers.tpidrro
+
+mod _ {image_base : ℕ} (host : Host image_base) where
+  abbrev cpu : RattleFunction.Processor.Processor
+  cpu = arm64 (mini_abi image_base host.places)
+
+  pub relative_address : {goal : State cpu → Type 0} (offset pc address : ℕ) (cur : State cpu)
+      → (pc + (2 ^ 64 - offset % 2 ^ 64)) % 2 ^ 64 ≡ address
+      → AtArm64 host.setting.image (image_base_at scratch1 scratch0 offset) pc
+      → Runs {setting = host.setting} {Goal = goal}
+          (image_base_at scratch1 scratch0 offset)
+          pc cur
+          λ t. Addressed cur.cpu t address
+  unfolding image_base_at
+  relative_address offset pc address cur here placed at_pc next =
+      let get_pc = adr false 0 scratch1 in
+      let sub = add_sub_shift true true false lsl scratch0 0 scratch1 scratch1 in
+      let (p1, rest) = split_arm64 (emit get_pc) _ (size_of_emit_mod4 _) placed in
+      let (p2, p3) =
+        split_arm64 (mov64_fixed scratch0 offset) _ (size_of_mov64_fixed_mod4 _ _) rest in
+      let low = ends_low_arm64 p1 in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_xzr true scratch1 pc cur.cpu.registers) { pc = pc + 4 };
+      } in
+      let ok1 : exec_instr (plain_rights cpu host.setting cur) get_pc cur.cpu ≡ some c1 =
+        grind_qf only (at_pc, low, size_of_emit_valid _ p1.placed.is_valid) in
+      emit_runs get_pc pc cur c1 p1 (λ w enc. rw (← some-injective _ w enc) (omega, refl))
+        (λ _ f. f) ok1 refl at_pc
+        λ st1 m1 pc1 eq1. mov64_fixed_runs scratch0 offset _ st1 omega p2 pc1 λ st2 m2 pc2 (b2, r2).
+          let after = past (mov64_fixed scratch0 offset) (past (emit get_pc) pc) in
+          let c3 : Cpu Registers = record st2.cpu {
+            registers = record (write_xzr true scratch1 address st2.cpu.registers) {
+              pc = after + 4;
+            };
+          } in
+          let ok3 : exec_instr (plain_rights cpu host.setting st2) sub st2.cpu ≡ some c3 =
+            grind_qf only (pc2, r2, eq1, low, here, ends_low_arm64 p3,
+              size_of_emit_valid _ p3.placed.is_valid) in
+          emit_runs sub after st2 c3 p3 (rt_add_sub_shift64 true false scratch0 scratch1 scratch1)
+            (λ _ f. f) ok3 refl pc2
+            λ st3 m3 pc3 eq3.
+              let bytes : st3.cpu.bytes ≡ cur.cpu.bytes =
+                ap (λ (c : Cpu Registers). c.bytes) eq3
+                ∙ b2
+                ∙ ap (λ (c : Cpu Registers). c.bytes) eq1 in
+              next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                (pc3 ∙ sym (past-join _ _ pc ∙ past-join _ _ _))
+                (record {
+                  there = grind_qf only (eq3, here);
+                  bytes = bytes;
+                  words = λ wf. (λ i lt. grind_qf only (eq3, r2, eq1, wf.0 i lt),
+                      grind_qf only (eq3, r2, eq1, wf.1));
+                  sp = grind_qf only (eq3, r2, eq1);
+                  x = λ i ne0 ne1. grind_qf only (eq3, r2, eq1, ne0, ne1);
+                  v = grind_qf only (eq3, r2, eq1);
+                  tp = grind_qf only (eq3, r2, eq1);
+                })
+
+  abbrev pub OverflowLinked : Type 0
+  OverflowLinked =
+      (target : ℕ)
+      → host.places (routine_item Runtime.Overflow) ≡ some target
+      → host.setting.image.entry overflow ≡ some (image_base + target)
+
+  pub stub_runs : {goal : State cpu → Type 0} (start pc : ℕ) (cur : State cpu)
+      → pc ≡ image_base + start
+      → OverflowLinked
+      → AtArm64 host.setting.image (stub host.places start) pc
+      → cur.cpu.registers.pc ≡ pc
+      → ((last : State cpu)
+          → last.thread ≡ cur.thread
+          → IsAt cpu host.setting overflow last
+          → Reaches cpu host.setting goal last)
+      → Reaches cpu host.setting goal cur
+  stub_runs start pc cur here linked code at_pc next =
+      let (target, located, placed, _) = stub_target start code in
+      let bounded = host.places_fit _ _ located in
+      let (base, jump) = split_arm64 _ _ (image_aligned _) placed in
+      let address = image_base + target in
+      let distance = overflow_delta start target in
+      relative_address distance pc address cur (omega only (here, bounded, ends_low_arm64 code))
+        base at_pc
+        λ mid meta pc_mid ready.
+          let branch = branch_reg br scratch1 in
+          let after : Cpu Registers = record mid.cpu { registers.pc = address } in
+          let ok : exec_instr (plain_rights cpu host.setting mid) branch mid.cpu ≡ some after =
+            grind_qf only (ready.there, bounded) in
+          step_det branch branch _ mid after jump
+            (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (λ _ f. f) ok pc_mid
+            (next (after_instruction cpu host.setting mid after) meta.thread
+              (linked target located))
+
+  pub guard_runs :
+      {goal : State cpu → Type 0} (plan : Plan) (offset : ℕ) (cur : State cpu)
+      (initial : Cpu Registers)
+      → cur.cpu ≡ initial
+      → WordsWellFormed initial.registers
+      → plan.size < 2 ^ 30
+      → AtArm64 host.setting.image (stack_guard host.places plan offset) (image_base + offset)
+      → cur.cpu.registers.pc ≡ image_base + offset
+      → let need = initial.registers.x r_limit + 16 + plan.size + temporary_bytes in
+        (initial.registers.sp < need
+          → (start : ℕ) (later : State cpu) → later.thread ≡ cur.thread
+          → later.cpu.registers.pc ≡ image_base + start
+          → AtArm64 host.setting.image (stub host.places start) (image_base + start)
+          → Reaches cpu host.setting goal later)
+        → (need ≤ initial.registers.sp
+            → (later : State cpu) → SameMeta cur later
+            → later.cpu.registers.pc ≡ past
+                (stack_guard host.places plan offset)
+                (image_base + offset)
+            → Guarded plan initial later.cpu
+            → Reaches cpu host.setting goal later)
+        → Reaches cpu host.setting goal cur
+  unfolding stack_guard
+  guard_runs {goal} plan offset cur initial start wf bounded placed at_pc fail next =
+      let entry = initial.registers in
+      let pc = image_base + offset in
+      let need = 16 + plan.size + temporary_bytes in
+      let lower = sub_imm scratch0 r_sp need scratch1 in
+      let wrap = add_sub_ext true true true scratch0 uxtx 0 r_sp 31 in
+      let wrap_branch = branch_cond 3 Condition.cc in
+      let test = add_sub_shift true true true lsl r_limit 0 scratch0 31 in
+      let proceed = branch_cond 8 Condition.cs in
+      let (p0, rest) = split_arm64 lower _ (size_of_sub_imm_mod4 _ _ _ _) placed in
+      let (p1, r1) = split_arm64 (emit wrap) _ (size_of_emit_mod4 _) rest in
+      let (p2, r2) = split_arm64 (emit wrap_branch) _ (size_of_emit_mod4 _) r1 in
+      let (p3, r3) = split_arm64 (emit test) _ (size_of_emit_mod4 _) r2 in
+      let (p4, stop) = split_arm64 (emit proceed) _ (size_of_emit_mod4 _) r3 in
+      let a1 = past lower pc in
+      let a2 = past (emit wrap) a1 in
+      let a3 = past (emit wrap_branch) a2 in
+      let a4 = past (emit test) a3 in
+      let bad = offset + size_of lower + 16 in
+      let stop_pc = past (emit proceed) a4 in
+      let end_pc = past (stub host.places bad) stop_pc in
+      let sz1 = size_of_emit_valid _ p1.placed.is_valid in
+      let sz2 = size_of_emit_valid _ p2.placed.is_valid in
+      let sz3 = size_of_emit_valid _ p3.placed.is_valid in
+      let sz4 = size_of_emit_valid _ p4.placed.is_valid in
+      let stub_size = (stub_target bad stop).3 in
+      let located : stop_pc ≡ image_base + bad = omega only (sz1, sz2, sz3, sz4) in
+      let ends : past (stack_guard host.places plan offset) pc ≡ end_pc =
+        past-join _ _ pc ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _ ∙ past-join _ _ _ in
+      sub_imm_runs scratch0 r_sp need scratch1 pc cur omega omega omega omega (inl (grind_qf only))
+        p0 at_pc
+        λ now meta p (b, regs).
+          let x = now.cpu.registers in
+          let sp : x.sp ≡ entry.sp = grind_qf only (regs.sp, start) in
+          let lowered : x.x scratch0 ≡ (entry.sp + (2 ^ 64 - need)) % 2 ^ 64 =
+            grind_qf only (regs.rd_val omega, start, bounded, wf.1) in
+          let preserved : (i : ℕ) → i ≢ scratch0 → i ≢ scratch1 → x.x i ≡ entry.x i =
+            λ i ne0 ne1. grind_qf only (regs.x i ne1, ne0, start) in
+          let limit = preserved r_limit omega omega in
+          let (_, compared) = sub_with_borrow 64 x.sp (x.x scratch0) true in
+          let c1 : Cpu Registers = record now.cpu {
+            registers = record x { pc = a2; nzcv = compared };
+          } in
+          let st1 = after_instruction cpu host.setting now c1 in
+          let ok1 : exec_instr (plain_rights cpu host.setting now) wrap now.cpu ≡ some c1 =
+            grind_qf only (p, ends_low_arm64 p1, sz1) in
+          step_det wrap wrap a1 now c1 p1 (rt_add_sub_ext64 true true scratch0 r_sp 31) (λ _ f. f)
+            ok1 p
+            (by_test (ltb entry.sp need)
+              (λ underflow.
+                let c2 : Cpu Registers = record c1 { registers.pc = stop_pc } in
+                let ok2 : exec_instr (plain_rights cpu host.setting st1) wrap_branch c1 ≡ some c2 =
+                  grind_qf only
+                    (sp, lowered, bounded, underflow, wf.1, sz2, sz3, sz4, ends_low_arm64 stop) in
+                step_det wrap_branch wrap_branch a2 st1 c2 p2
+                  (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (λ _ f. f) ok2 refl
+                  (fail (grind_qf only underflow) bad (after_instruction cpu host.setting st1 c2)
+                    meta.thread located (moved_arm64 located stop)))
+              λ fits.
+                let base : x.x scratch0 ≡ entry.sp - 16 - plan.size - temporary_bytes =
+                  grind_qf only (lowered, fits, bounded, wf.1) in
+                let c2 : Cpu Registers = record c1 { registers.pc = a3 } in
+                let (_, checked) = sub_with_borrow 64 (x.x scratch0) (x.x r_limit) true in
+                let c3 : Cpu Registers = record c2 {
+                  registers = record x { pc = a4; nzcv = checked };
+                } in
+                let st2 = after_instruction cpu host.setting st1 c2 in
+                let st3 = after_instruction cpu host.setting st2 c3 in
+                let ok2 : exec_instr (plain_rights cpu host.setting st1) wrap_branch c1 ≡ some c2 =
+                  grind_qf only (sp, base, wf.1, ends_low_arm64 p2, sz2) in
+                let ok3 : exec_instr (plain_rights cpu host.setting st2) test c2 ≡ some c3 =
+                  grind_qf only (ends_low_arm64 p3, sz3) in
+                step_det wrap_branch wrap_branch a2 st1 c2 p2
+                  (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (λ _ f. f) ok2 refl
+                  (step_det test test a3 st2 c3 p3
+                    (rt_add_sub_shift64 true true r_limit scratch0 31) (λ _ f. f) ok3 refl
+                    (by_test (ltb (x.x scratch0) (x.x r_limit))
+                      (λ short.
+                        let c4 : Cpu Registers = record c3 { registers.pc = stop_pc } in
+                        let ok4 : exec_instr (plain_rights cpu host.setting st3) proceed c3
+                            ≡ some c4 =
+                          grind_qf only (short, limit, base, wf.1, wf.0 r_limit omega, sz4,
+                            ends_low_arm64 p4) in
+                        step_det proceed proceed a4 st3 c4 p4
+                          (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (λ _ f. f) ok4 refl
+                          (fail (grind_qf only (base, limit, short)) bad
+                            (after_instruction cpu host.setting st3 c4) meta.thread located
+                            (moved_arm64 located stop)))
+                      λ enough.
+                        let c4 : Cpu Registers = record c3 { registers.pc = end_pc } in
+                        let st4 = after_instruction cpu host.setting st3 c4 in
+                        let ok4 : exec_instr (plain_rights cpu host.setting st3) proceed c3
+                            ≡ some c4 =
+                          grind_qf only (base, limit, enough, wf.1, wf.0 r_limit omega,
+                            ends_low_arm64 stop, sz4, stub_size) in
+                        let words =
+                          wf_after_set_gpr {r = scratch1} {val = x.x scratch1}
+                            {s = cur.cpu.registers} {t = x}
+                            (regs.tmp_word (rw start (wf.0 scratch1 omega))) (rw start wf) refl
+                            (λ i ne1 ne0. regs.x i ne1 ∙ grind_qf only ne0)
+                            (λ _. omega only (base, wf.1)) regs.sp in
+                        step_det proceed proceed a4 st3 c4 p4
+                          (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (λ _ f. f) ok4 refl
+                          (next (grind_qf only (enough, fits, base, limit)) st4
+                            (record {
+                              thread = meta.thread;
+                              memory = meta.memory;
+                              frames = meta.frames;
+                              touched = meta.touched;
+                              steps = meta.steps;
+                              tables = meta.tables;
+                            })
+                            (sym ends)
+                            (record {
+                              words = words;
+                              bytes = b ∙ ap (λ (s : Cpu Registers). s.bytes) start;
+                              sp = sp;
+                              new_sp = base;
+                              x = preserved;
+                              v = regs.base.v ∙ ap (λ (s : Cpu Registers). s.registers.v) start;
+                              tp =
+                                  regs.base.tpidrro
+                                  ∙ ap (λ (s : Cpu Registers). s.registers.tpidrro) start;
+                            })))))
+
+-- The linked traps use the same instruction fetch as ordinary code.
+mod _ (link : Loaded) (process : DarwinProcess) (tid : ThreadId) (regs : Registers)
+    (live : process.ended ≡ none) (running : process.tasks tid ≡ ready regs)
+    (fetch : (w : ℕ)
+      → fetch_word (image link) regs.pc ≡ some w
+      → (process.loaded.table.resolve regs.pc ≡ none)
+        × (fetch_exec_word process regs.pc ≡ some w)) where
+  fetch_trap : (offset : ℕ) (instr : Instr) (word : ℕ)
+      → Present link offset (emit instr)
+      → encode instr ≡ some word
+      → regs.pc ≡ base link + offset
+      → (process.loaded.table.resolve regs.pc ≡ none)
+        × (fetch_exec_word process regs.pc ≡ some (word % 2 ^ 32))
+  fetch_trap offset instr word placed encoded pc =
+      let (opcode, same, fetched) = emit_at instr (loaded_at link offset _ placed) in
+      fetch _ (rw (pc, ← some-injective opcode word (sym same ∙ encoded)) fetched)
+
+  pub overflow_step :
+      (image link).entry overflow ≡ some regs.pc
+      → DarwinStep process (advancing tid) (record process { ended = some overflowed })
+  overflow_step entry =
+      let (offset, found, code) = (core link).overflow in
+      let at = runtime_linked link overflow Runtime.Overflow offset refl found in
+      let (outside, fetch) =
+        fetch_trap offset (trap brk 1) 0xd4200020 code refl (some-injective _ _ (sym entry ∙ at)) in
+      DarwinStep.trap_overflow tid regs 0xd4200020 1 live running outside fetch refl
+
+  pub panic_step :
+      (image link).entry panic ≡ some regs.pc
+      → DarwinStep process (advancing tid) (record process { ended = some panicked })
+  panic_step entry =
+      let (offset, found, code) = (core link).panic in
+      let at = runtime_linked link panic Runtime.Panic offset refl found in
+      let (outside, fetch) =
+        fetch_trap offset (trap udf 0) 0 code refl (some-injective _ _ (sym entry ∙ at)) in
+      DarwinStep.trap_panic tid regs 0 0 live running outside fetch refl

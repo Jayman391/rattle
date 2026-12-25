@@ -27,7 +27,8 @@ from std.Bool use Bool
 from std.Logic use ◌⊎◌
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
-repeats : (byte i : ℕ) → byte < 256 → i < 8 → word_bytes (wrap (byte * 0x0101010101010101)) i ≡ byte
+pub repeats :
+    (byte i : ℕ) → byte < 256 → i < 8 → word_bytes (wrap (byte * 0x0101010101010101)) i ≡ byte
 repeats _ zero is_byte _ = omega only is_byte
 repeats _ (suc zero) is_byte _ = omega only is_byte
 repeats _ (suc (suc zero)) is_byte _ = omega only is_byte

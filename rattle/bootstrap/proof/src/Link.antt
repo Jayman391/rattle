@@ -13,15 +13,14 @@ pub mod Sections
 pub mod Items
 pub mod Program
 pub mod Origins
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from Rattle.link.specs.Link use
     AllTargets, CanLink, Defines, IsDefined, IsPlaceable, MayUse, declared_symbols, definitions_of,
     is_from_linux, is_from_runtime as needs_no_import, suits
 from Rattle.object.specs.Contents use align_of, pointers_of, relocations_of, size_of
 from Rattle.object.specs.Object use Definition, Object, symbol_of
 from Rattle.object.specs.Types.Contents use Contents
-from Rattle.object.types use
-    Start, contents-Pointer as Pointer, relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.object.types use Start, relocation-Relocation as Relocation, symbol-Symbol as Symbol
 from Rattle.runtime.specs.Object use IsRuntimeWith
 from Rattle.runtime.specs.Routines use Hole
 from Rattle.runtime_theory.specs.Lemmas.Memory.Lists use IsIn, holds_of_one
@@ -34,7 +33,7 @@ from RattleMini.Item use Item, routine_item
 from RattleMini.Linker use is_placed
 from RattleMini.Linker.Directory use
     Entry, Hints, end_of_image, is_defined, is_listed, offset_of, places
-from RattleMini.Linker.Slots use has_targets, is_from_runtime, item_named, named
+from RattleMini.Linker.Slots use elf, has_targets, is_from_runtime, is_pointer, item_named, named
 from RattleMini.Symbols use symbol_at
 from RattleMiniProof.Link.Claim use
     ArePieces, IsItem, IsLinked, IsOwn, definition_for, file_from, whole
@@ -48,7 +47,6 @@ from RattleMiniProof.Link.Pieces use file_has_bytes, pieces_yield
 from RattleMiniProof.Link.Program use
     are_in_order, each, is_inside, is_static_pie, loads, one_object
 from RattleMiniProof.Link.Sections use HasSections, has_sections
-from native.Bool use leb, ltb
 from native.List use get_or, get_or_irrel
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List, [], map, ◌∷◌
@@ -75,9 +73,11 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
   abbrev made : Entry → Definition
   made = definition_for hints runtime define
 
-  laid_at : (at : Entry) → Contains (all_entries hints) at → IsLaid hints runtime define it.body at
+  laid_at : (at : Entry)
+      → Contains (all_entries hints) at
+      → IsLaid hints runtime define (elf hints) 4096 it.body at
   laid_at at =
-      All-Contains (IsLaid hints runtime define it.body) (all_entries hints) at
+      All-Contains (IsLaid hints runtime define (elf hints) 4096 it.body) (all_entries hints) at
         (are_laid hints runtime define it)
 
   is_named : (at : Entry)
@@ -117,18 +117,15 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
   may_use (Symbol.Marker _) _ = tt
   may_use symbol defined = is_usable symbol defined (needs_no_import symbol)
 
-  abbrev is_pointer : (size : ℕ) → Pointer → Bool
-  is_pointer size own =
-      leb (own.offset + 8) size && (ltb own.addend (2 ^ 32) && is_defined hints own.target)
-
   targets : (contents : Contents)
       → has_targets hints (size_of contents) contents ≡ true
       → All (λ r. is_defined hints r.target ≡ true) (relocations_of contents)
-        × All (λ own. is_pointer (size_of contents) own ≡ true) (pointers_of contents)
+        × All (λ own. is_pointer hints (size_of contents) own ≡ true) (pointers_of contents)
   targets contents passes =
       (All_of_all (λ (r : Relocation Symbol). is_defined hints r.target) (relocations_of contents)
           (grind_qf only passes),
-        All_of_all (is_pointer (size_of contents)) (pointers_of contents) (grind_qf only passes))
+        All_of_all (is_pointer hints (size_of contents)) (pointers_of contents)
+          (grind_qf only passes))
 
   is_there : (item : Item) (offset : ℕ)
       → places hints item ≡ some offset

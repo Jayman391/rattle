@@ -1,0 +1,856 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Formal and executable smoke tests for `RattleMiniArm64`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from Rattle.base.specs.Item use item_id
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals
+from Rattle.object.specs.Contents use size_of as contents_size
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.types use
+    MapPages, Overflow, Panic, RemapPages, Spawn, Start, UnmapPages, Wait, Wake,
+    symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from RattleArm64.Step use write_xzr
+from RattleArm64.Words use read_le
+from RattleBehavior.Behavior use exited, overflowed
+from RattleBehavior.Budget use mapped_bytes, unmappings
+from RattleDarwin.Rows use DarwinRow, darwin_rows, pointer_r, wide_r, zero_r
+from RattleDarwin.SystemCalls use darwin_calls, same_name
+from RattleDarwinProcess.Dyld use imports_resolve
+from RattleDarwinProcess.MachO use
+    Destination, HasNoWritableCode, MachOFile, darwin_page_size, device, is_valid_executable, mac,
+    matches_executable_bytes, simulator
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, absent, advancing, fetch_exec_word,
+    init_process, ready, set_task
+from RattleDarwinProcessTests use
+    Reached, answer_call, continue_from, run_calls, run_main, runtime_call, test_launch, test_page
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use CrateCode, link, with_id
+from RattleGuarantees.Guarantee use main_call
+from RattleGuarantees.Typed use CrateHeaders, ProgramIsTyped, next_crate, no_crates
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Options use all, any, bind, find, is_some, traverse
+from RattleLanguage.Syntax use
+    Constants, Function, Generics, Static, StaticId, ThreadLocal, Ty, add, aggregate_constant, arm,
+    assign, binary, block, call, cond as mir_cond, constant, copy, count_ones, default_repr, deref,
+    eq, exit, field_of, function, int, intrinsic, load, loop, map_pages, ne, next_constant,
+    no_constants, operand, otherwise, raw_pointer, return, scalar_constant, skip, static_constant,
+    static_pointer, store, switch, system_call, thread_local_pointer, trailing_zeros,
+    truncating_cast, u128, u64, u8, unary, unmap_pages, wrapping, ◌⨾◌
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Value use Callee, Value
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Text use codes
+from RattleLemmas.Widths use w32
+from RattleMachine.Machine use MayEnd, Outcome, returned
+from RattleMachine.Statics use Placement, initial_memory
+from RattleMachineTests.Run use ReplyChoice, by_running_with, ending_with, placement
+from RattleMachineTests.Script use no_scripts
+from RattleMini.Item use Item, function_item, local_item, routine_item, static_item
+from RattleMini.Linker.Slots use slot_for
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at
+from RattleMiniArm64.Code use Code, bytes_of, is_valid, jump_back, mov64_fixed, size_of
+from RattleMiniArm64.Control use compiled
+from RattleMiniArm64.Directory use
+    Batches, Entries, Entry, Hints, Sizes, batch, entry, file_end, hash, no_entries, offset_of,
+    places, same_symbol, start_of, text_end
+from RattleMiniArm64.Linker use bytes_from_pieces, piece_count
+from RattleMiniArm64.MachO use
+    bound_names, core_imports, got_page_bytes, got_slot_index, header_page, linkedit_layout,
+    macho_file_from, main_stack_size, stack_size
+from RattleMiniArm64.Program use
+    anywhere, main_callee, piece as program_piece, program_of, usual_config
+from RattleMiniArm64.Runtime use
+    posix_syscall_code, reserve, runtime_definitions, test_success, wait_code, wake_code
+from RattleMiniArm64.Survey use dummy_sizes
+from native.Bool use eqb, leb, ltb
+from native.List use length, replicate, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- ---- Imports
+
+-- The runtime calls each of these through its GOT slot.
+pub runtime_imports_are_bound :
+    all
+      (λ (name : String). is_some (got_slot_index name))
+      (core_imports ++ [ "_write", "_open", "_fcntl", "_getcwd" ])
+    ≡ true
+runtime_imports_are_bound = refl
+
+-- Only public libSystem symbols are bound.
+pub private_ulock_is_not_bound : got_slot_index "___ulock_wait2" ≡ none
+private_ulock_is_not_bound = refl
+
+-- ---- Instruction bytes, as clang assembles them
+
+abbrev words : List ℕ → List ℕ
+words = flat_map (to_le_bytes w32)
+
+-- `sxtw x0, w0; cmn x0, #1`
+pub int_failure_is_sign_extended : bytes_of (test_success zero_r) ≡ words [ 0x93407c00, 0xb100041f ]
+unfolding RattleMini.Code.bytes_before RattleMini.Code.◌++◌ RattleMini.Code.parts_of
+    RattleMiniArm64.Code.emit RattleMini.Code.before Rattle.object.specs.Code.little_endian
+int_failure_is_sign_extended = refl
+
+-- `cmn x0, #1`
+pub long_failure_is_minus_one : bytes_of (test_success wide_r) ≡ words [ 0xb100041f ]
+unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit
+    Rattle.object.specs.Code.little_endian
+long_failure_is_minus_one = refl
+
+-- `cmp x0, #0`
+pub pointer_failure_is_null : bytes_of (test_success pointer_r) ≡ words [ 0xf100001f ]
+unfolding RattleMini.Code.bytes_before RattleMiniArm64.Code.emit
+    Rattle.object.specs.Code.little_endian
+pointer_failure_is_null = refl
+
+abbrev opening : Option (List ℕ)
+opening =
+    bind (find (λ (r : DarwinRow). same_name r.name "open") darwin_rows)
+      λ r. some (take 16 (bytes_of (posix_syscall_code dummy_sizes 0 r)))
+
+-- The frame, then `sub sp, sp, #16; str x2, [sp]`: `open`'s mode is variadic.
+pub open_mode_is_on_the_stack :
+    opening ≡ some (words [ 0xd10043ff, 0xa9007bfd, 0xd10043ff, 0xf90003e2 ])
+unfolding RattleMini.Code.bytes_before posix_syscall_code RattleMini.Code.◌++◌
+    RattleMini.Code.parts_of RattleMiniArm64.Code.emit RattleMini.Code.before
+    RattleMiniArm64.Code.sub_imm RattleMiniArm64.Code.store_at RattleMiniArm64.Runtime.load_got_at
+    RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.add_imm
+    RattleMiniArm64.Code.jump_if RattleMini.Code.given RattleMiniArm64.Code.jump
+    Rattle.object.specs.Code.little_endian
+open_mode_is_on_the_stack = refl
+
+-- The frame, then `mov x5, x3; uxtb w6, w2; ubfx x1, x1, #0, #32; mov x2, #4; mov x3, #0;
+-- mov x4, #32; cmp x6, #0`.
+pub wait_passes_a_32_bit_value :
+    take 36 (bytes_of (wait_code dummy_sizes 0))
+    ≡ words [ 0xd10043ff, 0xa9007bfd, 0xaa0303e5, 0x53001c46, 0xd3407c21, 0xd2800082, 0xd2800003,
+        0xd2800404, 0xf10000df ]
+unfolding RattleMini.Code.bytes_before wait_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of
+    RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if
+    RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at
+    RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump
+    Rattle.object.specs.Code.little_endian
+wait_passes_a_32_bit_value = refl
+
+-- The frame, then `cmp x1, #1; mov x1, #4; mov x2, #0`.
+pub wake_passes_a_32_bit_size :
+    take 20 (bytes_of (wake_code dummy_sizes 0))
+    ≡ words [ 0xd10043ff, 0xa9007bfd, 0xf100043f, 0xd2800081, 0xd2800002 ]
+unfolding RattleMini.Code.bytes_before wake_code RattleMini.Code.◌++◌ RattleMini.Code.parts_of
+    RattleMiniArm64.Code.emit RattleMini.Code.before RattleMiniArm64.Code.jump_if
+    RattleMini.Code.given RattleMiniArm64.Runtime.load_got_at
+    RattleMiniArm64.Statements.Calls.image_base_at mov64_fixed RattleMiniArm64.Code.jump
+    Rattle.object.specs.Code.little_endian
+wake_passes_a_32_bit_size = refl
+
+-- ---- Multi-function smoke test program
+
+abbrev no_generics : Generics
+no_generics = record { parameter_count = 0; terms = [] }
+
+abbrev msg_bytes : List ℕ
+msg_bytes = codes "ARM64_STAGE0_OK\n"
+
+abbrev const_bytes : List ℕ → Constants
+const_bytes [] = no_constants
+const_bytes (b ∷ rest) = next_constant (scalar_constant (int u8) b) (const_bytes rest)
+
+abbrev msg_static : Static
+msg_static =
+    let ty = Ty.array (int u8) 16 in
+    record {
+      id = 10;
+      terms = [];
+      type = ty;
+      initial = aggregate_constant ty 0 (const_bytes msg_bytes);
+      writable = false;
+    }
+
+abbrev message : Static
+message = record {
+  id = 11;
+  terms = [];
+  type = Ty.named 0;
+  initial = aggregate_constant (Ty.named 0) 0 (
+      next_constant (scalar_constant (int u64) (length msg_bytes))
+        (next_constant (static_constant msg_static.id 0) no_constants));
+  writable = true;
+}
+
+abbrev tls_counter : ThreadLocal
+tls_counter = record { terms = []; type = int u64 }
+
+abbrev fn_wide_add : Function
+fn_wide_add = record {
+  generics = no_generics;
+  parameters = [ int u128, int u128 ];
+  result = int u128;
+  variables = [ int u128 ];
+  body = assign 2 (binary (add wrapping) (int u128) (copy 0) (copy 1)) ⨾ return (copy 2) ⨾ skip;
+}
+
+-- Keep the eight-word sum live across a call that reuses one argument's
+-- storage for its indirect result. The carry checks both words.
+abbrev fn_add8 : Function
+fn_add8 = record {
+  generics = no_generics;
+  parameters = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64, int u64 ];
+  result = int u64;
+  variables = [ int u64, int u64, int u64, int u64, int u64, int u64, int u64, int u128, Ty.bool ];
+  body =
+      assign 8 (binary (add wrapping) (int u64) (copy 0) (copy 1))
+      ⨾ assign 9 (binary (add wrapping) (int u64) (copy 8) (copy 2))
+      ⨾ assign 10 (binary (add wrapping) (int u64) (copy 9) (copy 3))
+      ⨾ assign 11 (binary (add wrapping) (int u64) (copy 10) (copy 4))
+      ⨾ assign 12 (binary (add wrapping) (int u64) (copy 11) (copy 5))
+      ⨾ assign 13 (binary (add wrapping) (int u64) (copy 12) (copy 6))
+      ⨾ assign 14 (binary (add wrapping) (int u64) (copy 13) (copy 7))
+      ⨾ assign 15 (operand (constant (int u128) 0xffffffffffffffff))
+      ⨾ call 15 (function 3 []) [ copy 15, constant (int u128) 1 ]
+      ⨾ assign 16 (binary eq (int u128) (copy 15) (constant (int u128) 0x10000000000000000))
+      ⨾ mir_cond (copy 16) skip (return (constant (int u64) 0) ⨾ skip)
+      ⨾ return (copy 14)
+      ⨾ skip;
+}
+
+-- `fn math_test(x: u64) -> u64` exercising `count_ones`, `trailing_zeros`, `loop`, and `switch`.
+-- Expects `x = 0x3f` -> `count_ones(0x3f) = 6`, `trailing_zeros(0x40) = 6`, loop returns `6`.
+abbrev fn_math_test : Function
+fn_math_test = record {
+  generics = no_generics;
+  parameters = [ int u64 ];
+  result = int u64;
+  variables = [ int u64, int u64, int u64, int u64, Ty.bool, Ty.bool, Ty.bool ];
+  body =
+      assign 1 (unary count_ones (int u64) (copy 0))
+      ⨾ assign 2 (unary trailing_zeros (int u64) (constant (int u64) 64))
+      ⨾ assign 3 (operand (constant (int u64) 0))
+      ⨾ assign 4 (operand (constant (int u64) 0))
+      ⨾ block (
+          loop (
+            assign 5 (binary eq (int u64) (copy 4) (constant (int u64) 3))
+            ⨾ mir_cond (copy 5) (exit 1 ⨾ skip) skip
+            ⨾ assign 4 (binary (add wrapping) (int u64) (copy 4) (constant (int u64) 1))
+            ⨾ assign 3 (binary (add wrapping) (int u64) (copy 3) (copy 4))
+            ⨾ skip)
+          ⨾ skip)
+      ⨾ assign 6 (binary eq (int u64) (copy 1) (copy 2))
+      ⨾ assign 7 (binary eq (int u64) (copy 2) (copy 3))
+      ⨾ mir_cond (copy 6)
+          (mir_cond (copy 7)
+              (switch (copy 1) (
+                  arm [ 6 ] (return (copy 1) ⨾ skip)
+                    (otherwise (return (constant (int u64) 99) ⨾ skip)))
+                ⨾ skip)
+              (return (constant (int u64) 98) ⨾ skip)
+            ⨾ skip)
+          (return (constant (int u64) 97) ⨾ skip)
+      ⨾ skip;
+}
+
+-- Load both fields of { length, pointer } so the relocation is inside
+-- the struct. Pass the length to write before reusing local 4 for the sum.
+abbrev fn_main : Function
+fn_main = record {
+  generics = no_generics;
+  parameters = [];
+  result = int u8;
+  variables = [ raw_pointer, raw_pointer, Ty.isize, Ty.bool, int u64, int u64, int u64, raw_pointer,
+      int u64, raw_pointer, int u8, int u8, Ty.unit, Ty.isize, Ty.bool, Ty.isize, Ty.bool ];
+  body =
+      assign 0 (static_pointer message.id)
+      ⨾ assign 1 (load (field_of (deref (copy 0) message.type) 0 1))
+      ⨾ assign 4 (load (field_of (deref (copy 0) message.type) 0 0))
+      ⨾ assign 2 (intrinsic (system_call "write") [ constant (int u64) 1, copy 1, copy 4 ])
+      ⨾ assign 3 (binary ne Ty.isize (copy 2) (constant Ty.isize 16))
+      ⨾ mir_cond (copy 3) (return (constant (int u8) 1) ⨾ skip) skip
+      ⨾ call 4 (function 1 []) [ constant (int u64) 1, constant (int u64) 2, constant (int u64) 3,
+          constant (int u64) 4, constant (int u64) 5, constant (int u64) 6, constant (int u64) 7,
+          constant (int u64) 8 ]
+      ⨾ call 5 (function 2 []) [ constant (int u64) 0x3f ]
+      ⨾ assign 6 (binary (add wrapping) (int u64) (copy 4) (copy 5))
+      ⨾ assign 7 (thread_local_pointer 20)
+      ⨾ store (deref (copy 7) (int u64)) (copy 6)
+      ⨾ assign 8 (load (deref (copy 7) (int u64)))
+      ⨾ assign 9 (intrinsic map_pages [ constant Ty.usize darwin_page_size ])
+      ⨾ assign 10 (truncating_cast (int u64) (int u8) (copy 8))
+      ⨾ store (deref (copy 9) (int u8)) (copy 10)
+      ⨾ assign 11 (load (deref (copy 9) (int u8)))
+      ⨾ assign 12 (intrinsic unmap_pages [ copy 9, constant Ty.usize darwin_page_size ])
+      ⨾ assign 13 (
+          intrinsic (system_call "fcntl")
+            [ constant (int u64) 1, constant (int u64) 0, constant (int u64) 100 ])
+      ⨾ assign 14 (binary ne Ty.isize (copy 13) (constant Ty.isize 100))
+      ⨾ mir_cond (copy 14) (return (constant (int u8) 2) ⨾ skip) skip
+      ⨾ assign 15 (intrinsic (system_call "dup") [ constant (int u64) 9999 ])
+      ⨾ assign 16 (binary ne Ty.isize (copy 15) (constant Ty.isize (2 ^ 64 - 9)))
+      ⨾ mir_cond (copy 16) (return (constant (int u8) 3) ⨾ skip) skip
+      ⨾ return (copy 11)
+      ⨾ skip;
+}
+
+abbrev smoke_code : CrateCode
+smoke_code = record {
+  types = [
+    (0,
+        record {
+          generics = no_generics;
+          variants = [ [ int u64, raw_pointer ] ];
+          repr = default_repr;
+          hides_niche = false;
+        }),
+  ];
+  impls = [];
+  functions = [ (0, fn_main), (1, fn_add8), (2, fn_math_test), (3, fn_wide_add) ];
+  statics = [ msg_static, message ];
+  thread_locals = [ (20, tls_counter) ];
+}
+
+abbrev pub smoke_program : Program
+smoke_program = link apple_arm64 (record { max_type_depth = 64 }) darwin_calls [ smoke_code ]
+
+abbrev pub smoke_source : Source
+smoke_source = record {
+  declarations = smoke_program.declarations;
+  functions = smoke_program.functions;
+  statics = with_id (map (λ (s : Static). (s.id, s)) smoke_program.statics);
+  main = 0;
+}
+
+abbrev pub smoke_ids : List StaticId
+smoke_ids = map (λ (s : Static). s.id) smoke_program.statics
+
+pub source_is_linked : program_of smoke_source smoke_ids ≡ smoke_program
+source_is_linked = refl
+
+abbrev smoke_headers : CrateHeaders
+smoke_headers = record {
+  type_kinds = [ [] ];
+  impl_kinds = [];
+  traits = [];
+  imported = [];
+  signatures =
+      map
+        (λ (pair : ℕ × Function). record {
+          scope = record { generics = pair.1.generics; kinds = [] };
+          parameters = pair.1.parameters;
+          result = pair.1.result;
+        })
+        smoke_code.functions;
+}
+
+pub smoke_typed : ProgramIsTyped apple_arm64 smoke_program.declarations.limits [] [ smoke_code ]
+smoke_typed = record { each = next_crate smoke_code smoke_headers refl no_crates; agree = refl }
+
+abbrev call_id : String → ℕ
+call_id name = item_id [ codes name ]
+
+abbrev smoke_calls : List ℕ
+smoke_calls = [ call_id "write", call_id "fcntl", call_id "dup" ]
+
+abbrev smoke_wanted : ℕ → Bool
+smoke_wanted id = any (eqb id) smoke_calls
+
+-- ---- Exact 1-pass layout (position-invariant via `mov64_fixed`)
+
+abbrev insert_item : (Item × ℕ) → List (Item × ℕ) → List (Item × ℕ)
+insert_item x [] = [ x ]
+insert_item x (y ∷ rest) = cond (ltb (hash x.0) (hash y.0)) (x ∷ y ∷ rest) (y ∷ insert_item x rest)
+
+abbrev sort_items : List (Item × ℕ) → List (Item × ℕ)
+sort_items [] = []
+sort_items (x ∷ rest) = insert_item x (sort_items rest)
+
+abbrev place_seq : (cursor : ℕ) → List (Item × ℕ) → List Entry × ℕ
+place_seq cursor [] = ([], cursor)
+place_seq cursor ((item, sz) ∷ rest) =
+    let step = slot_for sz 1 in
+    let (tail, end) = place_seq (cursor + step) rest in
+    (record { item = item; offset = cursor } ∷ tail, end)
+
+abbrev tree_of_entries : List Entry → Entries
+tree_of_entries [] = no_entries
+tree_of_entries (e ∷ rest) = entry no_entries (hash e.item) e (tree_of_entries rest)
+
+abbrev single_batch : (start end ptrs : ℕ) → List Entry → Batches
+single_batch start end ptrs es =
+    batch (record { start = start; end = end; pointers = ptrs; entries = λ _. tree_of_entries es })
+
+abbrev find_rt_size : Item → List Definition → ℕ
+find_rt_size _ [] = 0
+find_rt_size item (d ∷ rest) =
+    cond (same_symbol (symbol_of d) (symbol_at item 0)) (contents_size d.contents)
+      (find_rt_size item rest)
+
+abbrev smoke_rt_defs : List Definition
+smoke_rt_defs =
+    elim (runtime_definitions dummy_sizes anywhere smoke_wanted 0 usual_config.stack_size) [
+      | some ds ↦ ds
+      | none ↦ []
+    ]
+
+abbrev fn_size : (id : ℕ) → ℕ
+fn_size id = size_of (
+    compiled smoke_source.declarations anywhere (smoke_source.functions id)
+      (record { id = id; generic_args = [] }) 0)
+
+abbrev rt_size : Item → ℕ
+rt_size item = find_rt_size item smoke_rt_defs
+
+abbrev smoke_text_items : List (Item × ℕ)
+smoke_text_items = sort_items (
+    [
+      (function_item (record { id = 0; generic_args = [] }), fn_size 0),
+      (function_item (record { id = 1; generic_args = [] }), fn_size 1),
+      (function_item (record { id = 2; generic_args = [] }), fn_size 2),
+      (function_item (record { id = 3; generic_args = [] }), fn_size 3),
+      (routine_item Start, rt_size (routine_item Start)),
+      (routine_item Panic, rt_size (routine_item Panic)),
+      (routine_item Overflow, rt_size (routine_item Overflow)),
+      (routine_item MapPages, rt_size (routine_item MapPages)),
+      (routine_item UnmapPages, rt_size (routine_item UnmapPages)),
+      (routine_item RemapPages, rt_size (routine_item RemapPages)),
+      (routine_item Spawn, rt_size (routine_item Spawn)),
+      (routine_item Wait, rt_size (routine_item Wait)),
+      (routine_item Wake, rt_size (routine_item Wake)),
+    ]
+    ++ map
+        (λ id.
+          (routine_item (Runtime.SystemCall id), rt_size (routine_item (Runtime.SystemCall id))))
+        smoke_calls)
+
+abbrev total_text_size : List (Item × ℕ) → ℕ
+total_text_size [] = 0
+total_text_size ((_, sz) ∷ rest) = slot_for sz 1 + total_text_size rest
+
+abbrev smoke_sizes : Sizes
+smoke_sizes = record {
+  pointers = 24;
+  rodata = 16;
+  text = total_text_size smoke_text_items;
+  variables = 32;
+  bss = 64;
+  locals = 16;
+}
+
+abbrev pub smoke_hints : Hints
+smoke_hints =
+    let (ts, t_end) = place_seq (start_of smoke_sizes Text) smoke_text_items in
+    record {
+      sizes = smoke_sizes;
+      rodata =
+          single_batch (start_of smoke_sizes Rodata) (start_of smoke_sizes Rodata + 16) 0
+            [ record { item = static_item 10; offset = start_of smoke_sizes Rodata } ];
+      text = single_batch (start_of smoke_sizes Text) t_end 0 ts;
+      variables =
+          single_batch (start_of smoke_sizes Data)
+            (start_of smoke_sizes Data + smoke_sizes.variables) 24
+            [ record { item = static_item message.id; offset = start_of smoke_sizes Data } ];
+      bss =
+          single_batch (start_of smoke_sizes Bss) (start_of smoke_sizes Bss + 64) 0
+            [ record { item = static_item 2001; offset = start_of smoke_sizes Bss } ];
+      locals =
+          single_batch (start_of smoke_sizes ThreadLocals) (start_of smoke_sizes ThreadLocals + 16)
+            0 [ record { item = local_item 20; offset = start_of smoke_sizes ThreadLocals } ];
+    }
+
+-- The two jobs immediately before __LINKEDIT reserve memory without emitting bytes.
+-- Put each entry at the end of its batch to check that both jobs reject it.
+mod _ (overrun : Bool) where
+  abbrev storage : Hints
+  storage =
+      let sizes = record smoke_sizes { text = 0 } in
+      let part = λ (start size : ℕ) (item : Item).
+        single_batch start (start + size) 0
+          [ record { item = item; offset = cond overrun (start + size) start } ] in
+      record smoke_hints {
+        sizes = sizes;
+        bss = part (start_of sizes Bss) sizes.bss (static_item 2001);
+        locals = part (start_of sizes ThreadLocals) sizes.locals (local_item 20);
+      }
+
+  abbrev zero_fill : ℕ → Option (List ℕ)
+  zero_fill distance =
+      RattleMiniArm64.Linker.piece storage mac
+        (λ _.
+          [ RattleMini.Linker.Slots.named (Symbol.Static 2001) (Rattle.object.types.Zeroed 48 8) ])
+        (RattleMiniArm64.Program.define smoke_source smoke_ids (places storage))
+        (piece_count storage - distance)
+
+pub checks_zero_fill :
+    (zero_fill false 3 ≡ some [])
+    × (zero_fill false 2 ≡ some [])
+    × (zero_fill true 3 ≡ none)
+    × (zero_fill true 2 ≡ none)
+unfolding RattleMiniArm64.Program.define RattleMini.Data.local_contents RattleMini.Layouts.extent
+    RattleMini.Settled.settled RattleMini.Layouts.level piece_count RattleMiniArm64.Linker.piece
+    RattleMiniArm64.Linker.piece_for RattleMiniArm64.Linker.jobs RattleMiniArm64.Linker.bytes_for
+    RattleMini.Linker.Slots.lay RattleMini.Linker.Slots.definition_at
+    RattleMini.Linker.Slots.is_fine RattleMini.Linker.Directory.look_up
+    RattleMini.Linker.Directory.same_item RattleMini.Linker.Directory.compare_items
+    RattleMini.Linker.Directory.compare_symbols RattleMini.Linker.Directory.same_symbol
+    RattleMini.Linker.Directory.hash offset_of RattleMini.Linker.Directory.places slot_for
+    RattleMini.Linker.pack
+checks_zero_fill = (refl, refl, refl, refl)
+
+-- ---- Focused `Code` position-invariance checks
+
+pub mov64_fixed_zero_size : size_of (mov64_fixed 0 0) ≡ 16
+unfolding mov64_fixed RattleMiniArm64.Code.emit RattleMini.Code.◌++◌
+mov64_fixed_zero_size = refl
+
+pub mov64_fixed_full_size : size_of (mov64_fixed 0 0x1234_5678_9abc_def0) ≡ 16
+unfolding mov64_fixed RattleMiniArm64.Code.emit RattleMini.Code.◌++◌
+mov64_fixed_full_size = refl
+
+pub mov64_fixed_full_valid : is_valid (mov64_fixed 0 0x1234_5678_9abc_def0) ≡ true
+unfolding mov64_fixed RattleMiniArm64.Code.emit RattleMini.Code.◌++◌ RattleMini.Code.is_valid
+    RattleMini.Code.parts_of RattleMini.Code.before
+mov64_fixed_full_valid = refl
+
+pub jump_back_valid : is_valid (jump_back 16) ≡ true
+unfolding jump_back RattleMiniArm64.Code.emit RattleMini.Code.given RattleMini.Code.is_valid
+jump_back_valid = refl
+
+-- ---- Exports for live Mach-O extraction & execution
+
+pub smoke_piece_count : ℕ
+smoke_piece_count = piece_count smoke_hints
+
+pub smoke_piece : Destination → (index : ℕ) → Option (List ℕ)
+smoke_piece = program_piece smoke_source smoke_ids smoke_hints
+
+-- Use the compiler output before the linker can replace a failed function with a stub.
+pub smoke_bodies : Option (List (ℕ × Code))
+smoke_bodies = traverse body smoke_code.functions
+  where
+    body : ℕ × Function → Option (ℕ × Code)
+    body (id, f) =
+        let callee : Callee = record { id = id; generic_args = [] } in
+        bind (places smoke_hints (function_item callee)) λ start.
+          some
+            (start, compiled smoke_program.declarations (places smoke_hints) (some f) callee start)
+
+pub smoke_layout : Option (ℕ × ℕ × ℕ × ℕ)
+smoke_layout = bind (places smoke_hints (function_item (main_callee smoke_source))) λ main.
+    some (smoke_sizes.text, offset_of smoke_hints (Symbol.Runtime Start), main,
+      offset_of smoke_hints (Symbol.Runtime Overflow))
+
+abbrev pub smoke_image : Destination → (layout : ℕ × ℕ × ℕ × ℕ) → List (List ℕ) → MachOFile
+smoke_image dest layout chunks =
+    macho_file_from dest (record smoke_sizes { text = layout.0 }) smoke_wanted layout.1
+      (bytes_from_pieces chunks)
+
+-- Compare runs at the same relocated addresses, including the pointer
+-- passed to write. MIR chooses its own internal heap and TLS addresses.
+abbrev base_launch : DarwinLaunch
+base_launch = record test_launch { stack_size = main_stack_size; slide = 0x40000 }
+
+abbrev smoke_places : MachOFile → Placement apple_arm64
+smoke_places file =
+    let defaults = placement smoke_program (no_scripts smoke_program) in
+    record defaults {
+      of_static = λ id.
+          cond (eqb id msg_static.id) (base_launch.slide + file.data_seg.vmaddr - darwin_page_size)
+            (base_launch.slide + file.data_seg.vmaddr);
+    }
+
+abbrev at_main : (address : ℕ) → DarwinProcess → Bool
+at_main address p = elim (p.tasks 0) [ ready r ↦ eqb r.pc address | _ ↦ false ]
+
+-- Start just before the first prologue. One case underflows SP. The other has
+-- enough address space for subtraction, but no stack left above the limit.
+abbrev pub constrained_stack : Bool → DarwinProcess → DarwinProcess
+constrained_stack wrap p = record p {
+  tasks =
+      set_task 0
+        (elim (p.tasks 0) [
+          | ready r ↦
+              ready (record (write_xzr true 27 (cond wrap 0 r.sp) r) { sp = cond wrap 16 r.sp })
+          | _ ↦ absent
+        ])
+        p.tasks;
+}
+
+abbrev pub run_guard : (handler : ℕ) (p : DarwinProcess) → Option (Reached p)
+run_guard handler p = run_main (at_main (p.loaded.slide + p.loaded.file.text.vmaddr + handler)) 24 p
+
+pub record Overflowed (start : DarwinProcess) (path : Reached start) : Type 0 where
+  pub no_writes : path.0.mem ≡ start.mem
+  pub no_calls : path.0.trace ≡ start.trace
+  pub trapped : DarwinStep path.0 (advancing 0) (record path.0 { ended = some overflowed })
+
+pub data Scenario : Type 0 where
+  success short_write closed_stdout other_fd interrupted_dup valid_dup : Scenario
+
+-- Include an empty argument and multiple environment strings so neither
+-- the first nor the last nonzero pointer alone determines every bound.
+abbrev pub smoke_launch : Scenario → DarwinLaunch
+smoke_launch scenario =
+    let (has_args, has_env) = elim scenario as (λ _. Bool × Bool) [
+      | success ↦ (true, true)
+      | short_write ↦ (true, false)
+      | closed_stdout ↦ (false, true)
+      | _ ↦ (false, false)
+    ] in
+    let args : List (List ℕ) = cond has_args [ [ 65 ], [] ] [] in
+    let env : List (List ℕ) = cond has_env [ [ 75, 61, 66 ], [ 88, 61 ] ] [] in
+    let strings = base_launch.stack_top - 64 in
+    let past = base_launch.stack_top - 80 in
+    let envp = past - 8 * (length env + 1) in
+    record base_launch {
+      args = args;
+      env = env;
+      strings_addr = strings;
+      envp_addr = envp;
+      argv_addr = envp - 8 * (length args + 1);
+      -- Exercise equality in the startup stack check on a full run.
+      sp_init = elim scenario [
+        | valid_dup ↦ base_launch.stack_top - main_stack_size + stack_size + reserve
+        | _ ↦ base_launch.stack_top - 128
+      ];
+      open_fds = λ fd. elim scenario [
+        | closed_stdout ↦ eqb fd 0 || eqb fd 2
+        | other_fd ↦ ltb fd 3 || eqb fd 100
+        | valid_dup ↦ ltb fd 3 || eqb fd 9999
+        | _ ↦ ltb fd 3
+      ];
+    }
+
+abbrev pub short_stack : DarwinLaunch
+short_stack = record (smoke_launch valid_dup) { sp_init = (smoke_launch valid_dup).sp_init - 16 }
+
+abbrev pub query_stack :
+    (file : MachOFile) (launch : DarwinLaunch) → Option (Reached (init_process file launch))
+query_stack file launch =
+    run_calls [ runtime_call, runtime_call, runtime_call ] (init_process file launch)
+
+abbrev pub run_to_overflow : (p : DarwinProcess) → Option (Reached p)
+run_to_overflow =
+    run_main
+      (λ p. elim (p.tasks 0) [
+        | ready r ↦ elim (fetch_exec_word p r.pc) [ some w ↦ eqb w 0xd4200020 | none ↦ false ]
+        | _ ↦ false
+      ])
+      8
+
+abbrev prepared : (scenario : Scenario) (file : MachOFile) (address : ℕ) → DarwinProcess → Bool
+prepared scenario file address p =
+    let launch = smoke_launch scenario in
+    let past = launch.envp_addr + 8 * (length launch.env + 1) in
+    let first : ℕ = elim launch.args [
+      | [] ↦ elim launch.env [ [] ↦ past | _ ↦ launch.strings_addr ]
+      | _ ↦ launch.strings_addr
+    ] in
+    let middle = first + elim launch.args [ [] ↦ 0 | _ ↦ 3 ] in
+    let end = middle + elim launch.env [ [] ↦ 0 | _ ↦ 7 ] in
+    let base = base_launch.slide + file.text.vmaddr in
+    let bounds = base_launch.slide + file.data_seg.vmaddr + file.data_seg.filesize in
+    let static = (smoke_places file).of_static in
+    at_main address p
+    && eqb (read_le 8 p.mem.ram (static message.id)) (length msg_bytes)
+    && eqb (read_le 8 p.mem.ram (static message.id + 8)) (static msg_static.id)
+    && eqb (read_le 8 p.mem.ram bounds) first
+    && eqb (read_le 8 p.mem.ram (bounds + 8)) middle
+    && eqb (read_le 8 p.mem.ram (bounds + 16)) end
+    && eqb (read_le 8 p.mem.ram (bounds + 24)) launch.argv_addr
+    && eqb (read_le 8 p.mem.ram (bounds + 32)) launch.envp_addr
+    && eqb (read_le 8 p.mem.ram (bounds + 40)) past
+    && elim (p.tasks 0) [
+      | ready r ↦ eqb (r.x 22) base && eqb (r.x 27) (r.sp - stack_size) && eqb (r.x 28) 0
+      | _ ↦ false
+    ]
+
+abbrev status : Scenario → ℕ
+status success = 42
+status short_write = 1
+status closed_stdout = 1
+status other_fd = 2
+status interrupted_dup = 3
+status valid_dup = 3
+
+abbrev wrote : Scenario → ℤ
+wrote short_write = pos 2
+wrote closed_stdout = negsuc 8
+wrote _ = pos 16
+
+abbrev descriptor : Scenario → ℤ
+descriptor other_fd = pos 101
+descriptor _ = pos 100
+
+abbrev duplicate : Scenario → ℤ
+duplicate interrupted_dup = negsuc 3
+duplicate valid_dup = pos 3
+duplicate _ = negsuc 8
+
+abbrev replies : Scenario → ReplyChoice
+replies scenario _ _ pending =
+    let name = pending.request.name in
+    ([],
+      cond (same_name name "write") (wrote scenario)
+        (cond (same_name name "fcntl") (descriptor scenario) (duplicate scenario)))
+
+-- Calls through the GOT, in order. The failure paths in fn_main return
+-- early. Both dup errors pass through ___error before reaching __exit.
+abbrev pub actions : Scenario → List ((p : DarwinProcess) → Option (Reached p))
+actions scenario = answer_call (wrote scenario) ∷ elim scenario [
+  | short_write ↦ [ runtime_call ]
+  | closed_stdout ↦ [ runtime_call, runtime_call ]
+  | full ↦ runtime_call ∷ runtime_call ∷ answer_call (descriptor full) ∷ elim full [
+    | other_fd ↦ [ runtime_call ]
+    | valid_dup ↦ [ answer_call (duplicate valid_dup), runtime_call ]
+    | remaining ↦ [ answer_call (duplicate remaining), runtime_call, runtime_call ]
+  ]
+]
+
+abbrev observed : Scenario → DarwinProcess → Bool
+observed short_write p = eqb (p.ledger.asked mapped_bytes) 0
+observed closed_stdout p =
+    eqb (p.ledger.asked mapped_bytes) 0 && eqb (read_le 4 p.mem.ram base_launch.errno_addr) 9
+observed scenario p =
+    let locals = base_launch.slide + p.loaded.file.linkedit.vmaddr - darwin_page_size in
+    let err : ℕ = elim scenario [ success ↦ 9 | interrupted_dup ↦ 4 | _ ↦ 0 ] in
+    eqb (read_le 8 p.mem.ram locals) 42
+    && eqb (read_le 4 p.mem.ram base_launch.errno_addr) err
+    && eqb (p.ledger.asked mapped_bytes) darwin_page_size
+    && eqb (p.ledger.asked unmappings) 1
+    && not (p.perms test_page).readable
+    && not (p.perms test_page).writable
+
+mod _ (file : MachOFile) (main_offset : ℕ) where
+  abbrev address : ℕ
+  address = base_launch.slide + file.text.vmaddr + main_offset
+
+  mod _ (scenario : Scenario) where
+    abbrev pub startup : Option (Reached (init_process file (smoke_launch scenario)))
+    startup =
+        continue_from (query_stack file (smoke_launch scenario)) (run_main (at_main address) 24)
+
+    abbrev result : Outcome
+    result = returned (Value.int u8 (pos (status scenario)))
+
+    pub record MatchesMIR : Type 0 where
+      pub entered : DarwinProcess
+      pub initialized : Reachable (init_process file (smoke_launch scenario)) entered
+      pub relocated : prepared scenario file address entered ≡ true
+      pub last : DarwinProcess
+      pub execution : Reachable entered last
+      pub exit_status : last.ended ≡ some (exited (status scenario))
+      pub effects : observed scenario last ≡ true
+      pub same_trace : MayEnd smoke_program (main_call smoke_source.main) result last.trace
+
+    pub match_run :
+        (entry : Reached (init_process file (smoke_launch scenario))) (path : Reached entry.0)
+        → prepared scenario file address entry.0 ≡ true
+        → path.0.ended ≡ some (exited (status scenario))
+        → observed scenario path.0 ≡ true
+        → ending_with smoke_program
+            (no_scripts smoke_program)
+            (main_call smoke_source.main)
+            []
+            (replies scenario)
+            (initial_memory smoke_program (smoke_places file))
+          ≡ some (result, path.0.trace)
+        → MatchesMIR
+    match_run (first, prelude) (p, run) ready_main ended effects mirror = record {
+      entered = first;
+      initialized = prelude;
+      relocated = ready_main;
+      last = p;
+      execution = run;
+      exit_status = ended;
+      effects = effects;
+      same_trace =
+          by_running_with smoke_program (no_scripts smoke_program) (main_call smoke_source.main) []
+            (smoke_places file) (replies scenario) (result, p.trace) mirror;
+    }
+
+-- ---- Mach-O header & metadata validity checks
+
+abbrev test_sizes : Sizes
+test_sizes = record {
+  pointers = 24;
+  rodata = 16;
+  text = 16000;
+  variables = 16;
+  bss = 64;
+  locals = 0;
+}
+
+-- `test_macho` binds the imports of `write` and the runtime.
+abbrev test_calls : ℕ → Bool
+test_calls = eqb (call_id "write")
+
+abbrev test_macho : Destination → MachOFile
+test_macho dest =
+    let le = linkedit_layout test_sizes test_calls 16384 in
+    let bytes =
+      header_page dest test_sizes test_calls 16384
+      ++ replicate (text_end test_sizes - darwin_page_size) 0
+      ++ got_page_bytes test_calls
+      ++ replicate (file_end test_sizes - text_end test_sizes - darwin_page_size) 0
+      ++ le.bytes in
+    macho_file_from dest test_sizes test_calls 16384 bytes
+
+-- The runtime's imports and `_write`, in slot order.
+pub only_made_calls_are_bound : bound_names test_calls ≡ [ "_mmap", "_munmap",
+    "_os_sync_wait_on_address", "_os_sync_wait_on_address_with_timeout",
+    "_os_sync_wake_by_address_any", "_os_sync_wake_by_address_all", "___error", "__exit",
+    "_pthread_self", "_pthread_get_stackaddr_np", "_pthread_get_stacksize_np", "_write" ]
+unfolding Rattle.base.specs.Item.child_id
+only_made_calls_are_bound = refl
+
+pub test_macho_valid :
+    (is_valid_executable mac (test_macho mac) ≡ true)
+    × (is_valid_executable device (test_macho device) ≡ true)
+    × (is_valid_executable simulator (test_macho simulator) ≡ true)
+    × (imports_resolve (test_macho mac).got ≡ true)
+unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
+    matches_executable_bytes
+test_macho_valid = (refl, refl, refl, refl)
+
+abbrev changed : (off value : ℕ) → Bool
+changed off value =
+    let file = test_macho mac in
+    is_valid_executable mac (record file { bytes = set file.bytes off value })
+
+-- Corrupt a chain stride, clear the bind bit, change the library ordinal
+-- and rename the first import in the string pool.
+pub rejects_corrupt_bindings :
+    let got = text_end test_sizes in
+    let imports = file_end test_sizes + 80 in
+    (changed (got + 6) 0 ≡ false)
+    × (changed (got + 7) 0 ≡ false)
+    × (changed imports 2 ≡ false)
+    × (changed (imports + 4 * length (bound_names test_calls) + 1) 0 ≡ false)
+unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
+    matches_executable_bytes
+rejects_corrupt_bindings = (refl, refl, refl, refl)
+
+-- The second edge starts with the second underscore of __mh_execute_header.
+pub rejects_corrupt_exports :
+    let le = linkedit_layout test_sizes test_calls 16384 in
+    (changed (le.trie_off + 13) 109 ≡ false)
+    × (changed (le.symoff + 24) 4 ≡ false)
+    × (changed (le.stroff + 2) 109 ≡ false)
+unfolding header_page linkedit_layout replicate Rattle.base.specs.Item.child_id
+    matches_executable_bytes
+rejects_corrupt_exports = (refl, refl, refl)
+
+pub test_macho_wx_free : HasNoWritableCode (test_macho mac)
+unfolding header_page replicate
+test_macho_wx_free = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub test_linkedit_fits :
+    leb (length (linkedit_layout test_sizes test_calls 16384).bytes) darwin_page_size ≡ true
+unfolding linkedit_layout replicate Rattle.base.specs.Item.child_id
+test_linkedit_fits = refl

@@ -218,7 +218,7 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
   base = mapped.program.base
 
   abbrev address : Item → ℕ
-  address = address_in mapped places
+  address = address_in mapped.program.base places
 
   record HasChunks (at : ℕ) (chunks : List Chunk) : Type 0 where
     are_placed : AllPlaced places chunks
@@ -271,7 +271,7 @@ mod _ (mapped : Mapped) {program : Program} {places : Places} {is_listed : Stati
       → IsAt base places item (address item) × HasWord image (at + start) (address item + addend)
   has_pointer at start _ item addend _ has fits same is_small placed bytes =
       let is_placed = (subst (IsPlaced places) same placed).0 in
-      (is_at_address mapped places item is_placed,
+      (is_at_address mapped.program.base places item is_placed,
         record {
           is_word = omega only (is_small, is_mapped mapped places given item is_placed);
           each = λ i early.

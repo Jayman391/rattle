@@ -1,0 +1,73 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- IEEE-754 scalar floating-point instructions for AArch64 (`s0`/`s1` and `d0`/`d1`).
+
+from Prim.Native.Nat use ℕ
+from RattleArm64.Syntax use
+    FpBinOp, Instr, fadd, fdiv, fmul, fp_bin, fp_cmp, fp_cvt, fp_mov_gpr, fsub
+from RattleArm64.Words use Condition
+from RattleDenotation.Context use Context, concrete
+from RattleIeee.Float use Format, binary32, binary64
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use
+    BinaryOp, Operand, Rvalue, Ty, add, binary, div, eq, ge, gt, le, lt, mul, ne, rounding_cast, sub
+from RattleLanguage.Types use Concrete, scalar
+from RattleMini.Frames use Home, Plan
+from RattleMini.Statements.Calls use as_word
+from RattleMiniArm64.A64 use cset, r_acc
+from RattleMiniArm64.Code use Code, assemble, emit, ◌++◌
+from RattleMiniArm64.Statements.Calls use keep_result, put
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub format_of : Concrete → Option Format
+format_of (scalar (Ty.float fmt)) = some fmt
+format_of (scalar (Ty.maybe_nan fmt)) = some fmt
+format_of _ = none
+
+abbrev pub arithmetic : FpBinOp → Format → List Instr
+arithmetic op fmt = [ fp_bin fmt op 1 0 0, fp_mov_gpr fmt true 0 r_acc ]
+
+-- ARM64 `fcmp` sets `NZCV = 0011` on NaN:
+--   eq -> Z=1; ne -> Z=0; gt -> Z=0 && N=V; ge -> N=V; lt -> N=1; le -> C=0 || Z=1.
+abbrev pub cmp_code : Condition → Format → (lhs rhs : ℕ) → List Instr
+cmp_code c fmt lhs rhs = [ fp_cmp fmt false rhs lhs, cset r_acc c ]
+
+abbrev pub instructions : BinaryOp → Format → Option (List Instr)
+instructions (add _) fmt = some (arithmetic fadd fmt)
+instructions (sub _) fmt = some (arithmetic fsub fmt)
+instructions (mul _) fmt = some (arithmetic fmul fmt)
+instructions (div _) fmt = some (arithmetic fdiv fmt)
+instructions eq fmt = some (cmp_code Condition.eq fmt 0 1)
+instructions ne fmt = some (cmp_code Condition.ne fmt 0 1)
+instructions gt fmt = some (cmp_code Condition.gt fmt 0 1)
+instructions ge fmt = some (cmp_code Condition.ge fmt 0 1)
+instructions lt fmt = some (cmp_code Condition.mi fmt 0 1)
+instructions le fmt = some (cmp_code Condition.ls fmt 0 1)
+instructions _ _ = none
+
+abbrev pub conversion : (from to : Format) → List Instr
+conversion binary32 binary64 = [ fp_cvt binary32 binary64 0 1, fp_mov_gpr binary64 true 1 r_acc ]
+conversion binary64 binary32 = [ fp_cvt binary64 binary32 0 1, fp_mov_gpr binary32 true 1 r_acc ]
+conversion fmt _ = [ fp_mov_gpr fmt true 0 r_acc ]
+
+mod _ (context : Context) (plan : Plan) where
+  unfoldable pub in_vec : (v : ℕ) → Format → Operand → Option Code
+  in_vec v fmt a =
+      bind (as_word context plan a) λ it. some (put r_acc it ++ emit (fp_mov_gpr fmt false r_acc v))
+
+  unfoldable pub float_code : Rvalue → (result : Home) → Option Code
+  float_code (binary op ty a b) result = do
+    fmt ← concrete context ty >>= format_of
+    code ← instructions op fmt
+    first ← in_vec 0 fmt a
+    second ← in_vec 1 fmt b
+    some (first ++ second ++ assemble code ++ keep_result result)
+  float_code (rounding_cast _ from to a) result = do
+    old ← concrete context from >>= format_of
+    new ← concrete context to >>= format_of
+    first ← in_vec 0 old a
+    some (first ++ assemble (conversion old new) ++ keep_result result)
+  float_code _ _ = none

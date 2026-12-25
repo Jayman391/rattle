@@ -18,7 +18,8 @@ from RattleLanguage.Bytes use end_of
 from RattleLanguage.Layout.Rules use largest, round_up
 from RattleLanguage.MemoryOp use MemoryOp, allocate_stack, map_pages
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Target use x86_64
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Target use Target
 from RattleLanguage.Value use Value
 from RattleMachine.History use empty_history, learn
 from RattleMachine.Machine use
@@ -32,7 +33,7 @@ from RattleMachine.World use RequestChoice, World, perform, start_call
 from RattleMachineTests.Script use
     ForeignScripts, Script, choose_script, fault_script, op_script, ret_script, scripted_enter,
     tree_of
-from RattleMemory.Memory use Block, Memory, MemoryChoice, ThreadId
+from RattleMemory.Memory use Block, Memory, ThreadId
 from RattleMemory.Result use Result, done, impossible, undefined
 from RattleMemory.ThreadLocals use cleanup
 from RattleTrees.Node use Choice, Node, choose, fault, fin, op, ret, ω, ◌⊕◌
@@ -63,16 +64,6 @@ pub at_root : (P : Thread → Type 0) (n : Node (Op ⊕ Call) Value Computation)
     → P (at_node (root (node n)) callers)
 at_root P n callers = subst⁻¹ (λ m. P (at_node m callers)) (root-node n)
 
-abbrev pub next_address : Memory → ℕ
-next_address memory =
-    round_up (max 1 (largest (λ (old : Block). cond old.live (end_of old.addresses) 0) memory))
-      x86_64.page_size
-
-abbrev pub memory_choice : Memory → (o : MemoryOp) → MemoryChoice o
-memory_choice memory (allocate_stack _ _) = next_address memory
-memory_choice memory (map_pages _) = some (next_address memory)
-memory_choice _ _ = tt
-
 -- Each turn is a thread and a hint. It lasts through the thread's next atomic, request, reply, wait
 -- or spawn. After the last turn, `main` runs alone.
 abbrev pub Schedule : Type 0
@@ -94,8 +85,12 @@ is_finished _ = false
 abbrev pub heap_is_full : ℕ
 heap_is_full = 1000
 
+-- A candidate reply must still pass the platform's checks in `perform`.
+abbrev pub ReplyChoice : Type 0
+ReplyChoice = World → (hint : ℕ) → OpenCall → List (List ℕ) × ℤ
+
 -- A system call receives the byte `hint`, or nothing if that is 0, with the first allowed result.
-abbrev pub reply_choice : World → (hint : ℕ) → OpenCall → List (List ℕ) × ℤ
+abbrev pub reply_choice : ReplyChoice
 reply_choice world hint it =
     let received : List (List ℕ) = cond (eqb hint 0) [] [ [ hint ] ] in
     let is_allowed = λ (n : ℕ).
@@ -103,22 +98,34 @@ reply_choice world hint it =
         (record { request = it.request; received = received; result = pos n }) in
     (received, pos (cond (is_allowed 1) 1 (cond (is_allowed 0) 0 2)))
 
-abbrev pub request_choice : World → (hint : ℕ) (request : Request) → RequestChoice request
-request_choice world hint (plain (map_pages _)) =
-    only_if (not (eqb hint heap_is_full)) (next_address world.memory)
-request_choice world _ (plain o) = memory_choice world.memory o
-request_choice world _ (remap_pages _ _ _) = some (next_address world.memory)
-request_choice _ age (atomic _ _ _ _) = age
-request_choice world _ (find_thread_local _ _ _) = next_address world.memory
-request_choice _ age (wait _ _ _) = age
-request_choice _ index (wake _ _) = λ _. index
-request_choice world hint (await_reply it) = reply_choice world hint it
-request_choice _ _ _ = tt
+mod _ (target : Target) (world : World) where
+  abbrev next_address : ℕ
+  next_address =
+      round_up
+        (max 1 (largest (λ (old : Block). cond old.live (end_of old.addresses) 0) world.memory))
+        target.page_size
+
+  abbrev request_choice : ReplyChoice → (hint : ℕ) (request : Request) → RequestChoice request
+  request_choice _ _ (plain (allocate_stack _ _)) = next_address
+  request_choice _ hint (plain (map_pages _)) = only_if (not (eqb hint heap_is_full)) next_address
+  request_choice _ _ (remap_pages _ _ _) = some next_address
+  request_choice _ age (atomic _ _ _ _) = age
+  request_choice _ _ (find_thread_local _ _ _) = next_address
+  request_choice _ age (wait _ _ _) = age
+  request_choice _ index (wake _ _) = λ _. index
+  request_choice reply hint (await_reply it) = reply world hint it
+  request_choice _ _ _ = tt
 
 abbrev pub by_cases :
     {A : Type 0} (b : Bool) → ((Unit {0} → b ≡ true) → A) → ((Unit {0} → b ≡ false) → A) → A
 by_cases true on_true _ = on_true λ _. refl
 by_cases false _ on_false = on_false λ _. refl
+
+abbrev pub first_world : Memory → World
+first_world memory = record { memory = memory; history = empty_history; sleepers = []; trace = [] }
+
+abbrev pub fuel_limit : ℕ
+fuel_limit = 2000
 
 mod _ (program : Program) (foreign : ForeignScripts program) where
   -- As in a script, each proof is behind a function.
@@ -178,28 +185,25 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
     abbrev pub Advances : Thread → Type 0
     Advances before = Option ((after : ScriptState) × (Unit {0} → From before (state_of after)))
 
-    abbrev pub by_result :
-        (request : Request) (next : RequestAnswer request → Script Value)
-        (callers : List ScriptCaller) (result : Result (RequestAnswer request × World))
-        → (Unit {0}
-            → perform program.declarations.target me request
-                (request_choice world hint request)
-                world
-              ≡ result)
+    abbrev by_result :
+        (request : Request) (choice : RequestChoice request)
+        (next : RequestAnswer request → Script Value) (callers : List ScriptCaller)
+        (result : Result (RequestAnswer request × World))
+        → (Unit {0} → perform program.declarations.target me request choice world ≡ result)
         → Advances (thread_of (op_script (inl (on_world request)) next, callers))
-    by_result request next callers (done (answer, after)) is_done =
+    by_result request choice next callers (done (answer, after)) is_done =
         let moved : ScriptThread = (next answer, callers) in
         some (live (set threads me moved) after,
           λ _.
             at_root (λ before. From before (running (map thread_of (set threads me moved)) after)) _
               (callers_of callers)
               (rw (native.List.map-set thread_of threads me moved)
-                (performs request (λ a. tree_of (next a)) _ _ answer after (is_done tt))))
-    by_result request next callers undefined is_undefined = some (over faulted world.trace,
+                (performs request (λ a. tree_of (next a)) _ choice answer after (is_done tt))))
+    by_result request choice next callers undefined is_undefined = some (over faulted world.trace,
         λ _.
           at_root (λ before. From before (halted faulted world.trace)) _ (callers_of callers)
-            (violates request (λ a. tree_of (next a)) _ _ (is_undefined tt)))
-    by_result _ _ _ impossible _ = none
+            (violates request (λ a. tree_of (next a)) _ choice (is_undefined tt)))
+    by_result _ _ _ _ impossible _ = none
 
     abbrev pub ends_with :
         (n : Node (Op ⊕ Call) Value Computation) (callers : List Caller) (found : Option Outcome)
@@ -281,11 +285,14 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
                 (is_undefined tt)))
       by_call impossible _ = none
 
-    abbrev pub advance : (script : Script Value) (callers : List ScriptCaller)
+    abbrev advance_with :
+        ReplyChoice
+        → (script : Script Value) (callers : List ScriptCaller)
         → Advances (thread_of (script, callers))
-    advance (op_script (inl (on_world request)) next) callers =
-        by_result request next callers _ λ _. refl
-    advance (op_script (inl (spawn invocation _)) next) callers =
+    advance_with reply (op_script (inl (on_world request)) next) callers =
+        by_result request (request_choice program.declarations.target world reply hint request) next
+          callers _ λ _. refl
+    advance_with _ (op_script (inl (spawn invocation _)) next) callers =
         let moved : ScriptThread = (next true, callers) in
         let all_threads = set threads me moved ++ [ (op_script (inr invocation) ret_script, []) ] in
         let after = record world {
@@ -298,13 +305,18 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
               (rw (std.List.map-append, native.List.map-set thread_of threads me moved,
                   root-node {E = Op ⊕ Call} (op (inr invocation) pure))
                 (spawns invocation (λ b. tree_of (next b)) _)))
-    advance (op_script (inl (system_call name operands)) next) callers =
+    advance_with _ (op_script (inl (system_call name operands)) next) callers =
         by_call name operands next callers _ λ _. refl
-    advance (op_script (inl (abort kind)) next) callers =
+    advance_with _ (op_script (inl (abort kind)) next) callers =
         ends_with (op (inl (abort kind)) λ a. tree_of (next a)) (callers_of callers) _ refl
-    advance (ret_script value) [] = by_cleanup value _ λ _. refl
-    advance fault_script callers = ends_with fault (callers_of callers) _ refl
-    advance script callers = by_move {before = thread_of (script, callers)} (move script callers)
+    advance_with _ (ret_script value) [] = by_cleanup value _ λ _. refl
+    advance_with _ fault_script callers = ends_with fault (callers_of callers) _ refl
+    advance_with _ script callers =
+        by_move {before = thread_of (script, callers)} (move script callers)
+
+    abbrev pub advance : (script : Script Value) (callers : List ScriptCaller)
+        → Advances (thread_of (script, callers))
+    advance = advance_with reply_choice
 
   abbrev pub Ending : Type 0
   Ending = Outcome × List Event
@@ -328,18 +340,22 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
   ends_turn (op_script (inl (on_world (wait _ _ _))) _) = true
   ends_turn _ = false
 
-  abbrev pub take_turn : (rest : Schedule → (state : ScriptState) → Finishes (state_of state))
+  abbrev Turn : Type 0
+  Turn =
+      (rest : Schedule → (state : ScriptState) → Finishes (state_of state))
       → Schedule
       → (threads : List ScriptThread) (world : World) (me hint : ℕ) (found : Option ScriptThread)
       → (Unit {0} → get_elem? threads me ≡ found)
       → Finishes (running (map thread_of threads) world)
-  take_turn _ _ _ _ _ _ none _ = none
-  take_turn rest schedule threads world me hint (some thread) present =
+
+  abbrev take_turn_with : ReplyChoice → Turn
+  take_turn_with _ _ _ _ _ _ _ none _ = none
+  take_turn_with reply rest schedule threads world me hint (some thread) present =
       by_cases (is_asleep world me)
         (λ asleep.
           after_step {after = running (map thread_of threads) (awaken me world)}
             (λ _. wakes_up _ world me (asleep tt)) (rest schedule (live threads (awaken me world))))
-        λ awake. elim (advance threads world me hint thread.0 thread.1) [
+        λ awake. elim (advance_with threads world me hint reply thread.0 thread.1) [
           | some (after, proof) ↦
               after_step {after = state_of after}
                 (λ _.
@@ -352,17 +368,24 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
           ]
         ]
 
-  abbrev pub run : (fuel : ℕ) → Schedule → (state : ScriptState) → Finishes (state_of state)
-  run zero _ _ = none
-  run (suc _) _ (over outcome trace) = some ((outcome, trace), λ _. no_steps _)
-  run (suc fuel) schedule (live threads world) =
+  abbrev pub take_turn : Turn
+  take_turn = take_turn_with reply_choice
+
+  abbrev run_with :
+      ReplyChoice → (fuel : ℕ) → Schedule → (state : ScriptState) → Finishes (state_of state)
+  run_with _ zero _ _ = none
+  run_with _ (suc _) _ (over outcome trace) = some ((outcome, trace), λ _. no_steps _)
+  run_with reply (suc fuel) schedule (live threads world) =
       let turn = native.List.get_or schedule 0 (0, 0) in
-      take_turn (λ later state. run fuel later state) schedule threads world turn.0 turn.1 _
-        λ _. refl
+      take_turn_with reply (λ later state. run_with reply fuel later state) schedule threads world
+        turn.0 turn.1 _ λ _. refl
+
+  abbrev pub run : (fuel : ℕ) → Schedule → (state : ScriptState) → Finishes (state_of state)
+  run = run_with reply_choice
 
   abbrev pub placement : Placement program.declarations.target
   placement = record {
-    of_static = λ id. x86_64.page_size * (id + 1);
+    of_static = λ id. program.declarations.target.page_size * (id + 1);
     of_nans = λ _. 0;
     of_function = λ _ _. (0, native.Nat.zero-lt-suc _);
     of_table = λ _ _. (0, native.Nat.zero-lt-suc _);
@@ -373,33 +396,36 @@ mod _ (program : Program) (foreign : ForeignScripts program) where
 
   mod _ (invocation : Invocation) (schedule : Schedule) where
     abbrev pub first_state : Memory → ScriptState
-    first_state memory =
-        live [ (op_script (inr invocation) ret_script, []) ]
-          (record { memory = memory; history = empty_history; sleepers = []; trace = [] })
+    first_state memory = live [ (op_script (inr invocation) ret_script, []) ] (first_world memory)
+
+    abbrev attempt : ReplyChoice → (memory : Memory) → Finishes (state_of (first_state memory))
+    attempt reply memory = run_with reply fuel_limit schedule (first_state memory)
+
+    abbrev pub ending_with : ReplyChoice → Result Memory → Option Ending
+    ending_with reply (done memory) = bind (attempt reply memory) λ finished. some finished.0
+    ending_with _ _ = none
 
     abbrev pub ending_from : Result Memory → Option Ending
-    ending_from (done memory) =
-        bind (run 2000 schedule (first_state memory)) λ finished. some finished.0
-    ending_from _ = none
+    ending_from = ending_with reply_choice
 
-    abbrev Possible : Option Ending → Type 0
-    Possible (some last) = MayEnd program invocation last.0 last.1
-    Possible none = Unit
-
-    possible_from : (memory : Memory)
-        → first_memory ≡ done memory
-        → (finishes : Finishes (state_of (first_state memory)))
-        → Possible (bind finishes λ finished. some finished.0)
-    possible_from _ _ none = tt
-    possible_from memory is_first (some (_, steps)) = (state_of (first_state memory),
-        (placement, ap (start invocation) is_first ∙ rw root-node), steps tt)
-
-    possible : (first : Result Memory) → first_memory ≡ first → Possible (ending_from first)
-    possible (done memory) is_first =
-        possible_from memory is_first (run 2000 schedule (first_state memory))
-    possible _ _ = tt
+    pub by_running_with :
+        (places : Placement program.declarations.target) (reply : ReplyChoice) (last : Ending)
+        → ending_with reply (initial_memory program places) ≡ some last
+        → MayEnd program invocation last.0 last.1
+    by_running_with places reply last found = from_memory (initial_memory program places) refl found
+      where
+        from_memory : (initial : Result Memory)
+            → initial_memory program places ≡ initial
+            → ending_with reply initial ≡ some last
+            → MayEnd program invocation last.0 last.1
+        from_memory (done memory) first reached =
+            let (it, _, same) = bind_found (attempt reply memory) _ reached in
+            subst (λ (end : Ending). MayEnd program invocation end.0 end.1)
+              (some-injective it.0 last same) (state_of (first_state memory),
+                (places, ap (start invocation) first ∙ rw root-node), it.1 tt)
+        from_memory _ _ never = absurd (none-ne-some last never)
 
     pub by_running : (last : Ending)
         → ending_from first_memory ≡ some last
         → MayEnd program invocation last.0 last.1
-    by_running last found = subst Possible found (possible first_memory refl)
+    by_running = by_running_with placement reply_choice

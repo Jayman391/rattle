@@ -46,25 +46,30 @@ kind_facts : (offset : Symbol → ℕ) (start : ℕ) (is_writable : Bool) (it : 
 kind_facts _ _ true _ = (refl, refl, tt, λ never. absurd (cc only never), refl, refl)
 kind_facts _ _ false _ = (refl, refl, refl, λ _. refl, refl, refl)
 
-mod _ (mapped : Mapped) (places : Places) where
-  abbrev pub address_in : Item → ℕ
-  address_in item = elim (places item) [ some offset ↦ mapped.program.base + offset | none ↦ 0 ]
+-- The bytes of one definition after its relocations.
+abbrev pub relocated : (base : ℕ) (offset : Symbol → ℕ) (start : ℕ) → Contents → ℕ → ℕ
+relocated base offset start contents =
+    filled_in base (entries_at base offset start (pointers_of contents))
+      λ address. get_or (bytes_at offset start contents) (address - (base + start)) 0
 
-  pub is_at_address : (item : Item)
-      → is_some (places item) ≡ true
-      → IsAt mapped.program.base places item (address_in item)
+mod _ (base : ℕ) (places : Places) where
+  abbrev pub address_in : Item → ℕ
+  address_in item = elim (places item) [ some offset ↦ base + offset | none ↦ 0 ]
+
+  pub is_at_address :
+      (item : Item) → is_some (places item) ≡ true → IsAt base places item (address_in item)
   is_at_address item =
       elim (places item)
         as (λ found.
           is_some found ≡ true
           → (offset : ℕ) × (found ≡ some offset)
-            × (elim found [ some n ↦ mapped.program.base + n | none ↦ 0 ]
-                ≡ mapped.program.base + offset)) [
-                  | some offset ↦ λ _. (offset, refl, refl)
-                  | none ↦ λ never. absurd (cc only never)
-                ]
+            × (elim found [ some n ↦ base + n | none ↦ 0 ] ≡ base + offset)) [
+              | some offset ↦ λ _. (offset, refl, refl)
+              | none ↦ λ never. absurd (cc only never)
+            ]
 
-  pub record HoldsDatum (datum : Datum) (start : ℕ) (contents : Contents) : Type 0 where
+  pub record HoldsDatum (offset : Symbol → ℕ) (datum : Datum) (start : ℕ) (contents : Contents)
+      : Type 0 where
     pub size : size_of contents ≡ total datum.chunks
     pub align : align_of contents ≡ datum.align
     pub may_hold : MayHold datum.is_writable contents
@@ -72,48 +77,30 @@ mod _ (mapped : Mapped) (places : Places) where
         datum.is_writable ≡ false → (is_fixed contents ≡ true) × AllPlaced places datum.chunks
     pub each : (i : ℕ)
         → i < total datum.chunks
-        → filled_in mapped.program.base
-            (entries_at mapped.program.base mapped.program.offset start (pointers_of contents))
-            (λ address.
-              get_or
-                (bytes_at mapped.program.offset start contents)
-                (address - (mapped.program.base + start))
-                0)
-            (mapped.program.base + start + i)
+        → relocated base offset start contents (base + start + i)
           ≡ byte_at address_in datum.chunks i
 
-  mod _ {program : Program} {is_listed : StaticId → Bool}
-      (given : IsGiven mapped program places is_listed) where
-    pub is_addressed : (item : Item) (offset : ℕ)
-        → places item ≡ some offset
-        → address_of mapped (symbol_at item offset) ≡ address_in item
-    is_addressed item offset found = rw (found, (given.is_there item offset found).0)
-
-    pub is_mapped : (item : Item)
-        → is_some (places item) ≡ true
-        → (4096 ≤ address_in item) × (address_in item < 2 ^ 47)
-    is_mapped item placed =
-        let (offset, found, is_at) = is_at_address item placed in
-        omega only (is_at, is_addressed item offset found, mapped.program.has_bounds.is_above_null,
-          symbol_is_low (linked_of mapped) (symbol_at item offset))
-
+  mod _ (offset : Symbol → ℕ)
+      (is_addressed : (item : Item) (n : ℕ)
+        → places item ≡ some n
+        → base + offset (symbol_at item n) ≡ address_in item) where
     pub holds_datum : (datum : Datum) (start : ℕ) (contents : Contents)
         → contents_of places datum ≡ some contents
-        → HoldsDatum datum start contents
+        → HoldsDatum offset datum start contents
     unfolding contents_of
     holds_datum datum start _ found =
-        let base = mapped.program.base in
         by_test (all is_zero datum.chunks && datum.is_writable)
           (λ is_blank.
-            subst (HoldsDatum datum start) (some-injective _ _ (rw is_blank at found)) (record {
-              size = refl;
-              align = refl;
-              may_hold = tt;
-              if_constant = λ never. absurd (grind_qf only (never, is_blank));
-              each = λ i _.
-                  get_or-zeros (total datum.chunks) _
-                  ∙ sym (are_zeros address_in datum.chunks i (grind_qf only is_blank));
-            }))
+            subst (HoldsDatum offset datum start) (some-injective _ _ (rw is_blank at found))
+              (record {
+                size = refl;
+                align = refl;
+                may_hold = tt;
+                if_constant = λ never. absurd (grind_qf only (never, is_blank));
+                each = λ i _.
+                    get_or-zeros (total datum.chunks) _
+                    ∙ sym (are_zeros address_in datum.chunks i (grind_qf only is_blank));
+              }))
           λ is_other.
             let (pointers, are_pointers, same) = bind_found _ _ (rw is_other at found) in
             let it : Data = record {
@@ -121,8 +108,8 @@ mod _ (mapped : Mapped) (places : Places) where
               pointers = pointers;
               align = datum.align;
             } in
-            let facts = kind_facts mapped.program.offset start datum.is_writable it in
-            subst (HoldsDatum datum start) (some-injective _ _ same) (record {
+            let facts = kind_facts offset start datum.is_writable it in
+            subst (HoldsDatum offset datum start) (some-injective _ _ same) (record {
               size = facts.0 ∙ length-bytes_in datum.chunks;
               align = facts.1;
               may_hold = facts.2;
@@ -130,8 +117,8 @@ mod _ (mapped : Mapped) (places : Places) where
                   (facts.3 is_constant, are_placed places 0 datum.chunks pointers are_pointers);
               each = λ i inside.
                   rw (facts.4, facts.5)
-                    (is_filled places base start mapped.program.offset address_in is_addressed
-                      datum.chunks pointers
+                    (is_filled places base start offset address_in is_addressed datum.chunks
+                      pointers
                       (λ address. get_or (bytes_in datum.chunks) (address - (base + start)) 0)
                       are_pointers
                       (λ j.
@@ -139,6 +126,23 @@ mod _ (mapped : Mapped) (places : Places) where
                         ap (λ n. get_or (bytes_in datum.chunks) n 0) index)
                       i inside);
             })
+
+mod _ (mapped : Mapped) (places : Places) where
+  mod _ {program : Program} {is_listed : StaticId → Bool}
+      (given : IsGiven mapped program places is_listed) where
+    pub is_addressed : (item : Item) (offset : ℕ)
+        → places item ≡ some offset
+        → address_of mapped (symbol_at item offset) ≡ address_in mapped.program.base places item
+    is_addressed item offset found = rw (found, (given.is_there item offset found).0)
+
+    pub is_mapped : (item : Item)
+        → is_some (places item) ≡ true
+        → (4096 ≤ address_in mapped.program.base places item)
+          × (address_in mapped.program.base places item < 2 ^ 47)
+    is_mapped item placed =
+        let (offset, found, is_at) = is_at_address mapped.program.base places item placed in
+        omega only (is_at, is_addressed item offset found, mapped.program.has_bounds.is_above_null,
+          symbol_is_low (linked_of mapped) (symbol_at item offset))
 
     -- A constant is in the image.
     pub is_in_image :
@@ -151,12 +155,14 @@ mod _ (mapped : Mapped) (places : Places) where
           × ((i : ℕ)
               → i < total datum.chunks
               → (image_of mapped space symbol_for).bytes (mapped.program.base + offset + i)
-                ≡ some (byte_at address_in datum.chunks i))
+                ≡ some (byte_at (address_in mapped.program.base places) datum.chunks i))
     is_in_image space symbol_for item offset datum found is_constant defines =
         let start = mapped.program.offset (symbol_of defines.it) in
         let is_start : start ≡ offset =
           ap mapped.program.offset defines.has_symbol ∙ (given.is_there item offset found).0 in
-        let holds = holds_datum datum start defines.it.contents defines.has_contents in
+        let holds =
+          holds_datum mapped.program.base places mapped.program.offset is_addressed datum start
+            defines.it.contents defines.has_contents in
         ((holds.if_constant is_constant).1,
           λ i inside.
             ap (λ n. (image_of mapped space symbol_for).bytes (mapped.program.base + n + i))

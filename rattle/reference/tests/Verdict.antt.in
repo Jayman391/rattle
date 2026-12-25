@@ -7,8 +7,9 @@ from Build.Crate_declared use value as last_library
 from Build.Every use value as every
 from Prim.Native.String use ◌++◌
 from RattleReference.Names.Crates use Crate, add_crate
+from RattleReference.Names.Declarations use linux
 from RattleReference.Names.Items use since
-from RattleReference.Prelude use String, Text, [], accepted, refused, text, try_flat_map, ◌>>=◌, ◌∷◌
+from RattleReference.Prelude use String, Text, [], accepted, false, refused, text, try_flat_map, ◌>>=◌, ◌∷◌
 from RattleReference.Prelude.Failures use Failure
 from RattleReference.Program.Definitions use define
 from RattleStage0 use items_of
@@ -21,7 +22,7 @@ verdict source =
       dependencies = [ text "std", text "declared" ];
       files = [ ([], source) ];
     } in
-    elim ((add_crate library crate >>= λ items. try_flat_map (since library.count items) (define items)) tt) [
+    elim ((add_crate linux library crate >>= λ items. try_flat_map (since library.count items) (define false items)) tt) [
       | accepted _ ↦ "valid"
       | refused (Failure.invalid reason) ↦ "invalid: " ++ reason
       | refused (Failure.undecided reason) ↦ "undecided: " ++ reason

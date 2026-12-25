@@ -1,0 +1,86 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 atomics and barriers (acquire/release + LSE + `dmb ish`).
+-- Address in `x1`, old value returned in `x0`.
+
+from Prim.Native.Nat use ◌/◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, LockedOp, Width
+from RattleArm64.Syntax use
+    AtomicRmwOp, AtomicSize, a1, a2, a4, a8, add_sub_shift, atomic_cas, atomic_rmw, dmb, ish, ldadd,
+    load_acquire, mov_wide, movz, swp
+from RattleArm64.Words use lsl
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use bind, ◌>>=◌
+from RattleLanguage.Syntax use BinaryOp, Operand, Ty, add, sub, wrapping
+from RattleLanguage.Value use width
+from RattleMini.Frames use Home, Plan
+from RattleMini.Objects use as_integer, width_for
+from RattleMini.Statements.Calls use as_word
+from RattleMiniArm64.A64 use r_acc, r_sec
+from RattleMiniArm64.Code use Code, emit, ◌++◌
+from RattleMiniArm64.Statements.Calls use keep_result, put
+from std.Bool use false, true
+from std.Option use Option, none, some
+
+abbrev pub to_atomic_size : Width → AtomicSize
+to_atomic_size Bits8 = a1
+to_atomic_size Bits16 = a2
+to_atomic_size Bits32 = a4
+to_atomic_size Bits64 = a8
+
+unfoldable pub fence_code : Code
+fence_code = emit (dmb ish)
+
+mod _ (context : Context) (plan : Plan) (ty : Ty) (result : Home) where
+  unfoldable pub atomic_width : Option AtomicSize
+  atomic_width =
+      bind (concrete context ty >>= as_integer)
+        λ own. bind (width_for (width own / 8)) λ w. some (to_atomic_size w)
+
+  unfoldable pub at_pointer : (pointer : Operand) → (AtomicSize → Option Code) → Option Code
+  at_pointer pointer next = do
+    address ← as_word context plan pointer
+    code ← atomic_width >>= next
+    some (put r_sec address ++ code)
+
+  unfoldable pub load_code : (pointer : Operand) → Option Code
+  load_code pointer =
+      at_pointer pointer λ sz. some (emit (load_acquire sz r_sec r_acc) ++ keep_result result)
+
+  unfoldable pub rmw_op : LockedOp → Option AtomicRmwOp
+  rmw_op LockedOp.Swap = some swp
+  rmw_op LockedOp.Add = some ldadd
+  rmw_op _ = none
+
+  unfoldable pub update_code : LockedOp → (pointer new : Operand) → Option Code
+  update_code op pointer new = at_pointer pointer λ sz. bind (rmw_op op) λ aop.
+      bind (as_word context plan new) λ it.
+        some (
+          put r_acc it
+          ++ emit (atomic_rmw sz aop true true r_acc r_sec r_acc)
+          ++ keep_result result)
+
+  unfoldable pub subtract_code : (pointer amount : Operand) → Option Code
+  subtract_code pointer amount = at_pointer pointer λ sz. bind (as_word context plan amount) λ it.
+      some (
+        put 2 it
+        ++ emit (mov_wide true movz 0 0 r_acc)
+        ++ emit (add_sub_shift true true false lsl 2 0 r_acc r_acc)
+        ++ emit (atomic_rmw sz ldadd true true r_acc r_sec r_acc)
+        ++ keep_result result)
+
+  unfoldable pub exchange_code : (pointer expected new : Operand) → Option Code
+  exchange_code pointer expected new = at_pointer pointer λ sz. do
+    old ← as_word context plan expected
+    it ← as_word context plan new
+    some (
+        put r_acc old
+        ++ put 2 it
+        ++ emit (atomic_cas sz true true r_acc r_sec 2)
+        ++ keep_result result)
+
+  abbrev pub fetch_code : BinaryOp → (pointer operand : Operand) → Option Code
+  fetch_code (add wrapping) pointer operand = update_code LockedOp.Add pointer operand
+  fetch_code (sub wrapping) pointer operand = subtract_code pointer operand
+  fetch_code _ _ _ = none

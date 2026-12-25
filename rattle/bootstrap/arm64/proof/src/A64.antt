@@ -1,0 +1,1888 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unconditional `% 4 ≡ 0` code-size facts and word-lowering proofs for `RattleMiniArm64.A64`.
+
+pub mod Comparison
+pub mod Division
+pub mod Math
+pub mod Operators
+pub mod State
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt, load_cong
+from Rattle.assembler.specs.Machine use byte_count, load as read
+from RattleArm64.Processor use Abi, arm64
+from RattleArm64.Step use Registers, all_read, exec_instr, read_sp
+from RattleArm64.Syntax use
+    a1, a8, add_sub_imm, add_sub_shift, bit_op1, bitfield, clz, load_store, load_u, mov_wide, movz,
+    rbit, sbfm, ubfm, unsigned_off
+from RattleArm64.Words use Condition, cond_holds, eq, lsl, sub_with_borrow, trunc
+from RattleFunction.Processor use Cpu, Image, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State as SimState, plain_rights
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleMini.Code use Code, invalid, mention, nothing, size_of, ◌++◌
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Item use Item, Places
+from RattleMini.Words use
+    Binary, Half, Unary, Word, above, add, address_of, and, below, binary, choose, compare_bytes,
+    count_ones, divide, high, is_below, is_equal, is_less, leading_zeros, load, long_quotient,
+    long_remainder, low, multiply, multiply_high, number, or, remainder, shift_left, shift_right,
+    shift_right_signed, sign_extend_from, subtract, thread_pointer, trailing_zeros, unary, xor,
+    zero_extend
+from RattleMiniArm64.A64 use
+    Target, based, cmp_next_byte, cmp_next_word, compared, comparing, comparison, comparison_step,
+    cset, direct, displacement, division_step, fails_if, flag_imm, in_half, into, is_chain,
+    is_working, item_address, jump_if_zero, long_division, long_operands, on_registers, operands,
+    popcount_code, r_acc, r_fp, r_sec, r_sp, r_tp, reload, skip_equal_words, skipping, small_number,
+    spill, unary_code, until_zero, word_code
+from RattleMiniArm64.Code use
+    emit, given, jump, jump_back, jump_if, jump_if_size, jump_size, lea_above, lea_below, load_at,
+    load_below, mov64, mov64_fixed, mov_reg, scratch0, scratch1, store_at
+from RattleMiniArm64Proof.A64.Comparison use SameOn, comparison_runs
+from RattleMiniArm64Proof.A64.Division use
+    Spares, long_division_runs, size_of_compare_128_mod4, size_of_double_128_mod4,
+    size_of_take_divisor_128_mod4
+from RattleMiniArm64Proof.A64.Operators use
+    PureGpr, direct_runs, fails_if_zero, on_registers_runs, unary_code_runs
+from RattleMiniArm64Proof.A64.State use
+    BytesWellFormed, Changed, IsAside, IsAt, Kept, SameStateRegs, Station, Suits, WordsWellFormed,
+    all_read_of_in, changed_is_kept, changed_refl, changed_trans, changed_widen, changes,
+    is_saved_gpr, may_read_at, reload_runs, spill_runs, station_same, still_at, suits_lt31,
+    suits_not_saved, suits_not_scratch, wf_after_set_gpr, working_is_kept
+from RattleMiniArm64Proof.Decode use rt_add_sub_imm, rt_add_sub_shift64
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, first_arm64, jump_at, jump_back_at, jump_if_at, not_invalid_arm64,
+    size_of_add_imm_mod4, size_of_assemble_mod4, size_of_emit_mod4, size_of_emit_valid,
+    size_of_join_mod4, size_of_load_at_mod4, size_of_load_below_mod4, size_of_mention,
+    size_of_mov64_mod4, size_of_store_at_mod4, size_of_sub_imm_mod4, split_arm64
+from RattleMiniArm64Proof.Step use
+    Runs, SameMeta, emit_runs, jump_if_runs, jump_runs, lea_above_runs, lea_below_runs,
+    load_at_runs, load_below_runs, mov64_fixed_runs, mov64_runs, mov_reg_runs, runs_mention,
+    same_meta_refl, same_meta_trans
+use RattleMiniProof.Machine.Meaning as Meaning
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, address_for, half_of, joined, value
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-join, size_of-nothing
+from RattleMiniProof.Machine.Words use value_is_word
+from native.Bool use eqb, ltb
+from native.Nat use div-le_self, mod-le
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Unconditional `% 4 ≡ 0` code-size lemmas
+
+pub size_of_given_mod4 : (b : Bool) (c : Code) → size_of c % 4 ≡ 0 → size_of (given b c) % 4 ≡ 0
+unfolding RattleMini.Code.given
+size_of_given_mod4 true _ hc = hc
+size_of_given_mod4 false _ _ = refl
+
+pub size_of_mov64_fixed_mod4 : (rd val : ℕ) → size_of (mov64_fixed rd val) % 4 ≡ 0
+unfolding mov64_fixed
+size_of_mov64_fixed_mod4 _ _ = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (size_of_emit_mod4 _)))
+
+pub size_of_jump_mod4 : (distance : ℕ) → size_of (jump distance) % 4 ≡ 0
+unfolding jump
+size_of_jump_mod4 _ = size_of_given_mod4 _ _ (size_of_emit_mod4 _)
+
+pub size_of_jump_if_mod4 : (c : Condition) (distance : ℕ) → size_of (jump_if c distance) % 4 ≡ 0
+unfolding jump_if
+size_of_jump_if_mod4 _ distance =
+    size_of_given_mod4 _ _
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (size_of_jump_mod4 distance))
+
+pub size_of_jump_back_mod4 : (distance : ℕ) → size_of (jump_back distance) % 4 ≡ 0
+unfolding jump_back
+size_of_jump_back_mod4 _ = size_of_given_mod4 _ _ (size_of_emit_mod4 _)
+
+pub size_of_spill_mod4 : (depth : ℕ) → size_of (spill depth) % 4 ≡ 0
+unfolding spill
+size_of_spill_mod4 _ = size_of_given_mod4 _ _ (size_of_store_at_mod4 _ _ _ _)
+
+pub size_of_reload_mod4 : (r depth : ℕ) → size_of (reload r depth) % 4 ≡ 0
+unfolding reload
+size_of_reload_mod4 _ _ = size_of_load_at_mod4 _ _ _ _ _
+
+pub size_of_popcount_mod4 : (r : ℕ) → size_of (popcount_code r) % 4 ≡ 0
+unfolding popcount_code
+size_of_popcount_mod4 _ = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _) (
+        size_of_join_mod4 _ _
+          (size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+            (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (size_of_emit_mod4 _)))
+          (size_of_join_mod4 _ _ (size_of_jump_back_mod4 _) (size_of_emit_mod4 _)))))
+
+pub size_of_unary_code_mod4 : (op : Unary) (r : ℕ) → size_of (unary_code op r) % 4 ≡ 0
+unfolding unary_code
+size_of_unary_code_mod4 (zero_extend Bits8) _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 (zero_extend Bits16) _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 (zero_extend Bits32) _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 (zero_extend Bits64) _ = omega only size_of-nothing
+size_of_unary_code_mod4 (sign_extend_from Bits8) _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 (sign_extend_from Bits16) _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 (sign_extend_from Bits32) _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 (sign_extend_from Bits64) _ = omega only size_of-nothing
+size_of_unary_code_mod4 leading_zeros _ = size_of_emit_mod4 _
+size_of_unary_code_mod4 trailing_zeros r =
+    size_of_assemble_mod4 [ bit_op1 true rbit r r, bit_op1 true clz r r ]
+size_of_unary_code_mod4 count_ones r = size_of_popcount_mod4 r
+
+pub size_of_direct_mod4 : (op : Binary) (b : Word) (code : ℕ → Code) (r : ℕ)
+    → direct op b ≡ some code
+    → size_of (code r) % 4 ≡ 0
+unfolding direct small_number
+size_of_direct_mod4 op (number n) code r found =
+    elim (ltb n 4096) as (λ s. ltb n 4096 ≡ s → size_of (code r) % 4 ≡ 0) [
+      | false ↦ λ hf. absurd (cc only (sym (go_false op hf) ∙ found))
+      | true ↦ λ ht. go_true op ht found
+    ]
+      refl
+  where
+    go_false : (o : Binary) → ltb n 4096 ≡ false → direct o (number n) ≡ none
+    go_false add hf = rw hf refl
+    go_false subtract hf = rw hf refl
+    go_false multiply _ = refl
+    go_false multiply_high _ = refl
+    go_false divide _ = refl
+    go_false remainder _ = refl
+    go_false and _ = refl
+    go_false or _ = refl
+    go_false xor _ = refl
+    go_false shift_left hf = rw hf refl
+    go_false shift_right hf = rw hf refl
+    go_false shift_right_signed hf = rw hf refl
+    go_false is_equal hf = rw hf refl
+    go_false is_below hf = rw hf refl
+    go_false is_less hf = rw hf refl
+
+    go_true : (o : Binary)
+        → ltb n 4096 ≡ true
+        → direct o (number n) ≡ some code
+        → size_of (code r) % 4 ≡ 0
+    go_true add ht e_eq =
+        let d_eq : direct add (number n) ≡ some (λ k. emit (add_sub_imm 1 0 0 0 n k k)) =
+          rw ht refl in
+        let code_eq : code r ≡ emit (add_sub_imm 1 0 0 0 n r r) =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_emit_mod4 _)
+    go_true subtract ht e_eq =
+        let d_eq : direct subtract (number n) ≡ some (λ k. emit (add_sub_imm 1 1 0 0 n k k)) =
+          rw ht refl in
+        let code_eq : code r ≡ emit (add_sub_imm 1 1 0 0 n r r) =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_emit_mod4 _)
+    go_true shift_left ht e_eq =
+        let d_eq : direct shift_left (number n)
+            ≡ some (λ k. emit (bitfield true ubfm ((64 - n % 64) % 64) (63 - n % 64) k k)) =
+          rw ht refl in
+        let code_eq : code r ≡ emit (bitfield true ubfm ((64 - n % 64) % 64) (63 - n % 64) r r) =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_emit_mod4 _)
+    go_true shift_right ht e_eq =
+        let d_eq : direct shift_right (number n)
+            ≡ some (λ k. emit (bitfield true ubfm (n % 64) 63 k k)) =
+          rw ht refl in
+        let code_eq : code r ≡ emit (bitfield true ubfm (n % 64) 63 r r) =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_emit_mod4 _)
+    go_true shift_right_signed ht e_eq =
+        let d_eq : direct shift_right_signed (number n)
+            ≡ some (λ k. emit (bitfield true sbfm (n % 64) 63 k k)) =
+          rw ht refl in
+        let code_eq : code r ≡ emit (bitfield true sbfm (n % 64) 63 r r) =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_emit_mod4 _)
+    go_true is_equal ht e_eq =
+        let d_eq : direct is_equal (number n) ≡ some (λ k. flag_imm eq k k n) = rw ht refl in
+        let code_eq : code r ≡ flag_imm eq r r n =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_assemble_mod4 [ add_sub_imm 1 1 1 0 n r 31, cset r eq ])
+    go_true is_below ht e_eq =
+        let d_eq : direct is_below (number n) ≡ some (λ k. flag_imm Condition.cc k k n) =
+          rw ht refl in
+        let code_eq : code r ≡ flag_imm Condition.cc r r n =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_assemble_mod4 [ add_sub_imm 1 1 1 0 n r 31, cset r Condition.cc ])
+    go_true is_less ht e_eq =
+        let d_eq : direct is_less (number n) ≡ some (λ k. flag_imm Condition.lt k k n) =
+          rw ht refl in
+        let code_eq : code r ≡ flag_imm Condition.lt r r n =
+          ap (λ f. f r) (some-injective _ _ (sym e_eq ∙ d_eq)) in
+        rw code_eq (size_of_assemble_mod4 [ add_sub_imm 1 1 1 0 n r 31, cset r Condition.lt ])
+    go_true _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 add _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 subtract _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 multiply _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 multiply_high _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 divide _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 remainder _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 and _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 or _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 xor _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 shift_left _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 shift_right _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 shift_right_signed _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 is_equal _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 is_below _ _ _ bad = absurd (cc only bad)
+size_of_direct_mod4 is_less _ _ _ bad = absurd (cc only bad)
+
+pub size_of_on_registers_mod4 : (op : Binary) → size_of (on_registers op) % 4 ≡ 0
+unfolding on_registers
+size_of_on_registers_mod4 add = size_of_emit_mod4 _
+size_of_on_registers_mod4 subtract = size_of_emit_mod4 _
+size_of_on_registers_mod4 multiply = size_of_emit_mod4 _
+size_of_on_registers_mod4 multiply_high = size_of_emit_mod4 _
+size_of_on_registers_mod4 divide = size_of_emit_mod4 _
+size_of_on_registers_mod4 remainder =
+    size_of_assemble_mod4 [ RattleArm64.Syntax.div true false r_sec r_acc scratch0,
+      RattleArm64.Syntax.mul_add_sub true true r_sec r_acc scratch0 r_acc ]
+size_of_on_registers_mod4 and = size_of_emit_mod4 _
+size_of_on_registers_mod4 or = size_of_emit_mod4 _
+size_of_on_registers_mod4 xor = size_of_emit_mod4 _
+size_of_on_registers_mod4 shift_left = size_of_emit_mod4 _
+size_of_on_registers_mod4 shift_right = size_of_emit_mod4 _
+size_of_on_registers_mod4 shift_right_signed = size_of_emit_mod4 _
+size_of_on_registers_mod4 is_equal =
+    size_of_assemble_mod4
+      [ add_sub_shift true true true lsl r_sec 0 r_acc 31, RattleMiniArm64.A64.cset r_acc eq ]
+size_of_on_registers_mod4 is_below =
+    size_of_assemble_mod4 [ add_sub_shift true true true lsl r_sec 0 r_acc 31,
+      RattleMiniArm64.A64.cset r_acc Condition.cc ]
+size_of_on_registers_mod4 is_less =
+    size_of_assemble_mod4 [ add_sub_shift true true true lsl r_sec 0 r_acc 31,
+      RattleMiniArm64.A64.cset r_acc Condition.lt ]
+
+pub size_of_until_zero_mod4 :
+    (r : ℕ) (body : Code) → size_of body % 4 ≡ 0 → size_of (until_zero r body) % 4 ≡ 0
+unfolding until_zero
+size_of_until_zero_mod4 _ _ hb = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _)
+      (size_of_join_mod4 _ _ hb (size_of_jump_back_mod4 _)))
+
+pub size_of_division_step_mod4 : size_of division_step % 4 ≡ 0
+unfolding division_step
+size_of_division_step_mod4 = size_of_join_mod4 _ _ size_of_double_128_mod4 (
+    size_of_join_mod4 _ _ size_of_compare_128_mod4 (
+      size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _)
+        (size_of_join_mod4 _ _ size_of_take_divisor_128_mod4 (size_of_emit_mod4 _))))
+
+pub size_of_long_division_mod4 : size_of long_division % 4 ≡ 0
+unfolding long_division
+size_of_long_division_mod4 =
+    size_of_join_mod4 _ _
+      (size_of_assemble_mod4
+        [ mov_wide true movz 0 0 3, mov_wide true movz 0 0 5, mov_wide true movz 0 128 6 ])
+      (size_of_until_zero_mod4 6 division_step size_of_division_step_mod4)
+
+pub size_of_in_half_mod4 : (h : Half) (l r : ℕ) → size_of (in_half h l r) % 4 ≡ 0
+size_of_in_half_mod4 low _ _ = size_of_emit_mod4 _
+size_of_in_half_mod4 high _ _ = size_of_emit_mod4 _
+
+pub size_of_comparison_step_mod4 : size_of comparison_step % 4 ≡ 0
+unfolding comparison_step
+size_of_comparison_step_mod4 =
+    let next_b = size_of_assemble_mod4 [ mov_wide true movz 0 0 0, add_sub_imm 1 0 0 0 1 4 4,
+      add_sub_imm 1 0 0 0 1 3 3, add_sub_imm 1 1 0 0 1 1 1 ] in
+    let unless_ab = size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _) next_b in
+    let unless_bl = size_of_join_mod4 _ _ (size_of_emit_mod4 _) unless_ab in
+    size_of_join_mod4 _ _
+      (size_of_assemble_mod4 [ load_store a1 load_u (unsigned_off 0) 4 2,
+        load_store a1 load_u (unsigned_off 0) 3 5, add_sub_shift true true true lsl 5 0 2 31 ])
+      (size_of_join_mod4 _ _ (size_of_mov64_mod4 _ _)
+        (size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _) unless_bl))
+
+pub size_of_skip_equal_words_mod4 : size_of skip_equal_words % 4 ≡ 0
+unfolding skip_equal_words
+size_of_skip_equal_words_mod4 =
+    let body =
+      size_of_join_mod4 _ _
+        (size_of_assemble_mod4 [ load_store a8 load_u (unsigned_off 0) 4 2,
+          load_store a8 load_u (unsigned_off 0) 3 5, add_sub_shift true true true lsl 5 0 2 31 ])
+        (size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _) (
+          size_of_assemble_mod4
+            [ add_sub_imm 1 0 0 0 8 4 4, add_sub_imm 1 0 0 0 8 3 3, add_sub_imm 1 1 0 0 8 1 1 ])) in
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _)
+        (size_of_join_mod4 _ _ body (size_of_jump_back_mod4 _)))
+
+pub size_of_comparison_mod4 : size_of comparison % 4 ≡ 0
+unfolding comparison
+size_of_comparison_mod4 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ size_of_skip_equal_words_mod4
+        (size_of_until_zero_mod4 1 comparison_step size_of_comparison_step_mod4)))
+
+pub size_of_operands_mod4 : (first second : Target) (chain : Bool) (depth : ℕ)
+    → ((r d : ℕ) → size_of (first r d) % 4 ≡ 0)
+    → ((r d : ℕ) → size_of (second r d) % 4 ≡ 0)
+    → size_of (operands first second chain depth) % 4 ≡ 0
+unfolding operands
+size_of_operands_mod4 _ _ true _ hf hs = size_of_join_mod4 _ _ (hf _ _) (hs _ _)
+size_of_operands_mod4 _ _ false depth hf hs =
+    size_of_join_mod4 _ _ (size_of_join_mod4 _ _ (hs _ _) (size_of_spill_mod4 depth))
+      (size_of_join_mod4 _ _ (hf _ _) (size_of_reload_mod4 _ depth))
+
+pub size_of_long_operands_mod4 : (a b c d : Target) (depth : ℕ)
+    → ((r k : ℕ) → size_of (a r k) % 4 ≡ 0)
+    → ((r k : ℕ) → size_of (b r k) % 4 ≡ 0)
+    → ((r k : ℕ) → size_of (c r k) % 4 ≡ 0)
+    → ((r k : ℕ) → size_of (d r k) % 4 ≡ 0)
+    → size_of (long_operands a b c d depth) % 4 ≡ 0
+unfolding long_operands
+size_of_long_operands_mod4 _ _ _ _ depth ha hb hc hd =
+    size_of_join_mod4 _ _ (size_of_join_mod4 _ _ (hd _ _) (size_of_spill_mod4 depth)) (
+      size_of_join_mod4 _ _ (size_of_join_mod4 _ _ (hc _ _) (size_of_spill_mod4 (depth + 1))) (
+        size_of_join_mod4 _ _ (size_of_join_mod4 _ _ (hb _ _) (size_of_spill_mod4 (depth + 2))) (
+          size_of_join_mod4 _ _ (ha _ _) (
+            size_of_join_mod4 _ _ (size_of_reload_mod4 4 depth) (
+              size_of_join_mod4 _ _ (size_of_reload_mod4 1 (depth + 1))
+                (size_of_reload_mod4 2 (depth + 2)))))))
+
+pub size_of_comparing_mod4 : (first second : Target) (b : Word) (depth : ℕ)
+    → ((r d : ℕ) → size_of (first r d) % 4 ≡ 0)
+    → ((r d : ℕ) → size_of (second r d) % 4 ≡ 0)
+    → size_of (comparing first second b depth) % 4 ≡ 0
+unfolding comparing
+size_of_comparing_mod4 first second b depth hf hs =
+    elim (small_number b)
+      as (λ o.
+        size_of (elim o [
+          | some n ↦ first r_acc depth ++ emit (add_sub_imm 1 1 1 0 n r_acc 31)
+          | none ↦
+              operands first second (is_chain b) depth
+              ++ emit (add_sub_shift true true true lsl r_sec 0 r_acc 31)
+        ])
+          % 4
+        ≡ 0) [
+          | some _ ↦ size_of_join_mod4 _ _ (hf _ _) (size_of_emit_mod4 _)
+          | none ↦
+              size_of_join_mod4 _ _ (size_of_operands_mod4 first second _ depth hf hs)
+                (size_of_emit_mod4 _)
+        ]
+
+pub size_of_skipping_mod4 : (found : Option (Code × Condition)) (test : Target) (depth distance : ℕ)
+    → ((it : Code × Condition) → found ≡ some it → size_of it.0 % 4 ≡ 0)
+    → ((r d : ℕ) → size_of (test r d) % 4 ≡ 0)
+    → size_of (skipping found test depth distance) % 4 ≡ 0
+unfolding skipping
+size_of_skipping_mod4 (some it) _ _ distance h _ =
+    size_of_join_mod4 _ _ (h it refl) (size_of_jump_if_mod4 it.1 distance)
+size_of_skipping_mod4 none _ _ distance _ ht =
+    size_of_join_mod4 _ _ (ht _ _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (size_of_jump_if_mod4 eq distance))
+
+pub size_of_item_address_mod4 :
+    (places : Places) (r : ℕ) (item : Item) → size_of (item_address places r item) % 4 ≡ 0
+unfolding item_address
+size_of_item_address_mod4 places r item =
+    size_of_join_mod4 _ _ (omega only (size_of_mention item))
+      (elim (places item)
+        as (λ o.
+          size_of (elim o [
+            | some offset ↦
+                load_below Bits64 r_fp image_depth r
+                ++ mov64_fixed scratch0 offset
+                ++ emit (add_sub_shift true false false lsl scratch0 0 r r)
+            | none ↦ invalid
+          ])
+            % 4
+          ≡ 0) [
+            | some offset ↦
+                size_of_join_mod4 _ _ (size_of_load_below_mod4 Bits64 r_fp image_depth r) (
+                  size_of_join_mod4 _ _ (size_of_mov64_fixed_mod4 scratch0 offset)
+                    (size_of_emit_mod4 _))
+            | none ↦ refl
+          ])
+
+mutual
+  unfolding into based compared
+
+  pub size_of_into_mod4 :
+      (places : Places) (word : Word) (r depth : ℕ) → size_of (into places word r depth) % 4 ≡ 0
+  size_of_into_mod4 _ (number _) r _ = size_of_mov64_mod4 r _
+  size_of_into_mod4 _ (below offset) r _ = size_of_sub_imm_mod4 r r_fp offset scratch0
+  size_of_into_mod4 _ (above offset) r _ = size_of_add_imm_mod4 r r_fp offset scratch0
+  size_of_into_mod4 places (address_of item) r _ = size_of_item_address_mod4 places r item
+  size_of_into_mod4 _ thread_pointer _ _ = size_of_emit_mod4 _
+  size_of_into_mod4 places (load w address) r depth =
+      elim (based places address r depth)
+          as (λ o.
+            based places address r depth ≡ o
+            → size_of (elim o [
+              | some it ↦ it.0 ++ load_at w false r it.1 r
+              | none ↦ into places address r depth ++ load_at w false r 0 r
+            ])
+                % 4
+              ≡ 0) [
+                | some it ↦ λ eq.
+                    size_of_join_mod4 _ _ (size_of_based_mod4 places address r depth it eq)
+                      (size_of_load_at_mod4 w false r it.1 r)
+                | none ↦ λ _.
+                    size_of_join_mod4 _ _ (size_of_into_mod4 places address r depth)
+                      (size_of_load_at_mod4 w false r 0 r)
+              ]
+        refl
+  size_of_into_mod4 places (unary op a) r depth =
+      size_of_join_mod4 _ _ (size_of_into_mod4 places a r depth) (size_of_unary_code_mod4 op r)
+  size_of_into_mod4 places (binary op a b) r depth =
+      elim (direct op b)
+          as (λ o.
+            direct op b ≡ o
+            → size_of (elim o [
+              | some code ↦ into places a r depth ++ code r
+              | none ↦
+                  operands (into places a) (into places b) (is_chain b) depth ++ on_registers op
+            ])
+                % 4
+              ≡ 0) [
+                | some code ↦ λ eq.
+                    size_of_join_mod4 _ _ (size_of_into_mod4 places a r depth)
+                      (size_of_direct_mod4 op b code r eq)
+                | none ↦ λ _.
+                    size_of_join_mod4 _ _
+                      (size_of_operands_mod4 (into places a) (into places b) (is_chain b) depth
+                        (size_of_into_mod4 places a) (size_of_into_mod4 places b))
+                      (size_of_on_registers_mod4 op)
+              ]
+        refl
+  size_of_into_mod4 places (choose test a b) _ depth =
+      let first = into places a r_acc depth in
+      let second = into places b r_acc depth in
+      size_of_join_mod4 _ _
+        (size_of_skipping_mod4 (compared places test depth) (into places test) depth
+          (size_of first + jump_size) (size_of_compared_mod4 places test depth)
+          (size_of_into_mod4 places test))
+        (size_of_join_mod4 _ _ (size_of_into_mod4 places a r_acc depth) (
+          size_of_join_mod4 _ _ (size_of_jump_mod4 (size_of second))
+            (size_of_into_mod4 places b r_acc depth)))
+  size_of_into_mod4 places (long_quotient half a b c d) _ depth =
+      size_of_join_mod4 _ _
+        (size_of_long_operands_mod4 (into places a) (into places b) (into places c) (into places d)
+          depth (size_of_into_mod4 places a) (size_of_into_mod4 places b)
+          (size_of_into_mod4 places c) (size_of_into_mod4 places d))
+        (size_of_join_mod4 _ _ size_of_long_division_mod4 (size_of_in_half_mod4 half 0 2))
+  size_of_into_mod4 places (long_remainder half a b c d) _ depth =
+      size_of_join_mod4 _ _
+        (size_of_long_operands_mod4 (into places a) (into places b) (into places c) (into places d)
+          depth (size_of_into_mod4 places a) (size_of_into_mod4 places b)
+          (size_of_into_mod4 places c) (size_of_into_mod4 places d))
+        (size_of_join_mod4 _ _ size_of_long_division_mod4 (size_of_in_half_mod4 half 3 5))
+  size_of_into_mod4 places (compare_bytes left right count) _ depth =
+      size_of_join_mod4 _ _
+        (size_of_join_mod4 _ _ (size_of_into_mod4 places right r_acc depth)
+          (size_of_spill_mod4 depth))
+        (size_of_join_mod4 _ _
+          (size_of_operands_mod4 (into places left) (into places count) (is_chain count) (depth + 1)
+            (size_of_into_mod4 places left) (size_of_into_mod4 places count))
+          (size_of_join_mod4 _ _ (size_of_reload_mod4 3 depth) size_of_comparison_mod4))
+
+  pub size_of_based_mod4 : (places : Places) (word : Word) (r depth : ℕ) (it : Code × ℕ)
+      → based places word r depth ≡ some it
+      → size_of it.0 % 4 ≡ 0
+  size_of_based_mod4 places (binary op a b) r depth it found =
+      let (_, _, e_eq) = bind_found (displacement op b) _ found in
+      subst (λ p. size_of p.0 % 4 ≡ 0) (some-injective _ _ e_eq)
+        (size_of_into_mod4 places a r depth)
+  size_of_based_mod4 _ _ _ _ _ bad = absurd (cc only bad)
+
+  pub size_of_compared_mod4 : (places : Places) (word : Word) (depth : ℕ) (it : Code × Condition)
+      → compared places word depth ≡ some it
+      → size_of it.0 % 4 ≡ 0
+  size_of_compared_mod4 places (binary op a b) depth it found =
+      let (_, _, e_eq) = bind_found (fails_if op) _ found in
+      subst (λ p. size_of p.0 % 4 ≡ 0) (some-injective _ _ e_eq)
+        (size_of_comparing_mod4 (into places a) (into places b) b depth (size_of_into_mod4 places a)
+          (size_of_into_mod4 places b))
+  size_of_compared_mod4 _ _ _ _ bad = absurd (cc only bad)
+
+-- ## Register masks and `Changed` combinators
+
+abbrev pub working_mask : ℕ → Bool
+working_mask i = eqb i scratch0 || eqb i scratch1 || is_working i
+
+pub changes_false_acc : (i : ℕ) → changes false r_acc i ≡ working_mask i
+changes_false_acc i = grind_qf
+
+pub changes_only_working :
+    (chain : Bool) (r i : ℕ) → r ≡ r_acc → working_mask i ≡ false → changes chain r i ≡ false
+changes_only_working _ _ i e_eq keeps = grind_qf only (e_eq, keeps)
+
+pub is_displacement : (op : Binary) (b : Word) (n : ℕ)
+    → displacement op b ≡ some n
+    → (op ≡ add) × (b ≡ number n) × (n < 4096)
+unfolding displacement small_number
+is_displacement add (number k) n found =
+    elim (ltb k 4096) as (λ s. ltb k 4096 ≡ s → (add ≡ add) × (number k ≡ number n) × (n < 4096)) [
+      | true ↦ λ ht.
+          let p : RattleLanguage.Options.only_if (ltb k 4096) k ≡ some k = rw ht refl in
+          let eq_n : k ≡ n = some-injective k n (sym p ∙ found) in
+          (refl, ap number eq_n, subst (λ x. x < 4096) eq_n (grind_qf only ht))
+      | false ↦ λ hf.
+          let p : RattleLanguage.Options.only_if (ltb k 4096) k ≡ none = rw hf refl in
+          absurd (cc only (sym p ∙ found))
+    ]
+      refl
+is_displacement add _ _ bad = absurd (cc only bad)
+is_displacement _ _ _ bad = absurd (cc only bad)
+
+pub small_number_is : (b : Word) (n : ℕ) → small_number b ≡ some n → (b ≡ number n) × (n < 4096)
+unfolding small_number
+small_number_is (number k) n found =
+    elim (ltb k 4096) as (λ s. ltb k 4096 ≡ s → (number k ≡ number n) × (n < 4096)) [
+      | true ↦ λ ht.
+          let p : RattleLanguage.Options.only_if (ltb k 4096) k ≡ some k = rw ht refl in
+          let eq_n : k ≡ n = some-injective k n (sym p ∙ found) in
+          (ap number eq_n, subst (λ x. x < 4096) eq_n (grind_qf only ht))
+      | false ↦ λ hf.
+          let p : RattleLanguage.Options.only_if (ltb k 4096) k ≡ none = rw hf refl in
+          absurd (cc only (sym p ∙ found))
+    ]
+      refl
+small_number_is _ _ bad = absurd (cc only bad)
+
+pub suits_is_acc : {r : ℕ} → Suits false r → r ≡ r_acc
+suits_is_acc (inl e_eq) = e_eq
+suits_is_acc (inr it) = absurd (cc only it.0)
+
+pub suits_part : (test chain : Bool) {r : ℕ} → Suits (test && chain) r → Suits chain r
+suits_part _ _ (inl e_eq) = inl e_eq
+suits_part _ _ (inr it) = inr (grind_qf only it.0, it.1, it.2, it.3, it.4)
+
+pub changed_then : {stack first second : ℕ} {one two both : ℕ → Bool} {a b c : Cpu Registers}
+    → ((i : ℕ) → both i ≡ false → (one i ≡ false) × (two i ≡ false))
+    → first ≤ second
+    → Changed stack first one a b
+    → Changed stack second two b c
+    → Changed stack first both a c
+changed_then {a} {b} {c} imp ord ab bc = record {
+  words = bc.words;
+  cpu_bytes = bc.cpu_bytes;
+  gpr = λ i lt ok. let (o1, o2) = imp i ok in bc.gpr i lt o2 ∙ ab.gpr i lt o1;
+  state = (bc.state.0 ∙ ab.state.0, bc.state.1 ∙ ab.state.1, bc.state.2 ∙ ab.state.2,
+      bc.state.3 ∙ ab.state.3, bc.state.4 ∙ ab.state.4);
+  bytes = λ addr aside. bc.bytes addr (omega only (ord, aside)) ∙ ab.bytes addr aside;
+}
+
+pub working_then : {stack depth : ℕ} {a b c : Cpu Registers}
+    → Changed stack depth working_mask a b
+    → Changed stack depth working_mask b c
+    → Changed stack depth working_mask a c
+working_then = changed_then (λ _ h. (h, h)) (omega only)
+
+pub working_deeper : {stack first second : ℕ} {a b c : Cpu Registers}
+    → first ≤ second
+    → Changed stack first working_mask a b
+    → Changed stack second working_mask b c
+    → Changed stack first working_mask a c
+working_deeper ord = changed_then (λ _ h. (h, h)) ord
+
+pub changed_as_working : {stack depth : ℕ} {chain : Bool} {a b : Cpu Registers}
+    → Changed stack depth (changes chain r_acc) a b
+    → Changed stack depth working_mask a b
+changed_as_working {chain} = changed_widen λ i. changes_only_working chain r_acc i refl
+
+pub changed_from_working : {stack depth r : ℕ} {a b : Cpu Registers}
+    → Changed stack depth working_mask a b
+    → Changed stack depth (changes false r) a b
+changed_from_working = changed_widen λ i h. grind_qf only h
+
+pub changed_as_whole : {stack depth : ℕ} (test chain : Bool) {r : ℕ} {a b : Cpu Registers}
+    → Changed stack depth (changes chain r) a b
+    → Changed stack depth (changes (test && chain) r) a b
+changed_as_whole _ _ = changed_widen λ i h. grind_qf only h
+
+pub changed_of_pure : {stack depth r val : ℕ} {chain : Bool} {a b : Cpu Registers}
+    → PureGpr r val a b
+    → Changed stack depth (changes chain r) a b
+changed_of_pure {r} pg = record {
+  words = pg.words;
+  cpu_bytes = pg.cpu_bytes;
+  gpr = λ i _ ok. pg.other i (grind_qf only ok) (grind_qf only ok) (grind_qf only ok);
+  state = pg.state;
+  bytes = λ addr _. ap (λ f. f addr) pg.bytes;
+}
+
+pub changed_of_spares : {stack depth : ℕ} {a b : Cpu Registers}
+    → WordsWellFormed a.registers
+    → BytesWellFormed a.bytes
+    → Spares a.registers b.registers
+    → b.bytes ≡ a.bytes
+    → Changed stack depth working_mask a b
+changed_of_spares wf bf sp b_eq = record {
+  words = (λ i lt. sp.words i lt (wf.0 i lt), subst (λ x. x < 2 ^ 64) (sym sp.sp) wf.1);
+  cpu_bytes = subst BytesWellFormed (sym b_eq) bf;
+  gpr = λ i _ ok. sp.gpr i (grind_qf only ok) (grind_qf only ok) (grind_qf only ok);
+  state = (sp.sp, sp.v, sp.tpidrro, sp.fpcr, sp.fpsr);
+  bytes = λ addr _. ap (λ f. f addr) b_eq;
+}
+
+pub changed_set_gpr : {stack depth r val : ℕ} {chain : Bool} {a b : Cpu Registers}
+    → r < 31
+    → val < 2 ^ 64
+    → WordsWellFormed a.registers
+    → BytesWellFormed a.bytes
+    → b.bytes ≡ a.bytes
+    → b.registers.x r ≡ val
+    → ((i : ℕ) → i ≢ r → i ≢ scratch0 → b.registers.x i ≡ a.registers.x i)
+    → (a.registers.x scratch0 < 2 ^ 64 → b.registers.x scratch0 < 2 ^ 64)
+    → SameStateRegs a.registers b.registers
+    → Changed stack depth (changes chain r) a b
+changed_set_gpr {r} {val} {a} {b} _ v_lt wf bf b_eq xr xo tw st = record {
+  words =
+      wf_after_set_gpr {r = r} {val = val} {s = a.registers} {t = b.registers} v_lt wf xr xo tw
+        st.0;
+  cpu_bytes = subst BytesWellFormed (sym b_eq) bf;
+  gpr = λ i _ ok. xo i (grind_qf only ok) (grind_qf only ok);
+  state = st;
+  bytes = λ addr _. ap (λ f. f addr) b_eq;
+}
+
+pub changed_set_working : {stack depth r val : ℕ} {a b c : Cpu Registers}
+    → r < 31
+    → is_working r ≡ true
+    → val < 2 ^ 64
+    → Changed stack depth working_mask a b
+    → c.bytes ≡ b.bytes
+    → c.registers.x r ≡ val
+    → ((i : ℕ) → i ≢ r → i ≢ scratch0 → c.registers.x i ≡ b.registers.x i)
+    → (b.registers.x scratch0 < 2 ^ 64 → c.registers.x scratch0 < 2 ^ 64)
+    → SameStateRegs b.registers c.registers
+    → Changed stack depth working_mask a c
+changed_set_working {depth} {r} r_lt is_w v_lt ab b_eq xr xo tw st =
+    changed_then (λ i ok. (ok, grind_qf only (ok, is_w))) (omega only) ab
+      (changed_set_gpr {depth = depth} {chain = true} r_lt v_lt ab.words ab.cpu_bytes b_eq xr xo tw
+        st)
+
+pub slot_is_kept : {stack depth deeper : ℕ} {a b : Cpu Registers}
+    → depth + 1 ≤ deeper
+    → Changed stack deeper working_mask a b
+    → 8 * depth + 8 ≤ temporary_bytes
+    → read 8 (stack + 8 * depth) b.bytes ≡ read 8 (stack + 8 * depth) a.bytes
+slot_is_kept {a} {b} ord changed _ =
+    load_cong 8 _ _ a.bytes b.bytes
+      λ i inside. ap (◌% 256) (changed.bytes _ (omega only (ord, inside)))
+
+-- ## Word computation contracts (parameterized over `now` and `station`)
+
+mod _ {abi : Abi} {setting : Setting} {Goal : SimState (arm64 abi) → Type 0} where
+  abbrev pub Computes :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (chain : Bool)
+      (n : ℕ)
+      → Target
+      → Type 0
+  Computes {now} station bytes chain n code =
+      (r depth from : ℕ)
+      → Suits chain r
+      → AtArm64 setting.image (code r depth) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal} (code r depth) from now
+          λ cpu. (cpu.registers.x r ≡ n) × Changed station.stack depth (changes chain r) now.cpu cpu
+
+  abbrev pub ComputesWord :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ)
+      → Word
+      → Target
+      → Type 0
+  ComputesWord station bytes word code =
+      CanCompute station.frame station.rights bytes word
+      → Computes station bytes (is_chain word) (value station.frame bytes word) code
+
+  abbrev pub Bases :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (chain : Bool)
+      (n r depth : ℕ)
+      → Code × ℕ
+      → Type 0
+  Bases {now} station bytes chain n r depth it =
+      (from : ℕ)
+      → Suits chain r
+      → AtArm64 setting.image it.0 from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal} it.0 from now λ cpu.
+        (trunc 64 (cpu.registers.x r + it.1) ≡ n)
+        × Changed station.stack depth (changes chain r) now.cpu cpu
+
+  abbrev pub Tests :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (n depth : ℕ)
+      → Code × Condition
+      → Type 0
+  Tests {now} station bytes n depth it =
+      (from : ℕ)
+      → AtArm64 setting.image it.0 from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal} it.0 from now λ cpu.
+        (it.1 ≢ Condition.al)
+        × (it.1 ≢ Condition.nv)
+        × (cond_holds it.1 cpu.registers.nzcv ≡ eqb n 0)
+        × Changed station.stack depth working_mask now.cpu cpu
+
+  pub save_runs :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) {chain : Bool}
+      {n : ℕ} (target : Target) (depth from : ℕ)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes chain n target)
+      → ((r d : ℕ) → size_of (target r d) % 4 ≡ 0)
+      → AtArm64 setting.image (target r_acc depth ++ spill depth) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal} (target r_acc depth ++ spill depth) from now λ cpu.
+        (8 * depth + 8 ≤ temporary_bytes)
+        × (read 8 (station.stack + 8 * depth) cpu.bytes ≡ n)
+        × Changed station.stack depth working_mask now.cpu cpu
+  unfolding spill
+  save_runs {now} station bytes {chain} {n} target depth from computes sz_t placed at at_pc next =
+      let (p_t, p_sp) = split_arm64 (target r_acc depth) (spill depth) (sz_t r_acc depth) placed in
+      let (ok_fit, _) = RattleMiniArm64Proof.Placed.was_given_arm64 _ _ p_sp in
+      let fits : 8 * depth + 8 ≤ temporary_bytes = grind_qf only ok_fit in
+      computes now same_meta_refl r_acc depth from (inl refl) p_t at at_pc λ st1 m1 pc1 (has1, ch1).
+        let wk1 = changed_as_working ch1 in
+        let stn1 = station_same {setting = setting} m1 station in
+        let at1 = still_at at (working_is_kept wk1) in
+        spill_runs stn1 depth _ at1 p_sp pc1
+          λ st2 m2 pc2 (stored_eq, sp_eq, xo, st_eq, kb, wf2, bf2).
+            let ch12 : Changed station.stack depth working_mask st1.cpu st2.cpu = record {
+              words = wf2;
+              cpu_bytes = bf2;
+              gpr = λ i _ ok. xo i (grind_qf only ok);
+              state = st_eq;
+              bytes = kb;
+            } in
+            next st2 (same_meta_trans m1 m2)
+              (subst (λ p. st2.cpu.registers.pc ≡ p)
+                (sym (past-join (target r_acc depth) (spill depth) from)) pc2)
+              (fits, stored_eq ∙ has1, working_then wk1 ch12)
+
+  pub operands_run :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) {ca cb : Bool}
+      {na nb : ℕ} (first second : Target) (second_is_chain : Bool) (depth from : ℕ)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes ca na first)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes second_is_chain nb second)
+      → ((r d : ℕ) → size_of (first r d) % 4 ≡ 0)
+      → ((r d : ℕ) → size_of (second r d) % 4 ≡ 0)
+      → AtArm64 setting.image (operands first second second_is_chain depth) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal}
+          (operands first second second_is_chain depth)
+          from now
+          λ cpu.
+            (cpu.registers.x r_acc ≡ na)
+            × (cpu.registers.x r_sec ≡ nb)
+            × Changed station.stack depth working_mask now.cpu cpu
+  unfolding operands
+  operands_run {now} station bytes {ca} {cb} {na} {nb} first second true depth from c_first c_sec
+        sz_f sz_s placed at at_pc next =
+      let (p_f, p_s) = split_arm64 _ _ (sz_f r_acc depth) placed in
+      c_first now same_meta_refl r_acc depth from (inl refl) p_f at at_pc λ st1 m1 pc1 (has1, ch1).
+        let wk1 = changed_as_working ch1 in
+        let stn1 = station_same {setting = setting} m1 station in
+        let at1 = still_at at (working_is_kept wk1) in
+        c_sec st1 m1 r_sec depth _ (inr (refl, omega, omega, omega, refl)) p_s at1 pc1
+          λ st2 m2 pc2 (has2, ch2).
+            let has_a : st2.cpu.registers.x r_acc ≡ na = ch2.gpr r_acc omega refl ∙ has1 in
+            let ch12 : Changed station.stack depth working_mask st1.cpu st2.cpu =
+              changed_widen (λ i ok. grind_qf only ok) ch2 in
+            next st2 (same_meta_trans m1 m2)
+              (subst (λ p. st2.cpu.registers.pc ≡ p)
+                (sym (past-join (first r_acc depth) (second r_sec depth) from)) pc2)
+              (has_a, has2, working_then wk1 ch12)
+  operands_run {now} station bytes {ca} {cb} {na} {nb} first second false depth from c_first c_sec
+        sz_f sz_s placed at at_pc next =
+      let (p_save, p_rest) =
+        split_arm64 (second r_acc depth ++ spill depth) _
+          (size_of_join_mod4 _ _ (sz_s r_acc depth) (size_of_spill_mod4 depth)) placed in
+      let (p_f, p_rel) =
+        split_arm64 (first r_acc (depth + 1)) (reload r_sec depth) (sz_f _ _) p_rest in
+      save_runs station bytes second depth from c_sec sz_s p_save at at_pc
+        λ st1 m1 pc1 (fits, in_slot, wk1).
+          let stn1 = station_same {setting = setting} m1 station in
+          let at1 = still_at at (working_is_kept wk1) in
+          c_first st1 m1 r_acc (depth + 1) _ (inl refl) p_f at1 pc1 λ st2 m2 pc2 (has_a, ch2).
+            let wk2 = changed_as_working ch2 in
+            let stn2 = station_same {setting = setting} (same_meta_trans m1 m2) station in
+            let at2 = still_at at1 (working_is_kept wk2) in
+            reload_runs stn2 r_sec depth _ omega omega fits at2 p_rel pc2
+              λ st3 m3 pc3 (has_b, sp3, xo3, st3_eq, b3, wf3, bf3).
+                let end_eq : past (operands first second false depth) from
+                    ≡ past (reload r_sec depth) (
+                        past (first r_acc (depth + 1))
+                          (past (second r_acc depth ++ spill depth) from)) =
+                  past-join (second r_acc depth ++ spill depth) _ from
+                  ∙ past-join (first r_acc (depth + 1)) (reload r_sec depth) _ in
+                let ch3 : Changed station.stack depth working_mask st2.cpu st3.cpu = record {
+                  words = wf3;
+                  cpu_bytes = bf3;
+                  gpr = λ i _ ok. xo3 i (grind_qf only ok) (grind_qf only ok);
+                  state = st3_eq;
+                  bytes = λ addr _. ap (λ f. f addr) b3;
+                } in
+                let b_val : st3.cpu.registers.x r_sec ≡ _ =
+                  has_b ∙ slot_is_kept (omega only) wk2 fits ∙ in_slot in
+                next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                  (subst (λ p. st3.cpu.registers.pc ≡ p) (sym end_eq) pc3)
+                  (xo3 r_acc omega omega ∙ has_a, b_val,
+                    working_then (working_deeper (omega only) wk1 wk2) ch3)
+
+  pub long_operands_run :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ)
+      {ca cb cc cd : Bool} {na nb nc nd : ℕ} (a b c d : Target) (depth from : ℕ)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes ca na a)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cb nb b)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cc nc c)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cd nd d)
+      → ((r k : ℕ) → size_of (a r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (b r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (c r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (d r k) % 4 ≡ 0)
+      → AtArm64 setting.image (long_operands a b c d depth) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal} (long_operands a b c d depth) from now λ cpu.
+        (cpu.registers.x 0 ≡ na)
+        × (cpu.registers.x 2 ≡ nb)
+        × (cpu.registers.x 1 ≡ nc)
+        × (cpu.registers.x 4 ≡ nd)
+        × Changed station.stack depth working_mask now.cpu cpu
+  unfolding long_operands
+  long_operands_run {now} station bytes a b c d depth from ca_r cb_r cc_r cd_r sz_a sz_b sz_c sz_d
+        placed at at_pc next =
+      let (p_d, r1) =
+        split_arm64 _ _ (size_of_join_mod4 _ _ (sz_d _ _) (size_of_spill_mod4 _)) placed in
+      let (p_c, r2) =
+        split_arm64 _ _ (size_of_join_mod4 _ _ (sz_c _ _) (size_of_spill_mod4 _)) r1 in
+      let (p_b, r3) =
+        split_arm64 _ _ (size_of_join_mod4 _ _ (sz_b _ _) (size_of_spill_mod4 _)) r2 in
+      let (p_a, r4) = split_arm64 _ _ (sz_a _ _) r3 in
+      let (p_r4, r5) = split_arm64 _ _ (size_of_reload_mod4 4 depth) r4 in
+      let (p_r1, p_r2) = split_arm64 _ _ (size_of_reload_mod4 1 (depth + 1)) r5 in
+      save_runs station bytes d depth from cd_r sz_d p_d at at_pc λ st1 m1 pc1 (f1, s1, w1).
+        let at1 = still_at at (working_is_kept w1) in
+        save_runs (station_same {setting = setting} m1 station) bytes c (depth + 1) _
+          (λ mid m'. cc_r mid (same_meta_trans m1 m')) sz_c p_c at1 pc1
+          λ st2 m2 pc2 (f2, s2, w2).
+            let m12 = same_meta_trans m1 m2 in
+            let at2 = still_at at1 (working_is_kept w2) in
+            save_runs (station_same {setting = setting} m12 station) bytes b (depth + 2) _
+              (λ mid m'. cb_r mid (same_meta_trans m12 m')) sz_b p_b at2 pc2
+              λ st3 m3 pc3 (f3, s3, w3).
+                let m13 = same_meta_trans m12 m3 in
+                let at3 = still_at at2 (working_is_kept w3) in
+                ca_r st3 m13 r_acc (depth + 3) _ (inl refl) p_a at3 pc3 λ st4 m4 pc4 (ha, ch4).
+                  let w4 = changed_as_working ch4 in
+                  let m14 = same_meta_trans m13 m4 in
+                  let at4 = still_at at3 (working_is_kept w4) in
+                  let w34 : Changed station.stack (depth + 2 + 1) working_mask st3.cpu st4.cpu =
+                    changed_then (λ _ h. (h, h)) (omega only) (changed_refl at3.words at3.cpu_bytes)
+                      w4 in
+                  let w24 = working_deeper (omega only) w3 w34 in
+                  let w14 = working_deeper (omega only) w2 w24 in
+                  reload_runs (station_same {setting = setting} m14 station) 4 depth _ omega omega
+                    f1 at4 p_r4 pc4
+                    λ st5 m5 pc5 (x4_5, _, xo5, st5_eq, b5, wf5, bf5).
+                      let ch5 = changed_of_reload_aux 4 refl wf5 bf5 xo5 st5_eq b5 in
+                      let m15 = same_meta_trans m14 m5 in
+                      let at5 = still_at at4 (working_is_kept ch5) in
+                      reload_runs (station_same {setting = setting} m15 station) 1 (depth + 1) _
+                        omega omega f2 at5 p_r1 pc5
+                        λ st6 m6 pc6 (x1_6, _, xo6, st6_eq, b6, wf6, bf6).
+                          let ch6 = changed_of_reload_aux 1 refl wf6 bf6 xo6 st6_eq b6 in
+                          let m16 = same_meta_trans m15 m6 in
+                          let at6 = still_at at5 (working_is_kept ch6) in
+                          reload_runs (station_same {setting = setting} m16 station) 2 (depth + 2) _
+                            omega omega f3 at6 p_r2 pc6
+                            λ st7 m7 pc7 (x2_7, _, xo7, st7_eq, b7, wf7, bf7).
+                              let ch7 = changed_of_reload_aux 2 refl wf7 bf7 xo7 st7_eq b7 in
+                              let end_eq =
+                                past-join _ _ from
+                                ∙ past-join _ _ _
+                                ∙ past-join _ _ _
+                                ∙ past-join _ _ _
+                                ∙ past-join _ _ _
+                                ∙ past-join _ _ _ in
+                              next st7 (same_meta_trans m16 m7)
+                                (subst (λ p. st7.cpu.registers.pc ≡ p) (sym end_eq) pc7)
+                                (xo7 0 omega omega ∙ xo6 0 omega omega ∙ xo5 0 omega omega ∙ ha,
+                                  x2_7
+                                    ∙ ap (read 8 _) (b6 ∙ b5)
+                                    ∙ slot_is_kept (omega only) w34 f3
+                                    ∙ s3,
+                                  xo7 1 omega omega
+                                    ∙ x1_6
+                                    ∙ ap (read 8 _) b5
+                                    ∙ slot_is_kept (omega only) w24 f2
+                                    ∙ s2,
+                                  xo7 4 omega omega
+                                    ∙ xo6 4 omega omega
+                                    ∙ x4_5
+                                    ∙ slot_is_kept (omega only) w14 f1
+                                    ∙ s1,
+                                  working_then
+                                    (working_deeper (omega only) w1 (
+                                      working_deeper (omega only) w2
+                                        (working_deeper (omega only) w3 w4)))
+                                    (working_then ch5 (working_then ch6 ch7)))
+    where
+      changed_of_reload_aux : {s d : ℕ} {a b : Cpu Registers} (r : ℕ)
+          → is_working r ≡ true
+          → WordsWellFormed b.registers
+          → BytesWellFormed b.bytes
+          → ((i : ℕ) → i ≢ r → i ≢ scratch0 → b.registers.x i ≡ a.registers.x i)
+          → SameStateRegs a.registers b.registers
+          → b.bytes ≡ a.bytes
+          → Changed s d working_mask a b
+      changed_of_reload_aux r is_w wf bf xo st b_eq = record {
+        words = wf;
+        cpu_bytes = bf;
+        gpr = λ i _ ok. xo i (grind_qf only (ok, is_w)) (grind_qf only ok);
+        state = st;
+        bytes = λ addr _. ap (λ f. f addr) b_eq;
+      }
+
+  pub divides_long :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ)
+      {ca cb cc cd : Bool} {na nb nc nd : ℕ} (a b c d : Target) (half : Half) (low_r high_r n : ℕ)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes ca na a)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cb nb b)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cc nc c)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cd nd d)
+      → ((r k : ℕ) → size_of (a r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (b r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (c r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (d r k) % 4 ≡ 0)
+      → 0 < joined nc nd
+      → low_r < 31
+      → high_r < 31
+      → ((cpu : Cpu Registers)
+          → (cpu.registers.x 0 ≡ joined na nb / joined nc nd % 2 ^ 64)
+            × (cpu.registers.x 2 ≡ joined na nb / joined nc nd / 2 ^ 64)
+            × (cpu.registers.x 3 ≡ joined na nb % joined nc nd % 2 ^ 64)
+            × (cpu.registers.x 5 ≡ joined na nb % joined nc nd / 2 ^ 64)
+          → (cpu.registers.x low_r ≡ n % 2 ^ 64) × (cpu.registers.x high_r ≡ n / 2 ^ 64))
+      → (depth from : ℕ)
+      → let code = long_operands a b c d depth ++ long_division ++ in_half half low_r high_r in
+        AtArm64 setting.image code from
+        → IsAt station.frame station.stack bytes now.cpu
+        → Runs {setting = setting} {Goal = Goal} code from now λ cpu.
+          (cpu.registers.x r_acc ≡ half_of half n)
+          × Changed station.stack depth working_mask now.cpu cpu
+  divides_long {now} station bytes a b c d half low_r high_r n ca_r cb_r cc_r cd_r sz_a sz_b sz_c
+        sz_d pos lr_lt hr_lt picks depth from placed at at_pc next =
+      let (p_ops, p_rest) =
+        split_arm64 _ _ (size_of_long_operands_mod4 a b c d depth sz_a sz_b sz_c sz_d) placed in
+      let (p_div, p_h) = split_arm64 long_division _ size_of_long_division_mod4 p_rest in
+      long_operands_run station bytes a b c d depth from ca_r cb_r cc_r cd_r sz_a sz_b sz_c sz_d
+        p_ops at at_pc
+        λ st1 m1 pc1 (x0_1, x2_1, x1_1, x4_1, wk1).
+          let wf1 = wk1.words in
+          let fits1 : (st1.cpu.registers.x 0 < 2 ^ 64)
+              × (st1.cpu.registers.x 1 < 2 ^ 64)
+              × (st1.cpu.registers.x 2 < 2 ^ 64)
+              × (st1.cpu.registers.x 3 < 2 ^ 64)
+              × (st1.cpu.registers.x 4 < 2 ^ 64)
+              × (st1.cpu.registers.x 5 < 2 ^ 64)
+              × (st1.cpu.registers.x 6 < 2 ^ 64) =
+            (wf1.0 0 omega, wf1.0 1 omega, wf1.0 2 omega, wf1.0 3 omega, wf1.0 4 omega,
+              wf1.0 5 omega, wf1.0 6 omega) in
+          long_division_runs _ st1 fits1 (rw (x1_1, x4_1) pos) p_div pc1
+            λ st2 m2 pc2 (ql, qh, rl, rh, sp2, b2).
+              let wk2 = changed_of_spares {depth = depth} wf1 wk1.cpu_bytes sp2 b2 in
+              let (has_l, has_h) =
+                picks st2.cpu (rw (← x0_1, ← x2_1, ← x1_1, ← x4_1) (ql, qh, rl, rh)) in
+              let pick_half : (hh : Half)
+                  → half ≡ hh
+                  → (rr : ℕ) → rr < 31
+                  → st2.cpu.registers.x rr ≡ half_of hh n
+                  → AtArm64 setting.image (mov_reg r_acc rr)
+                      (past long_division (past (long_operands a b c d depth) from))
+                  → in_half hh low_r high_r ≡ mov_reg r_acc rr
+                  → Reaches (arm64 abi) setting Goal st2 =
+                λ hh eq_h rr rr_lt h_val p_mv code_eq.
+                  mov_reg_runs r_acc rr _ st2 omega (omega only rr_lt) p_mv pc2
+                    λ st3 m3 pc3 (b3, rg3).
+                      let res_lt : half_of hh n < 2 ^ 64 =
+                        subst (λ x. x < 2 ^ 64) h_val (wk2.words.0 rr rr_lt) in
+                      let ch3 = changed_as_working {chain = true} (
+                        changed_set_gpr {r = r_acc} {chain = true} omega res_lt wk2.words
+                          wk2.cpu_bytes b3 (grind_qf only (rg3, rr_lt, h_val, wk2.words.0 rr rr_lt))
+                          (λ i ner _. grind_qf only (rg3, ner)) (λ h. grind_qf only (rg3, h))
+                          (grind_qf only rg3)) in
+                      next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                        (subst (λ p. st3.cpu.registers.pc ≡ p)
+                          (sym (
+                            past-join (long_operands a b c d depth)
+                              (long_division ++ in_half half low_r high_r) from
+                            ∙ past-join long_division (in_half half low_r high_r)
+                                (past (long_operands a b c d depth) from)
+                            ∙ ap
+                                (λ code.
+                                  past code
+                                    (past long_division (past (long_operands a b c d depth) from)))
+                                (ap (λ x. in_half x low_r high_r) eq_h ∙ code_eq)))
+                          pc3)
+                        (grind_qf only (rg3, rr_lt, h_val, wk2.words.0 rr rr_lt)
+                            ∙ ap (λ x. half_of x n) (sym eq_h),
+                          working_then (working_then wk1 wk2) ch3) in
+              elim half as (λ hh. half ≡ hh → Reaches (arm64 abi) setting Goal st2) [
+                | low ↦ λ eq_h. pick_half low eq_h low_r lr_lt has_l (rw eq_h at p_h) refl
+                | high ↦ λ eq_h. pick_half high eq_h high_r hr_lt has_h (rw eq_h at p_h) refl
+              ]
+                refl
+
+  pub compares_bytes :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) {cl cr : Bool}
+      {left right count : ℕ} (a b c : Target) (chain : Bool)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cl left a)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes cr right b)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes chain count c)
+      → ((r k : ℕ) → size_of (a r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (b r k) % 4 ≡ 0)
+      → ((r k : ℕ) → size_of (c r k) % 4 ≡ 0)
+      → AllIn station.rights.may_read left count
+      → AllIn station.rights.may_read right count
+      → (depth from : ℕ)
+      → let code =
+          (b r_acc depth ++ spill depth)
+          ++ operands a c chain (depth + 1)
+          ++ reload 3 depth
+          ++ comparison in
+        AtArm64 setting.image code from
+        → IsAt station.frame station.stack bytes now.cpu
+        → Runs {setting = setting} {Goal = Goal} code from now λ cpu.
+          (cpu.registers.x r_acc ≡ Meaning.compared count left right bytes)
+          × Changed station.stack depth working_mask now.cpu cpu
+  compares_bytes {now} station bytes {left} {right} {count} a b c chain ca_r cb_r cc_r sz_a sz_b
+        sz_c r_left r_right depth from placed at at_pc next =
+      let (p_save, r1) =
+        split_arm64 _ _ (size_of_join_mod4 _ _ (sz_b _ _) (size_of_spill_mod4 depth)) placed in
+      let (p_ops, r2) =
+        split_arm64 _ _ (size_of_operands_mod4 a c chain (depth + 1) sz_a sz_c) r1 in
+      let (p_rel, p_cmp) = split_arm64 _ _ (size_of_reload_mod4 3 depth) r2 in
+      save_runs station bytes b depth from cb_r sz_b p_save at at_pc
+        λ st1 m1 pc1 (fits, in_slot, wk1).
+          let stn1 = station_same {setting = setting} m1 station in
+          let at1 = still_at at (working_is_kept wk1) in
+          operands_run stn1 bytes {cb = chain} a c chain (depth + 1) _
+            (λ mid m'. ca_r mid (same_meta_trans m1 m'))
+            (λ mid m'. cc_r mid (same_meta_trans m1 m')) sz_a sz_c p_ops at1 pc1
+            λ st2 m2 pc2 (is_left, is_count, wk2).
+              let m12 = same_meta_trans m1 m2 in
+              let stn2 = station_same {setting = setting} m12 station in
+              let at2 = still_at at1 (working_is_kept wk2) in
+              reload_runs stn2 3 depth _ omega omega fits at2 p_rel pc2
+                λ st3 m3 pc3 (x3_3, _, xo3, st3_eq, b3, wf3, bf3).
+                  let m13 = same_meta_trans m12 m3 in
+                  let stn3 = station_same {setting = setting} m13 station in
+                  let ch3 : Changed station.stack depth working_mask st2.cpu st3.cpu = record {
+                    words = wf3;
+                    cpu_bytes = bf3;
+                    gpr = λ i _ ok. xo3 i (grind_qf only ok) (grind_qf only ok);
+                    state = st3_eq;
+                    bytes = λ addr _. ap (λ f. f addr) b3;
+                  } in
+                  let at3 = still_at at2 (working_is_kept ch3) in
+                  let hl : st3.cpu.registers.x 0 ≡ left = xo3 0 omega omega ∙ is_left in
+                  let hc : st3.cpu.registers.x 1 ≡ count = xo3 1 omega omega ∙ is_count in
+                  let hr : st3.cpu.registers.x 3 ≡ right =
+                    x3_3 ∙ slot_is_kept (omega only) wk2 fits ∙ in_slot in
+                  let bound_of : (base : ℕ)
+                      → base < 2 ^ 64
+                      → AllIn station.rights.may_read base count
+                      → base + count < 2 ^ 64 =
+                    λ base b_lt ok.
+                      elim count
+                          as (λ c. AllIn station.rights.may_read base c → base + c < 2 ^ 64) [
+                            | zero ↦ λ _. omega only b_lt
+                            | suc k ↦ λ ok'.
+                                omega only (stn3.reads (base + k) (ok' (base + k) omega omega)).1
+                          ]
+                        ok in
+                  let lfit = bound_of left (subst (λ x. x < 2 ^ 64) hl (wf3.0 0 omega)) r_left in
+                  let rfit = bound_of right (subst (λ x. x < 2 ^ 64) hr (wf3.0 3 omega)) r_right in
+                  let cfit = subst (λ x. x < 2 ^ 64) hc (wf3.0 1 omega) in
+                  let rl_ok : AllIn (may_read_at setting st3) left count =
+                    λ addr lo hi. (stn3.reads addr (r_left addr lo hi)).0 in
+                  let rr_ok : AllIn (may_read_at setting st3) right count =
+                    λ addr lo hi. (stn3.reads addr (r_right addr lo hi)).0 in
+                  let sl_ok : SameOn left count st3.cpu.bytes bytes =
+                    λ addr lo hi. at3.has_bytes addr (stn3.reads addr (r_left addr lo hi)).2 in
+                  let sr_ok : SameOn right count st3.cpu.bytes bytes =
+                    λ addr lo hi. at3.has_bytes addr (stn3.reads addr (r_right addr lo hi)).2 in
+                  comparison_runs bytes _ st3 (rw (hl, hc) lfit) (rw (hr, hc) rfit) (rw hc cfit) bf3
+                    (rw (hl, hc) rl_ok) (rw (hr, hc) rr_ok) (rw (hl, hc) sl_ok) (rw (hr, hc) sr_ok)
+                    p_cmp pc3
+                    λ st4 m4 pc4 (res_eq, sp4, b4).
+                      let end_eq = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+                      let wk4 = changed_of_spares {depth = depth} wf3 bf3 sp4 b4 in
+                      next st4 (same_meta_trans m13 m4)
+                        (subst (λ p. st4.cpu.registers.pc ≡ p) (sym end_eq) pc4)
+                        (res_eq ∙ rw (hl, hr, hc) refl,
+                          working_then (working_then (working_deeper (omega only) wk1 wk2) ch3) wk4)
+
+  pub item_address_runs :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ)
+      (r item_depth from : ℕ) (item : Item)
+      → r < 31
+      → r ≢ scratch0
+      → AtArm64 setting.image (item_address station.frame.places r item) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal}
+          (item_address station.frame.places r item)
+          from now
+          λ cpu.
+            (cpu.registers.x r ≡ address_for station.frame item)
+            × Changed station.stack item_depth (changes true r) now.cpu cpu
+  unfolding item_address
+  item_address_runs {now} station bytes r depth from item r_lt ne_s placed at at_pc next =
+      let (p_m, p_rest) = split_arm64 (mention item) _ (omega only (size_of_mention item)) placed in
+      runs_mention item from now at_pc
+        λ st0 m0 pc0 eq0. go (station.frame.places item) refl st0 m0 pc0 eq0 p_rest
+    where
+      go : (found : Option ℕ)
+          → station.frame.places item ≡ found
+          → (st0 : SimState (arm64 abi)) → SameMeta now st0
+          → st0.cpu.registers.pc ≡ past (mention item) from
+          → st0.cpu ≡ now.cpu
+          → AtArm64 setting.image
+              (elim found [
+                | some offset ↦
+                    load_below Bits64 r_fp image_depth r
+                    ++ mov64_fixed scratch0 offset
+                    ++ emit (add_sub_shift true false false lsl scratch0 0 r r)
+                | none ↦ invalid
+              ])
+              (past (mention item) from)
+          → Reaches (arm64 abi) setting Goal st0
+      go none _ _ _ _ _ bad = absurd (not_invalid_arm64 bad)
+      go (some offset) is_place st0 m0 pc0 eq0 pl =
+          let (p_ld, r1) = split_arm64 _ _ (size_of_load_below_mod4 Bits64 r_fp image_depth r) pl in
+          let (p_mov, p_add) = split_arm64 _ _ (size_of_mov64_fixed_mod4 scratch0 offset) r1 in
+          let (near, is_low) = station.fits.places item offset is_place in
+          let fp_eq : st0.cpu.registers.x r_fp ≡ station.frame.pointer =
+            ap (λ (c : Cpu Registers). c.registers.x r_fp) eq0 ∙ at.pointer in
+          let fp_lt : st0.cpu.registers.x r_fp < 2 ^ 64 =
+            subst (λ x. x < 2 ^ 64) (sym fp_eq) (omega only station.fits.pointer) in
+          let ea_eq : trunc 64 (read_sp st0.cpu.registers r_fp + (2 ^ 64 - image_depth % 2 ^ 64))
+              ≡ station.frame.pointer - image_depth =
+            grind_qf only (fp_eq, fp_lt, station.has_room) in
+          let r_ok : all_read (plain_rights (arm64 abi) setting st0)
+                (trunc 64 (read_sp st0.cpu.registers r_fp + (2 ^ 64 - image_depth % 2 ^ 64))) 8
+              ≡ true =
+            rw ea_eq (
+              all_read_of_in {abi = abi} {setting = setting} {now = st0} _ 8
+                (station_same {setting = setting} m0 station).reads_image) in
+          let img_eq : read 8
+                (trunc 64 (read_sp st0.cpu.registers r_fp + (2 ^ 64 - image_depth % 2 ^ 64)))
+                st0.cpu.bytes
+              ≡ station.frame.image =
+            rw ea_eq (
+              load_cong 8 _ _ bytes st0.cpu.bytes (λ i _. ap (◌% 256) (
+                ap (λ (c : Cpu Registers). c.bytes _) eq0
+                ∙ at.has_bytes _ (omega only station.has_room)))
+              ∙ at.image) in
+          load_below_runs Bits64 r_fp image_depth r _ st0 omega r_lt omega r_ok p_ld pc0
+            λ st1 m1 pc1 (b1, rm1).
+              let xr1 : st1.cpu.registers.x r ≡ station.frame.image = rm1.rd_val r_lt ∙ img_eq in
+              mov64_fixed_runs scratch0 offset _ st1 omega p_mov pc1 λ st2 m2 pc2 (b2, rg2).
+                let xs2 : st2.cpu.registers.x scratch0 ≡ offset % 2 ^ 64 = grind_qf only rg2 in
+                let xr2 : st2.cpu.registers.x r ≡ station.frame.image =
+                  grind_qf only (rg2, r_lt, ne_s, xr1) in
+                let sum_eq : (station.frame.image + offset % 2 ^ 64) % 2 ^ 64
+                    ≡ address_for station.frame item =
+                  rw is_place (omega only (near, is_low)) in
+                let c3 : Cpu Registers = record st2.cpu {
+                  registers = record st2.cpu.registers {
+                    pc = past (mov64_fixed scratch0 offset) _ + 4;
+                    x = λ i.
+                        cond (eqb i r) (address_for station.frame item) (st2.cpu.registers.x i);
+                  };
+                } in
+                let ok3 : exec_instr (plain_rights (arm64 abi) setting st2)
+                      (add_sub_shift true false false lsl scratch0 0 r r) st2.cpu
+                    ≡ some c3 =
+                  grind_qf only (pc2, ends_low_arm64 p_add, r_lt, xs2, xr2, sum_eq) in
+                emit_runs (add_sub_shift true false false lsl scratch0 0 r r) _ st2 c3 p_add
+                  (rt_add_sub_shift64 false false scratch0 r r) (λ _ f. f) ok3 refl pc2
+                  λ st3 m3 pc3 eq3.
+                    let end_eq : past (item_address station.frame.places r item) from
+                        ≡ past (emit (add_sub_shift true false false lsl scratch0 0 r r)) (
+                            past (mov64_fixed scratch0 offset) (
+                              past (load_below Bits64 r_fp image_depth r)
+                                (past (mention item) from))) =
+                      past-join (mention item) _ from
+                      ∙ rw is_place (past-join _ _ _ ∙ past-join _ _ _) in
+                    let addr_eq : address_for station.frame item ≡ station.frame.image + offset =
+                      rw is_place refl in
+                    let addr_lt : address_for station.frame item < 2 ^ 64 =
+                      omega only (addr_eq, is_low) in
+                    next st3 (same_meta_trans m0 (same_meta_trans m1 (same_meta_trans m2 m3)))
+                      (subst (λ p. st3.cpu.registers.pc ≡ p) (sym end_eq) pc3) (grind_qf only eq3,
+                        changed_set_gpr {depth = depth} {chain = true} r_lt addr_lt at.words
+                          at.cpu_bytes
+                          (ap (λ (c : Cpu Registers). c.bytes) eq3
+                            ∙ b2
+                            ∙ b1
+                            ∙ ap (λ (c : Cpu Registers). c.bytes) eq0)
+                          (grind_qf only eq3)
+                          (λ i ner nes. grind_qf only (eq3, rg2, rm1.x i nes, ner, nes, eq0))
+                          (λ _. grind_qf only (eq3, rg2, ne_s))
+                          (grind_qf only (eq3, rg2, rm1.sp, rm1.base, eq0, r_lt)))
+
+  pub comparing_runs :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) {chain : Bool}
+      {a : ℕ} (first second : Target) (b : Word)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes (station_same {setting = setting} m station) bytes chain a first)
+      → ((mid : SimState (arm64 abi)) (m : SameMeta now mid)
+          → Computes
+              (station_same {setting = setting} m station)
+              bytes
+              (is_chain b)
+              (value station.frame bytes b)
+              second)
+      → ((r d : ℕ) → size_of (first r d) % 4 ≡ 0)
+      → ((r d : ℕ) → size_of (second r d) % 4 ≡ 0)
+      → CanCompute station.frame station.rights bytes b
+      → (depth from : ℕ) → AtArm64 setting.image (comparing first second b depth) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal} (comparing first second b depth) from now λ cpu.
+        (cpu.registers.nzcv ≡ (sub_with_borrow 64 a (value station.frame bytes b) true).1)
+        × Changed station.stack depth working_mask now.cpu cpu
+  unfolding comparing value
+  comparing_runs {now} station bytes {chain} {a} first second b cf cs sz_f sz_s can depth from
+        placed at at_pc next =
+      go (small_number b) refl placed
+    where
+      go : (found : Option ℕ)
+          → small_number b ≡ found
+          → AtArm64 setting.image
+              (elim found [
+                | some n ↦ first r_acc depth ++ emit (add_sub_imm 1 1 1 0 n r_acc 31)
+                | none ↦
+                    operands first second (is_chain b) depth
+                    ++ emit (add_sub_shift true true true lsl r_sec 0 r_acc 31)
+              ])
+              from
+          → Reaches (arm64 abi) setting Goal now
+      go (some n) is_sn pl =
+          let (is_b, n_lt) = small_number_is b n is_sn in
+          let b_val : value station.frame bytes b ≡ n = rw is_b (omega only n_lt) in
+          let (p_f, p_cmp) = split_arm64 _ _ (sz_f r_acc depth) pl in
+          cf now same_meta_refl r_acc depth from (inl refl) p_f at at_pc λ st1 m1 pc1 (ha, ch1).
+            let wk1 = changed_as_working ch1 in
+            let (_, f_cmp) = sub_with_borrow 64 a n true in
+            let c2 : Cpu Registers = record st1.cpu {
+              registers = record st1.cpu.registers {
+                pc = past (first r_acc depth) from + 4;
+                nzcv = f_cmp;
+              };
+            } in
+            let ok2 : exec_instr (plain_rights (arm64 abi) setting st1)
+                  (add_sub_imm 1 1 1 0 n r_acc 31) st1.cpu
+                ≡ some c2 =
+              grind_qf only (pc1, ends_low_arm64 p_cmp, ha, n_lt) in
+            emit_runs (add_sub_imm 1 1 1 0 n r_acc 31) _ st1 c2 p_cmp
+              (rt_add_sub_imm 1 1 1 0 n r_acc 31) (λ _ f. f) ok2 refl pc1
+              λ st2 m2 pc2 eq2.
+                let end_eq : past (comparing first second b depth) from
+                    ≡ past (emit (add_sub_imm 1 1 1 0 n r_acc 31)) (past (first r_acc depth) from) =
+                  rw is_sn (past-join _ _ from) in
+                next st2 (same_meta_trans m1 m2)
+                  (subst (λ p. st2.cpu.registers.pc ≡ p) (sym end_eq) pc2)
+                  (grind_qf only (eq2, b_val),
+                    working_then wk1 (
+                      changed_as_working {chain = true} (
+                        changed_set_gpr {r = r_acc} {chain = true} omega (wk1.words.0 r_acc omega)
+                          wk1.words wk1.cpu_bytes (ap (λ (c : Cpu Registers). c.bytes) eq2)
+                          (grind_qf only eq2) (λ i _ _. grind_qf only eq2)
+                          (λ h. grind_qf only (eq2, h)) (grind_qf only eq2))))
+      go none is_sn pl =
+          let (p_ops, p_cmp) =
+            split_arm64 _ _ (size_of_operands_mod4 first second _ depth sz_f sz_s) pl in
+          operands_run station bytes {cb = is_chain b} first second (is_chain b) depth from cf cs
+            sz_f sz_s p_ops at at_pc
+            λ st1 m1 pc1 (ha, hb, wk1).
+              let bv = value station.frame bytes b in
+              let (_, f_cmp) = sub_with_borrow 64 a bv true in
+              let c2 : Cpu Registers = record st1.cpu {
+                registers = record st1.cpu.registers {
+                  pc = past (operands first second (is_chain b) depth) from + 4;
+                  nzcv = f_cmp;
+                };
+              } in
+              let ok2 : exec_instr (plain_rights (arm64 abi) setting st1)
+                    (add_sub_shift true true true lsl r_sec 0 r_acc 31) st1.cpu
+                  ≡ some c2 =
+                grind_qf only (pc1, ends_low_arm64 p_cmp, ha, hb) in
+              emit_runs (add_sub_shift true true true lsl r_sec 0 r_acc 31) _ st1 c2 p_cmp
+                (rt_add_sub_shift64 true true r_sec r_acc 31) (λ _ f. f) ok2 refl pc1
+                λ st2 m2 pc2 eq2.
+                  let end_eq : past (comparing first second b depth) from
+                      ≡ past (emit (add_sub_shift true true true lsl r_sec 0 r_acc 31))
+                          (past (operands first second (is_chain b) depth) from) =
+                    rw is_sn (past-join _ _ from) in
+                  next st2 (same_meta_trans m1 m2)
+                    (subst (λ p. st2.cpu.registers.pc ≡ p) (sym end_eq) pc2) (grind_qf only eq2,
+                      working_then wk1 (
+                        changed_as_working {chain = true} (
+                          changed_set_gpr {r = r_acc} {chain = true} omega (wk1.words.0 r_acc omega)
+                            wk1.words wk1.cpu_bytes (ap (λ (c : Cpu Registers). c.bytes) eq2)
+                            (grind_qf only eq2) (λ i _ _. grind_qf only eq2)
+                            (λ h. grind_qf only (eq2, h)) (grind_qf only eq2))))
+
+  pub skipping_runs :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) {chain : Bool}
+      {n : ℕ} (found : Option (Code × Condition)) (plain : Target) (depth distance from : ℕ)
+      → ((it : Code × Condition) → found ≡ some it → Tests station bytes n depth it)
+      → ((it : Code × Condition) → found ≡ some it → size_of it.0 % 4 ≡ 0)
+      → Computes station bytes chain n plain
+      → ((r d : ℕ) → size_of (plain r d) % 4 ≡ 0)
+      → IsAt station.frame station.stack bytes now.cpu
+      → let code = skipping found plain depth distance in
+        AtArm64 setting.image code from
+        → now.cpu.registers.pc ≡ from
+        → (n ≡ 0
+            → (later : SimState (arm64 abi)) → SameMeta now later
+            → later.cpu.registers.pc ≡ past code from + distance
+            → Changed station.stack depth working_mask now.cpu later.cpu
+            → Reaches (arm64 abi) setting Goal later)
+        → (¬ (n ≡ 0)
+            → (later : SimState (arm64 abi)) → SameMeta now later
+            → later.cpu.registers.pc ≡ past code from
+            → Changed station.stack depth working_mask now.cpu later.cpu
+            → Reaches (arm64 abi) setting Goal later)
+        → Reaches (arm64 abi) setting Goal now
+  unfolding skipping
+  skipping_runs {now} station bytes {chain} {n} (some it) _ depth distance from tests sz_t _ _ at
+        placed at_pc taken not_taken =
+      let (p_t, p_j) = split_arm64 it.0 (jump_if it.1 distance) (sz_t it refl) placed in
+      let (_, _, sz_j, _, _) = jump_if_at it.1 distance p_j in
+      let end_eq = past-join it.0 (jump_if it.1 distance) from in
+      tests it refl from p_t at at_pc λ st1 m1 pc1 (not_al, not_nv, cond_eq, wk1).
+        jump_if_runs it.1 distance _ st1 not_al not_nv p_j pc1
+          (λ ht st2 m2 b2 r2.
+            let ch2 = changed_of_reg_eq wk1.words wk1.cpu_bytes b2 r2 in
+            taken (grind_qf only (ht, cond_eq)) st2 (same_meta_trans m1 m2)
+              (subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (end_eq, sz_j))
+                (ap (λ (rg : Registers). rg.pc) r2))
+              (working_then wk1 ch2))
+          λ hf st2 m2 b2 r2.
+            let ch2 = changed_of_reg_eq wk1.words wk1.cpu_bytes b2 r2 in
+            not_taken (grind_qf only (hf, cond_eq)) st2 (same_meta_trans m1 m2)
+              (subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (end_eq, sz_j))
+                (ap (λ (rg : Registers). rg.pc) r2))
+              (working_then wk1 ch2)
+    where
+      changed_of_reg_eq : {s d pc_v : ℕ} {a b : Cpu Registers}
+          → WordsWellFormed a.registers
+          → BytesWellFormed a.bytes
+          → b.bytes ≡ a.bytes
+          → b.registers ≡ record a.registers { pc = pc_v }
+          → Changed s d working_mask a b
+      changed_of_reg_eq wf bf b_eq r_eq = record {
+        words = (λ i lt. grind_qf only (r_eq, wf.0 i lt), grind_qf only (r_eq, wf.1));
+        cpu_bytes = subst BytesWellFormed (sym b_eq) bf;
+        gpr = λ i _ _. grind_qf only r_eq;
+        state = (grind_qf only r_eq, grind_qf only r_eq, grind_qf only r_eq, grind_qf only r_eq,
+            grind_qf only r_eq);
+        bytes = λ addr _. ap (λ f. f addr) b_eq;
+      }
+  skipping_runs {now} station bytes {chain} {n} none plain depth distance from _ _ computes sz_p at
+        placed at_pc taken not_taken =
+      let cmp_i = add_sub_imm 1 1 1 0 0 r_acc 31 in
+      let cmp_c = emit cmp_i in
+      let jif_c = jump_if eq distance in
+      let (p_t, r1) = split_arm64 (plain r_acc depth) (cmp_c ++ jif_c) (sz_p r_acc depth) placed in
+      let (p_c, p_j) = split_arm64 cmp_c jif_c (size_of_emit_mod4 cmp_i) r1 in
+      let sz_c : size_of cmp_c ≡ 4 = size_of_emit_valid cmp_i p_c.placed.is_valid in
+      let (_, _, sz_j, _, _) = jump_if_at eq distance p_j in
+      let end_eq : past (skipping none plain depth distance) from
+          ≡ past jif_c (past cmp_c (past (plain r_acc depth) from)) =
+        past-join (plain r_acc depth) (cmp_c ++ jif_c) from
+        ∙ past-join cmp_c jif_c (past (plain r_acc depth) from) in
+      computes r_acc depth from (inl refl) p_t at at_pc λ st1 m1 pc1 (has, ch1).
+        let wk1 = changed_as_working ch1 in
+        let n_lt : n < 2 ^ 64 = subst (λ x. x < 2 ^ 64) has (wk1.words.0 r_acc omega) in
+        let (_, f_z) = sub_with_borrow 64 n 0 true in
+        let c2 : Cpu Registers = record st1.cpu {
+          registers = record st1.cpu.registers {
+            pc = past (plain r_acc depth) from + 4;
+            nzcv = f_z;
+          };
+        } in
+        let ok2 : exec_instr (plain_rights (arm64 abi) setting st1) cmp_i st1.cpu ≡ some c2 =
+          grind_qf only (pc1, ends_low_arm64 p_c, has) in
+        emit_runs cmp_i _ st1 c2 p_c (rt_add_sub_imm 1 1 1 0 0 r_acc 31) (λ _ f. f) ok2 refl pc1
+          λ st2 m2 pc2 eq2.
+            let eq_c : cond_holds eq st2.cpu.registers.nzcv ≡ eqb n 0 = grind_qf only (eq2, n_lt) in
+            let wk2 : Changed station.stack depth working_mask st1.cpu st2.cpu =
+              changed_as_working {chain = true} (
+                changed_set_gpr {r = r_acc} {chain = true} omega (wk1.words.0 r_acc omega) wk1.words
+                  wk1.cpu_bytes (ap (λ (c : Cpu Registers). c.bytes) eq2) (grind_qf only eq2)
+                  (λ i _ _. grind_qf only eq2) (λ h. grind_qf only (eq2, h)) (grind_qf only eq2)) in
+            let wk12 = working_then wk1 wk2 in
+            jump_if_runs eq distance _ st2 (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_j
+              pc2
+              (λ ht st3 m3 b3 r3.
+                let ch3 = changed_of_reg_eq wk12.words wk12.cpu_bytes b3 r3 in
+                taken (grind_qf only (ht, eq_c)) st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                  (subst (λ x. st3.cpu.registers.pc ≡ x) (omega only (end_eq, sz_c, sz_j))
+                    (ap (λ (rg : Registers). rg.pc) r3))
+                  (working_then wk12 ch3))
+              λ hf st3 m3 b3 r3.
+                let ch3 = changed_of_reg_eq wk12.words wk12.cpu_bytes b3 r3 in
+                not_taken (grind_qf only (hf, eq_c)) st3
+                  (same_meta_trans m1 (same_meta_trans m2 m3))
+                  (subst (λ x. st3.cpu.registers.pc ≡ x) (omega only (end_eq, sz_c, sz_j))
+                    (ap (λ (rg : Registers). rg.pc) r3))
+                  (working_then wk12 ch3)
+    where
+      changed_of_reg_eq : {s d pc_v : ℕ} {a b : Cpu Registers}
+          → WordsWellFormed a.registers
+          → BytesWellFormed a.bytes
+          → b.bytes ≡ a.bytes
+          → b.registers ≡ record a.registers { pc = pc_v }
+          → Changed s d working_mask a b
+      changed_of_reg_eq wf bf b_eq r_eq = record {
+        words = (λ i lt. grind_qf only (r_eq, wf.0 i lt), grind_qf only (r_eq, wf.1));
+        cpu_bytes = subst BytesWellFormed (sym b_eq) bf;
+        gpr = λ i _ _. grind_qf only r_eq;
+        state = (grind_qf only r_eq, grind_qf only r_eq, grind_qf only r_eq, grind_qf only r_eq,
+            grind_qf only r_eq);
+        bytes = λ addr _. ap (λ f. f addr) b_eq;
+      }
+
+  -- ## Mutual word lowering (`into_runs`, `based_runs`, `compared_runs`)
+
+  mutual
+    unfolding into based compared CanCompute value is_chain
+
+    pub into_runs :
+        {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (word : Word)
+        → ComputesWord station bytes word (into station.frame.places word)
+    into_runs {now} station bytes (number n) _ r depth from suits placed at at_pc next =
+        let r_lt = suits_lt31 suits in
+        mov64_runs r n from now r_lt placed at_pc λ st1 m1 pc1 (b1, rg1).
+          next st1 m1 pc1 (grind_qf only (rg1, r_lt),
+            changed_set_gpr {val = n % 2 ^ 64} {chain = true} r_lt (omega only) at.words
+              at.cpu_bytes b1 (grind_qf only (rg1, r_lt)) (λ i ner _. grind_qf only (rg1, ner))
+              (λ h. grind_qf only (rg1, h)) (grind_qf only rg1))
+    into_runs {now} station bytes (below offset) can r depth from suits placed at at_pc next =
+        let r_lt = suits_lt31 suits in
+        let fp_lt : now.cpu.registers.x r_fp < 2 ^ 64 = at.words.0 r_fp omega in
+        lea_below_runs r_fp offset r from now omega (omega only r_lt) omega fp_lt placed at_pc
+          λ st1 m1 pc1 (b1, rm1).
+            let val_eq : trunc 64 (read_sp now.cpu.registers r_fp + (2 ^ 64 - offset % 2 ^ 64))
+                ≡ station.frame.pointer - offset =
+              grind_qf only (at.pointer, fp_lt, can, station.fits.pointer) in
+            let res_lt : station.frame.pointer - offset < 2 ^ 64 =
+              omega only (can, station.fits.pointer) in
+            next st1 m1 pc1 (rm1.rd_val r_lt ∙ val_eq,
+              changed_set_gpr {depth = depth} {chain = true} r_lt res_lt at.words at.cpu_bytes b1
+                (rm1.rd_val r_lt ∙ val_eq) (λ i ner nes. grind_qf only (rm1.x i nes, ner))
+                rm1.tmp_word (rm1.sp ∙ grind_qf only r_lt, rm1.base.v, rm1.base.tpidrro,
+                  rm1.base.fpcr, rm1.base.fpsr))
+    into_runs {now} station bytes (above offset) can r depth from suits placed at at_pc next =
+        let r_lt = suits_lt31 suits in
+        let fp_lt : now.cpu.registers.x r_fp < 2 ^ 64 = at.words.0 r_fp omega in
+        lea_above_runs r_fp offset r from now omega (omega only r_lt) omega fp_lt placed at_pc
+          λ st1 m1 pc1 (b1, rm1).
+            let val_eq : trunc 64 (read_sp now.cpu.registers r_fp + offset)
+                ≡ station.frame.pointer + offset =
+              grind_qf only (at.pointer, fp_lt, can, station.fits.pointer) in
+            next st1 m1 pc1 (rm1.rd_val r_lt ∙ val_eq,
+              changed_set_gpr {depth = depth} {chain = true} r_lt can at.words at.cpu_bytes b1
+                (rm1.rd_val r_lt ∙ val_eq) (λ i ner nes. grind_qf only (rm1.x i nes, ner))
+                rm1.tmp_word (rm1.sp ∙ grind_qf only r_lt, rm1.base.v, rm1.base.tpidrro,
+                  rm1.base.fpcr, rm1.base.fpsr))
+    into_runs station bytes (address_of item) _ r depth from suits placed at at_pc next =
+        item_address_runs station bytes r depth from item (suits_lt31 suits)
+          (suits_not_scratch suits).0 placed at at_pc next
+    into_runs {now} station bytes thread_pointer _ r depth from suits placed at at_pc next =
+        let r_lt = suits_lt31 suits in
+        mov_reg_runs r r_tp from now (omega only r_lt) omega placed at_pc λ st1 m1 pc1 (b1, rg1).
+          let tp_eq : st1.cpu.registers.x r ≡ station.frame.thread =
+            grind_qf only (rg1, r_lt, at.thread, station.fits.thread) in
+          next st1 m1 pc1 (tp_eq,
+            changed_set_gpr {depth = depth} {chain = true} r_lt station.fits.thread at.words
+              at.cpu_bytes b1 tp_eq (λ i ner _. grind_qf only (rg1, ner))
+              (λ h. grind_qf only (rg1, h)) (grind_qf only rg1))
+    into_runs {now} station bytes (load w address) can r depth from suits placed at at_pc next =
+        elim (based station.frame.places address r depth)
+            as (λ found.
+              based station.frame.places address r depth ≡ found
+              → AtArm64 setting.image
+                  (elim found [
+                    | some it ↦ it.0 ++ load_at w false r it.1 r
+                    | none ↦ into station.frame.places address r depth ++ load_at w false r 0 r
+                  ])
+                  from
+              → Reaches (arm64 abi) setting Goal now) [
+                | some it ↦ λ e_eq pl.
+                    finish_load it.0 it.1 (rw e_eq refl)
+                      (λ mid s p a.
+                        based_runs station bytes address r depth it can.0 e_eq mid s p a)
+                      (size_of_based_mod4 station.frame.places address r depth it e_eq) pl
+                | none ↦ λ e_eq pl.
+                    finish_load (into station.frame.places address r depth) 0 (rw e_eq refl)
+                      (λ mid s p a pc cont.
+                        into_runs station bytes address can.0 r depth mid s p a pc
+                          λ st1 m1 pc1 (has, ch1).
+                            let aw =
+                              value_is_word {rights = station.rights} station.fits address can.0 in
+                            cont st1 m1 pc1 (omega only (has, aw), ch1))
+                      (size_of_into_mod4 station.frame.places address r depth) pl
+              ]
+          refl placed
+      where
+        finish_load : (code : Code) (off : ℕ)
+            → into station.frame.places (load w address) r depth ≡ code ++ load_at w false r off r
+            → ((mid : ℕ)
+                → Suits (is_chain address) r
+                → AtArm64 setting.image code mid
+                → IsAt station.frame station.stack bytes now.cpu
+                → Runs {setting = setting} {Goal = Goal} code mid now λ cpu.
+                  (trunc 64 (cpu.registers.x r + off) ≡ value station.frame bytes address)
+                  × Changed station.stack depth (changes (is_chain address) r) now.cpu cpu)
+            → size_of code % 4 ≡ 0
+            → AtArm64 setting.image (code ++ load_at w false r off r) from
+            → Reaches (arm64 abi) setting Goal now
+        finish_load code off code_eq base_run sz_c pl =
+            let r_lt = suits_lt31 suits in
+            let ne_s = (suits_not_scratch suits).0 in
+            let (p_b, p_ld) = split_arm64 code (load_at w false r off r) sz_c pl in
+            base_run from suits p_b at at_pc λ st1 m1 pc1 (ea_eq, ch1).
+              let stn1 = station_same {setting = setting} m1 station in
+              let at1 =
+                still_at at (changed_is_kept (is_chain address) r (suits_not_saved suits) ch1) in
+              let ea_sp : trunc 64 (read_sp st1.cpu.registers r + off)
+                  ≡ value station.frame bytes address =
+                grind_qf only (r_lt, ea_eq) in
+              let r_ok : all_read (plain_rights (arm64 abi) setting st1)
+                    (trunc 64 (read_sp st1.cpu.registers r + off)) (byte_count w)
+                  ≡ true =
+                rw ea_sp (
+                  all_read_of_in {abi = abi} {setting = setting} {now = st1} _ (byte_count w)
+                    λ a lo hi. (stn1.reads a (can.1 a lo hi)).0) in
+              load_at_runs w r off r _ st1 (omega only r_lt) r_lt ne_s
+                (λ h. absurd (omega only (r_lt, h))) r_ok p_ld pc1
+                λ st2 m2 pc2 (b2, rm2).
+                  let val_eq : st2.cpu.registers.x r
+                      ≡ read (byte_count w) (value station.frame bytes address) bytes =
+                    rm2.rd_val r_lt
+                    ∙ ap (λ a. read (byte_count w) a st1.cpu.bytes) (grind_qf only (r_lt, ea_eq))
+                    ∙ load_cong (byte_count w) _ _ bytes st1.cpu.bytes λ i inside.
+                      ap (◌% 256)
+                        (at1.has_bytes _ (stn1.reads _ (can.1 _ omega (omega only inside))).2) in
+                  let v_lt : read (byte_count w) (value station.frame bytes address) bytes
+                      < 2 ^ 64 =
+                    RattleMiniProof.Machine.Words.read_is_word w _ bytes in
+                  let ch2 =
+                    changed_set_gpr {depth = depth} {chain = is_chain address} r_lt v_lt ch1.words
+                      ch1.cpu_bytes b2 val_eq (λ i ner nes. grind_qf only (rm2.x i nes, ner))
+                      rm2.tmp_word (rm2.sp ∙ grind_qf only r_lt, rm2.base.v, rm2.base.tpidrro,
+                        rm2.base.fpcr, rm2.base.fpsr) in
+                  next st2 (same_meta_trans m1 m2)
+                    (subst (λ p. st2.cpu.registers.pc ≡ p)
+                      (sym (
+                        ap (λ c. past c from) code_eq
+                        ∙ past-join code (load_at w false r off r) from))
+                      pc2)
+                    (val_eq, changed_then (λ _ h. (h, h)) (omega only) ch1 ch2)
+    into_runs station bytes (unary op a) can r depth from suits placed at at_pc next =
+        let (p_a, p_u) =
+          split_arm64 _ _ (size_of_into_mod4 station.frame.places a r depth) placed in
+        into_runs station bytes a can r depth from suits p_a at at_pc λ st1 m1 pc1 (has, ch1).
+          let (ne0, ne1) = suits_not_scratch suits in
+          unary_code_runs op r _ st1 (suits_lt31 suits) ne0 ne1 ch1.words ch1.cpu_bytes p_u pc1
+            λ st2 m2 pc2 pg2.
+              next st2 (same_meta_trans m1 m2)
+                (subst (λ p. st2.cpu.registers.pc ≡ p) (sym (past-join _ (unary_code op r) from))
+                  pc2)
+                (pg2.target ∙ rw has refl,
+                  changed_then {second = depth} (λ _ h. (h, h)) (omega only) ch1
+                    (changed_of_pure pg2))
+    into_runs {now} station bytes (binary op a b) can r depth from suits placed at at_pc next =
+        elim (direct op b)
+            as (λ found.
+              direct op b ≡ found
+              → AtArm64 setting.image
+                  (elim found [
+                    | some code ↦ into station.frame.places a r depth ++ code r
+                    | none ↦
+                        operands (into station.frame.places a) (into station.frame.places b)
+                          (is_chain b) depth
+                        ++ on_registers op
+                  ])
+                  from
+              → Reaches (arm64 abi) setting Goal now) [
+                | some code ↦ λ e_eq pl.
+                    let fits = suits_part (is_some (direct op b)) (is_chain a) suits in
+                    let (p_a, p_d) =
+                      split_arm64 _ _ (size_of_into_mod4 station.frame.places a r depth) pl in
+                    into_runs station bytes a can.0 r depth from fits p_a at at_pc
+                      λ st1 m1 pc1 (ha, ch1).
+                        let (ne0, ne1) = suits_not_scratch suits in
+                        let (bv, is_b, _, run_d) =
+                          direct_runs op b code r _ st1 e_eq (suits_lt31 suits) ne0 ne1 ch1.words
+                            ch1.cpu_bytes p_d in
+                        run_d pc1 λ st2 m2 pc2 pg2.
+                          let b_eq : value station.frame bytes b ≡ (bv % 2 ^ 64) =
+                            ap (value station.frame bytes) is_b in
+                          next st2 (same_meta_trans m1 m2)
+                            (subst (λ p. st2.cpu.registers.pc ≡ p)
+                              (sym (
+                                rw e_eq refl
+                                ∙ past-join (into station.frame.places a r depth) (code r) from))
+                              pc2)
+                            (pg2.target ∙ rw (ha, b_eq) refl,
+                              changed_as_whole (is_some (direct op b)) (is_chain a) (
+                                changed_then {second = depth} (λ _ h. (h, h)) (omega only) ch1
+                                  (changed_of_pure pg2)))
+                | none ↦ λ e_eq pl.
+                    let not_chain : is_some (direct op b) && is_chain a ≡ false = rw e_eq refl in
+                    let (p_ops, p_op) =
+                      split_arm64 _ _
+                        (size_of_operands_mod4 (into station.frame.places a)
+                          (into station.frame.places b) (is_chain b) depth
+                          (size_of_into_mod4 station.frame.places a)
+                          (size_of_into_mod4 station.frame.places b))
+                        pl in
+                    operands_run station bytes {cb = is_chain b} (into station.frame.places a)
+                      (into station.frame.places b) (is_chain b) depth from
+                      (λ mid m'.
+                        into_runs (station_same {setting = setting} m' station) bytes a can.0)
+                      (λ mid m'.
+                        into_runs (station_same {setting = setting} m' station) bytes b can.1)
+                      (size_of_into_mod4 station.frame.places a)
+                      (size_of_into_mod4 station.frame.places b) p_ops at at_pc
+                      λ st1 m1 pc1 (ha, hb, wk1).
+                        on_registers_runs op _ st1 (rw hb can.2) wk1.words wk1.cpu_bytes p_op pc1
+                          λ st2 m2 pc2 pg2.
+                            let is_acc : r ≡ r_acc = suits_is_acc (rw not_chain at suits) in
+                            next st2 (same_meta_trans m1 m2)
+                              (subst (λ p. st2.cpu.registers.pc ≡ p)
+                                (sym (
+                                  rw e_eq refl
+                                  ∙ past-join
+                                      (operands (into station.frame.places a)
+                                        (into station.frame.places b) (is_chain b) depth)
+                                      (on_registers op) from))
+                                pc2)
+                              (ap st2.cpu.registers.x is_acc ∙ pg2.target ∙ rw (ha, hb) refl,
+                                rw not_chain (
+                                  changed_from_working (
+                                    working_then wk1 (
+                                      changed_as_working {chain = false}
+                                        (changed_of_pure {chain = false} pg2)))))
+              ]
+          refl placed
+    into_runs {now} station bytes (choose test a b) can r depth from suits placed at at_pc next =
+        let is_acc : r ≡ r_acc = suits_is_acc suits in
+        let first = into station.frame.places a r_acc depth in
+        let second = into station.frame.places b r_acc depth in
+        let (p_sk, r1) =
+          split_arm64 _ _
+            (size_of_skipping_mod4 (compared station.frame.places test depth)
+              (into station.frame.places test) depth (size_of first + jump_size)
+              (size_of_compared_mod4 station.frame.places test depth)
+              (size_of_into_mod4 station.frame.places test))
+            placed in
+        let (p_first, r2) =
+          split_arm64 first _ (size_of_into_mod4 station.frame.places a r_acc depth) r1 in
+        let (p_j, p_second) = split_arm64 (jump (size_of second)) second (size_of_jump_mod4 _) r2 in
+        let (_, _, sz_j, _) = jump_at (size_of second) p_j in
+        let end_eq =
+          past-join _ _ from ∙ past-join first _ _ ∙ past-join (jump (size_of second)) second _ in
+        skipping_runs station bytes (compared station.frame.places test depth)
+          (into station.frame.places test) depth (size_of first + jump_size) from
+          (λ it. compared_runs station bytes test depth it can.0)
+          (size_of_compared_mod4 station.frame.places test depth)
+          (into_runs station bytes test can.0) (size_of_into_mod4 station.frame.places test) at p_sk
+          at_pc
+          (λ is_zero st1 m1 pc1 wk1.
+            let pc1' : st1.cpu.registers.pc ≡ past (jump (size_of second)) (past first _) =
+              subst (λ x. st1.cpu.registers.pc ≡ x) (omega only sz_j) pc1 in
+            let at1 = still_at at (working_is_kept wk1) in
+            into_runs (station_same {setting = setting} m1 station) bytes b (can.2 is_zero) r_acc
+              depth _ (inl refl) p_second at1 pc1'
+              λ st2 m2 pc2 (hb, ch2).
+                next st2 (same_meta_trans m1 m2)
+                  (subst (λ p. st2.cpu.registers.pc ≡ p) (sym end_eq) pc2)
+                  (ap st2.cpu.registers.x is_acc ∙ hb ∙ grind_qf only is_zero,
+                    changed_from_working (working_then wk1 (changed_as_working ch2))))
+          λ not_zero st1 m1 pc1 wk1.
+            let at1 = still_at at (working_is_kept wk1) in
+            into_runs (station_same {setting = setting} m1 station) bytes a (can.1 not_zero) r_acc
+              depth _ (inl refl) p_first at1 pc1
+              λ st2 m2 pc2 (ha, ch2). jump_runs (size_of second) _ st2 p_j pc2 λ st3 m3 b3 r3.
+                let ch3 = changed_of_reg_eq ch2.words ch2.cpu_bytes b3 r3 in
+                next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                  (subst (λ p. st3.cpu.registers.pc ≡ p) (omega only (end_eq, sz_j))
+                    (ap (λ (rg : Registers). rg.pc) r3))
+                  (ap st3.cpu.registers.x is_acc ∙ grind_qf only (r3, ha, not_zero),
+                    changed_from_working
+                      (working_then wk1 (working_then (changed_as_working ch2) ch3)))
+      where
+        changed_of_reg_eq : {s d pc_v : ℕ} {x y : Cpu Registers}
+            → WordsWellFormed x.registers
+            → BytesWellFormed x.bytes
+            → y.bytes ≡ x.bytes
+            → y.registers ≡ record x.registers { pc = pc_v }
+            → Changed s d working_mask x y
+        changed_of_reg_eq wf bf b_eq r_eq = record {
+          words = (λ i lt. grind_qf only (r_eq, wf.0 i lt), grind_qf only (r_eq, wf.1));
+          cpu_bytes = subst BytesWellFormed (sym b_eq) bf;
+          gpr = λ i _ _. grind_qf only r_eq;
+          state = (grind_qf only r_eq, grind_qf only r_eq, grind_qf only r_eq, grind_qf only r_eq,
+              grind_qf only r_eq);
+          bytes = λ addr _. ap (λ f. f addr) b_eq;
+        }
+    into_runs station bytes (long_quotient half a b c d) can r depth from suits placed at at_pc
+          next =
+        let is_acc : r ≡ r_acc = suits_is_acc suits in
+        divides_long station bytes (into station.frame.places a) (into station.frame.places b)
+          (into station.frame.places c) (into station.frame.places d) half 0 2 _
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes a can.0)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes b can.1)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes c can.2)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes d can.3)
+          (size_of_into_mod4 station.frame.places a) (size_of_into_mod4 station.frame.places b)
+          (size_of_into_mod4 station.frame.places c) (size_of_into_mod4 station.frame.places d)
+          can.4 omega omega (λ _ it. (it.0, it.1)) depth from placed at at_pc
+          λ st1 m1 pc1 (has, wk1).
+            next st1 m1 pc1 (ap st1.cpu.registers.x is_acc ∙ has, changed_from_working wk1)
+    into_runs station bytes (long_remainder half a b c d) can r depth from suits placed at at_pc
+          next =
+        let is_acc : r ≡ r_acc = suits_is_acc suits in
+        divides_long station bytes (into station.frame.places a) (into station.frame.places b)
+          (into station.frame.places c) (into station.frame.places d) half 3 5 _
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes a can.0)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes b can.1)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes c can.2)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes d can.3)
+          (size_of_into_mod4 station.frame.places a) (size_of_into_mod4 station.frame.places b)
+          (size_of_into_mod4 station.frame.places c) (size_of_into_mod4 station.frame.places d)
+          can.4 omega omega (λ _ it. (it.2, it.3)) depth from placed at at_pc
+          λ st1 m1 pc1 (has, wk1).
+            next st1 m1 pc1 (ap st1.cpu.registers.x is_acc ∙ has, changed_from_working wk1)
+    into_runs station bytes (compare_bytes left right count) can r depth from suits placed at at_pc
+          next =
+        let is_acc : r ≡ r_acc = suits_is_acc suits in
+        compares_bytes station bytes (into station.frame.places left)
+          (into station.frame.places right) (into station.frame.places count) (is_chain count)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes left can.0)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes right can.1)
+          (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes count can.2)
+          (size_of_into_mod4 station.frame.places left)
+          (size_of_into_mod4 station.frame.places right)
+          (size_of_into_mod4 station.frame.places count) can.3 can.4 depth from placed at at_pc
+          λ st1 m1 pc1 (has, wk1).
+            next st1 m1 pc1 (ap st1.cpu.registers.x is_acc ∙ has, changed_from_working wk1)
+
+    pub based_runs :
+        {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (word : Word)
+        (r depth : ℕ) (it : Code × ℕ)
+        → CanCompute station.frame station.rights bytes word
+        → based station.frame.places word r depth ≡ some it
+        → Bases station bytes (is_chain word) (value station.frame bytes word) r depth it
+    based_runs station bytes (binary op a b) r depth it can found =
+        let (n, disp, same) = bind_found (displacement op b) _ found in
+        let (is_add, is_num, is_small) = is_displacement op b n disp in
+        let is_sum : value station.frame bytes (binary op a b)
+            ≡ (value station.frame bytes a + n % 2 ^ 64) % 2 ^ 64 =
+          λ i. value station.frame bytes (binary (is_add i) a (is_num i)) in
+        subst
+          (Bases station bytes (is_chain (binary op a b))
+            (value station.frame bytes (binary op a b)) r depth)
+          (some-injective _ _ same)
+          λ from suits placed at at_pc next.
+            into_runs station bytes a can.0 r depth from
+              (suits_part (is_some (direct op b)) (is_chain a) suits) placed at at_pc
+              λ st1 m1 pc1 (has, ch1). next st1 m1 pc1 (omega only (has, is_sum, is_small),
+                changed_as_whole (is_some (direct op b)) (is_chain a) ch1)
+    based_runs _ _ _ _ _ _ _ bad = absurd (cc only bad)
+
+    pub compared_runs :
+        {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (word : Word)
+        (depth : ℕ) (it : Code × Condition)
+        → CanCompute station.frame station.rights bytes word
+        → compared station.frame.places word depth ≡ some it
+        → Tests station bytes (value station.frame bytes word) depth it
+    compared_runs station bytes (binary op a b) depth it can found =
+        let (cond_c, fails, same) = bind_found (fails_if op) _ found in
+        let (not_al, not_nv, holds_eq) =
+          fails_if_zero op cond_c (value station.frame bytes a) (value station.frame bytes b) fails
+            (value_is_word {rights = station.rights} station.fits a can.0)
+            (value_is_word {rights = station.rights} station.fits b can.1) in
+        subst (Tests station bytes (value station.frame bytes (binary op a b)) depth)
+          (some-injective _ _ same)
+          λ from placed at at_pc next.
+            comparing_runs station bytes (into station.frame.places a) (into station.frame.places b)
+              b (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes a can.0)
+              (λ mid m'. into_runs (station_same {setting = setting} m' station) bytes b can.1)
+              (size_of_into_mod4 station.frame.places a) (size_of_into_mod4 station.frame.places b)
+              can.1 depth from placed at at_pc
+              λ st1 m1 pc1 (nz_eq, wk1).
+                next st1 m1 pc1 (not_al, not_nv, ap (cond_holds cond_c) nz_eq ∙ holds_eq, wk1)
+    compared_runs _ _ _ _ _ _ bad = absurd (cc only bad)
+
+  -- ## Top-level `word_code` and `jump_if_zero` theorems
+
+  pub word_code_runs :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (word : Word)
+      (depth from : ℕ)
+      → CanCompute station.frame station.rights bytes word
+      → AtArm64 setting.image (word_code station.frame.places word depth) from
+      → IsAt station.frame station.stack bytes now.cpu
+      → Runs {setting = setting} {Goal = Goal}
+          (word_code station.frame.places word depth)
+          from now
+          λ cpu.
+            (cpu.registers.x r_acc ≡ value station.frame bytes word)
+            × Kept station.stack depth now.cpu cpu
+  word_code_runs station bytes word depth from can placed at at_pc next =
+      into_runs station bytes word can r_acc depth from (inl refl) placed at at_pc
+        λ st1 m1 pc1 (has, ch1).
+          next st1 m1 pc1 (has, changed_is_kept (is_chain word) r_acc refl ch1)
+
+  pub jump_if_zero_runs :
+      {now : SimState (arm64 abi)} (station : Station setting now) (bytes : ℕ → ℕ) (word : Word)
+      (depth distance from : ℕ)
+      → CanCompute station.frame station.rights bytes word
+      → let code = jump_if_zero station.frame.places word depth distance in
+        AtArm64 setting.image code from
+        → IsAt station.frame station.stack bytes now.cpu
+        → now.cpu.registers.pc ≡ from
+        → (value station.frame bytes word ≡ 0
+            → (later : SimState (arm64 abi)) → SameMeta now later
+            → later.cpu.registers.pc ≡ past code from + distance
+            → Changed station.stack depth working_mask now.cpu later.cpu
+            → Reaches (arm64 abi) setting Goal later)
+        → (¬ (value station.frame bytes word ≡ 0)
+            → (later : SimState (arm64 abi)) → SameMeta now later
+            → later.cpu.registers.pc ≡ past code from
+            → Changed station.stack depth working_mask now.cpu later.cpu
+            → Reaches (arm64 abi) setting Goal later)
+        → Reaches (arm64 abi) setting Goal now
+  jump_if_zero_runs station bytes word depth distance from can placed at at_pc taken not_taken =
+      skipping_runs station bytes (compared station.frame.places word depth)
+        (into station.frame.places word) depth distance from
+        (λ it. compared_runs station bytes word depth it can)
+        (size_of_compared_mod4 station.frame.places word depth) (into_runs station bytes word can)
+        (size_of_into_mod4 station.frame.places word) at placed at_pc taken not_taken

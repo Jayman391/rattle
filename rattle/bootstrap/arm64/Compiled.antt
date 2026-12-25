@@ -1,0 +1,91 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The loader and execution theorems for the source and layout used by this build.
+
+from Build.Layout use value as hints
+from Build.Statics use value as ids
+from Build.Whole use value as source
+from Prim.Native.Nat use ℕ, ◌^◌, ◌≤◌
+from RattleDarwinProcess.MachO use Destination
+from RattleDarwinProcess.Process use DarwinLaunch, is_valid_launch
+from RattleFunction.Function use Implements
+from RattleMiniArm64.Directory use end_of_image, file_end
+from RattleMiniArm64.Linker use bytes_from_pieces
+from RattleMiniArm64.MachO use payload
+from RattleMiniArm64Proof.Entering use linked_implements, supported
+from RattleMiniArm64Proof.Execution use Begins, from_entry
+from RattleMiniArm64Proof.Linker use Built, Loaded, cpu, executable, host
+from RattleMiniArm64Proof.Main use runs_main
+from RattleMiniArm64Proof.Relocations use
+    LoadedData, Relocates, Starts, Table, data_loaded, relocates, same_byte, startup, table_loaded
+from RattleMiniArm64Proof.StaticBytes use MainMemory, main_memory
+from RattleMiniArm64Proof.Tables use has_tables
+from std.Bool use true
+from std.List use List
+from std.Path use refl, ◌≡◌
+
+abbrev pub contents : List ℕ → List ℕ
+contents = payload (file_end hints.sizes)
+
+mod _ (dest : Destination) (pieces : List (List ℕ)) (bytes : List ℕ) (launch : DarwinLaunch)
+    (built : Built source ids hints dest pieces)
+    (valid : is_valid_launch dest (executable hints dest bytes) launch ≡ true)
+    (small : end_of_image hints.sizes ≤ 2 ^ 31)
+    (preserved : contents (bytes_from_pieces pieces) ≡ contents bytes) where
+  abbrev program : Loaded
+  program = record {
+    source = source;
+    ids = ids;
+    hints = hints;
+    dest = dest;
+    pieces = pieces;
+    published = bytes;
+    launch = launch;
+    built = built;
+    valid = valid;
+    arm = refl;
+    small = small;
+    text = λ a lo hi.
+        same_byte (file_end hints.sizes) (bytes_from_pieces pieces) bytes preserved a lo
+          (omega only hi);
+  }
+
+  covers_bodies : (loaded : LoadedData program)
+      → supported program (has_tables program loaded) ≡ true
+  unfolding RattleMini.Control.plan_for RattleMini.Control.size_for RattleMini.Control.storage_at
+      RattleMini.Objects.alignment RattleMini.Objects.element RattleMini.Objects.advance
+      RattleMini.Objects.field RattleMini.Operands.write RattleMini.Objects.move
+      RattleMini.Control.homes_from RattleMini.Control.plan_with RattleMini.Control.in_group
+      RattleMini.Control.in_groups RattleMini.Simple.simple RattleMini.Simple.evaluate
+      RattleMini.Operands.local RattleMini.Statements.Scalars.computed RattleMini.Operands.read
+      RattleMini.Objects.get RattleMini.Objects.set RattleMini.Objects.size
+      RattleMini.Layouts.extent RattleMini.Layouts.find_field RattleMini.Layouts.arrangement
+      RattleMini.Settled.settled RattleMini.Layouts.level RattleMini.Simple.run_intrinsic
+      RattleMini.Operands.place RattleMini.Operands.read_word RattleMini.Operands.item_address
+      RattleMini.Linker.Directory.places RattleMini.Linker.Directory.look_up
+      RattleMini.Linker.Directory.hash RattleMini.Linker.Directory.same_item
+      RattleMini.Linker.Directory.compare_items Rattle.base.specs.Item.child_id
+  covers_bodies _ = refl
+
+  abbrev pub Contract : Type 1
+  Contract =
+      LoadedData program
+      × Table program
+      × Relocates program
+      × Starts program
+      × MainMemory program
+      × ((id : ℕ) → Implements (cpu program) (host program).setting id)
+      × Begins program
+
+  pub compiled : Contract
+  compiled =
+      let loaded = data_loaded program preserved in
+      let listed = table_loaded program loaded in
+      let moved = relocates program listed in
+      let started = startup program moved in
+      let memory = main_memory program loaded in
+      let implements =
+        linked_implements program (has_tables program loaded) (covers_bodies loaded) in
+      (loaded, listed, moved, started, memory, implements,
+        from_entry program (runs_main program started memory implements))

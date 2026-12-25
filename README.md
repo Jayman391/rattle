@@ -85,7 +85,7 @@ The compiler itself is [bootstrapped directly from AnTT](rattle/README.md#bootst
 - **Proving liveness and constant time**: We can prove termination but can't show liveness or security properties around timing or side channels.
 - **Proving FFI**: Calls to C take their declared contract as an axiom, and no theorem covers the resulting executable. Is there a way we can easily compose theorems across languages?
 - **Rattle for kernel development**: Rattle is ideal for high assurance kernel development but needs a freestanding target, model of the hardware, and assembly stubs that don't conform to the calling convention.
-- **More targets**: How should library crates be proven across multiple target architectures and operating systems? We currently only support x86-64 Linux with no glibc.
+- **More targets**: How should library crates be proven across multiple target architectures and operating systems? The self-hosted compiler targets x86-64 Linux without glibc. The [Apple bootstrap](rattle/README.md#apple-bootstrap) builds and verifies arm64 Mach-O executables and C/Swift exports for macOS and iOS.
 - **Scaling verification**: Rattle currently verifies a single userspace Linux process. How can it scale up to theorems for large distributed systems?
 - **Incremental adoption**: How can we make it easy to incrementally adopt Rattle within an existing Rust crate graph as well as from other language ecosystems, like JavaScript, the JVM, and .NET?
 - **Toolchain and package management**: Rattle currently assumes a monorepo-like setup driven by Bazel and doesn't provide any package registry.

@@ -1,0 +1,44 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Size arm64 code at a fixed address. The linker checks the resulting hints.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from Rattle.base.specs.Item use item_id
+from Rattle.object.specs.Object use Definition
+from RattleDarwin.Rows use DarwinRow, darwin_rows
+from RattleLanguage.Options use bind, find
+from RattleLemmas.Text use codes
+from RattleMini.Item use Item
+from RattleMini.Source use Source
+from RattleMini.Survey use of_definitions, survey_with
+pub from RattleMini.Survey use at, callee, first_need
+from RattleMiniArm64.Control use compiled
+from RattleMiniArm64.Directory use Sizes
+from RattleMiniArm64.Program use anywhere, usual_config
+from RattleMiniArm64.Runtime use row_definition, runtime_definitions
+from RattleMiniArm64.Statements.Calls use stub
+from native.Bool use eqb
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub dummy_sizes : Sizes
+dummy_sizes = record { pointers = 0; rodata = 0; text = 0; variables = 0; bss = 0; locals = 0 }
+
+wrapper : ℕ → Option Definition
+wrapper id =
+    bind (find (λ (r : DarwinRow). eqb (item_id [ codes r.name ]) id) darwin_rows)
+      (row_definition dummy_sizes anywhere)
+
+pub survey : Source → List Item → List String
+survey source =
+    survey_with source (compiled source.declarations anywhere) (stub anywhere 0) (some wrapper)
+
+pub survey_runtime : List String
+survey_runtime =
+    elim (runtime_definitions dummy_sizes anywhere (λ _. false) 0 usual_config.stack_size) [
+      | some it ↦ of_definitions it
+      | none ↦ []
+    ]

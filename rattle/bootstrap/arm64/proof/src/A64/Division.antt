@@ -1,0 +1,932 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Unsigned 128-bit bit-by-bit division loop (`RattleMiniArm64.A64.long_division`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use bit
+from RattleArm64.Processor use Abi, arm64
+from RattleArm64.Step use Registers, exec_instr
+from RattleArm64.Syntax use add_sub_carry, add_sub_imm, add_sub_shift, mov_wide, movz
+from RattleArm64.Words use Condition, add_with_carry, cond_holds, lsl, sub_with_borrow
+from RattleFunction.Processor use Cpu, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State, plain_rights
+from RattleMini.Code use nothing, size_of
+from RattleMiniArm64.A64 use
+    compare_128, division_step, double_128, is_working, long_division, take_divisor_128, until_zero
+from RattleMiniArm64.Code use
+    assemble, emit, jump_back, jump_if, jump_if_size, jump_size, scratch0, scratch1
+from RattleMiniArm64Proof.Decode use rt_add_sub_carry64, rt_add_sub_imm, rt_add_sub_shift64, rt_movz
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, first_arm64, jump_back_at, jump_if_at, size_of_assemble_mod4,
+    size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4, split_arm64
+from RattleMiniArm64Proof.Step use
+    Runs, SameMeta, emit_runs, jump_back_runs, jump_if_runs, same_meta_refl, same_meta_trans
+from RattleMiniProof.Machine.Meaning use joined
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-nothing
+from native.Bool use eqb, ltb
+from native.Nat use div-add-mod, div-eq_of_lt-le, mul-le-mul_left, mul-le-mul_right, pow-succ'
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+record Divided (left a b both remainder limit : ℕ) : Type 0 where
+  scale : ℕ
+  top : ℕ
+  rest : ℕ
+  quotient : ℕ
+  is_whole : scale * 2 ^ left ≡ 2 ^ 128
+  splits : a ≡ top * 2 ^ left + rest
+  is_rest : rest < 2 ^ left
+  divides : top ≡ quotient * b + remainder
+  is_small : remainder < limit
+  shares : both ≡ rest * scale + quotient
+  is_top : top < scale
+
+at_first : (a b : ℕ) → a < 2 ^ 128 → 0 < b → Divided 128 a b a 0 b
+at_first a b fits positive = record {
+  scale = 1;
+  top = 0;
+  rest = a;
+  quotient = 0;
+  is_whole = refl;
+  splits = omega only;
+  is_rest = fits;
+  divides = omega only;
+  is_small = positive;
+  shares = omega only;
+  is_top = omega only;
+}
+
+at_last :
+    {a b both remainder : ℕ} → Divided 0 a b both remainder b → (both ≡ a / b) × (remainder ≡ a % b)
+at_last {a} {b} {both} {remainder} it =
+    let none_left : it.rest ≡ 0 = omega only it.is_rest in
+    let whole : a ≡ it.quotient * b + remainder = omega only (it.splits, none_left, it.divides) in
+    let quotient : a / b ≡ it.quotient =
+      div-eq_of_lt-le b (omega only whole) (omega only (whole, it.is_small)) in
+    let shares : both ≡ it.quotient =
+      it.shares ∙ ap (λ n. n * it.scale + it.quotient) none_left ∙ omega only in
+    (shares ∙ sym quotient, omega only (whole, rw quotient at (div-add-mod a b)))
+
+has_room :
+    {left a b both remainder : ℕ} → Divided (suc left) a b both remainder b → remainder < 2 ^ 127
+has_room {left} it =
+    let positive : 1 ≤ 2 ^ left = omega only (it.is_rest, pow-succ' 2 left) in
+    omega only (it.divides, it.is_top, rw (pow-succ' 2 left) at it.is_whole,
+      mul-le-mul_left it.scale positive)
+
+doubled_with :
+    (carry rest : ℕ) {left a b both remainder low high : ℕ}
+    (it : Divided (suc left) a b both remainder b)
+    → carry ≤ 1
+    → it.rest ≡ carry * 2 ^ left + rest
+    → rest < 2 ^ left
+    → low < 2 ^ 128
+    → low + 2 ^ 128 * high ≡ 2 * (both + 2 ^ 128 * remainder)
+    → Divided left a b low high (2 * b)
+doubled_with carry rest {left} {b} {both} {remainder} {low} {high} it is_bit splits is_rest fits
+      same =
+    let whole : 2 * (it.scale * 2 ^ left) ≡ 2 ^ 128 =
+      omega only (rw (pow-succ' 2 left) at it.is_whole) in
+    let positive : 1 ≤ b = omega only it.is_small in
+    let is_below : it.quotient < it.scale =
+      omega only (it.divides, it.is_top, mul-le-mul_left it.quotient positive) in
+    let near : suc rest * it.scale ≤ 2 ^ left * it.scale = mul-le-mul_right it.scale is_rest in
+    let carried : carry * (2 * (it.scale * 2 ^ left)) ≡ carry * 2 ^ 128 = ap (carry *◌) whole in
+    let twice : 2 * both ≡ carry * 2 ^ 128 + (2 * (rest * it.scale) + 2 * it.quotient) =
+      omega only (rw splits at it.shares, carried) in
+    let short : 2 * (rest * it.scale) + 2 * it.quotient < 2 ^ 128 =
+      omega only (near, whole, is_below) in
+    let parts : (low ≡ 2 * (rest * it.scale) + 2 * it.quotient) × (high ≡ 2 * remainder + carry) =
+      omega only (same, twice, short, fits) in
+    record {
+      scale = 2 * it.scale;
+      top = 2 * it.top + carry;
+      rest = rest;
+      quotient = 2 * it.quotient;
+      is_whole = omega only whole;
+      splits = omega only (rw (pow-succ' 2 left) at it.splits, splits);
+      is_rest = is_rest;
+      divides = omega only (it.divides, parts);
+      is_small = omega only (it.is_small, parts, is_bit);
+      shares = omega only parts;
+      is_top = omega only (it.is_top, is_bit);
+    }
+
+doubled : {left a b both remainder low high : ℕ}
+    → Divided (suc left) a b both remainder b
+    → low < 2 ^ 128
+    → low + 2 ^ 128 * high ≡ 2 * (both + 2 ^ 128 * remainder)
+    → Divided left a b low high (2 * b)
+doubled {left} it fits same =
+    by_test (ltb it.rest (2 ^ left))
+      (λ below. doubled_with 0 it.rest it omega (omega only) (grind_qf only below) fits same)
+      λ above.
+        let is_above : 2 ^ left ≤ it.rest = grind_qf only above in
+        doubled_with 1 (it.rest - 2 ^ left) it omega (omega only is_above)
+          (omega only (is_above, it.is_rest, pow-succ' 2 left)) fits same
+
+kept_back : {left a b both remainder : ℕ}
+    → Divided left a b both remainder (2 * b)
+    → remainder < b
+    → Divided left a b both remainder b
+kept_back it below = record {
+  scale = it.scale;
+  top = it.top;
+  rest = it.rest;
+  quotient = it.quotient;
+  is_whole = it.is_whole;
+  splits = it.splits;
+  is_rest = it.is_rest;
+  divides = it.divides;
+  is_small = below;
+  shares = it.shares;
+  is_top = it.is_top;
+}
+
+taken : {left a b both remainder new_both new_remainder : ℕ}
+    → Divided left a b both remainder (2 * b)
+    → new_both ≡ both + 1
+    → new_remainder + b ≡ remainder
+    → Divided left a b new_both new_remainder b
+taken it more less = record {
+  scale = it.scale;
+  top = it.top;
+  rest = it.rest;
+  quotient = it.quotient + 1;
+  is_whole = it.is_whole;
+  splits = it.splits;
+  is_rest = it.is_rest;
+  divides = omega only (it.divides, less);
+  is_small = omega only (it.is_small, less);
+  shares = omega only (it.shares, more);
+  is_top = it.is_top;
+}
+
+-- ## Words
+
+adds_word : (a : ℕ) (cin : Bool)
+    → a < 2 ^ 64
+    → let (r, f) = add_with_carry 64 a a cin in
+      (r < 2 ^ 64) × (r + 2 ^ 64 * bit f.c ≡ a + a + cond cin 1 0)
+adds_word _ false fits = grind_qf only fits
+adds_word _ true fits = grind_qf only fits
+
+doubles_word : (a b c d : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+    → joined c d < 2 ^ 127
+    → let (r0, f0) = add_with_carry 64 a a false in
+      let (r2, f2) = add_with_carry 64 b b f0.c in
+      let (r3, f3) = add_with_carry 64 c c f2.c in
+      let (r5, _) = add_with_carry 64 d d f3.c in
+      joined r0 r2 + 2 ^ 128 * joined r3 r5 ≡ 2 * (joined a b + 2 ^ 128 * joined c d)
+doubles_word a b c d fit small =
+    let s0 = adds_word a false fit.0 in
+    let s1 = adds_word b (add_with_carry 64 a a false).1.c fit.1 in
+    let s2 = adds_word c (add_with_carry 64 b b (add_with_carry 64 a a false).1.c).1.c fit.2 in
+    let s3 =
+      adds_word d
+        (add_with_carry 64 c c (add_with_carry 64 b b (add_with_carry 64 a a false).1.c).1.c).1.c
+        fit.3 in
+    grind_qf only (s0, s1, s2, s3, small)
+
+borrows_128 : (a b c d : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+    → let (_, f0) = sub_with_borrow 64 a c true in
+      let (_, f1) = sub_with_borrow 64 b d f0.c in
+      cond_holds Condition.cc f1 ≡ ltb (joined a b) (joined c d)
+borrows_128 _ _ _ _ fit = grind_qf only fit
+
+subtracts_128 : (a b c d : ℕ)
+    → (a < 2 ^ 64) × (b < 2 ^ 64) × (c < 2 ^ 64) × (d < 2 ^ 64)
+    → joined c d ≤ joined a b
+    → let (r0, f0) = sub_with_borrow 64 a c true in
+      let (r1, _) = sub_with_borrow 64 b d f0.c in joined r0 r1 + joined c d ≡ joined a b
+subtracts_128 _ _ _ _ fit order = grind_qf only (fit, order)
+
+-- ## Register discipline (`x0..x7` working; everything else preserved)
+
+pub record Spares (s t : Registers) : Type 0 where
+  pub gpr : (i : ℕ) → is_working i ≡ false → i ≢ scratch0 → i ≢ scratch1 → t.x i ≡ s.x i
+  pub sp : t.sp ≡ s.sp
+  pub v : t.v ≡ s.v
+  pub tpidrro : t.tpidrro ≡ s.tpidrro
+  pub fpcr : t.fpcr ≡ s.fpcr
+  pub fpsr : t.fpsr ≡ s.fpsr
+  pub words : (i : ℕ) → i < 31 → s.x i < 2 ^ 64 → t.x i < 2 ^ 64
+
+abbrev pub mk_spares : {s t : Registers}
+    → ((i : ℕ) → is_working i ≡ false → i ≢ scratch0 → i ≢ scratch1 → t.x i ≡ s.x i)
+    → (t.sp ≡ s.sp)
+    → (t.v ≡ s.v)
+    → (t.tpidrro ≡ s.tpidrro)
+    → (t.fpcr ≡ s.fpcr)
+    → (t.fpsr ≡ s.fpsr)
+    → ((i : ℕ) → i < 31 → s.x i < 2 ^ 64 → t.x i < 2 ^ 64)
+    → Spares s t
+mk_spares gpr sp v tpidrro fpcr fpsr words = record {
+  gpr = gpr;
+  sp = sp;
+  v = v;
+  tpidrro = tpidrro;
+  fpcr = fpcr;
+  fpsr = fpsr;
+  words = words;
+}
+
+pub spares_refl : (s : Registers) → Spares s s
+spares_refl _ = mk_spares (λ _ _ _ _. refl) refl refl refl refl refl λ _ _ h. h
+
+pub spares_trans : {a b c : Registers} → Spares a b → Spares b c → Spares a c
+spares_trans ab bc =
+    mk_spares (λ i h ns0 ns1. bc.gpr i h ns0 ns1 ∙ ab.gpr i h ns0 ns1) (bc.sp ∙ ab.sp) (bc.v ∙ ab.v)
+      (bc.tpidrro ∙ ab.tpidrro) (bc.fpcr ∙ ab.fpcr) (bc.fpsr ∙ ab.fpsr)
+      λ i lt h. bc.words i lt (ab.words i lt h)
+
+abbrev both_in : Registers → ℕ
+both_in r = joined (r.x 0) (r.x 2)
+
+abbrev rem_in : Registers → ℕ
+rem_in r = joined (r.x 3) (r.x 5)
+
+abbrev div_in : Registers → ℕ
+div_in r = joined (r.x 1) (r.x 4)
+
+abbrev fits_div : Registers → Type 0
+fits_div r =
+    (r.x 0 < 2 ^ 64)
+    × (r.x 1 < 2 ^ 64)
+    × (r.x 2 < 2 ^ 64)
+    × (r.x 3 < 2 ^ 64)
+    × (r.x 4 < 2 ^ 64)
+    × (r.x 5 < 2 ^ 64)
+    × (r.x 6 < 2 ^ 64)
+
+-- ## Code size facts
+
+pub size_of_double_128_mod4 : size_of double_128 % 4 ≡ 0
+size_of_double_128_mod4 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+        (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing))))
+
+pub size_of_compare_128_mod4 : size_of compare_128 % 4 ≡ 0
+size_of_compare_128_mod4 =
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing))
+
+pub size_of_take_divisor_128_mod4 : size_of take_divisor_128 % 4 ≡ 0
+size_of_take_divisor_128_mod4 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) (omega only size_of-nothing)))
+
+pub size_of_division_step_at : {image : RattleFunction.Processor.Image} {from : ℕ}
+    → AtArm64 image division_step from
+    → size_of division_step % 4 ≡ 0
+unfolding division_step
+size_of_division_step_at placed =
+    let (_, p1) = split_arm64 double_128 _ size_of_double_128_mod4 placed in
+    let (_, p2) = split_arm64 compare_128 _ size_of_compare_128_mod4 p1 in
+    let (_, _, sz_jif, _, _) =
+      jump_if_at Condition.cc (size_of take_divisor_128) (first_arm64 p2) in
+    size_of_join_mod4 _ _ size_of_double_128_mod4 (
+      size_of_join_mod4 _ _ size_of_compare_128_mod4 (
+        size_of_join_mod4 _ _ (omega only sz_jif)
+          (size_of_join_mod4 _ _ size_of_take_divisor_128_mod4 (size_of_emit_mod4 _))))
+
+-- ## Division step and loop runs
+
+mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
+  runs_double_128 : (from : ℕ) (now : State (arm64 abi))
+      → fits_div now.cpu.registers
+      → rem_in now.cpu.registers < 2 ^ 127
+      → AtArm64 setting.image double_128 from
+      → Runs {setting = setting} {Goal = Goal} double_128 from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (both_in cpu.registers + 2 ^ 128 * rem_in cpu.registers
+            ≡ 2 * (both_in now.cpu.registers + 2 ^ 128 * rem_in now.cpu.registers))
+        × (cpu.registers.x 0 + 1 < 2 ^ 64)
+        × (cpu.registers.x 1 ≡ now.cpu.registers.x 1)
+        × (cpu.registers.x 4 ≡ now.cpu.registers.x 4)
+        × (cpu.registers.x 6 ≡ now.cpu.registers.x 6)
+        × fits_div cpu.registers
+        × Spares now.cpu.registers cpu.registers
+  runs_double_128 from now fits small placed =
+      let i0 = add_sub_shift true false true lsl 0 0 0 0 in
+      let i1 = add_sub_carry true false true 2 2 2 in
+      let i2 = add_sub_carry true false true 3 3 3 in
+      let i3 = add_sub_carry true false false 5 5 5 in
+      let (p0, r0) = split_arm64 (emit i0) _ (size_of_emit_mod4 _) placed in
+      let (p1, r1) = split_arm64 (emit i1) _ (size_of_emit_mod4 _) r0 in
+      let (p2, r2) = split_arm64 (emit i2) _ (size_of_emit_mod4 _) r1 in
+      let (p3, _) = split_arm64 (emit i3) nothing (size_of_emit_mod4 _) r2 in
+      let (a0, f0) = add_with_carry 64 (now.cpu.registers.x 0) (now.cpu.registers.x 0) false in
+      let (a2, f2) = add_with_carry 64 (now.cpu.registers.x 2) (now.cpu.registers.x 2) f0.c in
+      let (a3, f3) = add_with_carry 64 (now.cpu.registers.x 3) (now.cpu.registers.x 3) f2.c in
+      let (a5, _) = add_with_carry 64 (now.cpu.registers.x 5) (now.cpu.registers.x 5) f3.c in
+      λ at_pc next.
+        let s0 = now.cpu in
+        let c0 : Cpu Registers = record s0 {
+          registers = record s0.registers {
+            pc = from + 4;
+            nzcv = f0;
+            x = λ i. cond (eqb i 0) a0 (s0.registers.x i);
+          };
+        } in
+        let ok0 : exec_instr (plain_rights (arm64 abi) setting now) i0 s0 ≡ some c0 =
+          grind_qf only (at_pc, ends_low_arm64 p0) in
+        emit_runs i0 from now c0 p0 (rt_add_sub_shift64 false true 0 0 0) (λ _ f. f) ok0 refl at_pc
+          λ st1 m1 pc1 eq1.
+            let pc1' : st1.cpu.registers.pc ≡ past (emit i0) from = pc1 in
+            let sz0 : size_of (emit i0) ≡ 4 = size_of_emit_valid i0 p0.placed.is_valid in
+            let c1 : Cpu Registers = record c0 {
+              registers = record c0.registers {
+                pc = past (emit i0) from + 4;
+                nzcv = f2;
+                x = λ i. cond (eqb i 2) a2 (c0.registers.x i);
+              };
+            } in
+            let ok1 : exec_instr (plain_rights (arm64 abi) setting st1) i1 st1.cpu ≡ some c1 =
+              grind_qf only (eq1, pc1', sz0, ends_low_arm64 p1) in
+            emit_runs i1 (past (emit i0) from) st1 c1 p1 (rt_add_sub_carry64 false true 2 2 2)
+              (λ _ f. f) ok1 refl pc1'
+              λ st2 m2 pc2 eq2.
+                let sz1 : size_of (emit i1) ≡ 4 = size_of_emit_valid i1 p1.placed.is_valid in
+                let c2 : Cpu Registers = record c1 {
+                  registers = record c1.registers {
+                    pc = past (emit i1) (past (emit i0) from) + 4;
+                    nzcv = f3;
+                    x = λ i. cond (eqb i 3) a3 (c1.registers.x i);
+                  };
+                } in
+                let ok2 : exec_instr (plain_rights (arm64 abi) setting st2) i2 st2.cpu ≡ some c2 =
+                  grind_qf only (eq2, pc2, sz1, ends_low_arm64 p2) in
+                emit_runs i2 _ st2 c2 p2 (rt_add_sub_carry64 false true 3 3 3) (λ _ f. f) ok2 refl
+                  pc2
+                  λ st3 m3 pc3 eq3.
+                    let sz2 : size_of (emit i2) ≡ 4 = size_of_emit_valid i2 p2.placed.is_valid in
+                    let c3 : Cpu Registers = record c2 {
+                      registers = record c2.registers {
+                        pc = past (emit i2) (past (emit i1) (past (emit i0) from)) + 4;
+                        x = λ i. cond (eqb i 5) a5 (c2.registers.x i);
+                      };
+                    } in
+                    let ok3 : exec_instr (plain_rights (arm64 abi) setting st3) i3 st3.cpu
+                        ≡ some c3 =
+                      grind_qf only (eq3, pc3, sz2, ends_low_arm64 p3) in
+                    emit_runs i3 _ st3 c3 p3 (rt_add_sub_carry64 false false 5 5 5) (λ _ f. f) ok3
+                      refl pc3
+                      λ st4 m4 pc4 eq4.
+                        let end_eq : past double_128 from
+                            ≡ past nothing (
+                                past (emit i3)
+                                  (past (emit i2) (past (emit i1) (past (emit i0) from)))) =
+                          past-join (emit i0) _ from
+                          ∙ past-join (emit i1) _ _
+                          ∙ past-join (emit i2) _ _
+                          ∙ past-join (emit i3) nothing _ in
+                        let pc4' : st4.cpu.registers.pc ≡ past double_128 from =
+                          subst (λ x. st4.cpu.registers.pc ≡ x)
+                            (ap (λ x. x + size_of nothing) refl
+                              ∙ sym end_eq
+                              ∙ omega only size_of-nothing)
+                            (subst (λ x. st4.cpu.registers.pc ≡ x) (omega only size_of-nothing)
+                              pc4) in
+                        next st4 (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4)))
+                          pc4' (ap (λ (c : Cpu Registers). c.bytes) eq4,
+                            rw (ap (λ (c : Cpu Registers). c.registers) eq4)
+                              (doubles_word _ _ _ _ (fits.0, fits.2, fits.3, fits.5) small),
+                            grind_qf only (eq4, fits.0), grind_qf only eq4, grind_qf only eq4,
+                            grind_qf only eq4, grind_qf only (eq4, fits),
+                            mk_spares (λ i h _ _. grind_qf only (eq4, h)) (grind_qf only eq4)
+                              (grind_qf only eq4) (grind_qf only eq4) (grind_qf only eq4)
+                              (grind_qf only eq4) λ i _ hi. grind_qf only (eq4, hi))
+
+  runs_compare_128 : (from : ℕ) (now : State (arm64 abi))
+      → fits_div now.cpu.registers
+      → AtArm64 setting.image compare_128 from
+      → Runs {setting = setting} {Goal = Goal} compare_128 from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (cond_holds Condition.cc cpu.registers.nzcv
+            ≡ ltb (rem_in now.cpu.registers) (div_in now.cpu.registers))
+        × (cpu.registers.x 0 ≡ now.cpu.registers.x 0)
+        × (both_in cpu.registers ≡ both_in now.cpu.registers)
+        × (rem_in cpu.registers ≡ rem_in now.cpu.registers)
+        × (cpu.registers.x 1 ≡ now.cpu.registers.x 1)
+        × (cpu.registers.x 4 ≡ now.cpu.registers.x 4)
+        × (cpu.registers.x 6 ≡ now.cpu.registers.x 6)
+        × fits_div cpu.registers
+        × Spares now.cpu.registers cpu.registers
+  runs_compare_128 from now fits placed at_pc next =
+      let i0 = add_sub_shift true true true lsl 1 0 3 7 in
+      let i1 = add_sub_carry true true true 4 5 7 in
+      let (p0, r0) = split_arm64 (emit i0) _ (size_of_emit_mod4 _) placed in
+      let (p1, _) = split_arm64 (emit i1) nothing (size_of_emit_mod4 _) r0 in
+      let (t0, f0) = sub_with_borrow 64 (now.cpu.registers.x 3) (now.cpu.registers.x 1) true in
+      let (t1, f1) = sub_with_borrow 64 (now.cpu.registers.x 5) (now.cpu.registers.x 4) f0.c in
+      let c0 : Cpu Registers = record now.cpu {
+        registers = record now.cpu.registers {
+          pc = from + 4;
+          nzcv = f0;
+          x = λ i. cond (eqb i 7) t0 (now.cpu.registers.x i);
+        };
+      } in
+      let ok0 : exec_instr (plain_rights (arm64 abi) setting now) i0 now.cpu ≡ some c0 =
+        grind_qf only (at_pc, ends_low_arm64 p0) in
+      emit_runs i0 from now c0 p0 (rt_add_sub_shift64 true true 1 3 7) (λ _ f. f) ok0 refl at_pc
+        λ st1 m1 pc1 eq1.
+          let sz0 : size_of (emit i0) ≡ 4 = size_of_emit_valid i0 p0.placed.is_valid in
+          let c1 : Cpu Registers = record c0 {
+            registers = record c0.registers {
+              pc = past (emit i0) from + 4;
+              nzcv = f1;
+              x = λ i. cond (eqb i 7) t1 (c0.registers.x i);
+            };
+          } in
+          let ok1 : exec_instr (plain_rights (arm64 abi) setting st1) i1 st1.cpu ≡ some c1 =
+            grind_qf only (eq1, pc1, sz0, ends_low_arm64 p1) in
+          emit_runs i1 _ st1 c1 p1 (rt_add_sub_carry64 true true 4 5 7) (λ _ f. f) ok1 refl pc1
+            λ st2 m2 pc2 eq2.
+              let end_eq : past compare_128 from ≡ past (emit i1) (past (emit i0) from) =
+                past-join (emit i0) _ from
+                ∙ past-join (emit i1) nothing _
+                ∙ omega only size_of-nothing in
+              let pc2' : st2.cpu.registers.pc ≡ past compare_128 from =
+                subst (λ x. st2.cpu.registers.pc ≡ x) (sym end_eq) pc2 in
+              next st2 (same_meta_trans m1 m2) pc2' (ap (λ (c : Cpu Registers). c.bytes) eq2,
+                rw (ap (λ (c : Cpu Registers). c.registers) eq2)
+                  (borrows_128 _ _ _ _ (fits.3, fits.5, fits.1, fits.4)),
+                grind_qf only eq2, grind_qf only eq2, grind_qf only eq2, grind_qf only eq2,
+                grind_qf only eq2, grind_qf only eq2, grind_qf only (eq2, fits),
+                mk_spares (λ i h _ _. grind_qf only (eq2, h)) (grind_qf only eq2)
+                  (grind_qf only eq2) (grind_qf only eq2) (grind_qf only eq2) (grind_qf only eq2)
+                  λ i _ hi. grind_qf only (eq2, hi))
+
+  runs_take_divisor_128 : (from : ℕ) (now : State (arm64 abi))
+      → fits_div now.cpu.registers
+      → div_in now.cpu.registers ≤ rem_in now.cpu.registers
+      → now.cpu.registers.x 0 + 1 < 2 ^ 64
+      → AtArm64 setting.image take_divisor_128 from
+      → Runs {setting = setting} {Goal = Goal} take_divisor_128 from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × (both_in cpu.registers ≡ both_in now.cpu.registers + 1)
+        × (rem_in cpu.registers + div_in now.cpu.registers ≡ rem_in now.cpu.registers)
+        × (cpu.registers.x 1 ≡ now.cpu.registers.x 1)
+        × (cpu.registers.x 4 ≡ now.cpu.registers.x 4)
+        × (cpu.registers.x 6 ≡ now.cpu.registers.x 6)
+        × fits_div cpu.registers
+        × Spares now.cpu.registers cpu.registers
+  runs_take_divisor_128 from now fits order room placed at_pc next =
+      let i0 = add_sub_shift true true true lsl 1 0 3 3 in
+      let i1 = add_sub_carry true true false 4 5 5 in
+      let i2 = add_sub_imm 1 0 0 0 1 0 0 in
+      let (p0, r0) = split_arm64 (emit i0) _ (size_of_emit_mod4 _) placed in
+      let (p1, r1) = split_arm64 (emit i1) _ (size_of_emit_mod4 _) r0 in
+      let (p2, _) = split_arm64 (emit i2) nothing (size_of_emit_mod4 _) r1 in
+      let (s3, f0) = sub_with_borrow 64 (now.cpu.registers.x 3) (now.cpu.registers.x 1) true in
+      let (s5, _) = sub_with_borrow 64 (now.cpu.registers.x 5) (now.cpu.registers.x 4) f0.c in
+      let c0 : Cpu Registers = record now.cpu {
+        registers = record now.cpu.registers {
+          pc = from + 4;
+          nzcv = f0;
+          x = λ i. cond (eqb i 3) s3 (now.cpu.registers.x i);
+        };
+      } in
+      let ok0 : exec_instr (plain_rights (arm64 abi) setting now) i0 now.cpu ≡ some c0 =
+        grind_qf only (at_pc, ends_low_arm64 p0) in
+      emit_runs i0 from now c0 p0 (rt_add_sub_shift64 true true 1 3 3) (λ _ f. f) ok0 refl at_pc
+        λ st1 m1 pc1 eq1.
+          let sz0 : size_of (emit i0) ≡ 4 = size_of_emit_valid i0 p0.placed.is_valid in
+          let c1 : Cpu Registers = record c0 {
+            registers = record c0.registers {
+              pc = past (emit i0) from + 4;
+              x = λ i. cond (eqb i 5) s5 (c0.registers.x i);
+            };
+          } in
+          let ok1 : exec_instr (plain_rights (arm64 abi) setting st1) i1 st1.cpu ≡ some c1 =
+            grind_qf only (eq1, pc1, sz0, ends_low_arm64 p1) in
+          emit_runs i1 _ st1 c1 p1 (rt_add_sub_carry64 true false 4 5 5) (λ _ f. f) ok1 refl pc1
+            λ st2 m2 pc2 eq2.
+              let sz1 : size_of (emit i1) ≡ 4 = size_of_emit_valid i1 p1.placed.is_valid in
+              let c2 : Cpu Registers = record c1 {
+                registers = record c1.registers {
+                  pc = past (emit i1) (past (emit i0) from) + 4;
+                  x = λ i. cond (eqb i 0) (now.cpu.registers.x 0 + 1) (c1.registers.x i);
+                };
+              } in
+              let ok2 : exec_instr (plain_rights (arm64 abi) setting st2) i2 st2.cpu ≡ some c2 =
+                grind_qf only (eq2, pc2, sz1, room, ends_low_arm64 p2) in
+              emit_runs i2 _ st2 c2 p2 (rt_add_sub_imm 1 0 0 0 1 0 0) (λ _ f. f) ok2 refl pc2
+                λ st3 m3 pc3 eq3.
+                  let end_eq : past take_divisor_128 from
+                      ≡ past (emit i2) (past (emit i1) (past (emit i0) from)) =
+                    past-join (emit i0) _ from
+                    ∙ past-join (emit i1) _ _
+                    ∙ past-join (emit i2) nothing _
+                    ∙ omega only size_of-nothing in
+                  let pc3' : st3.cpu.registers.pc ≡ past take_divisor_128 from =
+                    subst (λ x. st3.cpu.registers.pc ≡ x) (sym end_eq) pc3 in
+                  let x0_eq : st3.cpu.registers.x 0 ≡ now.cpu.registers.x 0 + 1 =
+                    grind_qf only eq3 in
+                  let both_eq : both_in st3.cpu.registers ≡ both_in now.cpu.registers + 1 =
+                    grind_qf only (eq3, x0_eq) in
+                  next st3 (same_meta_trans m1 (same_meta_trans m2 m3)) pc3'
+                    (ap (λ (c : Cpu Registers). c.bytes) eq3, both_eq,
+                      rw (ap (λ (c : Cpu Registers). c.registers) eq3)
+                        (subtracts_128 _ _ _ _ (fits.3, fits.5, fits.1, fits.4) order),
+                      grind_qf only eq3, grind_qf only eq3, grind_qf only eq3,
+                      grind_qf only (eq3, fits, room),
+                      mk_spares (λ i h _ _. grind_qf only (eq3, h)) (grind_qf only eq3)
+                        (grind_qf only eq3) (grind_qf only eq3) (grind_qf only eq3)
+                        (grind_qf only eq3) λ i _ hi. grind_qf only (eq3, hi, fits, room))
+
+  abbrev IsDivided : (left a : ℕ) → Registers → Type 0
+  IsDivided left a r =
+      Divided left a (div_in r) (both_in r) (rem_in r) (div_in r) × (r.x 6 ≡ left) × fits_div r
+
+  moved_div : {left a b both rem limit b' both' rem' limit' : ℕ}
+      → Divided left a b both rem limit
+      → b' ≡ b
+      → both' ≡ both
+      → rem' ≡ rem
+      → limit' ≡ limit
+      → Divided left a b' both' rem' limit'
+  moved_div it b both rem limit = rw (b, both, rem, limit) it
+
+  runs_division_step : (from left a : ℕ) (now : State (arm64 abi))
+      → IsDivided (suc left) a now.cpu.registers
+      → AtArm64 setting.image division_step from
+      → Runs {setting = setting} {Goal = Goal} division_step from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × IsDivided left a cpu.registers
+        × (div_in cpu.registers ≡ div_in now.cpu.registers)
+        × Spares now.cpu.registers cpu.registers
+  unfolding division_step
+  runs_division_step from left a now (divided, count, fits) placed at_pc next =
+      let dec_i = add_sub_imm 1 1 0 0 1 6 6 in
+      let jif = jump_if Condition.cc (size_of take_divisor_128) in
+      let (p_dbl, r1) = split_arm64 double_128 _ size_of_double_128_mod4 placed in
+      let (p_cmp, r2) = split_arm64 compare_128 _ size_of_compare_128_mod4 r1 in
+      let (_, _, sz_jif, _, _) =
+        jump_if_at Condition.cc (size_of take_divisor_128) (first_arm64 r2) in
+      let (p_jif, r3) = split_arm64 jif _ (omega only sz_jif) r2 in
+      let (p_take, p_dec) = split_arm64 take_divisor_128 _ size_of_take_divisor_128_mod4 r3 in
+      let at_dec = past take_divisor_128 (past jif (past compare_128 (past double_128 from))) in
+      let end_eq : past division_step from ≡ past (emit dec_i) at_dec =
+        past-join double_128 _ from
+        ∙ past-join compare_128 _ _
+        ∙ past-join jif _ _
+        ∙ past-join take_divisor_128 _ _ in
+      let finish : (st : State (arm64 abi))
+          → SameMeta now st
+          → st.cpu.bytes ≡ now.cpu.bytes
+          → st.cpu.registers.pc ≡ at_dec
+          → Divided left a (div_in st.cpu.registers) (both_in st.cpu.registers)
+              (rem_in st.cpu.registers) (div_in st.cpu.registers)
+          → st.cpu.registers.x 6 ≡ suc left
+          → fits_div st.cpu.registers
+          → (div_in st.cpu.registers ≡ div_in now.cpu.registers)
+          → Spares now.cpu.registers st.cpu.registers
+          → Reaches (arm64 abi) setting Goal st =
+        λ st m b_eq pc_st div_st cnt_st fit_st d_eq sp_st.
+          let c_dec : Cpu Registers = record st.cpu {
+            registers = record st.cpu.registers {
+              pc = at_dec + 4;
+              x = λ i. cond (eqb i 6) left (st.cpu.registers.x i);
+            };
+          } in
+          let ok_dec : exec_instr (plain_rights (arm64 abi) setting st) dec_i st.cpu ≡ some c_dec =
+            grind_qf only (pc_st, cnt_st, fit_st, ends_low_arm64 p_dec) in
+          emit_runs dec_i at_dec st c_dec p_dec (rt_add_sub_imm 1 1 0 0 1 6 6) (λ _ f. f) ok_dec
+            refl pc_st
+            λ last m_last pc_last eq_last.
+              let pc_end : last.cpu.registers.pc ≡ past division_step from =
+                subst (λ x. last.cpu.registers.pc ≡ x) (sym end_eq) pc_last in
+              let sp_last : Spares st.cpu.registers last.cpu.registers =
+                mk_spares (λ i h _ _. grind_qf only (eq_last, h)) (grind_qf only eq_last)
+                  (grind_qf only eq_last) (grind_qf only eq_last) (grind_qf only eq_last)
+                  (grind_qf only eq_last) λ i _ hi. grind_qf only (eq_last, hi, cnt_st, fit_st) in
+              next last (same_meta_trans m m_last) pc_end
+                (ap (λ (c : Cpu Registers). c.bytes) eq_last ∙ b_eq,
+                  (moved_div div_st (grind_qf only eq_last) (grind_qf only eq_last)
+                      (grind_qf only eq_last) (grind_qf only eq_last),
+                    grind_qf only eq_last, grind_qf only (eq_last, cnt_st, fit_st)),
+                  grind_qf only (eq_last, d_eq), spares_trans sp_st sp_last) in
+      runs_double_128 from now fits (has_room divided) p_dbl at_pc
+        λ st1 m1 pc1 (b1, twice, room, x1_1, x4_1, x6_1, fits1, sp1).
+          let div1 = doubled divided (omega only (fits1.0, fits1.2)) twice in
+          runs_compare_128 _ st1 fits1 p_cmp pc1
+            λ st2 m2 pc2 (b2, is_cc, x0_2, both2, rem2, x1_2, x4_2, x6_2, fits2, sp2).
+              let sp12 = spares_trans sp1 sp2 in
+              let d_eq2 : div_in st2.cpu.registers ≡ div_in now.cpu.registers =
+                grind_qf only (x1_1, x4_1, x1_2, x4_2) in
+              let div2 = moved_div div1 d_eq2 both2 rem2 (ap (2 *◌) d_eq2) in
+              let cnt2 = x6_2 ∙ x6_1 ∙ count in
+              jump_if_runs Condition.cc (size_of take_divisor_128) _ st2 (λ h. absurd (cc only h))
+                (λ h. absurd (cc only h)) p_jif pc2
+                (λ cc_true st3 m3 b3 r3.
+                  let lt_rem : rem_in st2.cpu.registers < div_in st2.cpu.registers =
+                    grind_qf only (cc_true, is_cc, rem2, x1_2, x4_2) in
+                  let pc3 : st3.cpu.registers.pc ≡ at_dec =
+                    subst (λ x. st3.cpu.registers.pc ≡ x)
+                      (ap
+                        (λ s.
+                          past compare_128 (past double_128 from) + s + size_of take_divisor_128)
+                        (sym sz_jif))
+                      (ap (λ (r : Registers). r.pc) r3) in
+                  let sp3 : Spares st2.cpu.registers st3.cpu.registers =
+                    mk_spares (λ i h _ _. grind_qf only (r3, h)) (grind_qf only r3)
+                      (grind_qf only r3) (grind_qf only r3) (grind_qf only r3) (grind_qf only r3)
+                      λ i _ hi. grind_qf only (r3, hi) in
+                  finish st3 (same_meta_trans m1 (same_meta_trans m2 m3)) (b3 ∙ b2 ∙ b1) pc3
+                    (moved_div (kept_back div2 lt_rem) (grind_qf only r3) (grind_qf only r3)
+                      (grind_qf only r3) (grind_qf only r3))
+                    (grind_qf only (r3, cnt2)) (grind_qf only (r3, fits2))
+                    (grind_qf only (r3, d_eq2)) (spares_trans sp12 sp3))
+                λ cc_false st3 m3 b3 r3.
+                  let ge_rem : div_in st3.cpu.registers ≤ rem_in st3.cpu.registers =
+                    grind_qf only (cc_false, is_cc, rem2, x1_2, x4_2, r3) in
+                  let room3 : st3.cpu.registers.x 0 + 1 < 2 ^ 64 = grind_qf only (room, x0_2, r3) in
+                  let pc3 : st3.cpu.registers.pc ≡ past jif
+                        (past compare_128 (past double_128 from)) =
+                    subst (λ x. st3.cpu.registers.pc ≡ x)
+                      (ap (past compare_128 (past double_128 from) +◌) (sym sz_jif))
+                      (ap (λ (r : Registers). r.pc) r3) in
+                  runs_take_divisor_128 _ st3 (grind_qf only (r3, fits2)) ge_rem room3 p_take pc3
+                    λ st4 m4 pc4 (b4, cnt_inc, less, x1_4, x4_4, x6_4, fits4, sp4).
+                      let d_eq34 : div_in st4.cpu.registers ≡ div_in st2.cpu.registers =
+                        grind_qf only (x1_4, x4_4, r3) in
+                      let d_eq23 : div_in st3.cpu.registers ≡ div_in st2.cpu.registers =
+                        grind_qf only r3 in
+                      let div4 =
+                        taken {remainder = rem_in st3.cpu.registers}
+                          (moved_div div2 (grind_qf only r3) (grind_qf only r3) (grind_qf only r3)
+                            (grind_qf only r3))
+                          cnt_inc (omega only (less, d_eq34, d_eq23)) in
+                      let sp3 : Spares st2.cpu.registers st3.cpu.registers =
+                        mk_spares (λ i h _ _. grind_qf only (r3, h)) (grind_qf only r3)
+                          (grind_qf only r3) (grind_qf only r3) (grind_qf only r3)
+                          (grind_qf only r3) λ i _ hi. grind_qf only (r3, hi) in
+                      finish st4 (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4)))
+                        (b4 ∙ b3 ∙ b2 ∙ b1) pc4 (moved_div div4 d_eq34 refl refl d_eq34)
+                        (x6_4 ∙ grind_qf only (r3, cnt2)) fits4 (d_eq34 ∙ d_eq2)
+                        (spares_trans sp12 (spares_trans sp3 sp4))
+
+  runs_div_loop : (from a left : ℕ) (now : State (arm64 abi))
+      → IsDivided left a now.cpu.registers
+      → AtArm64 setting.image (until_zero 6 division_step) from
+      → Runs {setting = setting} {Goal = Goal} (until_zero 6 division_step) from now λ cpu.
+        (cpu.bytes ≡ now.cpu.bytes)
+        × IsDivided 0 a cpu.registers
+        × (div_in cpu.registers ≡ div_in now.cpu.registers)
+        × Spares now.cpu.registers cpu.registers
+  unfolding until_zero
+  runs_div_loop from a left now init placed at_pc next =
+      let test = emit (add_sub_imm 1 1 1 0 0 6 31) in
+      let jif = jump_if Condition.eq (size_of division_step + jump_size) in
+      let jb = jump_back (size_of test + jump_if_size + size_of division_step + jump_size) in
+      let (p_test, r1) = split_arm64 test _ (size_of_emit_mod4 _) placed in
+      let (_, _, sz_jif, _, _) =
+        jump_if_at Condition.eq (size_of division_step + jump_size) (first_arm64 r1) in
+      let (p_jif, r2) = split_arm64 jif _ (omega only sz_jif) r1 in
+      let p_step = first_arm64 r2 in
+      let step_mod4 = size_of_division_step_at p_step in
+      let (_, p_jb) = split_arm64 division_step jb step_mod4 r2 in
+      let sz_test : size_of test ≡ 4 =
+        size_of_emit_valid (add_sub_imm 1 1 1 0 0 6 31) p_test.placed.is_valid in
+      let (_, _, _, sz_jb, _) = jump_back_at _ p_jb in
+      let pc_jif : past test from ≡ from + 4 = ap (from +◌) sz_test in
+      let pc_step : past jif (past test from) ≡ from + 4 + jump_if_size =
+        ap (λ x. x + size_of jif) pc_jif ∙ ap (from + 4 +◌) sz_jif in
+      let pc_jb : past division_step (past jif (past test from))
+          ≡ from + 4 + jump_if_size + size_of division_step =
+        ap (λ x. x + size_of division_step) pc_step in
+      let end_eq : past (until_zero 6 division_step) from
+          ≡ from + 4 + jump_if_size + size_of division_step + jump_size =
+        past-join test _ from
+        ∙ past-join jif _ _
+        ∙ past-join division_step _ _
+        ∙ ap (λ x. x + size_of jb) pc_jb
+        ∙ ap (from + 4 + jump_if_size + size_of division_step +◌) sz_jb in
+      turns p_test p_jif p_step p_jb sz_test sz_jif pc_jif pc_step pc_jb end_eq left now
+        same_meta_refl refl at_pc init refl (spares_refl _)
+    where
+      turns :
+          AtArm64 setting.image (emit (add_sub_imm 1 1 1 0 0 6 31)) from
+          → AtArm64 setting.image
+              (jump_if Condition.eq (size_of division_step + jump_size))
+              (past (emit (add_sub_imm 1 1 1 0 0 6 31)) from)
+          → AtArm64 setting.image division_step (
+              past
+                (jump_if Condition.eq (size_of division_step + jump_size))
+                (past (emit (add_sub_imm 1 1 1 0 0 6 31)) from))
+          → AtArm64 setting.image
+              (jump_back (
+                size_of (emit (add_sub_imm 1 1 1 0 0 6 31))
+                + jump_if_size
+                + size_of division_step
+                + jump_size))
+              (past division_step (
+                past
+                  (jump_if Condition.eq (size_of division_step + jump_size))
+                  (past (emit (add_sub_imm 1 1 1 0 0 6 31)) from)))
+          → size_of (emit (add_sub_imm 1 1 1 0 0 6 31)) ≡ 4
+          → size_of (jump_if Condition.eq (size_of division_step + jump_size)) ≡ jump_if_size
+          → past (emit (add_sub_imm 1 1 1 0 0 6 31)) from ≡ from + 4
+          → past
+              (jump_if Condition.eq (size_of division_step + jump_size))
+              (past (emit (add_sub_imm 1 1 1 0 0 6 31)) from)
+            ≡ from + 4 + jump_if_size
+          → past division_step (
+              past
+                (jump_if Condition.eq (size_of division_step + jump_size))
+                (past (emit (add_sub_imm 1 1 1 0 0 6 31)) from))
+            ≡ from + 4 + jump_if_size + size_of division_step
+          → past (until_zero 6 division_step) from
+            ≡ from + 4 + jump_if_size + size_of division_step + jump_size
+          → (k : ℕ) (st : State (arm64 abi)) → SameMeta now st
+          → st.cpu.bytes ≡ now.cpu.bytes
+          → st.cpu.registers.pc ≡ from
+          → IsDivided k a st.cpu.registers
+          → (div_in st.cpu.registers ≡ div_in now.cpu.registers)
+          → Spares now.cpu.registers st.cpu.registers
+          → Reaches (arm64 abi) setting Goal st
+      turns p_test p_jif _ _ sz_test sz_jif pc_jif _ _ end_eq zero st m b_eq pc_st
+            (div_st, cnt_st, fit_st) d_st sp_st =
+          let (_, f_eq) = sub_with_borrow 64 (st.cpu.registers.x 6) 0 true in
+          let c_t : Cpu Registers = record st.cpu {
+            registers = record st.cpu.registers { pc = from + 4; nzcv = f_eq };
+          } in
+          let ok_t : exec_instr (plain_rights (arm64 abi) setting st) (add_sub_imm 1 1 1 0 0 6 31)
+                st.cpu
+              ≡ some c_t =
+            grind_qf only (pc_st, ends_low_arm64 p_test) in
+          emit_runs (add_sub_imm 1 1 1 0 0 6 31) from st c_t p_test (rt_add_sub_imm 1 1 1 0 0 6 31)
+            (λ _ f. f) ok_t refl pc_st
+            λ st1 m1 pc1 eq1.
+              let eq_true : cond_holds Condition.eq st1.cpu.registers.nzcv ≡ true =
+                grind_qf only (eq1, cnt_st) in
+              jump_if_runs Condition.eq (size_of division_step + jump_size) _ st1
+                (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_jif pc1
+                (λ _ st2 m2 b2 r2.
+                  let pc_end : st2.cpu.registers.pc ≡ past (until_zero 6 division_step) from =
+                    subst (λ x. st2.cpu.registers.pc ≡ x) (omega only (end_eq, sz_jif, sz_test))
+                      (ap (λ (r : Registers). r.pc) r2) in
+                  let sp12 : Spares st.cpu.registers st2.cpu.registers =
+                    mk_spares (λ i h _ _. grind_qf only (eq1, r2, h)) (grind_qf only (eq1, r2))
+                      (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                      (grind_qf only (eq1, r2)) λ i _ hi. grind_qf only (eq1, r2, hi) in
+                  next st2 (same_meta_trans m (same_meta_trans m1 m2)) pc_end
+                    (b2 ∙ ap (λ (c : Cpu Registers). c.bytes) eq1 ∙ b_eq,
+                      (moved_div div_st (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                          (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2)),
+                        grind_qf only (eq1, r2, cnt_st), grind_qf only (eq1, r2, fit_st)),
+                      grind_qf only (eq1, r2, d_st), spares_trans sp_st sp12))
+                λ eq_false _ _ _ _. absurd (cc only (sym eq_false ∙ eq_true))
+      turns p_test p_jif p_step p_jb sz_test sz_jif pc_jif pc_step pc_jb end_eq (suc k) st m b_eq
+            pc_st (div_st, cnt_st, fit_st) d_st sp_st =
+          let (_, f_ne) = sub_with_borrow 64 (st.cpu.registers.x 6) 0 true in
+          let c_t : Cpu Registers = record st.cpu {
+            registers = record st.cpu.registers { pc = from + 4; nzcv = f_ne };
+          } in
+          let ok_t : exec_instr (plain_rights (arm64 abi) setting st) (add_sub_imm 1 1 1 0 0 6 31)
+                st.cpu
+              ≡ some c_t =
+            grind_qf only (pc_st, ends_low_arm64 p_test) in
+          emit_runs (add_sub_imm 1 1 1 0 0 6 31) from st c_t p_test (rt_add_sub_imm 1 1 1 0 0 6 31)
+            (λ _ f. f) ok_t refl pc_st
+            λ st1 m1 pc1 eq1.
+              let eq_false : cond_holds Condition.eq st1.cpu.registers.nzcv ≡ false =
+                grind_qf only (eq1, cnt_st, fit_st) in
+              jump_if_runs Condition.eq (size_of division_step + jump_size) _ st1
+                (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_jif pc1
+                (λ eq_true _ _ _ _. absurd (cc only (sym eq_true ∙ eq_false)))
+                λ _ st2 m2 b2 r2.
+                  runs_division_step _ k a st2
+                    (moved_div div_st (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                        (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2)),
+                      grind_qf only (eq1, r2, cnt_st), grind_qf only (eq1, r2, fit_st))
+                    p_step
+                    (subst (λ x. st2.cpu.registers.pc ≡ x)
+                      (ap (past (emit (add_sub_imm 1 1 1 0 0 6 31)) from +◌) (sym sz_jif))
+                      (ap (λ (r : Registers). r.pc) r2))
+                    λ st3 m3 pc3 (b3, div3, d3, sp3).
+                      jump_back_runs _ _ st3 (omega only (pc_jb, sz_test)) p_jb pc3 λ st4 m4 b4 r4.
+                        let sp12 : Spares st.cpu.registers st2.cpu.registers =
+                          mk_spares (λ i h _ _. grind_qf only (eq1, r2, h))
+                            (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                            (grind_qf only (eq1, r2)) (grind_qf only (eq1, r2))
+                            (grind_qf only (eq1, r2)) λ i _ hi. grind_qf only (eq1, r2, hi) in
+                        let sp34 : Spares st3.cpu.registers st4.cpu.registers =
+                          mk_spares (λ i h _ _. grind_qf only (r4, h)) (grind_qf only r4)
+                            (grind_qf only r4) (grind_qf only r4) (grind_qf only r4)
+                            (grind_qf only r4) λ i _ hi. grind_qf only (r4, hi) in
+                        turns p_test p_jif p_step p_jb sz_test sz_jif pc_jif pc_step pc_jb end_eq k
+                          st4
+                          (same_meta_trans m
+                            (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4))))
+                          (b4 ∙ b3 ∙ b2 ∙ ap (λ (c : Cpu Registers). c.bytes) eq1 ∙ b_eq)
+                          (subst (λ x. st4.cpu.registers.pc ≡ x) (omega only (pc_jb, sz_test))
+                            (ap (λ (r : Registers). r.pc) r4))
+                          (moved_div div3.0 (grind_qf only r4) (grind_qf only r4) (grind_qf only r4)
+                              (grind_qf only r4),
+                            grind_qf only (r4, div3.1), grind_qf only (r4, div3.2))
+                          (grind_qf only (r4, d3, eq1, r2, d_st))
+                          (spares_trans sp_st (spares_trans sp12 (spares_trans sp3 sp34)))
+
+  pub long_division_runs : (from : ℕ) (now : State (arm64 abi))
+      → let a = joined (now.cpu.registers.x 0) (now.cpu.registers.x 2) in
+        let b = joined (now.cpu.registers.x 1) (now.cpu.registers.x 4) in
+        fits_div now.cpu.registers
+        → 0 < b
+        → AtArm64 setting.image long_division from
+        → Runs {setting = setting} {Goal = Goal} long_division from now λ cpu.
+          (cpu.registers.x 0 ≡ a / b % 2 ^ 64)
+          × (cpu.registers.x 2 ≡ a / b / 2 ^ 64)
+          × (cpu.registers.x 3 ≡ a % b % 2 ^ 64)
+          × (cpu.registers.x 5 ≡ a % b / 2 ^ 64)
+          × Spares now.cpu.registers cpu.registers
+          × (cpu.bytes ≡ now.cpu.bytes)
+  unfolding long_division
+  long_division_runs from now fits positive placed at_pc next =
+      let i0 = mov_wide true movz 0 0 3 in
+      let i1 = mov_wide true movz 0 0 5 in
+      let i2 = mov_wide true movz 0 128 6 in
+      let pre = assemble [ i0, i1, i2 ] in
+      let (p_pre, p_loop) =
+        split_arm64 pre (until_zero 6 division_step) (size_of_assemble_mod4 [ i0, i1, i2 ])
+          placed in
+      let (p0, r0) = split_arm64 (emit i0) _ (size_of_emit_mod4 _) p_pre in
+      let (p1, r1) = split_arm64 (emit i1) _ (size_of_emit_mod4 _) r0 in
+      let (p2, _) = split_arm64 (emit i2) nothing (size_of_emit_mod4 _) r1 in
+      let a = both_in now.cpu.registers in
+      let b = div_in now.cpu.registers in
+      let c0 : Cpu Registers = record now.cpu {
+        registers = record now.cpu.registers {
+          pc = from + 4;
+          x = λ i. cond (eqb i 3) 0 (now.cpu.registers.x i);
+        };
+      } in
+      let ok0 : exec_instr (plain_rights (arm64 abi) setting now) i0 now.cpu ≡ some c0 =
+        grind_qf only (at_pc, ends_low_arm64 p0) in
+      emit_runs i0 from now c0 p0 (rt_movz 0 0 3) (λ _ f. f) ok0 refl at_pc
+        λ st1 m1 pc1 eq1.
+          let sz0 : size_of (emit i0) ≡ 4 = size_of_emit_valid i0 p0.placed.is_valid in
+          let c1 : Cpu Registers = record c0 {
+            registers = record c0.registers {
+              pc = past (emit i0) from + 4;
+              x = λ i. cond (eqb i 5) 0 (c0.registers.x i);
+            };
+          } in
+          let ok1 : exec_instr (plain_rights (arm64 abi) setting st1) i1 st1.cpu ≡ some c1 =
+            grind_qf only (eq1, pc1, sz0, ends_low_arm64 p1) in
+          emit_runs i1 _ st1 c1 p1 (rt_movz 0 0 5) (λ _ f. f) ok1 refl pc1
+            λ st2 m2 pc2 eq2.
+              let sz1 : size_of (emit i1) ≡ 4 = size_of_emit_valid i1 p1.placed.is_valid in
+              let c2 : Cpu Registers = record c1 {
+                registers = record c1.registers {
+                  pc = past (emit i1) (past (emit i0) from) + 4;
+                  x = λ i. cond (eqb i 6) 128 (c1.registers.x i);
+                };
+              } in
+              let ok2 : exec_instr (plain_rights (arm64 abi) setting st2) i2 st2.cpu ≡ some c2 =
+                grind_qf only (eq2, pc2, sz1, ends_low_arm64 p2) in
+              emit_runs i2 _ st2 c2 p2 (rt_movz 0 128 6) (λ _ f. f) ok2 refl pc2
+                λ st3 m3 pc3 eq3.
+                  let init : IsDivided 128 a st3.cpu.registers =
+                    (moved_div (at_first a b (omega only (fits.0, fits.2)) positive)
+                        (grind_qf only eq3) (grind_qf only eq3) (grind_qf only eq3)
+                        (grind_qf only eq3),
+                      grind_qf only eq3, grind_qf only (eq3, fits)) in
+                  let pre_end : past pre from
+                      ≡ past (emit i2) (past (emit i1) (past (emit i0) from)) =
+                    past-join (emit i0) _ from
+                    ∙ past-join (emit i1) _ _
+                    ∙ past-join (emit i2) nothing _
+                    ∙ omega only size_of-nothing in
+                  let pc3' : st3.cpu.registers.pc ≡ past pre from =
+                    subst (λ x. st3.cpu.registers.pc ≡ x) (sym pre_end) pc3 in
+                  runs_div_loop _ a 128 st3 init p_loop pc3'
+                    λ last m4 pc4 (b4, (div_end, _, fits_end), d_end, sp4).
+                      let (q_eq, r_eq) = at_last div_end in
+                      let d_eq : div_in last.cpu.registers ≡ b = d_end ∙ grind_qf only eq3 in
+                      let q_eq' = q_eq ∙ ap (a /◌) d_eq in
+                      let r_eq' = r_eq ∙ ap (a %◌) d_eq in
+                      let end_eq : past long_division from
+                          ≡ past (until_zero 6 division_step) (past pre from) =
+                        past-join pre (until_zero 6 division_step) from in
+                      let sp_pre : Spares now.cpu.registers st3.cpu.registers =
+                        mk_spares (λ i h _ _. grind_qf only (eq3, h)) (grind_qf only eq3)
+                          (grind_qf only eq3) (grind_qf only eq3) (grind_qf only eq3)
+                          (grind_qf only eq3) λ i _ hi. grind_qf only (eq3, hi) in
+                      next last (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4)))
+                        (subst (λ x. last.cpu.registers.pc ≡ x) (sym end_eq) pc4)
+                        (omega only (q_eq', fits_end.0), omega only (q_eq', fits_end.0),
+                          omega only (r_eq', fits_end.3), omega only (r_eq', fits_end.3),
+                          spares_trans sp_pre sp4, b4 ∙ ap (λ (c : Cpu Registers). c.bytes) eq3)

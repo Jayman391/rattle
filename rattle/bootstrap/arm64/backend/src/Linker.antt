@@ -1,0 +1,131 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Pieces of a 16 KiB-paged Darwin arm64 Mach-O executable, packed as 64-bit little-endian words.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals, section-Section as Section
+from Rattle.object.specs.Object use Definition
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use Code, Constant, Start, Variable, symbol-Symbol as Symbol
+from RattleDarwinProcess.MachO use Destination, darwin_page_size
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Widths use w64
+from RattleMini.Item use Item, routine_item
+from RattleMini.Linker use are_adjacent, are_distinct, pack, pointer_bytes
+pub from RattleMini.Linker use batches_in, is_placed
+from RattleMini.Linker.Slots use SlotLayout, lay, pointer_list
+from RattleMiniArm64.Directory use
+    Batch, Hints, calls_made, end_of_image, entries_of, offset_of, places, start_of
+from RattleMiniArm64.MachO use got_page_bytes, header_page, linkedit_layout
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length, replicate
+from std.Bool use Bool, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, some
+
+pub data Job : Type 0 where
+  header : Job
+  got_page : Job
+  pointers : Batch → Job
+  items : Section → Batch → Job
+  padding : (size : ℕ) → Job
+  linkedit : Job
+
+-- Unpack a list of 64-bit little-endian words back into raw bytes.
+abbrev pub bytes_from_words : List ℕ → List ℕ
+bytes_from_words [] = []
+bytes_from_words (w ∷ rest) = to_le_bytes w64 w ++ bytes_from_words rest
+
+abbrev pub bytes_from_pieces : List (List ℕ) → List ℕ
+bytes_from_pieces [] = []
+bytes_from_pieces (p ∷ rest) = bytes_from_words p ++ bytes_from_pieces rest
+
+mod _ (hints : Hints) where
+  abbrev pub jobs_in : Section → List Job
+  jobs_in section = map (items section) (batches_in hints section)
+
+  -- Order MUST match `Directory.start_of`:
+  --   __TEXT:       header (16K) + Text + pad
+  --   __DATA_CONST: got_page (16K) + Pointers + pad + Rodata + pad
+  --   __DATA:       Data + pad (Bss, Tables, ThreadLocals are zero-fill)
+  --   __LINKEDIT:   linkedit
+  -- BSS and thread-local jobs validate their slots and emit no bytes.
+  unfoldable pub jobs : List Job
+  jobs =
+      header
+      ∷ (jobs_in Text
+          ++ padding hints.sizes.text
+            ∷ got_page
+            ∷ (map pointers (batches_in hints Data)
+                ++ padding hints.sizes.pointers
+                  ∷ (jobs_in Rodata
+                      ++ padding hints.sizes.rodata
+                        ∷ (jobs_in Data
+                            ++ padding hints.sizes.variables
+                              ∷ (jobs_in Bss ++ (jobs_in ThreadLocals ++ [ linkedit ]))))))
+
+  abbrev pub is_filled : Section → (size : ℕ) → Bool
+  is_filled section size =
+      let start = start_of hints.sizes section in
+      are_adjacent start (start + size) (batches_in hints section)
+
+  abbrev pub file_bytes : (start : ℕ) → Contents → List ℕ
+  file_bytes _ (Code code) = code.bytes
+  file_bytes _ (Constant value) = value.bytes
+  file_bytes _ (Variable value) = value.bytes
+  file_bytes _ _ = []
+
+  abbrev pub macho : SlotLayout
+  macho = record {
+    page_size = darwin_page_size;
+    start = start_of hints.sizes;
+    offset = offset_of hints;
+    bytes = file_bytes;
+  }
+
+  unfoldable pub is_whole : (runtime : List Definition) → Bool
+  is_whole runtime =
+      let entry = offset_of hints (Symbol.Runtime Start) in
+      let le = linkedit_layout hints.sizes (calls_made hints) entry in
+      is_filled Rodata hints.sizes.rodata
+      && (is_filled Text hints.sizes.text
+          && (is_filled Data hints.sizes.variables
+              && (is_filled Bss hints.sizes.bss
+                  && (is_filled ThreadLocals hints.sizes.locals
+                      && (eqb (pointer_bytes (batches_in hints Data)) hints.sizes.pointers
+                          && (leb (length le.bytes) darwin_page_size
+                              && (ltb (end_of_image hints.sizes + 8 * darwin_page_size)
+                                    (2 ^ 47 - darwin_page_size)
+                                  && (is_some (places hints (routine_item Start))
+                                      && (are_distinct runtime
+                                          && all (is_placed hints) runtime)))))))))
+
+  mod _ (dest : Destination) (runtime : Unit {0} → List Definition)
+      (define : Item → (offset : ℕ) → Option Contents) where
+    unfoldable pub bytes_for : Job → Option (List ℕ)
+    bytes_for header =
+        only_if (is_whole (runtime tt))
+          (header_page dest hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start)))
+    bytes_for got_page = some (got_page_bytes (calls_made hints))
+    bytes_for (pointers batch) =
+        bind (pointer_list hints macho runtime define (entries_of batch))
+          λ bytes. only_if (eqb (length bytes) batch.pointers) bytes
+    bytes_for (items section batch) =
+        lay hints macho runtime define section batch.end batch.start (entries_of batch)
+    bytes_for (padding size) =
+        some (replicate (RattleMiniArm64.Directory.in_pages_16k size - size) 0)
+    bytes_for linkedit =
+        let le =
+          linkedit_layout hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start)) in
+        some le.bytes
+
+    unfoldable pub piece_for : Job → Option (List ℕ)
+    piece_for job = bind (bytes_for job) pack
+
+    unfoldable pub piece : (index : ℕ) → Option (List ℕ)
+    piece index = bind (get_elem? jobs index) piece_for
+
+  unfoldable pub piece_count : ℕ
+  piece_count = length jobs

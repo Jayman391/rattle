@@ -3,7 +3,7 @@
 
 -- A crate's source gives its items.
 
-from Rattle.syntax.specs.Ast use Ast
+from Rattle.syntax.specs.Ast use Ast, no_modifiers
 use Rattle.syntax.specs.Grammar as Grammar
 from Rattle.syntax.specs.Input use from_source, front
 from RattleReference.Checks.Names use check_names
@@ -11,7 +11,8 @@ from RattleReference.Macros.Expansion use output_of
 from RattleReference.Names.Arguments use parameter_named
 from RattleReference.Names.Bindings use the_one
 from RattleReference.Names.Declarations use
-    Files, Pending, a_call, an_allocator, an_import, call_to, declare_crate, declare_text, parsed
+    Files, Pending, Platform, Written, a_call, an_allocator, an_import, call_to, declare_crate,
+    declare_text, linux, parsed
 from RattleReference.Names.Headers use with_header
 from RattleReference.Names.Imports use resolve_imports
 from RattleReference.Names.Items use
@@ -19,6 +20,7 @@ from RattleReference.Names.Items use
     block_of, derived, each, highest, is_module_or_enum, is_trait, item, lang, maybe_named, members,
     no_item, oldest_first, own_arguments, push, put, since, types, values, written
 from RattleReference.Names.Macros use macro_named
+from RattleReference.Names.Outlines use is_just
 from RattleReference.Names.Queries use declaration_of, has_written_body, impls_for, trait_of
 from RattleReference.Names.Scopes use item_of, lookup_here
 from RattleReference.Prelude use
@@ -239,11 +241,71 @@ add_scope earlier files root declare = do
   for_each (since root.id resolved) (check_names resolved)
   add_headers with_header earlier root.id resolved
 
-abbrev pub add_crate : Items → Crate → Result Items
-add_crate earlier crate = do
+abbrev add_files : Platform → Items → Crate → Files → Result Items
+add_files platform earlier crate files = do
   root ← root_of earlier crate
-  let files = parsed crate.files
-  add_scope earlier files root (declare_crate files root)
+  add_scope earlier files root (declare_crate files platform root)
+
+abbrev pub add_crate : Platform → Items → Crate → Result Items
+add_crate platform earlier crate = add_files platform earlier crate (parsed crate.files)
+
+-- Only root exported entries lose their ABI. Placement checks still reject every
+-- other foreign declaration, including ones in modules, macro expansions or function bodies.
+abbrev exports_in : List Written → Result (List Text × List Written)
+exports_in [] = pure ([], [])
+exports_in
+      ((Ast.declared
+            (Ast.cons
+              (Ast.attribute_named false safety Ast.none (Ast.cons (Ast.named mark) Ast.nil))
+              Ast.nil)
+            Ast.public
+            (record {
+              is_final = false;
+              is_const = false;
+              is_async = false;
+              is_unsafe = false;
+              word = none;
+            })
+            (Ast.function_item (some abi) name Ast.nil inputs result Ast.nil Ast.nil (some body)),
+          source)
+        ∷ rest) =
+    do
+      require (spells "\"C\"" abi && spells "unsafe" safety && is_just (text "no_mangle") mark)
+          "expected #[unsafe(no_mangle)] and the C ABI"
+      -- The lexer accepts ASCII identifiers and r# escapes. External symbols cannot be escaped.
+      require (not (is_empty name) && not (any (◌== b'#') name)) "invalid export name"
+      let function = Ast.function_item none name Ast.nil inputs result Ast.nil Ast.nil (some body)
+      (names, later) ← exports_in rest
+      pure (name ∷ names, (Ast.declared Ast.nil Ast.public no_modifiers function, source) ∷ later)
+exports_in (first ∷ rest) = do (names, later) ← exports_in rest; pure (names, first ∷ later)
+
+abbrev replace_root : Files → Result (List Text × Files)
+replace_root [] = invalid "expected a root source file"
+replace_root (([], root) ∷ rest) = do
+  (contents, size) ← root
+  (names, lowered) ← exports_in contents
+  require (not (is_empty names)) "expected a public #[unsafe(no_mangle)] extern \"C\" function"
+  require (length (distinct same_text names) == length names) "duplicate export name"
+  pure (names, ([], pure (lowered, size)) ∷ rest)
+replace_root (other ∷ rest) = do (names, later) ← replace_root rest; pure (names, other ∷ later)
+
+abbrev pub add_exports : Platform → Items → Crate → Result (List Item × Items)
+add_exports linux _ _ = invalid "C exports require an Apple target"
+add_exports platform earlier crate = do
+  (names, files) ← replace_root (parsed crate.files)
+  items ← add_files platform earlier crate files
+  let root = item items earlier.count
+  require (is_empty (lookup_here items root values (text "main"))) "an object cannot define main"
+  for_each (since root.id items) λ it.
+      require (not (it.is_extern || is_some (attribute it "unsafe"))) "unexpected foreign item"
+  entries ← try_map names λ name. do
+    entry ← the_one (lookup_here items root values name)
+    let function = item_of items entry
+    elim function.kind [
+      | a_function record { has_self = false; .. } ↦ pure function
+      | _ ↦ invalid "expected a free function"
+    ]
+  pure (entries, items)
 
 abbrev items_in : Item → List Text
 items_in it = elim it.kind [

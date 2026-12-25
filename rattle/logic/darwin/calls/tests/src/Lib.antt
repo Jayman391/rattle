@@ -1,0 +1,156 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Tests for `RattleDarwin` lookup, exit flags, `errno` replies, and refusal independence.
+
+from Prim.Native.String use String
+from RattleDarwin.SystemCalls use darwin_calls
+from RattleDenotation.Platform use SystemCall, map_refused
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Value use Pointer, Value, no_provenance, ptr, uninit
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+abbrev has_call : String → Type 0
+has_call name = is_some (darwin_calls name) ≡ true
+
+pub has_exit : has_call "_exit"
+has_exit = refl
+
+pub has_exit_group : has_call "exit_group"
+has_exit_group = refl
+
+pub has_report : has_call "report"
+has_report = refl
+
+pub has_read : has_call "read"
+has_read = refl
+
+pub has_write : has_call "write"
+has_write = refl
+
+pub has_openat : has_call "openat"
+has_openat = refl
+
+pub has_close : has_call "close"
+has_close = refl
+
+pub has_clock_gettime : has_call "clock_gettime"
+has_clock_gettime = refl
+
+pub has_kqueue : has_call "kqueue"
+has_kqueue = refl
+
+pub has_kevent : has_call "kevent"
+has_kevent = refl
+
+pub has_socket : has_call "socket"
+has_socket = refl
+
+pub has_getdirentries64 : has_call "getdirentries64"
+has_getdirentries64 = refl
+
+pub has_sysctlbyname : has_call "sysctlbyname"
+has_sysctlbyname = refl
+
+pub unknown_missing : darwin_calls "not_a_darwin_call" ≡ none
+unknown_missing = refl
+
+pub exit_sets_exits_flag : elim (darwin_calls "_exit") [ some c ↦ c.exits ≡ true | none ↦ ⊥ ]
+exit_sets_exits_flag = refl
+
+pub write_not_exit : elim (darwin_calls "write") [ some c ↦ c.exits ≡ false | none ↦ ⊥ ]
+write_not_exit = refl
+
+pub write_allows_eagain : elim (darwin_calls "write") [
+  | some c ↦
+      c.allows [ map_refused 16384 ] (record {
+        request = record { name = "write"; arguments = [ 1, 0x1000, 4 ]; sent = [] };
+        received = [];
+        result = negsuc 34;  -- -35 (EAGAIN on Darwin)
+      })
+      ≡ true
+  | none ↦ ⊥
+]
+write_allows_eagain = refl
+
+pub write_rejects_huge_errno : elim (darwin_calls "write") [
+  | some c ↦
+      c.allows [] (record {
+        request = record { name = "write"; arguments = [ 1, 0x1000, 4 ]; sent = [] };
+        received = [];
+        result = negsuc 5000;
+      })
+      ≡ false
+  | none ↦ ⊥
+]
+write_rejects_huge_errno = refl
+
+pub write_allows_ok : elim (darwin_calls "write") [
+  | some c ↦
+      c.allows [] (record {
+        request = record { name = "write"; arguments = [ 1, 0x1000, 4 ]; sent = [] };
+        received = [];
+        result = pos 4;
+      })
+      ≡ true
+  | none ↦ ⊥
+]
+write_allows_ok = refl
+
+pub write_ignores_refusal_witness : elim (darwin_calls "write") [
+  | none ↦ ⊥
+  | some c ↦
+      c.allows [ map_refused 16384 ] (record {
+        request = record { name = "write"; arguments = [ 1, 0x1000, 4 ]; sent = [] };
+        received = [];
+        result = pos 4;
+      })
+      ≡ c.allows [] (record {
+        request = record { name = "write"; arguments = [ 1, 0x1000, 4 ]; sent = [] };
+        received = [];
+        result = pos 4;
+      })
+]
+write_ignores_refusal_witness = refl
+
+-- ## `open`'s footprint
+
+abbrev path_at : Pointer
+path_at = record { address = 4096; provenance = no_provenance }
+
+-- `open(path, flags, mode)`, then the path's size, which `open` doesn't take.
+abbrev open_operands : List Value
+open_operands =
+    [ ptr path_at, Value.int u64 (pos 0), Value.int u64 (pos 420), Value.int u64 (pos 6) ]
+
+pub open_sends_its_path :
+    bind (darwin_calls "open") (λ (call : SystemCall). call.footprint (λ _. uninit) (λ _. uninit) open_operands)
+    ≡ some (record {
+      arguments = [ 4096, 0, 420 ];
+      sent = [ record { start = path_at; size = 6 } ];
+      filled = [];
+    })
+open_sends_its_path = refl
+
+-- Without the size after the arguments, the call has no footprint.
+pub open_needs_the_path_size :
+    bind (darwin_calls "open") (λ (call : SystemCall). call.footprint (λ _. uninit) (λ _. uninit) [ ptr path_at ])
+    ≡ none
+open_needs_the_path_size = refl
+
+pub open_accepts_a_path_ending_in_zero :
+    elim (darwin_calls "open") [
+      | some call ↦ call.accepts [ [ 47, 116, 109, 112, 0 ] ]
+      | none ↦ false
+    ]
+    ≡ true
+open_accepts_a_path_ending_in_zero = refl
+
+pub open_refuses_a_path_without_its_zero :
+    elim (darwin_calls "open") [ some call ↦ call.accepts [ [ 47, 116, 109, 112 ] ] | none ↦ true ] ≡ false
+open_refuses_a_path_without_its_zero = refl

@@ -11,14 +11,16 @@ from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, load, set_bytes, set_register, stored
 from Rattle.assembler.specs.Running use From, Goal
 from Rattle.x64_refinement.specs.Convention use
-    Holds, by_address, in_word, padded, type_of, word_bytes, word_passing
+    Holds, by_address, bytes_from, in_word, padded, type_of, word_bytes, word_passing
 from Rattle.x64_refinement.specs.Lemmas.Values use
-    holds_bits, holds_moves, holds_of_represents, holds_unit, word_bytes-load, word_bytes-stored
+    holds_bits, holds_moves, holds_of_represents, holds_unit, value_size, word_bytes-load,
+    word_bytes-stored
 from RattleDenotation.Context use Context, concrete, has_type, type_layout
 from RattleDenotation.Denotation use Flow, finish_with, normally
 from RattleDenotation.Expressions use Locals, read, scalar_value, update
 from RattleFunction.Agreement use Encodes, IsWellFormed
 use RattleFunction.Frames as Stack
+from RattleFunction.Processor use Encoding
 from RattleIeee.Float use binary32, binary64
 from RattleLanguage.Layout.Scalars use Layout, scalar_layout
 from RattleLanguage.Operators use constant_value
@@ -31,7 +33,7 @@ from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
 from RattleLanguage.Value use Provenance, Value, any_bytes, no_provenance, uninit
 from RattleMachine.Thread use Computation, Thread
 from RattleMemory.Memory use Memory
-from RattleMini.Frames use Home, first_home
+from RattleMini.Frames use Home, Plan, first_home
 from RattleMini.Objects use size
 from RattleMini.Statements.Calls use
     Passed, a_number, address_at, as_word, is_word, keep_result, put, word_at, word_in
@@ -146,7 +148,7 @@ mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64
             (omega only, omega only small, tt))
     holds_constant _ _ _ _ found _ = absurd (cc only found)
 
-constant_holds :
+pub constant_holds :
     (context : Context) (Describes : Provenance → Type 0) (memory : Memory) (ty : Ty) (bits : ℕ)
     (own : Concrete) (value : Value)
     → context.declarations.target ≡ x86_64
@@ -192,48 +194,66 @@ pub same_kind : (declarations : Declarations) (value : Value) (ty : Concrete)
 same_kind declarations value ty is_typed =
     word_by_passing _ _ (same_passing declarations value ty is_typed)
 
+-- Both stage 0 backends pass a word, a frame-relative address or a literal.
+abbrev pub passed_word : (pointer : ℕ) (bytes : ℕ → ℕ) → Passed → ℕ
+passed_word pointer bytes (word_at depth) = load 8 (pointer - depth) bytes
+passed_word pointer _ (address_at depth) = pointer - depth
+passed_word _ _ (a_number n) = n % 2 ^ 64
+
+abbrev pub InPlan : Plan → Passed → Type 0
+InPlan plan (word_at depth) = (first_home + 8 ≤ depth) × (depth ≤ plan.homes_end)
+InPlan plan (address_at depth) = depth ≤ plan.limit
+InPlan _ (a_number _) = Unit
+
+pub word_in_home :
+    (declarations : Declarations) (Stands : Encoding) (plan : Plan) (pointer : ℕ) (bytes : ℕ → ℕ)
+    (home : Home) (value : Value)
+    → declarations.target ≡ x86_64
+    → IsOf declarations value home.type
+    → size declarations home.type ≡ some home.size
+    → first_home + padded home.size ≤ home.depth
+    → home.depth ≤ plan.homes_end
+    → Holds declarations Stands value (bytes_from (pointer - home.depth) bytes)
+    → ((a : ℕ) → bytes a < 256)
+    → is_word home.type ≡ true
+    → InPlan plan (word_in home)
+      × Holds declarations Stands value (word_bytes (passed_word pointer bytes (word_in home)))
+unfolding word_in
+word_in_home declarations Stands plan pointer bytes home value target typed size_ok low high holds
+      are_bytes fits =
+    by_room home.size refl
+  where
+    sized : value_size declarations value ≡ home.size
+    sized = size_of_value declarations value home.type home.size typed size_ok
+
+    by_room : (room : ℕ)
+        → home.size ≡ room
+        → let it : Passed = elim room [ zero ↦ a_number 0 | suc _ ↦ word_at home.depth ] in
+          InPlan plan it
+          × Holds declarations Stands value (word_bytes (passed_word pointer bytes it))
+    by_room zero empty =
+        (tt, holds_moves _ holds λ _ inside. absurd (omega only (inside, sized, empty)))
+    by_room (suc _) nonempty =
+        let small = word_is_small declarations target _ _ fits size_ok in
+        (omega only (low, high, nonempty),
+          holds_moves _ holds λ i inside.
+            let addr = pointer - home.depth in
+            omega only (word_bytes-load 8 addr i bytes (omega only (inside, sized, small)),
+              are_bytes (addr + i)))
+
 mod _ {linked : Linked} (this : Activation linked) where
   pub context_is_for_x86 : this.context.declarations.target ≡ x86_64
   context_is_for_x86 = rw this.same_declarations this.host.is_for_x86
 
   abbrev pub word_for : (bytes : ℕ → ℕ) → Passed → ℕ
-  word_for bytes (word_at depth) = load 8 (frame_pointer this - depth) bytes
-  word_for _ (address_at depth) = frame_pointer this - depth
-  word_for _ (a_number n) = n % 2 ^ 64
+  word_for = passed_word (frame_pointer this)
 
   abbrev pub IsInside : Passed → Type 0
-  IsInside (word_at depth) = (first_home + 8 ≤ depth) × (depth ≤ this.plan.homes_end)
-  IsInside (address_at depth) = depth ≤ this.plan.limit
-  IsInside (a_number _) = Unit
+  IsInside = InPlan this.plan
 
   abbrev pub IsInWord : Memory → Value → (word : ℕ) → Type 0
   IsInWord memory value word =
       Holds this.context.declarations (encoding_in this memory) value (word_bytes word)
-
-  home_in_word :
-      {memory : Memory} {bytes : ℕ → ℕ} {local : Local} {value : Value}
-      (has : HasValue this memory bytes local value) (room : ℕ)
-      → ((a : ℕ) → bytes a < 256)
-      → is_word has.home.type ≡ true
-      → has.home.size ≡ room
-      → let it : Passed = elim room [ zero ↦ a_number 0 | suc _ ↦ word_at has.home.depth ] in
-        IsInside it × IsInWord memory value (word_for bytes it)
-  home_in_word {local} {value} has zero _ _ is_room =
-      let facts = home_facts this local has.home has.is_home in
-      let sized =
-        size_of_value this.context.declarations value _ _ (value_is_of this has) facts.has_size in
-      (tt, holds_moves _ has.holds λ _ inside. absurd (omega only (inside, sized, is_room)))
-  home_in_word {bytes} {local} {value} has (suc _) are_bytes is is_room =
-      let facts = home_facts this local has.home has.is_home in
-      let sized =
-        size_of_value this.context.declarations value _ _ (value_is_of this has) facts.has_size in
-      let small =
-        word_is_small this.context.declarations context_is_for_x86 _ _ is facts.has_size in
-      (omega only (facts.is_inside, is_room),
-        holds_moves _ has.holds λ i inside.
-          let address = frame_pointer this - has.home.depth in
-          omega only (word_bytes-load 8 address i bytes (omega only (inside, sized, small)),
-            are_bytes (address + i)))
 
   pub word_found :
       {scope : Scope this} {locals : Locals} {memory : Memory} {bytes : ℕ → ℕ} (a : Operand)
@@ -244,10 +264,14 @@ mod _ {linked : Linked} (this : Activation linked) where
       → ((address : ℕ) → bytes address < 256)
       → IsInside it × IsInWord memory value (word_for bytes it) × FitsWord value
   unfolding as_word word_in
-  word_found (copy local) it value found is_read frame are_bytes =
+  word_found {memory} {bytes} (copy local) it value found is_read frame are_bytes =
       let has = frame.has_values local value is_read in
       let (is, same) = only_if_found _ _ (rw has.is_home at found) in
-      let (inside, holds) = home_in_word has has.home.size are_bytes is refl in
+      let facts = home_facts this local has.home has.is_home in
+      let (inside, holds) =
+        word_in_home this.context.declarations (encoding_in this memory) this.plan
+          (frame_pointer this) bytes has.home value context_is_for_x86 (value_is_of this has)
+          facts.has_size facts.is_inside.0 facts.is_inside.1 has.holds are_bytes is in
       rw (← same)
         (inside, holds, same_kind this.context.declarations value _ (value_is_of this has) ∙ is)
   word_found {memory} (constant ty bits) it value found is_read _ _ =

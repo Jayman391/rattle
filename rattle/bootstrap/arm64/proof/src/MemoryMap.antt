@@ -1,0 +1,352 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Permissions of live MIR blocks, stack slots and the read-only image.
+-- A stack block in the shadow address space needs no Darwin mapping.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDarwinProcess.Dyld use PageProt
+from RattleDarwinProcess.Instructions use Covers, may_write_at
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleFunction.Agreement use
+    IsWellFormed, block_is, has_byte, is_outside_mir, is_own, is_real, is_visible, lies_on, shadow
+from RattleFunction.Operations use IsLocal, MayFollow, is_readable, is_writable, touched_after
+from RattleFunction.Processor use Processor, Setting, in_cache
+from RattleFunction.Proofs.Blocks use any_found, by_test, free_kills
+from RattleFunction.Proofs.Moves use mapped_done
+from RattleFunction.Simulation use State, plain_rights
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_static, free_stack, load, store
+from RattleLanguage.Options use any
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Pointer, uninit
+from RattleMachine.History use Access
+from RattleMachine.Proofs.Progress use by_option
+from RattleMachine.World use access_at, plain_access
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, block_id, deallocate, has_address, holds_static, is_stack,
+    load_bytes, mark_exposed, new_block, perform_memory, stack, store_bytes
+from RattleMemory.Proofs.Memory use Disjoint, stays_disjoint
+from RattleMemory.Result use done
+from RattleThreads.Proofs.Sharing.Births use replaced_each
+from RattleThreads.Proofs.Sharing.Blocks use
+    Replaces, append_replaces, block_at, block_cases, block_found_at, block_is_at, set_replaces,
+    which_has
+from RattleThreads.Proofs.Sharing.Lookup use access_cases, access_is, spans_has
+from native.Bool use all_below_of_forall, eqb, of_all_below
+from native.List use get_elem?, length, set
+from std.Bool use Bool, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub InSpace : ℕ → Type 0
+InSpace a = (darwin_page_size ≤ a) × (a + darwin_page_size < 2 ^ 47)
+
+abbrev Writes : Setting → (ℕ → PageProt) → List Access → Type 0
+Writes setting perms touched =
+    (a : ℕ)
+    → a < 2 ^ 47
+    → any (λ (it : Access). it.writes && in_range it.location.addresses a) touched ≡ true
+    → ((perms a).writable ≡ true) × (is_outside_mir setting a ≡ false)
+
+mod _ (setting : Setting) (perms : ℕ → PageProt) where
+  pub record Pages : Type 0 where
+    pub stack : (a : ℕ)
+        → in_range setting.stack a ≡ true
+        → InSpace a × ((perms a).readable ≡ true) × ((perms a).writable ≡ true)
+    pub image : (a : ℕ)
+        → is_outside_mir setting a ≡ true
+        → InSpace a × ((perms a).readable ≡ true) × (in_range setting.stack a ≡ false)
+    pub no_cache : (a : ℕ) → in_cache setting.image a ≡ false
+
+  pub record Placed (b : Block) : Type 0 where
+    pub access : (a : ℕ)
+        → has_byte a b ≡ true
+        → InSpace a × ((perms a).readable ≡ true) × (b.writable ≡ true → (perms a).writable ≡ true)
+    pub exposed_real : b.exposed ≡ true → is_real b ≡ true
+    pub not_image :
+        b.writable ≡ true → (a : ℕ) → has_byte a b ≡ true → is_outside_mir setting a ≡ false
+    pub address : (id : StaticId)
+        → holds_static id b ≡ true
+        → (is_real b ≡ true) × (b.addresses.start ≡ setting.image.static_address id)
+    pub owned : (a : ℕ)
+        → has_address b a ≡ true
+        → in_range setting.stack a || in_range (shadow setting.stack) a ≡ true
+        → is_own setting b ≡ true
+
+  pub record Mapped (memory : Memory) (touched : List Access) : Type 0 where
+    pub pages : Pages
+    pub blocks : (id : ℕ) → Placed (block_at memory id)
+    pub apart : Disjoint memory
+    pub writes : Writes setting perms touched
+
+  mod _ {memory : Memory} {touched : List Access} (mapped : Mapped memory touched) where
+    real_byte : (a : ℕ) → any (has_byte a) memory ≡ true → InSpace a × ((perms a).readable ≡ true)
+    real_byte a present =
+        let (id, here) = which_has memory a present in
+        let (within, readable, _) = (mapped.blocks id).access a here in (within, readable)
+
+    pub readable : (a : ℕ) → is_readable setting memory touched a ≡ true → (perms a).readable ≡ true
+    readable a allowed =
+        by_test (in_range setting.stack a) (λ on_stack. (mapped.pages.stack a on_stack).1)
+          λ outside.
+            by_test (any (has_byte a) memory) (λ present. (real_byte a present).1)
+              λ missing.
+                by_test (is_outside_mir setting a) (λ code. (mapped.pages.image a code).1)
+                  λ other.
+                    let fixed = λ (b : Block). has_byte a b && std.Bool.not b.writable in
+                    let (id, b, found, here) =
+                      any_found fixed memory (grind_qf only (allowed, outside, missing, other)) in
+                    let placed = rw (block_found_at memory id found) at (mapped.blocks id) in
+                    (placed.access a (grind_qf only here)).1
+
+    pub writable : (a : ℕ) → is_writable setting memory touched a ≡ true → (perms a).writable ≡ true
+    writable a allowed =
+        by_test (in_range setting.stack a) (λ on_stack. (mapped.pages.stack a on_stack).2)
+          λ outside.
+            let bounds = (real_byte a (grind_qf only (allowed, outside))).0 in
+            (mapped.writes a (omega only bounds) (grind_qf only (allowed, outside))).0
+
+    placed : (id : ℕ) (b : Block) → get_elem? memory id ≡ some b → Placed b
+    placed id b found = rw (block_found_at memory id found) at (mapped.blocks id)
+
+    pub well_formed : (bytes : ℕ → ℕ)
+        → ((a : ℕ) → bytes a < 256)
+        → ((a value : ℕ) → setting.image.bytes a ≡ some value → bytes a ≡ value)
+        → IsWellFormed setting memory bytes
+    well_formed bytes bounded image = record {
+      has_bytes = bounded;
+      has_image = image;
+      is_mapped = λ a active.
+          by_test (any (has_byte a) memory) (λ live. omega only (real_byte a live).0)
+            λ absent.
+              by_test (is_outside_mir setting a)
+                (λ outside. omega only (mapped.pages.image a outside).0)
+                λ other.
+                  omega only (mapped.pages.stack a (grind_qf only (active, absent, other))).0;
+      image_is_apart = λ a outside.
+          let off = (mapped.pages.image a outside).2 in
+          let writes = λ (b : Block). has_byte a b && b.writable in
+          by_test (any writes memory)
+            (λ present.
+              let (id, b, found, here) = any_found writes memory present in
+              let not_img =
+                (placed id b found).not_image (grind_qf only here) a (grind_qf only here) in
+              absurd (cc only (outside, not_img)))
+            λ missing. rw (off, missing);
+      cache_is_apart = λ a present. absurd (cc only (present, mapped.pages.no_cache a));
+      has_statics = λ id b item found. (placed id b found).address item;
+      are_disjoint = λ i j a both.
+          mapped.apart i j a (grind_qf only (both, block_cases memory i))
+            (grind_qf only (both, block_cases memory j));
+      owns_stack = λ id b a found. (placed id b found).owned a;
+    }
+
+  pub covers : (processor : Processor) (now : State processor)
+      → Mapped now.memory now.touched
+      → Covers perms (plain_rights processor setting now)
+  covers processor now mapped address size =
+      (λ allowed.
+          let check = λ (i : ℕ).
+            is_readable setting now.memory now.touched (address + i)
+            || in_cache setting.image (address + i)
+              && (RattleFunction.Simulation.the_cache processor setting).is_fixed now.tables
+                  (address + i) in
+          let each = of_all_below size check allowed in
+          all_below_of_forall size (λ i. (perms (address + i)).readable)
+            λ i inside.
+              readable mapped (address + i)
+                (grind_qf only (each i inside, mapped.pages.no_cache (address + i))),
+        λ allowed.
+          let each =
+            of_all_below size (λ i. is_writable setting now.memory now.touched (address + i))
+              allowed in
+          all_below_of_forall size (λ i. (perms (address + i)).writable)
+            λ i inside. writable mapped (address + i) (each i inside),
+        λ never. absurd (grind_qf only never))
+
+  pub forbids_image : (processor : Processor) (now : State processor)
+      → Mapped now.memory now.touched
+      → (a n : ℕ) → setting.image.bytes a ≡ some n
+      → may_write_at (plain_rights processor setting now) a ≡ false
+  forbids_image _ now mapped a _ present =
+      let outside : is_outside_mir setting a ≡ true = rw present in
+      let off_stack : in_range setting.stack a ≡ false = (mapped.pages.image a outside).2 in
+      let no_write : is_writable setting now.memory now.touched a ≡ false =
+        by_test (is_writable setting now.memory now.touched a)
+          (λ yes.
+            let bounds = (real_byte mapped a (grind_qf only (yes, off_stack))).0 in
+            absurd (
+              cc only (outside,
+                (mapped.writes a (omega only bounds) (grind_qf only (yes, off_stack))).1)))
+          λ no. no in
+      grind_qf only no_write
+
+  mod _ {memory : Memory} {touched : List Access} (mapped : Mapped memory touched) where
+    -- A remembered write grants a later machine store. An access in
+    -- the shadow can never grant a write at a real address.
+    remember : (p : Pointer) (n : ℕ) (write : Bool)
+        → (write ≡ true
+            → (a : ℕ) → a < 2 ^ 47
+            → in_range (range p.address n) a ≡ true
+            → ((perms a).writable ≡ true) × (is_outside_mir setting a ≡ false))
+        → Writes setting perms (touched_after (access_at p n write false) touched)
+    remember p n write justified a low allowed =
+        by_option (block_id p) (λ missing. mapped.writes a low (rw missing at allowed))
+          λ id found.
+            let here = rw found at allowed in
+            by_test (write && in_range (range p.address n) a)
+              (λ new. justified (grind_qf only new) a low (grind_qf only new))
+              λ old. mapped.writes a low (grind_qf only (here, old))
+
+    stack_write : (p : Pointer) (n : ℕ)
+        → lies_on setting.stack (range p.address n) ≡ true
+        → Writes setting perms (touched_after (access_at p n true false) touched)
+    stack_write p n on_stack = remember p n true λ _ a low here.
+        let in_stack : in_range setting.stack a ≡ true = grind_qf only (on_stack, low, here) in
+        ((mapped.pages.stack a in_stack).2,
+          by_test (is_outside_mir setting a)
+            (λ img. absurd (cc only ((mapped.pages.image a img).2, in_stack))) λ not_img. not_img)
+
+    abbrev Updated : Memory → Option Access → Type 0
+    Updated after access =
+        ((id : ℕ) → Placed (block_at after id))
+        × Writes setting perms (touched_after access touched)
+
+    replacing : {id : ℕ} {after : Memory} {new : Block}
+        → Replaces memory id new after
+        → Placed new
+        → (other : ℕ) → Placed (block_at after other)
+    replacing change valid = replaced_each change (λ _ b. Placed b) valid λ i _. mapped.blocks i
+
+    exposed : (id : Option ℕ)
+        → ((i : ℕ) → id ≡ some i → block_is is_real memory i ≡ true)
+        → (other : ℕ) → Placed (block_at (mark_exposed id memory) other)
+    exposed none _ = mapped.blocks
+    exposed (some id) shared = elim (block_cases memory id) [
+      | inr (missing, _, _) ↦ rw missing mapped.blocks
+      | inl (found, valid) ↦
+          let old = mapped.blocks id in
+          rw found (
+            replacing (set_replaces memory id _ valid) (record {
+              access = old.access;
+              not_image = old.not_image;
+              address = old.address;
+              owned = old.owned;
+              exposed_real = λ _. sym (block_is_at is_real memory id refl) ∙ shared id refl;
+            }))
+    ]
+
+    stored : (p : Pointer) (n align : ℕ) (value : Bytes) (after : Memory)
+        → MayFollow setting memory p
+        → store_bytes memory p n align value ≡ done after
+        → Updated after (access_at p n true false)
+    stored p n align value after follows went =
+        by_test (eqb n 0)
+          (λ empty.
+            let same : after ≡ memory = grind_qf only (went, empty) in
+            (rw same mapped.blocks,
+              remember p n true λ _ _ _ here. absurd (grind_qf only (empty, here))))
+          λ positive. elim (access_cases memory p n) [
+            | inr bad ↦ absurd (grind_qf only (bad, went, positive))
+            | inl (id, has, spans) ↦
+                let (found, index) = access_is memory p n id has spans in
+                let b = block_at memory id in
+                let old = mapped.blocks id in
+                let new = record b { contents = overwrite (range p.address n) value b.contents } in
+                let same : after ≡ set memory id new = grind_qf only (went, found, positive) in
+                let can_write : b.writable ≡ true = grind_qf only (went, found, positive) in
+                let visible =
+                  sym (block_is_at (is_visible setting) memory id refl) ∙ follows id has in
+                (rw same (
+                    replacing (set_replaces memory id new index) (record {
+                      access = old.access;
+                      not_image = old.not_image;
+                      address = old.address;
+                      owned = old.owned;
+                      exposed_real = old.exposed_real;
+                    })),
+                  remember p n true λ _ a low inside.
+                    let here = spans_has memory p n id spans a inside in
+                    by_test (is_real b)
+                      (λ real. ((old.access a (grind_qf only (real, here))).2 can_write,
+                        old.not_image can_write a (grind_qf only (real, here))))
+                      λ hidden.
+                        let in_stack : in_range setting.stack a ≡ true =
+                          grind_qf only (here, low, hidden, visible) in
+                        ((mapped.pages.stack a in_stack).2,
+                          by_test (is_outside_mir setting a)
+                            (λ img. absurd (cc only ((mapped.pages.image a img).2, in_stack)))
+                            λ not_img. not_img))
+          ]
+
+    updated : (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (after : Memory)
+        → IsLocal setting memory o choice
+        → perform_memory x86_64 o choice memory ≡ done (answer, after)
+        → Updated after (plain_access o answer)
+    updated (load p n align) _ answer after _ went =
+        let (_, _, same) =
+          mapped_done (load_bytes memory p n align) (λ out. (out, memory)) (answer, after) went in
+        let eq : after ≡ memory = grind_qf only same in
+        (rw eq mapped.blocks, remember p n false λ never. absurd (cc only never))
+    updated (store p n align value) _ answer after follows went =
+        let (out, result, same) =
+          mapped_done (store_bytes memory p n align value) (λ m. (tt, m)) (answer, after) went in
+        stored p n align value after follows (grind_qf only (result, same))
+    updated (allocate_stack n align) addr answer after lies went =
+        let new = new_block stack (range addr n) λ _. uninit in
+        let same : after ≡ memory ++ [ new ] = grind_qf only went in
+        let ready : Placed new = record {
+          access = λ a here.
+              let (fits, read, write) = mapped.pages.stack a (grind_qf only (lies, here)) in
+              (fits, read, λ _. write);
+          exposed_real = λ never. absurd (cc only never);
+          not_image = λ _ a here.
+              let in_stack : in_range setting.stack a ≡ true = grind_qf only (lies, here) in
+              by_test (is_outside_mir setting a)
+                (λ img. absurd (cc only ((mapped.pages.image a img).2, in_stack)))
+                λ not_img. not_img;
+          address = λ _ never. absurd (cc only never);
+          owned = λ _ _ _. grind_qf only lies;
+        } in
+        (rw same (replacing (append_replaces memory new) ready),
+          stack_write answer n (grind_qf only (lies, went)))
+    updated (free_stack p n) _ answer after (_, lies) went =
+        let (out, result, same) =
+          mapped_done (deallocate memory p n is_stack) (λ m. (tt, m)) (answer, after) went in
+        let (id, b, here, change) = free_kills memory p n out result in
+        let index : id < length memory = grind_qf only (block_cases memory id, here.1) in
+        let eq : after ≡ set memory id (record b { live = false }) = grind_qf only (same, change) in
+        (rw eq (
+            replacing (set_replaces memory id _ index) (record {
+              access = λ _ never. absurd (grind_qf only never);
+              not_image = λ _ _ never. absurd (grind_qf only never);
+              address = (placed mapped id b here.1).address;
+              exposed_real = (placed mapped id b here.1).exposed_real;
+              owned = λ _ never. absurd (grind_qf only never);
+            })),
+          stack_write p n lies)
+    updated (expose p) _ _ after shared went =
+        let same : after ≡ mark_exposed (block_id p) memory = grind_qf only went in
+        (rw same (exposed (block_id p) shared), mapped.writes)
+    updated (find_static id) _ _ after _ went =
+        let same : after ≡ memory = grind_qf only went in (rw same mapped.blocks, mapped.writes)
+    updated _ _ _ _ never _ = absurd never
+
+    pub after_local :
+        (o : MemoryOp) (choice : MemoryChoice o) (answer : MemoryAnswer o) (after : Memory)
+        → IsLocal setting memory o choice
+        → perform_memory x86_64 o choice memory ≡ done (answer, after)
+        → Mapped after (touched_after (plain_access o answer) touched)
+    after_local o choice answer after local went =
+        let (blocks, writes) = updated o choice answer after local went in
+        record {
+          pages = mapped.pages;
+          blocks = blocks;
+          apart = stays_disjoint x86_64 o choice memory after answer went mapped.apart;
+          writes = writes;
+        }

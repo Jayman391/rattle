@@ -15,7 +15,7 @@ from RattleDenotation.Expressions use Locals, read
 from RattleFunction.Agreement use IsWellFormed
 use RattleFunction.Frames as Stack
 from RattleFunction.Proofs.Blocks use by_test
-from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Options use only_if, traverse
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Operand, constant, copy
 from RattleLanguage.Value use Value
@@ -25,7 +25,7 @@ from RattleMini.Commands use command_code
 from RattleMini.Objects use object, size
 from RattleMini.Operands use write
 from RattleMini.Statements.Calls use
-    Laid, Passed, a_number, address_at, as_word, is_word, lay, word_at
+    Laid, Passed, a_number, address_at, as_word, is_word, lay, lay_one, word_at
 from RattleMini.Words use below, ◌⨾◌
 from RattleMiniProof.Activation.Assigning use View
 from RattleMiniProof.Activation.Changes use
@@ -50,11 +50,7 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some, some-injective
 from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
 
-by_option : {A B : Type 0} (it : Option A) → (it ≡ none → B) → ((a : A) → it ≡ some a → B) → B
-by_option none if_none _ = if_none refl
-by_option (some a) _ if_some = if_some a refl
-
-fails : {A : Type 0} (test : Bool) (it : A) → only_if test it ≡ none → test ≡ false
+pub fails : {A : Type 0} (test : Bool) (it : A) → only_if test it ≡ none → test ≡ false
 fails true _ never = absurd (cc only never)
 fails false _ _ = refl
 
@@ -143,35 +139,6 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
     passed :
         ArePassed this scope h.memory (after (the_frame this) laid.command bytes) values laid.passed
 
-  abbrev laid_by : Operand → (rest : List Operand) (top : ℕ) → Option Passed → Option Laid
-  laid_by _ rest top (some it) =
-      bind (lay this.context this.plan this.host.places rest top)
-        λ later. some (record later { passed = it ∷ later.passed })
-  laid_by (copy local) rest top none = bind (this.plan.home local) λ home.
-      bind (lay this.context this.plan this.host.places rest top)
-        λ later. some (record later { passed = address_at home.depth ∷ later.passed })
-  laid_by (constant ty bits) rest top none = bind (concrete this.context ty) λ own.
-      bind (size this.context.declarations own) λ bytes.
-        bind (only_if (leb (top + padded bytes) this.plan.limit) (top + padded bytes)) λ depth.
-          bind
-            (write this.context this.plan this.host.places (constant ty bits)
-              (object (below depth) own))
-            λ writes. bind (lay this.context this.plan this.host.places rest depth) λ later.
-              some (record {
-                command = writes ⨾ later.command;
-                passed = address_at depth ∷ later.passed;
-              })
-
-  unfolds : (first : Operand) (rest : List Operand) (top : ℕ)
-      → lay this.context this.plan this.host.places (first ∷ rest) top
-        ≡ laid_by first rest top (as_word this.context this.plan first)
-  unfolding lay
-  unfolds (copy local) rest top =
-      by_option (as_word this.context this.plan (copy local)) (λ same. rw same) λ _ same. rw same
-  unfolds (constant ty bits) rest top =
-      by_option (as_word this.context this.plan (constant ty bits)) (λ same. rw same)
-        λ _ same. rw same
-
   lays : (operands : List Operand) (top : ℕ) (laid : Laid) (values : List Value) (bytes : ℕ → ℕ)
       → lay this.context this.plan this.host.places operands top ≡ some laid
       → scope.top ≤ top
@@ -196,7 +163,7 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
           (λ (it : List Value). some (value ∷ it)) later in
       subst (λ it. IsLaid laid it top bytes) (some-injective (value ∷ others) values is_all)
         (by_kind (lays rest) first value others is_read others_read
-          (as_word this.context this.plan first) refl (sym (unfolds first rest top) ∙ found))
+          (as_word this.context this.plan first) refl found)
     where
       with_first : (it : Passed) (value : Value) (others : List Value) (later : Laid)
           → IsLaid later others top bytes
@@ -225,7 +192,10 @@ mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals 
           → read this.context locals a ≡ some value
           → traverse (read this.context locals) rest ≡ some others
           → (word : Option Passed) → as_word this.context this.plan a ≡ word
-          → laid_by a rest top word ≡ some laid
+          → lay_one this.context this.plan this.host.places a
+              (lay this.context this.plan this.host.places rest)
+              top word
+            ≡ some laid
           → IsLaid laid (value ∷ others) top bytes
       by_kind again a value others is_read others_read (some it) is_it made =
           let (later, is_later, same) = bind_found _ _ made in

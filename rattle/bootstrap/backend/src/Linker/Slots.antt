@@ -69,6 +69,14 @@ abbrev pub has_place : ℕ → Option ℕ → Bool
 has_place n (some m) = eqb m n
 has_place _ none = false
 
+-- The two object formats share the same slot checks. ELF applies code relocations
+-- here, while the Mach-O backend emits instructions at their final offsets.
+pub record SlotLayout : Type 0 where
+  pub page_size : ℕ
+  pub start : Section → ℕ
+  pub offset : Symbol → ℕ
+  pub bytes : (start : ℕ) → Contents → List ℕ
+
 mod _ (hints : Hints) where
   abbrev pub file_bytes : (start : ℕ) → Contents → List ℕ
   file_bytes start (Code code) = relocate (offset_of hints) start code.relocations code.bytes
@@ -76,49 +84,22 @@ mod _ (hints : Hints) where
   file_bytes _ (Variable value) = value.bytes
   file_bytes _ _ = []
 
-  abbrev pub pointers_in : Definition → List ℕ
-  pointers_in it =
-      flat_map
-        (λ (pointer : Pointer).
-          flat_map (to_le_bytes w64) [ offset_of hints (symbol_of it) + pointer.offset, 8,
-            offset_of hints pointer.target + pointer.addend ])
-        (pointers_of it.contents)
+  abbrev pub elf : SlotLayout
+  elf = record {
+    page_size = 4096;
+    start = start_of hints.sizes;
+    offset = offset_of hints;
+    bytes = file_bytes;
+  }
 
-  abbrev pub is_in_slot : (cursor next start size align : ℕ) → Bool
-  is_in_slot cursor next start size align =
-      leb cursor start
-      && (leb (start + size) next
-          && (ltb start next
-              && (ltb 0 align
-                  && (eqb (2 ^ 63 % align) 0
-                      && (leb align 4096 && (eqb (start % align) 0 && eqb (start % 16) 0))))))
-
-  abbrev pub suits_section : Section → (start size align : ℕ) → Bool
-  suits_section ThreadLocals start size align =
-      eqb (slot_for size align) (needed size align)
-      && eqb ((start - start_of hints.sizes ThreadLocals) % align) 0
-  suits_section _ _ _ _ = true
+  abbrev pub is_pointer : (size : ℕ) → Pointer → Bool
+  is_pointer size own =
+      leb (own.offset + 8) size && (ltb own.addend (2 ^ 32) && is_defined hints own.target)
 
   abbrev pub has_targets : (size : ℕ) → Contents → Bool
   has_targets size contents =
       all (λ (it : Relocation Symbol). is_defined hints it.target) (relocations_of contents)
-      && all
-          (λ (it : Pointer).
-            leb (it.offset + 8) size && (ltb it.addend (2 ^ 32) && is_defined hints it.target))
-          (pointers_of contents)
-
-  unfoldable pub is_fine : Section → (cursor size : ℕ) → Entry → Definition → Bool
-  is_fine section cursor size at it =
-      let align = align_of it.contents in
-      has_place at.offset (places hints at.item)
-      && (eqb (offset_of hints (symbol_of it)) at.offset
-          && (same_section section (section_of it.contents)
-              && (is_in_slot cursor (cursor + slot_for size align) at.offset size align
-                  && (suits_section section at.offset size align
-                      && (suits (symbol_of it) it.contents
-                          && ((not (is_code it.contents) || ltb 0 size)
-                              && (eqb (length it.declaration.name) 0
-                                  && has_targets size it.contents)))))))
+      && all (is_pointer size) (pointers_of contents)
 
   mod _ (runtime : Unit {0} → List Definition)
       (define : Item → (offset : ℕ) → Option Contents) where
@@ -130,17 +111,58 @@ mod _ (hints : Hints) where
             λ contents. some (named (symbol_at at.item at.offset) contents)
     ]
 
+mod _ (layout : SlotLayout) where
+  abbrev pub pointers_in : Definition → List ℕ
+  pointers_in it =
+      flat_map
+        (λ (pointer : Pointer).
+          flat_map (to_le_bytes w64) [ layout.offset (symbol_of it) + pointer.offset, 8,
+            layout.offset pointer.target + pointer.addend ])
+        (pointers_of it.contents)
+
+  abbrev pub is_in_slot : (cursor next start size align : ℕ) → Bool
+  is_in_slot cursor next start size align =
+      leb cursor start
+      && (leb (start + size) next
+          && (ltb start next
+              && (ltb 0 align
+                  && (eqb (2 ^ 63 % align) 0
+                      && (leb align layout.page_size
+                          && (eqb (start % align) 0 && eqb (start % 16) 0))))))
+
+  abbrev pub suits_section : Section → (start size align : ℕ) → Bool
+  suits_section ThreadLocals start size align =
+      eqb (slot_for size align) (needed size align)
+      && eqb ((start - layout.start ThreadLocals) % align) 0
+  suits_section _ _ _ _ = true
+
+mod _ (hints : Hints) (layout : SlotLayout) where
+  unfoldable pub is_fine : Section → (cursor size : ℕ) → Entry → Definition → Bool
+  is_fine section cursor size at it =
+      let align = align_of it.contents in
+      has_place at.offset (places hints at.item)
+      && (eqb (layout.offset (symbol_of it)) at.offset
+          && (same_section section (section_of it.contents)
+              && (is_in_slot layout cursor (cursor + slot_for size align) at.offset size align
+                  && (suits_section layout section at.offset size align
+                      && (suits (symbol_of it) it.contents
+                          && ((not (is_code it.contents) || ltb 0 size)
+                              && (eqb (length it.declaration.name) 0
+                                  && has_targets hints size it.contents)))))))
+
+  mod _ (runtime : Unit {0} → List Definition)
+      (define : Item → (offset : ℕ) → Option Contents) where
     unfoldable pub pointer_list : List Entry → Option (List ℕ)
     pointer_list [] = some []
     pointer_list (first ∷ rest) =
-        bind (definition_at first)
-          λ it. bind (pointer_list rest) λ later. some (pointers_in it ++ later)
+        bind (definition_at hints runtime define first)
+          λ it. bind (pointer_list rest) λ later. some (pointers_in layout it ++ later)
 
     abbrev pub with_slot :
         Section → (cursor next start size : ℕ) → Contents → (later : List ℕ) → Option (List ℕ)
     with_slot section cursor next start size contents later = elim (is_in_file section) [
       | true ↦
-          let bytes = file_bytes start contents in
+          let bytes = layout.bytes start contents in
           elim (eqb (length bytes) size) [
             | true ↦ some (
                 replicate (start - cursor) 0
@@ -152,7 +174,7 @@ mod _ (hints : Hints) where
 
     unfoldable pub lay : Section → (end cursor : ℕ) → List Entry → Option (List ℕ)
     lay _ end cursor [] = elim (eqb cursor end) [ true ↦ some [] | false ↦ none ]
-    lay section end cursor (first ∷ rest) = bind (definition_at first) λ it.
+    lay section end cursor (first ∷ rest) = bind (definition_at hints runtime define first) λ it.
         let size = size_of it.contents in
         let next = cursor + slot_for size (align_of it.contents) in
         elim (is_fine section cursor size first it) [

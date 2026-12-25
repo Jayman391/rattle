@@ -23,7 +23,7 @@ from RattleLemmas.Quantifiers use All, AllPairs
 from RattleLemmas.Widths use w64
 from RattleMini.Item use Item
 from RattleMini.Linker.Directory use Entry, Hints, end_of_image, offset_of, start_of
-from RattleMini.Linker.Slots use file_bytes, is_in_file, pointers_in, slot_for
+from RattleMini.Linker.Slots use SlotLayout, elf, is_in_file, pointers_in, slot_for
 from RattleMiniProof.Link.Claim use definition_for
 from RattleMiniProof.Link.Entries use all_entries, entries_in
 from RattleMiniProof.Link.Pieces use pointers_at
@@ -100,65 +100,82 @@ each_is_long f each (x ∷ xs) =
 
 mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
     (define : Item → (offset : ℕ) → Option Contents) where
-  pub record IsLaid (body : List ℕ) (at : Entry) : Type 0 where
-    pub section : Section
-    pub has_items : HasItems section
-    pub is_fine : IsFine hints runtime define section at
-    pub is_within :
-        IsWithin hints runtime define
-          (start_of hints.sizes section)
-          (start_of hints.sizes section + size_in hints section)
-          at
-    pub is_written :
-        let own = file_bytes hints at.offset (contents_at hints runtime define at) in
-        is_in_file section ≡ true
-        → HasAt body (at.offset - 4096) own × (length own ≡ size_at hints runtime define at)
+  mod _ (layout : SlotLayout) (prefix : ℕ) where
+    pub record IsLaid (body : List ℕ) (at : Entry) : Type 0 where
+      pub section : Section
+      pub has_items : HasItems section
+      pub is_fine : IsFine hints runtime define layout section at
+      pub is_within :
+          IsWithin hints runtime define
+            (layout.start section)
+            (layout.start section + size_in hints section)
+            at
+      pub is_written :
+          let own = layout.bytes at.offset (contents_at hints runtime define at) in
+          is_in_file section ≡ true
+          → HasAt body (at.offset - prefix) own × (length own ≡ size_at hints runtime define at)
+
+    pub laid_in : (section : Section) {body bytes : List ℕ}
+        → HasItems section
+        → Fills hints runtime define layout section (size_in hints section) bytes
+        → (is_in_file section ≡ true
+            → HasAt body (layout.start section - prefix) bytes × (prefix ≤ layout.start section))
+        → All (IsLaid body) (entries_in hints section)
+    laid_in section has_items run has k d inside = record {
+      section = section;
+      has_items = has_items;
+      is_fine = run.are_fine k d inside;
+      is_within = run.in_order.within k d inside;
+      is_written = λ is_in.
+          let own = (run.in_file is_in).1 k d inside in
+          (HasAt-move (HasAt-trans (has is_in).0 own.0)
+              (omega only ((has is_in).1, run.in_order.within k d inside)),
+            own.1);
+    }
+
+    pub laid_sections : {body : List ℕ}
+        → All (IsLaid body) (entries_in hints Rodata)
+        → All (IsLaid body) (entries_in hints Text)
+        → All (IsLaid body) (entries_in hints Data)
+        → Fills hints runtime define layout Bss hints.sizes.bss []
+        → Fills hints runtime define layout ThreadLocals hints.sizes.locals []
+        → All (IsLaid body) (all_entries hints)
+    laid_sections {body} ro text vars bss locals =
+        let both = All-append (IsLaid body) in
+        both (entries_in hints Rodata) _ ro (
+          both (entries_in hints Text) _ text (
+            both (entries_in hints Data) _ vars (
+              both (entries_in hints Bss) (entries_in hints ThreadLocals)
+                (laid_in Bss tt bss λ never. absurd (cc only never))
+                (laid_in ThreadLocals tt locals λ never. absurd (cc only never)))))
 
   ends_inside : (section : Section)
       → start_of hints.sizes section + size_in hints section ≤ end_of_image hints.sizes
   ends_inside _ = grind_qf
 
-  pub is_below_end :
-      {body : List ℕ} {at : Entry} → IsLaid body at → at.offset < end_of_image hints.sizes
+  pub is_below_end : {body : List ℕ} {at : Entry}
+      → IsLaid (elf hints) 4096 body at
+      → at.offset < end_of_image hints.sizes
   is_below_end laid = omega only (laid.is_within, ends_inside laid.section)
 
   abbrev pub definitions : List Definition
   definitions = map (definition_for hints runtime define) (all_entries hints)
 
-  laid_in : (section : Section) {body bytes : List ℕ}
-      → HasItems section
-      → Fills hints runtime define section (size_in hints section) bytes
-      → (is_in_file section ≡ true
-          → HasAt body (start_of hints.sizes section - 4096) bytes
-            × (4096 ≤ start_of hints.sizes section))
-      → All (IsLaid body) (entries_in hints section)
-  laid_in section has_items run has k d inside = record {
-    section = section;
-    has_items = has_items;
-    is_fine = run.are_fine k d inside;
-    is_within = run.in_order.within k d inside;
-    is_written = λ is_in.
-        let own = (run.in_file is_in).1 k d inside in
-        (HasAt-move (HasAt-trans (has is_in).0 own.0)
-            (omega only ((has is_in).1, run.in_order.within k d inside)),
-          own.1);
-  }
-
   has_no_pointers : (section : Section) (entries : List Entry)
       → section ≢ Data
-      → All (IsFine hints runtime define section) entries
-      → flat_map (pointers_at hints runtime define) entries ≡ []
+      → All (IsFine hints runtime define (elf hints) section) entries
+      → flat_map (pointers_at hints runtime define (elf hints)) entries ≡ []
   has_no_pointers _ [] _ _ = refl
   has_no_pointers section (at ∷ rest) differs each =
-      let fine = All-head (IsFine hints runtime define section) at rest each in
+      let fine = All-head (IsFine hints runtime define (elf hints) section) at rest each in
       rw
         (only_data_points (contents_at hints runtime define at)
           λ same. differs (fine.in_section ∙ same))
         (has_no_pointers section rest differs
-          (All-tail (IsFine hints runtime define section) at rest each))
+          (All-tail (IsFine hints runtime define (elf hints) section) at rest each))
 
-  entries_size :
-      (it : Definition) → length (pointers_in hints it) ≡ 24 * length (pointers_of it.contents)
+  entries_size : (it : Definition)
+      → length (pointers_in (elf hints) it) ≡ 24 * length (pointers_of it.contents)
   entries_size it =
       each_is_long
         (λ (pointer : Pointer).
@@ -186,7 +203,7 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
 
   has_no_locals : (section : Section) (entries : List Entry)
       → section ≢ ThreadLocals
-      → All (IsFine hints runtime define section) entries
+      → All (IsFine hints runtime define (elf hints) section) entries
       → sum_by local_room entries ≡ 0
   has_no_locals section entries differs each =
       omega only
@@ -201,17 +218,13 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
       zeros (x ∷ xs) = omega only (zeros xs, sum_by-cons (λ (_ : Entry). 0) x xs)
 
   mod _ {bytes : List ℕ} (it : HasSections hints runtime define bytes) where
-    pub are_laid : All (IsLaid it.body) (all_entries hints)
+    pub are_laid : All (IsLaid (elf hints) 4096 it.body) (all_entries hints)
     are_laid =
-        let both = All-append (IsLaid it.body) in
-        both (entries_in hints Rodata) _
-          (laid_in Rodata tt it.is_rodata.0 λ _. (it.is_rodata.1, omega))
-          (both (entries_in hints Text) _ (laid_in Text tt it.is_text.0 λ _. (it.is_text.1, omega))
-            (both (entries_in hints Data) _
-              (laid_in Data tt it.are_variables.0 λ _. (it.are_variables.1, omega))
-              (both (entries_in hints Bss) (entries_in hints ThreadLocals)
-                (laid_in Bss tt it.bss λ never. absurd (cc only never))
-                (laid_in ThreadLocals tt it.locals λ never. absurd (cc only never)))))
+        laid_sections (elf hints) 4096
+          (laid_in (elf hints) 4096 Rodata tt it.is_rodata.0 λ _. (it.is_rodata.1, omega))
+          (laid_in (elf hints) 4096 Text tt it.is_text.0 λ _. (it.is_text.1, omega))
+          (laid_in (elf hints) 4096 Data tt it.are_variables.0 λ _. (it.are_variables.1, omega))
+          it.bss it.locals
 
     pub ascend : AllPairs (Precedes hints runtime define) (all_entries hints)
     ascend =
@@ -224,8 +237,8 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
           omega).ascend
 
     pub pointers_are_in_data :
-        flat_map (pointers_at hints runtime define) (all_entries hints)
-        ≡ flat_map (pointers_at hints runtime define) (entries_in hints Data)
+        flat_map (pointers_at hints runtime define (elf hints)) (all_entries hints)
+        ≡ flat_map (pointers_at hints runtime define (elf hints)) (entries_in hints Data)
     pointers_are_in_data =
         rw (flat_map-append, flat_map-append, flat_map-append, flat_map-append,
             has_no_pointers Rodata _ (λ never. cc only never) it.is_rodata.0.are_fine,
@@ -247,11 +260,11 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
     pub footprints_fit : sum_by (λ d. footprint d.contents) definitions ≤ end_of_image hints.sizes
     unfolding slot_for
     footprints_fit =
-        let pointed = λ (at : Entry). length (pointers_at hints runtime define at) in
+        let pointed = λ (at : Entry). length (pointers_at hints runtime define (elf hints) at) in
         omega only (slots_fit, it.has_pointers.1, ap length pointers_are_in_data,
           sum_of_map (λ (d : Definition). footprint d.contents)
             (definition_for hints runtime define) (all_entries hints),
-          length_of_flat_map (pointers_at hints runtime define) (all_entries hints),
+          length_of_flat_map (pointers_at hints runtime define (elf hints)) (all_entries hints),
           sum_of_sums (slot_at hints runtime define) pointed (all_entries hints),
           sum_is_less (λ at. footprint (contents_at hints runtime define at))
             (λ at. slot_at hints runtime define at + pointed at) (all_entries hints)

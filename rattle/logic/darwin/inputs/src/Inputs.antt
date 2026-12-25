@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A Darwin program's arguments and environment, given as three read-only statics matching
+-- `RattleLinuxInputs` so `std::env` shares the same MIR input layout on `apple_arm64`.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌^◌
+from RattleGuarantees.Verified use Loader
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Constant, Constants, Static, StaticId, Ty, aggregate_constant, next_constant, no_constants,
+    scalar_constant, static_constant, u8
+from native.Bool use ltb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, map, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Inputs : Type 0 where
+  pub arguments : List (List ℕ)
+  pub environment : List (List ℕ)
+
+abbrev pub is_string : List ℕ → Bool
+is_string = all λ byte. ltb 0 byte && ltb byte 256
+
+abbrev pub terminated : List (List ℕ) → List ℕ
+terminated [] = []
+terminated (string ∷ rest) = string ++ 0 ∷ terminated rest
+
+abbrev pub input_bytes : Inputs → List ℕ
+input_bytes inputs = terminated inputs.arguments ++ terminated inputs.environment
+
+-- Darwin limits ARG_MAX to 1 MiB by default; keeping the `< 2^31` bound ensures slice lengths fit.
+abbrev pub are_possible : Inputs → Bool
+are_possible inputs =
+    all is_string (inputs.arguments ++ inputs.environment)
+    && ltb (length (input_bytes inputs)) (2 ^ 31)
+
+abbrev pub is_byte : ℕ → Bool
+is_byte n = ltb n 256
+
+with_string : (rest after string : List ℕ)
+    → is_string string ≡ true
+    → all is_byte (rest ++ after) ≡ true
+    → all is_byte ((string ++ 0 ∷ rest) ++ after) ≡ true
+with_string _ _ [] _ later = later
+with_string rest after (first ∷ string) each later =
+    let is_one : is_byte first ≡ true = grind_qf only each in
+    λ i. is_one i && with_string rest after string (grind_qf only each) later i
+
+with_strings : (others : List (List ℕ)) (after : List ℕ) (strings : List (List ℕ))
+    → all is_string (strings ++ others) ≡ true
+    → (all is_string others ≡ true → all is_byte after ≡ true)
+    → all is_byte (terminated strings ++ after) ≡ true
+with_strings _ _ [] each later = later each
+with_strings others after (first ∷ rest) each later =
+    with_string (terminated rest) after first (grind_qf only each)
+      (with_strings others after rest (grind_qf only each) later)
+
+pub are_bytes : (inputs : Inputs)
+    → all is_string (inputs.arguments ++ inputs.environment) ≡ true
+    → all is_byte (input_bytes inputs) ≡ true
+are_bytes inputs are_strings =
+    with_strings inputs.environment (terminated inputs.environment) inputs.arguments are_strings
+      λ each.
+        rw (append-nil (terminated inputs.environment)) at (
+          with_strings [] [] inputs.environment (rw (append-nil inputs.environment) each) λ _. refl)
+
+abbrev pub input_bytes_id : StaticId
+input_bytes_id = 2000
+
+abbrev pub input_bounds_id : StaticId
+input_bounds_id = 2001
+
+abbrev pub input_pointers_id : StaticId
+input_pointers_id = 2002
+
+abbrev pub constants_of : List Constant → Constants
+constants_of [] = no_constants
+constants_of (first ∷ rest) = next_constant first (constants_of rest)
+
+abbrev pub read_only_array : StaticId → (element : Ty) → List Constant → Static
+read_only_array id element constants =
+    let type = Ty.array element (length constants) in
+    let initial = aggregate_constant type 0 (constants_of constants) in
+    record { id = id; terms = []; type = type; initial = initial; writable = false }
+
+-- argv and envp have a null entry even when empty.
+abbrev pub pointer_vector :
+    {A : Type 0} (at : ℕ → A) (null : A) (offset : ℕ) → List (List ℕ) → List A
+pointer_vector _ null _ [] = [ null ]
+pointer_vector at null offset (string ∷ rest) =
+    at offset ∷ pointer_vector at null (offset + length string + 1) rest
+
+abbrev pub pointers_to : (offset : ℕ) → List (List ℕ) → List Constant
+pointers_to = pointer_vector (static_constant input_bytes_id) (scalar_constant Ty.raw_pointer 0)
+
+abbrev pub input_statics : Inputs → List Static
+input_statics inputs =
+    let bytes = input_bytes inputs in
+    let middle = length (terminated inputs.arguments) in
+    let argv = pointers_to 0 inputs.arguments in
+    let pointers = argv ++ pointers_to middle inputs.environment in
+    [ read_only_array input_bytes_id (Ty.int u8) (map (scalar_constant (Ty.int u8)) bytes),
+      read_only_array input_pointers_id Ty.raw_pointer pointers,
+      read_only_array input_bounds_id Ty.non_null (
+        map (static_constant input_bytes_id) [ 0, middle, length bytes ]
+        ++ map (static_constant input_pointers_id) [ 0, 8 * length argv, 8 * length pointers ]) ]
+
+abbrev pub darwin_loader : Loader Inputs
+darwin_loader = record {
+  may_give = are_possible;
+  statics = input_statics;
+  exports = [ input_bounds_id ];
+}

@@ -1,0 +1,67 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Byte-stream loops: write `x2` bytes at `x3`, reading from `x4` or filling with low byte of `x0`.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8, Width
+from Rattle.assembler.specs.Machine use byte_count
+from RattleArm64.Syntax use add_sub_imm
+from RattleArm64.Words use Condition
+from RattleMini.Streams use Way, down, fill, up
+from RattleMiniArm64.Code use
+    Code, emit, jump_back, jump_if, jump_if_size, jump_size, lea_above, lea_below, load_at,
+    load_below, size_of, store_at, store_below, ◌++◌
+from std.Bool use false
+
+abbrev pub r_dst : ℕ
+r_dst = 3
+
+abbrev pub r_src : ℕ
+r_src = 4
+
+abbrev pub r_len : ℕ
+r_len = 2
+
+abbrev pub r_val : ℕ
+r_val = 0
+
+abbrev pub count_down : (bytes : ℕ) → Code
+count_down bytes = lea_below r_len bytes r_len
+
+abbrev pub turn : Way → Width → Code
+turn up w =
+    load_at w false r_src 0 r_val
+    ++ store_at w r_dst 0 r_val
+    ++ lea_above r_src (byte_count w) r_src
+    ++ lea_above r_dst (byte_count w) r_dst
+    ++ count_down (byte_count w)
+turn down w =
+    load_below w r_src (byte_count w) r_val
+    ++ store_below w r_dst (byte_count w) r_val
+    ++ lea_below r_src (byte_count w) r_src
+    ++ lea_below r_dst (byte_count w) r_dst
+    ++ count_down (byte_count w)
+turn fill w =
+    store_at w r_dst 0 r_val ++ lea_above r_dst (byte_count w) r_dst ++ count_down (byte_count w)
+
+abbrev pub while_fits : Way → Width → Code
+while_fits way w =
+    let test = emit (add_sub_imm 1 1 1 0 (byte_count w) r_len 31) in
+    let body = turn way w in
+    test
+    ++ jump_if Condition.cc (size_of body + jump_size)
+    ++ body
+    ++ jump_back (size_of test + jump_if_size + size_of body + jump_size)
+
+unfoldable pub bytes_up : Code
+bytes_up = while_fits up Bits8
+
+unfoldable pub all_up : Code
+all_up = while_fits up Bits64 ++ bytes_up
+
+unfoldable pub all_down : Code
+all_down = while_fits down Bits64 ++ while_fits down Bits8
+
+unfoldable pub all_filled : Code
+all_filled = while_fits fill Bits64 ++ while_fits fill Bits8

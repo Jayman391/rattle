@@ -20,7 +20,7 @@ from RattleMini.Linker use Job, bytes_for, items, jobs, pack, piece, piece_for, 
 from RattleMini.Linker.Directory use Batch, Entry, Hints, entries_of
 from RattleMini.Linker.Quick use
     Stream, code_before, flush, flush_if_long, lay_code, padded_words, without_bytes, words_of
-from RattleMini.Linker.Slots use definition_at, is_fine, is_from_runtime, lay, named, slot_for
+from RattleMini.Linker.Slots use definition_at, elf, is_fine, is_from_runtime, lay, named, slot_for
 from RattleMini.Symbols use symbol_at
 from RattleMiniProof.Link.Claim use bytes_in
 from RattleMiniProof.Link.Pieces use unpacks
@@ -136,7 +136,8 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
       → (is_valid code ≡ true) × (define item offset ≡ some (as_contents code))) where
   lays : (end cursor : ℕ) (entries : List Entry) (words : List ℕ)
       → lay_code hints code_for end cursor entries ≡ some words
-      → lay hints runtime define Text end cursor entries ≡ some (flat_map bytes_in words)
+      → lay hints (elf hints) runtime define Text end cursor entries
+        ≡ some (flat_map bytes_in words)
   unfolding lay_code lay definition_at is_fine replicate
   lays end cursor [] words = by_test (eqb cursor end)
     where
@@ -156,11 +157,17 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
           → let next = cursor + slot_for (size_of code) 1 in
             ((later : List ℕ)
               → lay_code hints code_for end next rest ≡ some later
-              → lay hints runtime define Text end next rest ≡ some (flat_map bytes_in later))
+              → lay hints (elf hints) runtime define Text end next rest
+                ≡ some (flat_map bytes_in later))
             → (test : Bool)
             → not (is_from_runtime first.item)
                 && (eqb first.offset cursor
-                    && is_fine hints Text cursor (size_of code) first (without_bytes first))
+                    && is_fine hints
+                        (elf hints)
+                        Text cursor
+                        (size_of code)
+                        first
+                        (without_bytes first))
               ≡ test
             → (elim test as (λ _. Option (List ℕ)) [
               | true ↦
@@ -170,14 +177,14 @@ mod _ (hints : Hints) (runtime : Unit {0} → List Definition)
               | false ↦ none
             ])
               ≡ some words
-            → lay hints runtime define Text end cursor (first ∷ rest)
+            → lay hints (elf hints) runtime define Text end cursor (first ∷ rest)
               ≡ some (flat_map bytes_in words)
       by_test code (valid, defined) others true passes found =
           let next = cursor + slot_for (size_of code) 1 in
           let (later, has_later, padded) =
             bind_found (lay_code hints code_for end next rest) _ found in
           let is_own : is_from_runtime first.item ≡ false = grind_qf only passes in
-          let fine : is_fine hints Text cursor (size_of code) first
+          let fine : is_fine hints (elf hints) Text cursor (size_of code) first
                 (named (symbol_at first.item first.offset) (as_contents code))
               ≡ true =
             grind_qf only passes in

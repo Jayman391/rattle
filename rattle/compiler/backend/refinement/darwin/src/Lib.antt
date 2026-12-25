@@ -1,0 +1,16 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Darwin arm64 Mach-O loader, `dyld`, `libSystem.B.dylib`, and process refinement model.
+
+pub mod MachO
+pub mod Dyld
+pub mod LibSystem
+pub mod Behavior
+pub mod Traces
+pub mod Process
+pub mod Instructions
+pub mod Executable
+pub mod Threads
+pub mod Claim
+pub mod Library

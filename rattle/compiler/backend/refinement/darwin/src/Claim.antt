@@ -1,0 +1,465 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Darwin arm64 contract preservation: `correct_meets_claim`, `executable_meets_claim`, and
+-- `codesign_preserves_claim` (including `#[total]` termination transfer over `darwin_calls`).
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    HangingCalls, Shows, Snapshot, Status, crashed, exited, has_aborted, has_exited, has_returned,
+    panicked
+from RattleBehavior.Locals use LocalsNeed
+from RattleBehavior.Proofs.Behavior use IsRunning, IsUnfinished, Means, shows_means, steps_to
+from RattleBehavior.Proofs.Statics use same_run, same_steps, still_fair
+from RattleDarwin.SystemCalls use darwin_calls
+from RattleDarwinInputs.Inputs use Inputs, are_possible, darwin_loader
+from RattleDarwinProcess.Behavior use
+    DarwinRuntimeConfig, DarwinSource, Explains, Explanation, IsSafe, StartsIn, darwin_as_loaded,
+    keeps_termination, never_crashes
+from RattleDarwinProcess.Executable use
+    IsCompiledFrom, LoadedSlicesPreserved, MayShow, RunsAs, codesign_preserves_compiled,
+    darwin_config_at, darwin_launched, darwin_source_of
+from RattleDarwinProcess.MachO use
+    CodeSignature, Destination, HasNoWritableCode, MachOFile, is_valid_executable,
+    with_code_signature
+from RattleDarwinProcess.Process use
+    DarwinFairRun, DarwinLaunch, DarwinProcess, DarwinRun, Defined, HasWxFreePerms, IsDarwinStart,
+    Reachable, inputs_of_launch, is_valid_launch, run_unkilled_when_alive, snapshot
+from RattleDarwinProcess.Traces use
+    HeldBeforeExit, before_exit, count_grows, count_in, no_exit_at_start, only_grows, same_parts
+from RattleDenotation.Operations use Builtin, abort, await_reply, on_world
+from RattleDenotation.Platform use Event, SystemCall, calls_in
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Crates use CrateCode, link
+from RattleGuarantees.Guarantee use Assumptions, Claim, IsCorrect, MayEndAs, may_block
+from RattleGuarantees.Limit use DoesOnly, KeepsWithin, RequestsOnly
+from RattleGuarantees.Proofs.Termination use fair_with_more, on_fair_runs
+from RattleGuarantees.Verified use IsCorrectForAllInputs, IsVerified
+from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Syntax use FunctionId, user_abort
+from RattleLanguage.Target use apple_arm64
+from RattleMachine.Fairness use Run, in_calls
+from RattleMachine.Machine use MayHaveTrace, Outcome, State, Steps, halted, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleTrees.Node use op
+from std.Bool use Bool, false, true
+from std.HLevel use ⊥_prop
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use Lift, inl, ∥∥₁_elim, ∥∥₁_map, ∥∥₁_prop
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Public claim statement types
+
+abbrev pub ShowsOnly : (limit : Option (Builtin → Type 0)) → Snapshot → Type 0
+ShowsOnly none _ = Unit {0}
+ShowsOnly (some Allowed) seen =
+    (may : Builtin → Bool)
+    → ((operation : Builtin) → Allowed operation → may operation ≡ true)
+    → ∥ RequestsOnly darwin_calls (λ operation. may operation ≡ true) seen.trace ∥₁
+      × (seen.status ≡ panicked → may (abort user_abort) ≡ true)
+
+pub record KeepsClaim {κ μ} (claim : Claim {κ, μ}) (seen : Snapshot) : Type (κ ⊔ μ) where
+  pub has_not_crashed : ¬ (seen.status ≡ crashed)
+  pub may_panic : seen.status ≡ panicked → claim.may_panic ≡ true
+  pub always : ∥ claim.always seen.trace ∥₁
+  pub ensures : (code : ℕ) → seen.status ≡ exited code → ∥ claim.ensures code seen.trace ∥₁
+  pub limit : ShowsOnly claim.limit seen
+
+pub record RunsWell {κ μ} (source : DarwinSource) (claim : Claim {κ, μ}) (may_hang : HangingCalls)
+    (start : DarwinProcess) : Type (κ ⊔ μ) where
+  pub is_defined : Defined start
+  pub wx_free : (now : DarwinProcess) → Reachable start now → HasWxFreePerms now
+  pub keeps : (now : DarwinProcess) → Reachable start now → KeepsClaim claim (snapshot now)
+  pub is_explained : (now : DarwinProcess) → Reachable start now → MayShow source (snapshot now)
+  pub has_cause : (run : DarwinRun start)
+      → DarwinFairRun may_hang run
+      → ((time : ℕ) → (run.state time).was_killed ≡ false)
+      → ∥ Explanation source may_hang (λ time. snapshot (run.state time)) ∥₁
+  pub ends : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → ((name : String) (arguments : List ℕ)
+          → assumed.returns name arguments ≡ true
+          → may_hang name arguments ≡ false)
+      → (run : DarwinRun start) → DarwinFairRun may_hang run
+      → (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (snapshot (run.state time)).trace)
+            ≡ count assumed.finitely_many (calls_of (snapshot (run.state since)).trace))
+      → ¬ ((time : ℕ) → (run.state time).ended ≡ none)
+
+pub record MeetsClaim {κ μ} (defaults : DarwinRuntimeConfig) (program : Program) (main : FunctionId)
+    (claim : Inputs → Claim {κ, μ}) (dest : Destination) (file : MachOFile) : Type (κ ⊔ μ) where
+  pub valid_exec : is_valid_executable dest file ≡ true
+  pub launchable : (launch : DarwinLaunch) × (is_valid_launch dest file launch ≡ true)
+  pub no_writable_code : HasNoWritableCode file
+  pub locals_size : ℕ
+  pub locals_need_it : LocalsNeed program.declarations locals_size
+  pub runs : (launch : DarwinLaunch) (may_hang : HangingCalls) (start : DarwinProcess)
+      → IsDarwinStart dest file launch start
+      → RunsWell
+          (darwin_launched launch locals_size (darwin_source_of defaults program main))
+          (claim (inputs_of_launch launch))
+          may_hang start
+
+-- ## Internal lemmas
+
+among_calls : (table : String → Option SystemCall) (Allowed : Builtin → Type 0) (trace : List Event)
+    → RequestsOnly table Allowed trace
+    → RequestsOnly table Allowed (calls_in trace)
+among_calls _ _ [] _ = tt
+among_calls table Allowed (Event.requested _ _ ∷ rest) (first, more) =
+    (first, among_calls table Allowed rest more)
+among_calls table Allowed (_ ∷ rest) more = among_calls table Allowed rest more
+
+is_true_bool : (b : Bool) → ∥ b ≡ true ∥₁ → b ≡ true
+is_true_bool b tr = let is_prop : IsProp (b ≡ true) = hlevel in ∥∥₁_elim tr is_prop λ x. x
+
+is_unfinished_of : (now : DarwinProcess)
+    → now.ended ≡ none
+    → ¬ ((snapshot now).status ≡ crashed)
+    → IsUnfinished (snapshot now).status
+is_unfinished_of now alive _ =
+    subst
+      (λ e. IsUnfinished (elim e [
+        | some st ↦ std.Bool.cond now.was_killed Status.running st
+        | none ↦
+            std.Bool.cond (RattleDarwinProcess.Process.all_tasks_stuck now.tasks now.task_count)
+              Status.deadlocked Status.running
+      ]))
+      (sym alive) (go (RattleDarwinProcess.Process.all_tasks_stuck now.tasks now.task_count))
+  where
+    go : (b : Bool) → IsUnfinished (std.Bool.cond b Status.deadlocked Status.running)
+    go true = tt
+    go false = tt
+
+is_unkilled_of :
+    (now : DarwinProcess) → now.ended ≡ none → now.was_killed ≡ false → now.was_killed ≡ false
+is_unkilled_of _ _ h = h
+
+mod _ {κ μ} (claim : Claim {κ, μ}) where
+  can_show : (outcome : Outcome) (trace : List Event)
+      → MayEndAs claim outcome trace
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  can_show (Outcome.returned _) trace it = (exited it.0, calls_in trace,
+      subst (λ value. Shows (halted (Outcome.returned value) trace) (exited it.0) (calls_in trace))
+        it.2 has_returned)
+  can_show Outcome.stopped _ it = (exited (it.2 % 256), calls_in it.0,
+      subst (λ trace. Shows (halted Outcome.stopped trace) (exited (it.2 % 256)) (calls_in it.0))
+        (ap (λ last. it.0 ++ [ last ]) it.4.is_it ∙ it.3)
+        (has_exited it.0 it.4.thread it.4.request it.4.arguments))
+  can_show (Outcome.aborted _) _ _ = (_, _, has_aborted)
+  can_show Outcome.faulted _ never = absurd never.lower
+
+  abbrev EndsWell : State → Type μ
+  EndsWell (halted outcome trace) = MayEndAs claim outcome trace
+  EndsWell _ = Unit
+
+  abbrev Ensures : Status → List Event → Type μ
+  Ensures (exited code) shown = claim.ensures code shown
+  Ensures panicked _ = Lift {0, μ} (claim.may_panic ≡ true)
+  Ensures _ _ = Unit
+
+  with_same : {a b : ℕ} {before after : List Event}
+      → a ≡ b
+      → before ≡ after
+      → claim.ensures a before
+      → claim.ensures b after
+  with_same {b} {before} status events holds =
+      subst (claim.ensures b) events (subst (λ it. claim.ensures it before) status holds)
+
+  as_shown : {state : State} {status : Status} {shown : List Event}
+      → Shows state status shown
+      → EndsWell state
+      → Ensures status shown
+  as_shown (has_returned {code}) it =
+      let same : it.0 ≡ code = grind_qf only it.2 in with_same same refl it.3
+  as_shown (has_exited {code} trace id last has_code) it =
+      let (earlier, final) = same_parts it.0 trace it.1 (Event.requested id last) it.3 in
+      let same : it.2 % 256 ≡ code % 256 =
+        grind_qf only (it.4.is_it ∙ final, has_code, it.4.arguments) in
+      with_same same (ap calls_in earlier) it.5
+  as_shown (has_aborted {kind = user_abort}) may = may
+  as_shown _ _ = tt
+
+was_a_trace : (Holds : List Event → Type 0) {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → Holds (trace_of state)
+    → HeldBeforeExit Holds state
+    → (trace : List Event) × Holds trace × (calls_in trace ≡ shown)
+was_a_trace _ (has_exited trace id last _) _ (earlier, final, same, holds) =
+    (earlier, holds, ap calls_in (same_parts earlier trace final (Event.requested id last) same).0)
+was_a_trace _ {state} _ holds _ = (trace_of state, holds, refl)
+
+same_calls_in : (trace : List Event) → calls_of (calls_in trace) ≡ calls_of trace
+same_calls_in [] = refl
+same_calls_in (Event.requested _ _ ∷ rest) = same_calls_in rest
+same_calls_in (Event.replied id ex ∷ rest) = ap (λ xs. ex ∷ xs) (same_calls_in rest)
+same_calls_in (Event.map_refused _ ∷ rest) = same_calls_in rest
+same_calls_in (Event.spawn_refused _ ∷ rest) = same_calls_in rest
+
+calls_shown : {state : State} {status : Status} {shown : List Event}
+    → Shows state status shown
+    → IsRunning state
+    → calls_of (trace_of state) ≡ calls_of shown
+calls_shown (has_exited _ _ _ _) never = absurd never
+calls_shown {state} _ _ = sym (same_calls_in (trace_of state))
+
+abbrev Grants : HangingCalls → Assumptions → Type 0
+Grants may_hang assumed =
+    (name : String) (arguments : List ℕ)
+    → assumed.returns name arguments ≡ true
+    → may_hang name arguments ≡ false
+
+is_excused : (may_hang : HangingCalls) (assumed : Assumptions)
+    → Grants may_hang assumed
+    → (thread : Thread) → in_calls may_hang thread ≡ true
+    → may_block assumed thread ≡ true
+is_excused _ _ grants (at_node (op (inl (on_world (await_reply call))) _) _) hangs =
+    grind_qf only (hangs, grants call.request.name call.request.arguments)
+is_excused _ _ _ _ never = never
+
+mod _ (config : DarwinRuntimeConfig) (program : Program) (main : FunctionId) where
+  abbrev IsPossible : List Event → Type 0
+  IsPossible =
+      MayHaveTrace (darwin_as_loaded config program) (darwin_source_of config program main).main
+
+  had_traces : (run : Run program)
+      → StartsIn (darwin_source_of config program main) (run.state 0)
+      → (time : ℕ)
+      → IsPossible (trace_of (run.state time)) × HeldBeforeExit IsPossible (run.state time)
+  had_traces run starts zero = ((_, _, starts,
+        same_steps program (darwin_as_loaded config program).statics (steps_to run 0), refl),
+      no_exit_at_start _ (darwin_source_of config program main).main _ (run.state 0) starts.1)
+  had_traces run starts (suc time) =
+      let earlier = had_traces run starts time in
+      ((_, _, starts,
+          same_steps program (darwin_as_loaded config program).statics (steps_to run (suc time)),
+          refl),
+        before_exit _ (run.step time) earlier.0 earlier.1)
+
+  abbrev IsShown : Snapshot → Type 0
+  IsShown seen =
+      (run : Run program) × (time : ℕ) × StartsIn (darwin_source_of config program main)
+        (run.state 0)
+      × Explains (darwin_source_of config program main) run time seen
+
+  shows_a_trace : (seen : Snapshot)
+      → IsShown seen
+      → (trace : List Event) × IsPossible trace × (calls_in trace ≡ seen.trace)
+  shows_a_trace _ (run, time, starts, explains) =
+      let had = had_traces run starts time in was_a_trace IsPossible explains.0 had.0 had.1
+
+  mod _ {Allowed : Builtin → Type 0}
+      (within : DoesOnly
+        (darwin_as_loaded config program)
+        (darwin_source_of config program main).main
+        Allowed) where
+    shown_requests :
+        (seen : Snapshot) → IsShown seen → ∥ RequestsOnly program.system_calls Allowed seen.trace ∥₁
+    shown_requests seen shown =
+        let (trace, is_possible, same) = shows_a_trace seen shown in
+        ∥∥₁_map (within.requests trace is_possible) λ asks.
+          subst (RequestsOnly program.system_calls Allowed) same
+            (among_calls program.system_calls Allowed trace asks)
+
+    shown_panic : {first last : State} {status : Status} {shown : List Event}
+        → StartsIn (darwin_source_of config program main) first
+        → Shows last status shown
+        → Steps program first last
+        → status ≡ panicked
+        → ∥ Allowed (abort user_abort) ∥₁
+    shown_panic {first} starts (has_aborted {kind = user_abort}) steps _ =
+        within.panics _
+          (first, starts, same_steps program (darwin_as_loaded config program).statics steps)
+    shown_panic _ _ _ never = absurd (cc only never)
+
+  shows_only : (limit : Option (Builtin → Type 0))
+      → program.system_calls ≡ darwin_calls
+      → ((first : State)
+          → StartsIn (darwin_source_of config program main) first
+          → KeepsWithin
+              (darwin_as_loaded config program)
+              (darwin_source_of config program main).main
+              limit)
+      → (seen : Snapshot) → ∥ IsShown seen ∥₁
+      → ShowsOnly limit seen
+  shows_only none _ _ _ _ = tt
+  shows_only (some _) on_darwin keeps seen shown = λ may passes.
+      (∥∥₁_elim shown ∥∥₁_prop λ it.
+          subst (λ table. ∥ RequestsOnly table (λ operation. may operation ≡ true) seen.trace ∥₁)
+            on_darwin (shown_requests (keeps _ it.2 may passes) seen it),
+        λ same. is_true_bool _ (
+          ∥∥₁_elim shown ∥∥₁_prop λ (run, time, starts, explains).
+            shown_panic (keeps _ starts may passes) starts explains.0 (steps_to run time) same))
+
+mod _ {κ μ} (config : DarwinRuntimeConfig) (program : Program) (main : FunctionId)
+    {claim : Claim {κ, μ}}
+    (correct : (first : State)
+      → StartsIn (darwin_source_of config program main) first
+      → IsCorrect (darwin_as_loaded config program) main claim) where
+  abbrev source : DarwinSource
+  source = darwin_source_of config program main
+
+  abbrev loaded : Program
+  loaded = darwin_as_loaded config program
+
+  ends_well : (first last : State)
+      → StartsIn source first
+      → Steps program first last
+      → ∥ EndsWell claim last ∥₁
+  ends_well first (halted outcome trace) starts steps =
+      (correct first starts).ends_well outcome trace
+        (first, starts, same_steps program loaded.statics steps)
+  ends_well _ _ _ _ = ∣ tt ∣₁
+
+  pub is_safe : IsSafe source
+  is_safe outcome trace (first, starts, steps) =
+      ∥∥₁_map (ends_well first (halted outcome trace) starts steps) (can_show claim outcome trace)
+
+  abbrev Facts : Snapshot → Type (κ ⊔ μ)
+  Facts seen =
+      ¬ (seen.status ≡ crashed) × claim.always seen.trace × Ensures claim seen.status seen.trace
+
+  from_mir : (seen : Snapshot) → IsShown config program main seen → ∥ Facts seen ∥₁
+  from_mir seen shown =
+      let (run, time, starts, explains) = shown in
+      let last = run.state time in
+      ∥∥₁_elim (ends_well (run.state 0) last starts (steps_to run time)) ∥∥₁_prop λ ending.
+        let (trace, is_possible, same) = shows_a_trace config program main seen shown in
+        ∥∥₁_map ((correct _ starts).always trace is_possible) λ holds.
+          (λ crashes. subst (λ status. Means status last) crashes (shows_means explains.0),
+            subst claim.always same holds, as_shown claim explains.0 ending)
+
+  keeps_claim :
+      (seen : Snapshot) → ∥ Facts seen ∥₁ → ShowsOnly claim.limit seen → KeepsClaim claim seen
+  keeps_claim seen facts within = record {
+    has_not_crashed = λ same. ∥∥₁_elim facts ⊥_prop λ it. it.0 same;
+    may_panic = λ same.
+        is_true_bool _
+          (∥∥₁_map facts λ it. (subst (λ status. Ensures claim status seen.trace) same it.2).lower);
+    always = ∥∥₁_map facts λ it. it.1;
+    ensures =
+        λ _ same. ∥∥₁_map facts λ it. subst (λ status. Ensures claim status seen.trace) same it.2;
+    limit = within;
+  }
+
+  must_halt : (assumed : Assumptions)
+      → claim.total ≡ some assumed
+      → (may_hang : HangingCalls) → Grants may_hang assumed
+      → {behavior : RattleBehavior.Behavior.Behavior} (why : Explanation source may_hang behavior)
+        (since : ℕ)
+      → ((time : ℕ)
+          → since ≤ time
+          → count assumed.finitely_many (calls_of (behavior time).trace)
+            ≡ count assumed.finitely_many (calls_of (behavior since).trace))
+      → ¬ ((time : ℕ) → IsRunning (why.run.state time))
+  must_halt assumed is_total may_hang grants {behavior} why since settled endless =
+      let test = assumed.finitely_many in
+      let so_far : ℕ → ℕ = λ time. count_in test (trace_of (why.run.state time)) in
+      let grows = only_grows so_far λ time. count_grows test (why.run.step time) in
+      let shown : (time : ℕ)
+          → so_far (why.clock time) ≡ count test (calls_of (behavior time).trace) =
+        λ time. ap (count test) (calls_shown (why.explains time).0 (endless (why.clock time))) in
+      on_fair_runs (correct _ why.starts) assumed is_total (same_run program loaded.statics why.run)
+        why.starts
+        (still_fair program loaded.statics _ why.run (
+          fair_with_more (in_calls may_hang) (may_block assumed)
+            (is_excused may_hang assumed grants) why.run why.is_fair))
+        (why.clock since)
+        (λ time order.
+          let (caught_up, beyond) = why.never_stops time in
+          let later = max since caught_up in
+          omega (grows (why.clock since) time order,
+            grows time (why.clock later)
+              (omega (beyond, only_grows why.clock why.never_goes_back caught_up later omega)),
+            shown later, shown since, settled later omega))
+        (RattleBehavior.Proofs.Behavior.never_halts why.run endless)
+
+  runs_well : {may_hang : HangingCalls} {start : DarwinProcess}
+      → start.was_killed ≡ false
+      → program.system_calls ≡ darwin_calls
+      → RunsAs source may_hang start
+      → RunsWell source claim may_hang start
+  runs_well {may_hang} start_unkilled on_darwin runs = record {
+    is_defined = runs.is_defined;
+    wx_free = runs.wx_free;
+    keeps = λ now reached.
+        let shown = runs.is_explained now reached in
+        keeps_claim (snapshot now) (∥∥₁_elim shown ∥∥₁_prop (from_mir (snapshot now))) (
+          shows_only config program main claim.limit on_darwin
+            (λ first starts. (correct first starts).keeps_limit) (snapshot now) shown);
+    is_explained = runs.is_explained;
+    has_cause = runs.is_allowed;
+    ends = λ assumed is_total grants run is_fair since settled endless.
+        let unkilled =
+          λ (time : ℕ). run_unkilled_when_alive run start_unkilled time (endless time) in
+        ∥∥₁_elim (runs.is_allowed run is_fair unkilled) ⊥_prop λ why.
+          must_halt assumed is_total may_hang grants why since settled (
+            keeps_termination why
+              λ time. is_unfinished_of (run.state time) (endless time) (never_crashes why time));
+  }
+
+-- ## Top-level theorems
+
+pub when_launched {κ μ} : {program : Program} {main : FunctionId} {claim : Inputs → Claim {κ, μ}}
+    → IsCorrectForAllInputs darwin_loader program main claim
+    → (launch : DarwinLaunch) → are_possible (inputs_of_launch launch) ≡ true
+    → (locals_size : ℕ) (config : DarwinRuntimeConfig) (first : State)
+    → StartsIn (darwin_launched launch locals_size (darwin_source_of config program main)) first
+    → IsCorrect
+        (darwin_as_loaded (darwin_config_at launch locals_size config) program)
+        main
+        (claim (inputs_of_launch launch))
+when_launched is_correct launch possible _ _ first begins =
+    is_correct.given (inputs_of_launch launch)
+      (record { is_given = possible; starts = (first, begins) })
+
+pub correct_meets_claim {κ μ} :
+    {config : DarwinRuntimeConfig} {program : Program} {main : FunctionId}
+    {claim : Inputs → Claim {κ, μ}} {dest : Destination}
+    → IsCorrectForAllInputs darwin_loader program main claim
+    → (file : MachOFile) → IsCompiledFrom config program main dest file
+    → MeetsClaim config program main claim dest file
+correct_meets_claim {config} {program} {main} is_correct file compiled = record {
+  valid_exec = compiled.is_executable.valid_exec;
+  launchable = compiled.is_executable.launchable;
+  no_writable_code = compiled.is_executable.no_writable_code;
+  locals_size = compiled.is_executable.locals_size;
+  locals_need_it = compiled.is_executable.locals_need_it;
+  runs = λ launch may_hang start is_start.
+      let given = darwin_config_at launch compiled.is_executable.locals_size config in
+      let correct =
+        when_launched is_correct launch (grind_qf only is_start.0)
+          compiled.is_executable.locals_size config in
+      runs_well given program main correct (ap (λ p. p.was_killed) is_start.1)
+        compiled.is_for_darwin.1
+        (compiled.is_executable.runs launch may_hang start (is_safe given program main correct)
+          is_start);
+}
+
+pub executable_meets_claim {κ μ} :
+    {config : DarwinRuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} {claim : Inputs → Claim {κ, μ}} {dest : Destination}
+    → IsVerified apple_arm64 limits darwin_calls darwin_loader crates main claim
+    → (file : MachOFile)
+    → IsCompiledFrom config (link apple_arm64 limits darwin_calls crates) main dest file
+    → MeetsClaim config (link apple_arm64 limits darwin_calls crates) main claim dest file
+executable_meets_claim verified = correct_meets_claim verified.correct
+
+pub codesign_preserves_claim {κ μ} :
+    {config : DarwinRuntimeConfig} {limits : CompilationConfig} {crates : List CrateCode}
+    {main : FunctionId} {claim : Inputs → Claim {κ, μ}} {dest : Destination} {file : MachOFile}
+    (sig : CodeSignature) (new_bytes : List ℕ)
+    → LoadedSlicesPreserved file sig new_bytes
+    → IsVerified apple_arm64 limits darwin_calls darwin_loader crates main claim
+    → IsCompiledFrom config (link apple_arm64 limits darwin_calls crates) main dest file
+    → MeetsClaim config
+        (link apple_arm64 limits darwin_calls crates)
+        main claim dest
+        (with_code_signature file sig new_bytes)
+codesign_preserves_claim sig new_bytes kept verified compiled =
+    executable_meets_claim verified _ (codesign_preserves_compiled sig new_bytes kept compiled)

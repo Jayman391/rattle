@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A fair forward simulation gives process refinement for a valid Darwin launch.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleBehavior.Behavior use HangingCalls
+from RattleDarwinProcess.Behavior use DarwinSource, Explains, StartsIn
+from RattleDarwinProcess.Executable use RunsAs
+from RattleDarwinProcess.MachO use Destination, MachOFile
+from RattleDarwinProcess.Process use
+    DarwinFairRun, DarwinLabel, DarwinLaunch, DarwinProcess, DarwinRun, DarwinStep, DefinedAt,
+    IsDarwinStart, IsNeverKilled, Reachable, darwin_process_preserves_wx, init_process_preserves_wx,
+    snapshot, stays, step_then
+from RattleMachine.Fairness use IsFair, Run, in_calls
+from RattleMachine.Machine use State, Step
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub record HasFairSimulation (source : DarwinSource) (may_hang : HangingCalls)
+    (start : DarwinProcess) : Type 1 where
+  pub Inv : DarwinProcess → State → Type 0
+  pub at_start : (first : State) × StartsIn source first × Inv start first
+  pub progress : {p : DarwinProcess} {s : State} → Inv p s → DefinedAt p
+  pub step_sim : {a b : DarwinProcess} {lbl : DarwinLabel} {s : State}
+      → Inv a s
+      → DarwinStep a lbl b
+      → (s' : State) × Step source.program s s' × Inv b s'
+  pub explains_at : {p : DarwinProcess} {s : State} {run : Run source.program} {t : ℕ}
+      → Inv p s
+      → run.state t ≡ s
+      → Explains source run t (snapshot p)
+  pub is_fair_of : (run : DarwinRun start)
+      → DarwinFairRun may_hang run
+      → IsNeverKilled run.state
+      → (mir_run : Run source.program) → ((t : ℕ) → Inv (run.state t) (mir_run.state t))
+      → IsFair (in_calls may_hang) mir_run
+
+mod _ {source : DarwinSource} {may_hang : HangingCalls} {start : DarwinProcess}
+    (sim : HasFairSimulation source may_hang start) where
+  fpair : (run : DarwinRun start) (time : ℕ) → (s : State) × sim.Inv (run.state time) s
+  fpair run zero =
+      (sim.at_start.0, subst (λ p. sim.Inv p sim.at_start.0) (sym run.starts) sim.at_start.2)
+  fpair run (suc time) =
+      let prev = fpair run time in
+      let next = sim.step_sim prev.1 (run.step time) in (next.0, next.2)
+
+  abbrev fmir_run : (run : DarwinRun start) → Run source.program
+  unfolding fpair
+  fmir_run run = record {
+    state = λ t. (fpair run t).0;
+    step = λ t. (sim.step_sim (fpair run t).1 (run.step t)).1;
+  }
+
+  fextend : (r : Run source.program) (t : ℕ) (s' : State)
+      → Step source.program (r.state t) s'
+      → Run source.program
+  fextend r t s' st = record {
+    state = λ k. cond (leb k t) (r.state k) s';
+    step = λ k. fcheck r t s' st k (leb k t) (eqb k t) refl refl;
+  }
+    where
+      fcheck : (r0 : Run source.program) (t0 : ℕ) (s0 : State)
+          → Step source.program (r0.state t0) s0
+          → (k : ℕ) (le eq : Bool) → leb k t0 ≡ le
+          → eqb k t0 ≡ eq
+          → Step source.program
+              (cond (leb k t0) (r0.state k) s0)
+              (cond (leb (suc k) t0) (r0.state (suc k)) s0)
+      fcheck r0 t0 s0 st0 k true true le_t eq_t =
+          let k_eq : k ≡ t0 = grind_qf only eq_t in
+          let not_le : leb (suc k) t0 ≡ false = grind_qf only (le_t, k_eq) in
+          subst
+            (λ b.
+              Step source.program (cond b (r0.state k) s0)
+                (cond (leb (suc k) t0) (r0.state (suc k)) s0))
+            (sym le_t)
+            (subst (λ b. Step source.program (r0.state k) (cond b (r0.state (suc k)) s0))
+              (sym not_le) (subst (λ j. Step source.program (r0.state j) s0) (sym k_eq) st0))
+      fcheck r0 t0 s0 _ k true false le_t ne_t =
+          let le_s : leb (suc k) t0 ≡ true = grind_qf only (le_t, ne_t) in
+          subst
+            (λ b.
+              Step source.program (cond b (r0.state k) s0)
+                (cond (leb (suc k) t0) (r0.state (suc k)) s0))
+            (sym le_t)
+            (subst (λ b. Step source.program (r0.state k) (cond b (r0.state (suc k)) s0)) (sym le_s)
+              (r0.step k))
+      fcheck r0 t0 s0 _ k false _ le_f _ =
+          let not_le : leb (suc k) t0 ≡ false = grind_qf only le_f in
+          subst
+            (λ b.
+              Step source.program (cond b (r0.state k) s0)
+                (cond (leb (suc k) t0) (r0.state (suc k)) s0))
+            (sym le_f)
+            (subst (λ b. Step source.program s0 (cond b (r0.state (suc k)) s0)) (sym not_le)
+              (RattleMachine.Machine.pauses s0))
+
+  freach : {cur target : DarwinProcess} (r : Run source.program) (t : ℕ)
+      → StartsIn source (r.state 0)
+      → sim.Inv cur (r.state t)
+      → Reachable cur target
+      → (r' : Run source.program) × (t' : ℕ) × StartsIn source (r'.state 0)
+        × sim.Inv target (r'.state t')
+  unfolding fextend
+  freach r t starts inv stays = (r, t, starts, inv)
+  freach r t starts inv (step_then st rest) =
+      let next = sim.step_sim inv st in
+      let r1 = fextend r t next.0 next.1 in
+      let le0 : leb 0 t ≡ true = grind_qf in
+      let not_le : leb (suc t) t ≡ false = grind_qf in
+      let r1_0 : r1.state 0 ≡ r.state 0 =
+        subst (λ b. cond b (r.state 0) next.0 ≡ r.state 0) (sym le0) refl in
+      let r1_st : r1.state (suc t) ≡ next.0 =
+        subst (λ b. cond b (r.state (suc t)) next.0 ≡ next.0) (sym not_le) refl in
+      freach r1 (suc t) (subst (StartsIn source) (sym r1_0) starts)
+        (subst (sim.Inv _) (sym r1_st) next.2) rest
+
+  reached : (now : DarwinProcess)
+      → Reachable start now
+      → (r : Run source.program) × (t : ℕ) × StartsIn source (r.state 0) × sim.Inv now (r.state t)
+  reached now reach =
+      let r : Run source.program = record {
+        state = λ _. sim.at_start.0;
+        step = λ _. RattleMachine.Machine.pauses sim.at_start.0;
+      } in
+      freach r 0 sim.at_start.1 sim.at_start.2 reach
+
+  pub darwin_simulation_runs_as : (file : MachOFile) (launch : DarwinLaunch) (dest : Destination)
+      → IsDarwinStart dest file launch start
+      → RunsAs source may_hang start
+  unfolding fmir_run fpair
+  darwin_simulation_runs_as file launch _ is_start = record {
+    is_defined = λ now reach. sim.progress (reached now reach).3;
+    wx_free = λ now reach. darwin_process_preserves_wx reach (
+        subst RattleDarwinProcess.Process.HasWxFreePerms (sym is_start.1)
+          (init_process_preserves_wx file launch));
+    is_explained = λ now reach.
+        let (r', t', starts', inv') = reached now reach in
+        ∣ (r', t', starts', sim.explains_at {run = r'} {t = t'} inv' refl) ∣₁;
+    is_allowed = λ run fair unkilled.
+        let mr = fmir_run run in
+        let mr_0 : mr.state 0 ≡ sim.at_start.0 = refl in
+        ∣ record {
+          run = mr;
+          starts = subst (StartsIn source) (sym mr_0) sim.at_start.1;
+          is_fair = sim.is_fair_of run fair unkilled mr λ t. (fpair run t).1;
+          clock = λ t. t;
+          never_goes_back = λ _. omega;
+          never_stops = λ target. (target, omega);
+          explains = λ t. sim.explains_at {run = fmir_run run} {t = t} (fpair run t).1 refl;
+        } ∣₁;
+  }

@@ -1,0 +1,355 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls to the stage 0 runtime. The routine contract supplies the external
+-- effect, the returned word and the memory visible after synchronization.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use signature_by, word_passing
+from Rattle.x64_refinement.specs.Interface use result_of
+from RattleArm64.Processor use arm64
+from RattleArm64.Step use Registers
+from RattleDenotation.Context use Action, performs
+from RattleDenotation.Denotation use Flow, finish_with, or_fault, run_action, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, read
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use IsRoutine, at_builtin, maps, resumed, routine_result
+from RattleFunction.Processor use Cpu, Routine, Setting
+from RattleFunction.Simulation use
+    IsCall, Reaches, State, after_instruction, after_step, assumes, by_routine
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Intrinsic, Local, Operand, Ty, assign, intrinsic, local_types, u64
+from RattleLanguage.Target use signed_word, unsigned_word
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleMachine.Thread use Computation
+from RattleMini.Code use Code
+from RattleMini.Control use in_words
+from RattleMini.Frames use Home
+from RattleMini.Item use routine_item
+from RattleMini.Simple use simple
+from RattleMini.Statements.Calls use Passed, as_word
+from RattleMiniArm64.A64 use into, is_chain, item_address
+from RattleMiniArm64.Commands use in_order, in_registers
+from RattleMiniArm64.Control use
+    inline_code, intrinsic_code, run_statement as compile_statement, simply
+from RattleMiniArm64.Statements.Calls use call_code, routine_call
+from RattleMiniArm64Proof.Calling use Arguments, CallFrame, blocks_above, caller_for, setup, starts
+from RattleMiniArm64Proof.Host use RuntimeLinked, mini_abi
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, Ready, Scope, frame_pointer, is_ordered
+from RattleMiniArm64Proof.Passing use branch_step, called_cpu, word_found
+from RattleMiniArm64Proof.Placed use
+    AtArm64, first_arm64, given_arm64, not_invalid_arm64, rest_arm64, size_of_mention, valid_code
+from RattleMiniArm64Proof.Resuming use Continuation, Returned, write_back
+from RattleMiniArm64Proof.Simple use faulted, on_arm64
+from RattleMiniArm64Proof.TargetBridge use as_x86, holds_as_x86, holds_to_x86
+from RattleMiniProof.Control.Passing use FitsWord, same_kind
+from RattleMiniProof.Control.Routines use RuntimeProof, evaluates, is_runtime, wake_address
+from RattleMiniProof.Control.Routines.Words use words_from
+from RattleMiniProof.Host use item_for, signature_for
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Operands.Places use by_option
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Routines always use the word ABI. The value itself depends on the operation.
+signature_of_routine : {o : Builtin} {routine : Routine} {values : List Value} (setting : Setting)
+    → IsRoutine o routine values
+    → (signature_for setting routine values ≡ signature_by word_passing values (scalar Ty.unit))
+      × (result_of routine ≡ scalar Ty.unit)
+signature_of_routine _ maps = (refl, refl)
+signature_of_routine _ _ = (refl, refl)
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  -- An unresolved symbol emits invalid code, which cannot be placed in the image.
+  location : {pc : ℕ} (symbol : Runtime) (args : List Passed) (home : Home)
+      → AtArm64 this.host.setting.image
+          (routine_call this.prepared.context this.prepared.plan this.host.places symbol args home)
+          pc
+      → (offset : ℕ) × (this.host.places (routine_item symbol) ≡ some offset)
+  unfolding routine_call call_code in_registers in_order is_chain into item_address
+  location symbol args home placed =
+      let target = given_arm64 _ _ (first_arm64 (first_arm64 placed)) in
+      let item = routine_item symbol in
+      by_option (this.host.places item)
+        (λ missing. absurd (not_invalid_arm64
+            (rest_arm64 (omega only (size_of_mention item)) (rw missing at target))))
+        λ offset has. (offset, has)
+
+  mod _ {scope : Scope this} {locals : Locals} {target : Local} {home : Home} {end : ℕ}
+      {rest : Flow → Computation} {goal : GoalArm64 this} (o : Builtin) (routine : Routine)
+      (values : List Value) (does : IsRoutine o routine values) (address : ℕ)
+      (linked : this.host.setting.image.entry routine ≡ some address)
+      (result : BuiltinAnswer o → Option Value)
+      (gives : (answer : BuiltinAnswer o)
+        → (result answer ≡ some (routine_result o answer)) × FitsWord (routine_result o answer))
+      (cur : State machine)
+      (frame : CallFrame this scope locals target home
+        (scalar Ty.unit)
+        values address end cur) where
+    abbrev caller : Value → Computation
+    caller = caller_for this locals target rest
+
+    abbrev children : BuiltinAnswer o → Computation
+    children answer = or_fault (result answer) >>= caller
+
+    invoke :
+        cur.thread ≡ at_builtin o children this.site.callers
+        → frames_after (at_builtin o children this.site.callers) cur.frames ≡ scope.frames
+        → Continuation this scope end rest goal
+        → Reaches machine this.host.setting goal cur
+    invoke thread frames next = assumes λ valid.
+        let entry =
+          after_instruction machine this.host.setting cur
+            (called_cpu this cur.cpu address frame.back) in
+        let (signature, kind) = signature_of_routine this.host.setting does in
+        let pass = frame.prepared in
+        let ready : IsCall machine this.host.setting routine values entry = record {
+          is_at = linked;
+          in_sync = pass.frame.is_laid_out.in_frame.agree;
+          passes =
+              rw (signature, kind)
+                (starts this pass values frame.arguments (scalar Ty.unit) target frame.listed
+                  valid.0 frame.indirect);
+          stack_is_free =
+              rw signature (blocks_above this pass values frame.arguments (scalar Ty.unit));
+        } in
+        branch_step this pass cur refl (
+          by_routine thread does ready λ answer later returned.
+            let mid : State machine =
+              record (after_step machine this.host.setting entry
+                (resumed (children answer) this.site.callers) later.memory) {
+                  cpu = later.cpu;
+                  tables = later.tables;
+                  touched = [];
+                } in
+            let v = routine_result o answer in
+            let done : Returned this cur frame mid = record {
+              result = v;
+              fits = λ _ typed.
+                  sym (same_kind this.prepared.context.declarations v home.type typed)
+                  ∙ (gives answer).1;
+              returns = rw signature at returned.returns;
+              memory = rw (signature, kind) at returned.memory;
+              in_sync = returned.in_sync;
+            } in
+            write_back this cur frame {rest = rest} valid.0 mid done
+              (ap (λ t. resumed t this.site.callers)
+                (ap (λ found. or_fault found >>= caller) (gives answer).0 ∙ pure-bind v caller))
+              (ap (λ t. frames_after t cur.frames) thread ∙ frames) next)
+
+  mod _ (scope : Scope this) (locals : Locals) (target : Local) (home : Home)
+      (listed : this.prepared.plan.home target ≡ some home) (links : RuntimeLinked this.host)
+      (rest : Flow → Computation) (goal : GoalArm64 this) (h : Heap) (pc : ℕ) (cpu : Cpu Registers)
+      (ready : Ready this scope locals h.memory cpu) where
+    abbrev ActionRuns : Option Action → Type 0
+    ActionRuns action =
+        At this goal scope.frames (run_action action >>= caller_for this locals target rest) h pc
+          cpu
+
+    abbrev code_for : Runtime → List Passed → Code
+    code_for symbol args =
+        routine_call this.prepared.context this.prepared.plan this.host.places symbol args home
+
+    record Calls (symbol : Runtime) (values : List Value) : Type 0 where
+      args : List Passed
+      placed : AtArm64 this.host.setting.image (code_for symbol args) pc
+      next : Continuation this scope (past (code_for symbol args) pc) rest goal
+      arguments :
+          IsWellFormed this.host.setting h.memory cpu.bytes
+          → Arguments this h.memory cpu.bytes values args
+
+    calling :
+        (o : Builtin) (routine : Routine) (symbol : Runtime) (values : List Value)
+        (result : BuiltinAnswer o → Option Value)
+        → IsRoutine o routine values
+        → item_for routine ≡ some (routine_item symbol)
+        → ((children : BuiltinAnswer o → Computation)
+            → frames_after (at_builtin o children this.site.callers) scope.frames ≡ scope.frames)
+        → ((answer : BuiltinAnswer o)
+            → (result answer ≡ some (routine_result o answer)) × FitsWord (routine_result o answer))
+        → Calls symbol values
+        → ActionRuns (performs o result)
+    unfolding routine_call
+    calling o routine symbol values result does item stays gives call cur thread mem frames touched
+          current at =
+        assumes λ valid.
+          let (offset, located) = location symbol call.args home call.placed in
+          let linked = links routine symbol offset item located in
+          let caller = caller_for this locals target rest in
+          let children = λ (a : BuiltinAnswer o). or_fault (result a) >>= caller in
+          let request : cur.thread ≡ at_builtin o children this.site.callers =
+            rw (node-bind (op (inl o) λ a. or_fault (result a)) caller,
+                root-node (op (inl o) children))
+              at thread in
+          let assigned : Ready this scope locals cur.memory cur.cpu = rw (mem, current) ready in
+          let wf : IsWellFormed this.host.setting h.memory cpu.bytes =
+            rw (mem, current) at valid.0 in
+          let arguments : Arguments this cur.memory cur.cpu.bytes values call.args =
+            rw (mem, current) (call.arguments wf) in
+          setup this target home (scalar Ty.unit) (routine_item symbol) offset call.args values pc
+            cur listed (λ impossible. absurd (cc only impossible)) located assigned arguments
+            call.placed (rw current at)
+            λ last same frame.
+              invoke {rest = rest} o routine values does (image_base + offset) linked result gives
+                last frame (same.thread ∙ request) (rw (same.frames, frames) (stays children))
+                call.next
+
+    no_action : ActionRuns none
+    no_action =
+        rw (fault-bind (caller_for this locals target rest)) (faulted this scope goal h pc cpu)
+
+    as_address : (p : Pointer) (rest : List Value)
+        → Calls Runtime.Wake (ptr p ∷ rest)
+        → Calls Runtime.Wake (int u64 (pos p.address) ∷ rest)
+    as_address p rest it = record {
+      args = it.args;
+      placed = it.placed;
+      next = it.next;
+      arguments = λ wf. convert it.args (it.arguments wf);
+    }
+      where
+        convert : (args : List Passed)
+            → Arguments this h.memory cpu.bytes (ptr p ∷ rest) args
+            → Arguments this h.memory cpu.bytes (int u64 (pos p.address) ∷ rest) args
+        convert [] never = absurd never
+        convert (first ∷ _) (inside, holds, others) =
+            let target = this.host.is_for_arm64 in
+            (inside,
+              holds_as_x86 target (
+                wake_address (as_x86 this.host.setting.program.declarations) (Described this)
+                  h.memory (frame_pointer this) cpu.bytes first p refl
+                  (omega only (is_ordered this).is_low) (holds_to_x86 target holds)),
+              others)
+
+    abbrev send : Runtime → List Operand → Option Code
+    send =
+        in_words this.prepared.context this.prepared.plan
+          (routine_call this.prepared.context this.prepared.plan this.host.places) home
+
+    mod _ (code : Code) (at : AtArm64 this.host.setting.image code pc)
+        (next : Continuation this scope (past code pc) rest goal) where
+      prepare : (symbol : Runtime) (operands : List Operand) (values : List Value)
+          → send symbol operands ≡ some code
+          → traverse (read this.prepared.context locals) operands ≡ some values
+          → Calls symbol values
+      unfolding in_words
+      prepare symbol operands values found are_read =
+          let (args, words, built) =
+            bind_found (traverse (as_word this.prepared.context this.prepared.plan) operands) _
+              found in
+          let same = some-injective _ code built in
+          record {
+            args = args;
+            placed = subst⁻¹ (λ c. AtArm64 this.host.setting.image c pc) same at;
+            next = subst⁻¹ (λ c. Continuation this scope (past c pc) rest goal) same next;
+            arguments = λ wf.
+                words_from this.prepared.context this.prepared.plan locals
+                  (λ passed vs. Arguments this h.memory cpu.bytes vs passed) tt
+                  (λ a it v _ _ is_word is_read others.
+                    let (inside, holds, fits) =
+                      word_found this {h = h} a it v is_read is_word ready wf in
+                    (inside,
+                      rw (fits, ← this.prepared.same_declarations)
+                        (holds_as_x86 (on_arm64 this) holds),
+                      others))
+                  operands args values words are_read;
+          }
+
+      proof_for : RuntimeProof this.prepared.context locals send code
+      proof_for = record {
+        Runs = ActionRuns;
+        Calls = Calls;
+        signed = ap signed_word (on_arm64 this);
+        unsigned = ap unsigned_word (on_arm64 this);
+        failed = no_action;
+        prepare = prepare;
+        as_address = as_address;
+        invoke = λ o routine symbol values result does item frames gives _.
+            calling o routine symbol values result does item
+              (λ children. frames children this.site.callers scope.frames) gives;
+      }
+
+      run : (name : Intrinsic) (operands : List Operand)
+          → is_runtime name ≡ true
+          → intrinsic_code this.host.places this.prepared.context this.prepared.plan
+              this.prepared.result name operands home scope.top
+            ≡ some code
+          → At this goal scope.frames
+              (run_statement this.prepared.context
+                  (local_types this.prepared.f)
+                  (assign target (intrinsic name operands))
+                  locals
+                >>= rest)
+              h pc cpu
+      unfolding proof_for
+      run name operands runtime built = by_name name runtime (
+          evaluates proof_for
+            (inline_code this.host.places this.prepared.context this.prepared.plan
+              this.prepared.result home)
+            name operands runtime built)
+        where
+          by_name : (own : Intrinsic)
+              → is_runtime own ≡ true
+              → ActionRuns (evaluate this.prepared.context locals (intrinsic own operands))
+              → At this goal scope.frames
+                  (run_statement this.prepared.context
+                      (local_types this.prepared.f)
+                      (assign target (intrinsic own operands))
+                      locals
+                    >>= rest)
+                  h pc cpu
+          by_name (Intrinsic.fetch _ _ _) never _ = absurd (cc only never)
+          by_name own _ runs =
+              rw
+                (bind_assoc
+                  (run_action (evaluate this.prepared.context locals (intrinsic own operands)))
+                  (finish_with this.prepared.context (local_types this.prepared.f) locals target)
+                  rest)
+                runs
+
+  pub routine_runs :
+      (scope : Scope this) (target : Local) (name : Intrinsic) (operands : List Operand)
+      (exits : List ℕ) (position : ℕ) (rest : Flow → Computation) (goal : GoalArm64 this)
+      (locals : Locals) (pc : ℕ) (h : Heap) (cpu : Cpu Registers)
+      → RuntimeLinked this.host
+      → is_runtime name ≡ true
+      → let statement = assign target (intrinsic name operands) in
+        let code =
+          compile_statement this.host.places this.prepared.context this.prepared.plan
+            this.prepared.result statement scope.top exits position in
+        simple this.prepared.context this.prepared.plan this.host.places statement ≡ none
+        → AtArm64 this.host.setting.image code pc
+        → Ready this scope locals h.memory cpu
+        → Continuation this scope (past code pc) rest goal
+        → At this goal scope.frames
+            (run_statement this.prepared.context (local_types this.prepared.f) statement locals
+              >>= rest)
+            h pc cpu
+  unfolding compile_statement simply
+  routine_runs scope target name operands exits position rest goal locals pc h cpu links runtime
+        missing placed ready next =
+      let home = this.prepared.plan.home target in
+      let emit = λ (to : Home).
+        intrinsic_code this.host.places this.prepared.context this.prepared.plan
+          this.prepared.result name operands to scope.top in
+      let (code, chosen, code_at) = valid_code (bind home emit) (rw missing at placed) in
+      let (to, listed, compiled) = bind_found home emit chosen in
+      run scope locals target to listed links rest goal h pc cpu ready code code_at
+        (rw (missing, chosen) at next) name operands runtime compiled

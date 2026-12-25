@@ -1,0 +1,445 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 16 KiB-paged Darwin arm64 `MH_EXECUTE` Mach-O header, `__got`, and `__LINKEDIT` builder.
+-- Uses `LC_DYLD_CHAINED_FIXUPS` (`DYLD_CHAINED_PTR_64_OFFSET`) bound solely to `/usr/lib/libSystem.B.dylib`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String, ◌++◌ as str_append
+from Rattle.base.specs.Item use item_id
+from Rattle.link.types use Data
+from RattleDarwin.Rows use DarwinRow, darwin_rows
+from RattleDarwinProcess.MachO use
+    Destination, GotSlot, MachOFile, Segment64, cpu_subtype_arm64_all, cpu_type_arm64,
+    darwin_page_size, dyld_path, libsystem_ordinal, libsystem_path, mh_dyldlink, mh_execute,
+    mh_magic_64, mh_noundefs, mh_pie, mh_twolevel, platform_id, read_signature, runtime_min_os,
+    signed_linkedit, vm_prot_exec, vm_prot_read, vm_prot_write
+pub from RattleDarwinProcess.MachO use same_str
+from RattleLemmas.Digits use to_le_bytes
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Text use codes
+from RattleLemmas.Widths use w16, w32, w64
+from RattleMiniArm64.Directory use Sizes, data_const_end, end_of_image, file_end, start_of, text_end
+from native.Bool use eqb, ltb
+from native.List use drop, length, replicate, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub image_base_vmaddr : ℕ
+image_base_vmaddr = 0x1_0000_0000
+
+-- ---- Fixed `libSystem.B.dylib` GOT import table (two-level ordinal 1)
+
+-- Rattle's stack. The program's limit lies this far below `sp` at entry.
+abbrev pub stack_size : ℕ
+stack_size = 8 * 1024 * 1024
+
+-- What `LC_MAIN` asks for: room above `sp` for argv, envp and their strings, at most `ARG_MAX`
+-- (1 MiB), Rattle's stack, and 64 KiB below its limit for libSystem's own frames.
+abbrev pub main_stack_size : ℕ
+main_stack_size = 1024 * 1024 + stack_size + 64 * 1024
+
+abbrev pub core_imports : List String
+core_imports = [ "_mmap", "_munmap", "_os_sync_wait_on_address",
+    "_os_sync_wait_on_address_with_timeout", "_os_sync_wake_by_address_any",
+    "_os_sync_wake_by_address_all", "___error", "__exit", "_pthread_self",
+    "_pthread_get_stackaddr_np", "_pthread_get_stacksize_np" ]
+
+-- `_exit`/`exit_group` route to `__exit`, `report` routes to `_write` (stderr),
+-- and `getdirentries64` is absent from arm64 macOS/iOS `libSystem.B.tbd`.
+abbrev pub is_separate_row : DarwinRow → Bool
+is_separate_row r =
+    not (same_str r.name "_exit")
+    && not (same_str r.name "exit_group")
+    && not (same_str r.name "report")
+    && not (same_str r.name "getdirentries64")
+
+abbrev pub row_imports_of : List DarwinRow → List String
+row_imports_of [] = []
+row_imports_of (r ∷ rest) =
+    cond (is_separate_row r) (str_append "_" r.name ∷ row_imports_of rest) (row_imports_of rest)
+
+abbrev pub import_names : List String
+import_names = core_imports ++ row_imports_of darwin_rows
+
+abbrev pub find_import_idx : (idx : ℕ) → List String → String → Option ℕ
+find_import_idx _ [] _ = none
+find_import_idx idx (s ∷ rest) target =
+    cond (same_str s target) (some idx) (find_import_idx (suc idx) rest target)
+
+abbrev pub got_slot_index : String → Option ℕ
+got_slot_index = find_import_idx 0 import_names
+
+-- A program makes a row's call when it places its wrapper; `report` writes with `_write`.
+abbrev pub makes : (calls : ℕ → Bool) → DarwinRow → Bool
+makes calls r =
+    calls (item_id [ codes r.name ])
+    || same_str r.name "write" && calls (item_id [ codes "report" ])
+
+abbrev pub rows_bound : (calls : ℕ → Bool) → List DarwinRow → List Bool
+rows_bound _ [] = []
+rows_bound calls (r ∷ rest) =
+    cond (is_separate_row r) (makes calls r ∷ rows_bound calls rest) (rows_bound calls rest)
+
+-- For each of `import_names`, whether dyld binds it. Every import keeps its GOT slot, so the
+-- runtime's code does not depend on the program, but only the runtime's own imports and those of
+-- the calls the program makes are bound. The others stay 0.
+abbrev pub bound_imports : (calls : ℕ → Bool) → List Bool
+bound_imports calls = map (λ _. true) core_imports ++ rows_bound calls darwin_rows
+
+abbrev pub kept : List Bool → List String → List String
+kept [] _ = []
+kept (_ ∷ _) [] = []
+kept (true ∷ bs) (n ∷ ns) = n ∷ kept bs ns
+kept (false ∷ bs) (_ ∷ ns) = kept bs ns
+
+abbrev pub bound_names : (calls : ℕ → Bool) → List String
+bound_names calls = kept (bound_imports calls) import_names
+
+-- Slot byte offset from `image_base_vmaddr` (at the start of `__DATA_CONST`).
+abbrev pub got_slot_offset : Sizes → (idx : ℕ) → ℕ
+got_slot_offset sizes idx = text_end sizes + 8 * idx
+
+-- ---- Byte helpers
+
+abbrev pub pad_to : (align : ℕ) → List ℕ → List ℕ
+pad_to align bs =
+    let rem = length bs % align in cond (eqb rem 0) bs (bs ++ replicate (align - rem) 0)
+
+abbrev pub cstr : String → List ℕ
+cstr s = codes s ++ [ 0 ]
+
+abbrev pub fixed_name16 : String → List ℕ
+fixed_name16 s = let bs = codes s in bs ++ replicate (16 - length bs) 0
+
+abbrev pub uleb_go : (fuel n : ℕ) → List ℕ
+uleb_go zero n = [ n % 128 ]
+uleb_go (suc fuel) n = cond (ltb n 128) [ n ] ((n % 128 + 128) ∷ uleb_go fuel (n / 128))
+
+abbrev pub uleb128 : ℕ → List ℕ
+uleb128 = uleb_go 10
+
+-- ---- `__DATA_CONST,__got` chained bind slots (`DYLD_CHAINED_PTR_64_OFFSET`)
+
+-- Slots from here to the next bound one, or 0 if there is none.
+abbrev pub gap : List Bool → ℕ
+gap [] = 0
+gap (true ∷ _) = 1
+gap (false ∷ rest) = let g = gap rest in cond (eqb g 0) 0 (suc g)
+
+abbrev pub got_entries : (ordinal : ℕ) → List Bool → List ℕ
+got_entries _ [] = []
+got_entries ordinal (false ∷ rest) = to_le_bytes w64 0 ++ got_entries ordinal rest
+got_entries ordinal (true ∷ rest) =
+    -- bit 63 = bind (1); bits 51..62 = next in 4-byte strides (0 at the end).
+    to_le_bytes w64 (2 ^ 63 + 2 * gap rest * 2 ^ 51 + ordinal) ++ got_entries (suc ordinal) rest
+
+abbrev pub got_page_bytes : (calls : ℕ → Bool) → List ℕ
+got_page_bytes calls =
+    let entries = got_entries 0 (bound_imports calls) in
+    entries ++ replicate (darwin_page_size - length entries) 0
+
+-- ---- `__LINKEDIT` payload (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_EXPORTS_TRIE`, `LC_SYMTAB`, `LC_DYSYMTAB`)
+
+abbrev pub chained_imports_of : (str_off : ℕ) → List String → List ℕ × List ℕ
+chained_imports_of _ [] = ([], [])
+chained_imports_of str_off (name ∷ rest) =
+    let s = cstr name in
+    let (imps, pool) = chained_imports_of (str_off + length s) rest in
+    (to_le_bytes w32 (libsystem_ordinal + 512 * str_off) ++ imps, s ++ pool)
+
+abbrev pub chained_fixups_bytes : Sizes → (calls : ℕ → Bool) → List ℕ
+chained_fixups_bytes sizes calls =
+    -- starts_in_image: 5 segments (seg_count + 5 offsets = 24 bytes); __DATA_CONST is index 2.
+    let starts_in_image = flat_map (to_le_bytes w32) [ 5, 0, 0, 24, 0, 0 ] in
+    -- starts_in_segment: size=24, page_size=0x4000, format=6, seg_off=text_end, max_valid=0, count=1, start[0]=0.
+    let starts_in_seg =
+      to_le_bytes w32 24
+      ++ to_le_bytes w16 darwin_page_size
+      ++ to_le_bytes w16 6
+      ++ to_le_bytes w64 (text_end sizes)
+      ++ to_le_bytes w32 0
+      ++ to_le_bytes w16 1
+      ++ to_le_bytes w16 0 in
+    let starts = starts_in_image ++ starts_in_seg in
+    let (imps, pool_tail) = chained_imports_of 1 (bound_names calls) in
+    let pool = 0 ∷ pool_tail in
+    let starts_off : ℕ = 32 in
+    let imports_off = starts_off + length starts in
+    let symbols_off = imports_off + length imps in
+    let header =
+      flat_map (to_le_bytes w32)
+        [ 0, starts_off, imports_off, symbols_off, length (bound_names calls), 1, 0, 0 ] in
+    pad_to 8 (header ++ starts ++ imps ++ pool)
+
+abbrev header_symbol : String
+header_symbol = "__mh_execute_header"
+
+abbrev main_symbol : String
+main_symbol = "_main"
+
+abbrev pub exports_trie_bytes : (entryoff : ℕ) → List ℕ
+exports_trie_bytes entryoff =
+    let main_term = 0 ∷ uleb128 entryoff in
+    let main_node = length main_term ∷ main_term ++ [ 0 ] in
+    let mh_node = [ 2, 0, 0, 0 ] in
+    -- Root: term=0, 1 child: "_\0" -> offset 5.
+    let root = [ 0, 1 ] ++ cstr "_" ++ [ 5 ] in
+    -- Each edge continues the shared "_" prefix of the symbol table name.
+    let e_main_head = drop 1 (cstr main_symbol) in
+    let e_mh_head = drop 1 (cstr header_symbol) in
+    let child_len = 2 + length e_main_head + 1 + length e_mh_head + 1 in
+    let main_off = length root + child_len in
+    let mh_off = main_off + length main_node in
+    let child = [ 0, 2 ] ++ e_main_head ++ [ main_off ] ++ e_mh_head ++ [ mh_off ] in
+    pad_to 8 (root ++ child ++ main_node ++ mh_node)
+
+abbrev pub nlist64 : (strx kind sect desc value : ℕ) → List ℕ
+nlist64 strx kind sect desc value =
+    to_le_bytes w32 strx ++ [ kind, sect ] ++ to_le_bytes w16 desc ++ to_le_bytes w64 value
+
+abbrev pub undef_syms_of : (str_off : ℕ) → List String → List ℕ × List ℕ
+undef_syms_of _ [] = ([], [])
+undef_syms_of str_off (name ∷ rest) =
+    let s = cstr name in
+    let (syms, pool) = undef_syms_of (str_off + length s) rest in
+    (nlist64 str_off 0x01 0 (libsystem_ordinal * 256) 0 ++ syms, s ++ pool)
+
+-- `INDIRECT_SYMBOL_ABS`, for a GOT slot that is not bound.
+abbrev pub indirect_symbol_abs : ℕ
+indirect_symbol_abs = 0x40000000
+
+-- One entry for each GOT slot: the symbol bound there, counted from `sym`.
+abbrev pub indirects_of : (sym : ℕ) → List Bool → List ℕ
+indirects_of _ [] = []
+indirects_of sym (true ∷ rest) = to_le_bytes w32 sym ++ indirects_of (suc sym) rest
+indirects_of sym (false ∷ rest) = to_le_bytes w32 indirect_symbol_abs ++ indirects_of sym rest
+
+pub record LinkeditLayout : Type 0 where
+  pub bytes : List ℕ
+  pub fixups_off : ℕ
+  pub fixups_size : ℕ
+  pub trie_off : ℕ
+  pub trie_size : ℕ
+  pub symoff : ℕ
+  pub nsyms : ℕ
+  pub indirectsymoff : ℕ
+  pub nindirectsyms : ℕ
+  pub stroff : ℕ
+  pub strsize : ℕ
+
+unfoldable pub linkedit_layout : Sizes → (calls : ℕ → Bool) (entryoff : ℕ) → LinkeditLayout
+linkedit_layout sizes calls entryoff =
+    let base = file_end sizes in
+    let fixups = chained_fixups_bytes sizes calls in
+    let trie = exports_trie_bytes entryoff in
+    let s_mh = cstr header_symbol in
+    let s_main = cstr main_symbol in
+    let mh_off : ℕ = 1 in
+    let main_off = mh_off + length s_mh in
+    let (undef_syms, undef_pool) = undef_syms_of (main_off + length s_main) (bound_names calls) in
+    let indirects = indirects_of 2 (bound_imports calls) in
+    let syms =
+      nlist64 mh_off 0x0f 1 0x10 image_base_vmaddr
+      ++ nlist64 main_off 0x0f 1 0 (image_base_vmaddr + entryoff)
+      ++ undef_syms in
+    let raw_str = 0 ∷ (s_mh ++ s_main ++ undef_pool) in
+    let str_rem = (length indirects + length raw_str) % 8 in
+    let strtab = cond (eqb str_rem 0) raw_str (raw_str ++ replicate (8 - str_rem) 0) in
+    let fixups_off = base in
+    let trie_off = fixups_off + length fixups in
+    let symoff = trie_off + length trie in
+    let indirectsymoff = symoff + length syms in
+    let stroff = indirectsymoff + length indirects in
+    record {
+      bytes = fixups ++ trie ++ syms ++ indirects ++ strtab;
+      fixups_off = fixups_off;
+      fixups_size = length fixups;
+      trie_off = trie_off;
+      trie_size = length trie;
+      symoff = symoff;
+      nsyms = 2 + length (bound_names calls);
+      indirectsymoff = indirectsymoff;
+      nindirectsyms = length import_names;
+      stroff = stroff;
+      strsize = length strtab;
+    }
+
+-- ---- Load commands and 16 KiB header page
+
+abbrev pub seg_cmd : (name : String) (vmaddr vmsize fileoff filesize maxprot initprot flags : ℕ)
+    → List (List ℕ)
+    → List ℕ
+seg_cmd name vmaddr vmsize fileoff filesize maxprot initprot flags sects =
+    let size = 72 + 80 * length sects in
+    flat_map (to_le_bytes w32) [ 0x19, size ]
+    ++ fixed_name16 name
+    ++ flat_map (to_le_bytes w64) [ vmaddr, vmsize, fileoff, filesize ]
+    ++ flat_map (to_le_bytes w32) [ maxprot, initprot, length sects, flags ]
+    ++ flat_map (λ s. s) sects
+
+abbrev pub sect64 :
+    (sectname segname : String) (addr size fileoff align flags reserved1 : ℕ) → List ℕ
+sect64 sectname segname addr size fileoff align flags reserved1 =
+    fixed_name16 sectname
+    ++ fixed_name16 segname
+    ++ flat_map (to_le_bytes w64) [ addr, size ]
+    ++ flat_map (to_le_bytes w32) [ fileoff, align, 0, 0, flags, reserved1, 0, 0 ]
+
+abbrev pub load_commands : Destination → Sizes → (entryoff : ℕ) → LinkeditLayout → List ℕ
+load_commands dest sizes entryoff le =
+    let text_sz = text_end sizes in
+    let dc_off = text_sz in
+    let dc_sz = data_const_end sizes - dc_off in
+    let data_off = data_const_end sizes in
+    let data_filesz = file_end sizes - data_off in
+    let data_vmsz = end_of_image sizes - data_off in
+    let le_off = file_end sizes in
+    let le_filesz = length le.bytes in
+    let got_sz = 8 * length import_names in
+    let ver = runtime_min_os dest in
+    let dylinker_cmd =
+      flat_map (to_le_bytes w32) [ 0xe, 32, 12 ] ++ cstr dyld_path ++ replicate 6 0 in
+    let dylib_cmd =
+      flat_map (to_le_bytes w32) [ 0xc, 56, 24, 2, 0x054f2803, 0x00010000 ]
+      ++ cstr libsystem_path
+      ++ replicate 5 0 in
+    seg_cmd "__PAGEZERO" 0 image_base_vmaddr 0 0 0 0 0 []
+    ++ seg_cmd "__TEXT" image_base_vmaddr text_sz 0 text_sz 5 5 0
+        [ sect64 "__text" "__TEXT" (image_base_vmaddr + darwin_page_size)
+            (text_sz - darwin_page_size) darwin_page_size 2 0x80000400 0 ]
+    ++ seg_cmd "__DATA_CONST" (image_base_vmaddr + dc_off) dc_sz dc_off dc_sz 3 3 0x10
+        [ sect64 "__got" "__DATA_CONST" (image_base_vmaddr + dc_off) got_sz dc_off 3 6 0 ]
+    ++ seg_cmd "__DATA" (image_base_vmaddr + data_off) data_vmsz data_off data_filesz 3 3 0 []
+    ++ seg_cmd "__LINKEDIT" (image_base_vmaddr + end_of_image sizes) darwin_page_size le_off
+        le_filesz 1 1 0 []
+    ++ flat_map (to_le_bytes w32) [ 0x80000034, 16, le.fixups_off, le.fixups_size ]
+    ++ flat_map (to_le_bytes w32) [ 0x80000033, 16, le.trie_off, le.trie_size ]
+    ++ flat_map (to_le_bytes w32) [ 0x2, 24, le.symoff, le.nsyms, le.stroff, le.strsize ]
+    ++ flat_map (to_le_bytes w32) [ 0xb, 80, 0, 0, 0, 2, 2, le.nsyms - 2, 0, 0, 0, 0, 0, 0,
+        le.indirectsymoff, le.nindirectsyms, 0, 0, 0, 0 ]
+    ++ dylinker_cmd
+    ++ flat_map (to_le_bytes w32) [ 0x1b, 24, 0x52415454, 0x4c454136, 0x344d4143, 0x484f3031 ]
+    ++ flat_map (to_le_bytes w32) [ 0x32, 32, platform_id dest, ver, ver, 1, 3, 0 ]
+    ++ flat_map (to_le_bytes w32) [ 0x2a, 16, 0, 0 ]
+    ++ (flat_map (to_le_bytes w32) [ 0x80000028, 24 ]
+        ++ flat_map (to_le_bytes w64) [ entryoff, main_stack_size ])
+    ++ dylib_cmd
+
+unfoldable pub header_page : Destination → Sizes → (calls : ℕ → Bool) (entryoff : ℕ) → List ℕ
+header_page dest sizes calls entryoff =
+    let le = linkedit_layout sizes calls entryoff in
+    let cmds = load_commands dest sizes entryoff le in
+    let hdr = flat_map (to_le_bytes w32) [ mh_magic_64, cpu_type_arm64, cpu_subtype_arm64_all,
+      mh_execute, 15, length cmds, mh_noundefs + mh_dyldlink + mh_twolevel + mh_pie, 0 ] in
+    hdr ++ cmds ++ replicate (darwin_page_size - (length hdr + length cmds)) 0
+
+-- ---- Refinement model view (`RattleDarwinProcess.MachO.MachOFile`)
+
+-- Signing can change load commands and __LINKEDIT. Everything between them is fixed.
+abbrev pub payload : (linkedit : ℕ) → List ℕ → List ℕ
+payload linkedit bytes = take (linkedit - darwin_page_size) (drop darwin_page_size bytes)
+
+abbrev pub got_slots_of : (addr idx : ℕ) → List Bool → List String → List GotSlot
+got_slots_of _ _ [] _ = []
+got_slots_of _ _ (_ ∷ _) [] = []
+got_slots_of addr idx (false ∷ bs) (_ ∷ rest) = got_slots_of addr (suc idx) bs rest
+got_slots_of addr idx (true ∷ bs) (name ∷ rest) =
+    record { vmaddr = addr + 8 * idx; dylib_ordinal = libsystem_ordinal; symbol = name }
+    ∷ got_slots_of addr (suc idx) bs rest
+
+abbrev pub macho_file_from :
+    Destination → Sizes → (calls : ℕ → Bool) (entryoff : ℕ) (bytes : List ℕ) → MachOFile
+macho_file_from dest sizes calls entryoff bytes =
+    let text_sz = text_end sizes in
+    let dc_off = text_sz in
+    let dc_sz = data_const_end sizes - dc_off in
+    let data_off = data_const_end sizes in
+    let data_filesz = file_end sizes - data_off in
+    let data_vmsz = end_of_image sizes - data_off in
+    let le_off = file_end sizes in
+    let signature = read_signature bytes in
+    let metadata : Segment64 = record {
+      segname = "__LINKEDIT";
+      vmaddr = image_base_vmaddr + end_of_image sizes;
+      vmsize = darwin_page_size;
+      fileoff = le_off;
+      filesize = length (linkedit_layout sizes calls entryoff).bytes;
+      maxprot = vm_prot_read;
+      initprot = vm_prot_read;
+      sections = [];
+    } in
+    record {
+      magic = mh_magic_64;
+      cputype = cpu_type_arm64;
+      cpusubtype = cpu_subtype_arm64_all;
+      filetype = mh_execute;
+      flags = mh_noundefs + mh_dyldlink + mh_twolevel + mh_pie;
+      destination = dest;
+      bytes = bytes;
+      dylinker = dyld_path;
+      dylibs = [ libsystem_path ];
+      pagezero_size = image_base_vmaddr;
+      text = record {
+        segname = "__TEXT";
+        vmaddr = image_base_vmaddr;
+        vmsize = text_sz;
+        fileoff = 0;
+        filesize = text_sz;
+        maxprot = vm_prot_read + vm_prot_exec;
+        initprot = vm_prot_read + vm_prot_exec;
+        sections = [
+          record {
+            segname = "__TEXT";
+            sectname = "__text";
+            addr = image_base_vmaddr + darwin_page_size;
+            size = text_sz - darwin_page_size;
+            fileoff = darwin_page_size;
+            flags = 0x80000400;
+          },
+        ];
+      };
+      data_const = record {
+        segname = "__DATA_CONST";
+        vmaddr = image_base_vmaddr + dc_off;
+        vmsize = dc_sz;
+        fileoff = dc_off;
+        filesize = dc_sz;
+        maxprot = vm_prot_read + vm_prot_write;
+        initprot = vm_prot_read + vm_prot_write;
+        sections = [
+          record {
+            segname = "__DATA_CONST";
+            sectname = "__got";
+            addr = image_base_vmaddr + dc_off;
+            size = 8 * length import_names;
+            fileoff = dc_off;
+            flags = 6;
+          },
+        ];
+      };
+      data_seg = record {
+        segname = "__DATA";
+        vmaddr = image_base_vmaddr + data_off;
+        vmsize = data_vmsz;
+        fileoff = data_off;
+        filesize = data_filesz;
+        maxprot = vm_prot_read + vm_prot_write;
+        initprot = vm_prot_read + vm_prot_write;
+        sections = [];
+      };
+      linkedit = signed_linkedit metadata signature;
+      entryoff = entryoff;
+      requested_stack = main_stack_size;
+      got = got_slots_of (image_base_vmaddr + dc_off) 0 (bound_imports calls) import_names;
+      tlv_descriptors = [];
+      tls_data_off = start_of sizes Data;
+      tls_data_size = 0;
+      tls_bss_size = sizes.locals;
+      exports = [
+        record { name = header_symbol; vmaddr = image_base_vmaddr },
+        record { name = main_symbol; vmaddr = image_base_vmaddr + entryoff },
+      ];
+      code_signature = signature;
+    }

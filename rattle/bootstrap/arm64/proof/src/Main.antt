@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Start the function proof with the registers actually reached by Darwin
+-- and the memory of the thread that has just entered main in MIR.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleArm64.Memory use
+    Arm64Memory, PendingStore, Preserves, Unbuffered, flush_outside,
+    flush_unordered_preserves_ram_bytes, flush_unordered_preserves_seen_by, seen_by, seen_byte,
+    seen_unbuffered
+from RattleArm64.Processor use fetch_same_code
+from RattleArm64.Step use MayRun, Registers, Step as ProcessorStep, fetch_word
+from RattleBehavior.Behavior use Shows, exited, has_returned
+from RattleBehavior.Proofs.Behavior use last_step
+from RattleDarwinProcess.Behavior use DarwinRuntimeConfig, DarwinSource, IsSafe, StartsIn
+from RattleDarwinProcess.Instructions use
+    Covers, Protected, RunsInstruction, action, cpu_at, instruction_step, may_write_at
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleDarwinProcess.Process use
+    DarwinProcess, DarwinStep, DarwinTask, DefinedAt, HasWxFreePerms, Reachable, advancing,
+    fetch_exec_word, flush_first, flushing, image_of_process, init_process,
+    init_process_preserves_wx, reachable_unkilled_when_alive, ready, set_task, snapshot, stays,
+    step_then
+from RattleDenotation.Platform use calls_in
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use call_frame
+from RattleFunction.Function use Implements, IsEntry, IsExit
+from RattleFunction.Processor use Cpu, Rights
+from RattleFunction.Proofs.Compose use WholeSimulation, functions_compose
+from RattleFunction.Simulation use Executes, IsValid, State, plain_rights
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use
+    Step, Steps, first_step, halted, halts, is_asleep, moves, returned, running, schedules
+from RattleMachine.Thread use Thread, ThreadStep, at_node, new_thread, returns
+from RattleMachine.World use World
+from RattleMemory.Memory use ThreadId
+from RattleMiniArm64Proof.Bindings use visible
+from RattleMiniArm64Proof.Exit use Returned
+from RattleMiniArm64Proof.InitialMemory use Blocks, encode, launched, program
+from RattleMiniArm64Proof.Linker use Loaded, core, cpu, file, host, image, main_site, same_code
+from RattleMiniArm64Proof.MemoryMap use Mapped, covers, well_formed
+from RattleMiniArm64Proof.RelocationLoop use at_regs, resume
+from RattleMiniArm64Proof.Relocations use
+    EntersMain, Starts, at_main, call_main, first_world, main_thread
+from RattleMiniArm64Proof.Stack use can_enter
+from RattleMiniArm64Proof.Startup use
+    Active, StackRoom, advances, continue_from, count_from, fetched_word, starting
+from RattleMiniArm64Proof.StaticBytes use Agreement, MainMemory
+from RattleMiniArm64Proof.Statics use place
+from RattleThreads.Proofs.Sharing.Start use initially_unowned
+from RattleThreads.Proofs.Steps.Mir use shows_exit_code
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use pure
+from native.Bool use of_all_below
+from std.Bool use false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (link : Loaded) where
+  -- Instruction counts in the function simulation are relative to entry.
+  abbrev pub entry_state : EntersMain link → Blocks link (encode link) → State (cpu link)
+  entry_state entry blocks = record {
+    thread = main_thread link;
+    memory = blocks.globals ++ blocks.arrays;
+    frames = [ call_frame ];
+    touched = [];
+    steps = 1;
+    cpu = record { registers = entry.registers; bytes = at_main link };
+    tables = tt;
+    instructions = 0;
+  }
+
+  abbrev initial : DarwinProcess
+  initial = init_process (file link) link.launch
+
+  pub record Executing (p : DarwinProcess) (tid : ThreadId) (current : Cpu Registers) : Type 0 where
+    pub active : Active initial p
+    pub task : p.tasks tid ≡ ready current.registers
+    pub view : current.bytes ≡ seen_by p.mem tid
+    pub wx : HasWxFreePerms p
+    pub clean : (x : ℕ) → (p.perms x).writable ≡ false → Unbuffered p.mem x
+    pub bounded : (a : ℕ) → p.mem.ram a < 256
+    pub sealed : (a n : ℕ)
+        → (image link).bytes a ≡ some n
+        → (p.mem.ram a ≡ n) × (p.perms a ≡ initial.perms a) × Unbuffered p.mem a
+    pub stack : (p.envs 0).stack ≡ (initial.envs 0).stack
+
+  mod _ {p : DarwinProcess} {tid : ThreadId} {before : Cpu Registers}
+      (cur : Executing p tid before) where
+    pub slots :
+        (index : ℕ) → 8 * (index + 1) ≤ darwin_page_size → visible (file link) link.launch p index
+    slots index fits i inside =
+        let a = link.launch.slide + (file link).data_const.vmaddr + 8 * index + i in
+        let s = cur.sealed a (initial.mem.ram a) (grind_qf only (link.valid, fits, inside)) in
+        (s.0, s.1)
+
+    pub valid : (now : State (cpu link))
+        → now.cpu ≡ before
+        → Mapped (host link).setting p.perms now.memory now.touched
+        → IsValid (cpu link) (host link).setting now
+    valid now current mapped =
+        let view = ap (λ (c : Cpu Registers). c.bytes) current ∙ cur.view in
+        (well_formed (host link).setting p.perms mapped now.cpu.bytes
+            (λ a. rw view (seen_byte p.mem tid cur.bounded a))
+            λ a n here.
+              let s = cur.sealed a n here in rw view (seen_unbuffered p.mem tid a s.2 ∙ s.0),
+          no_updates, λ _ never. absurd (grind_qf only never))
+
+    pub fetch : (w : ℕ)
+        → fetch_word (image link) before.registers.pc ≡ some w
+        → (p.loaded.table.resolve before.registers.pc ≡ none)
+          × (fetch_exec_word p before.registers.pc ≡ some w)
+    fetch w read =
+        let regs = before.registers in
+        let word =
+          fetch_same_code (image_of_process initial) (image link) regs.pc (same_code link) in
+        let (outside, got) =
+          fetched_word link.dest (file link) link.launch link.valid refl regs.pc w
+            (sym word ∙ read) in
+        (rw cur.active.bindings outside, cur.active.fetch regs w got)
+
+    pub linked_instruction : (rights : Rights)
+        → Covers p.perms rights
+        → MayRun (image link) rights before
+        → RunsInstruction p tid (image link) rights before
+    linked_instruction rights covers may =
+        let regs = before.registers in
+        let same : before ≡ cpu_at p.mem tid regs = λ j. record before { bytes = cur.view j } in
+        let run = subst (MayRun (image link) rights) same may in
+        let (outside, got) = fetch run.word run.fetched in
+        subst (RunsInstruction p tid (image link) rights) (sym same) (
+          instruction_step p tid (image link) regs rights cur.active.alive cur.task outside covers
+            run got)
+
+    -- No ordinary instruction or flush changes the bindings, the assigned
+    -- stack or the page permissions. Image bytes are preserved by `keep_image`.
+    keeps_code : (mem : Arm64Memory) (tasks : ThreadId → DarwinTask) (after : Cpu Registers)
+        → Protected p.perms p.mem mem
+        → ((a n : ℕ) → (image link).bytes a ≡ some n → Preserves p.mem mem a)
+        → tasks tid ≡ ready after.registers
+        → after.bytes ≡ seen_by mem tid
+        → Executing (record p { mem = mem; tasks = tasks }) tid after
+    keeps_code mem tasks after kept keep_image task view =
+        let unchanged =
+          λ (x : ℕ) (ro : (p.perms x).writable ≡ false). kept.1 x ro (cur.clean x ro) in
+        record {
+          active = record {
+            alive = cur.active.alive;
+            bindings = cur.active.bindings;
+            fetch = λ r w first.
+                let fetched = cur.active.fetch r w first in
+                let byte : (i : ℕ) → i < 4 → mem.ram (r.pc + i) ≡ p.mem.ram (r.pc + i) = λ i below.
+                  let pc = r.pc in
+                  let exec =
+                    of_all_below 4
+                      (λ j. (p.perms (pc + j)).executable && (p.perms (pc + j)).readable)
+                      (grind_qf only fetched) i below in
+                  (unchanged (pc + i) (grind_qf only (exec, cur.wx (pc + i)))).0 in
+                grind_qf only (fetched, byte 0 omega, byte 1 omega, byte 2 omega, byte 3 omega);
+          };
+          task = task;
+          view = view;
+          wx = cur.wx;
+          clean = λ x ro. (unchanged x ro).1;
+          bounded = kept.0 cur.bounded;
+          sealed = λ a n here.
+              let (old, perm, clean) = cur.sealed a n here in
+              let (ram, still) = keep_image a n here clean in (ram ∙ old, perm, still);
+          stack = cur.stack;
+        }
+
+    pub after_instruction : {rights : Rights} {q : DarwinProcess}
+        → ((a n : ℕ) → (image link).bytes a ≡ some n → may_write_at rights a ≡ false)
+        → RunsInstruction p tid (image link) rights before
+        → DarwinStep p (advancing tid) q
+        → (after : Cpu Registers) × ProcessorStep (image link) rights before after
+          × Executing q tid after
+          × (q.perms ≡ p.perms)
+          × (q.trace ≡ p.trace)
+          × (q.ledger ≡ p.ledger)
+    after_instruction forbids runs step =
+        let (s, mem, moved, protected, next) = runs.matches step in
+        let after = cpu_at mem tid s in
+        let tasks = set_task tid (ready s) p.tasks in
+        let keep_image : (a n : ℕ) → (image link).bytes a ≡ some n → Preserves p.mem mem a =
+          λ a n here.
+            subst (λ m. Preserves p.mem m a) (ap (λ d. d.mem) next)
+              (runs.unwritable step a (forbids a n here)) in
+        (after, moved,
+          rw next (keeps_code mem tasks after protected keep_image (grind_qf only) refl), rw next,
+          rw next, rw next)
+
+    pub after_flush : {q : DarwinProcess}
+        → DarwinStep p (flushing tid) q
+        → Executing q tid before × (q.perms ≡ p.perms) × (q.trace ≡ p.trace) × (q.ledger ≡ p.ledger)
+    after_flush step =
+        let (_, idx, mem, flush, next) = action p step in
+        let same = fun_ext λ a. flush_unordered_preserves_seen_by p.mem mem tid idx a flush in
+        let kept : Protected p.perms p.mem mem =
+          (λ valid. flush_unordered_preserves_ram_bytes p.mem mem tid idx valid flush,
+            λ a _. flush_outside a p.mem mem tid idx flush) in
+        let keep_image : (a n : ℕ) → (image link).bytes a ≡ some n → Preserves p.mem mem a =
+          λ a _ _. flush_outside a p.mem mem tid idx flush in
+        (rw next (keeps_code mem p.tasks before kept keep_image cur.task (cur.view ∙ sym same)),
+          rw next, rw next, rw next)
+
+  -- Draining in order gives one finite path. The step lemmas above
+  -- also apply to other orders permitted by flush_unordered.
+  drain :
+      (pending : List PendingStore) {p : DarwinProcess} {tid : ThreadId} {before : Cpu Registers}
+      → Executing p tid before
+      → p.mem.pending_stores tid ≡ pending
+      → (q : DarwinProcess) × (steps : Reachable p q) × (advances steps ≡ 0)
+        × Executing q tid before
+        × (q.mem.pending_stores tid ≡ [])
+        × (q.perms ≡ p.perms)
+        × (q.trace ≡ p.trace)
+        × (q.ledger ≡ p.ledger)
+  drain [] {p} current empty = (p, stays, refl, current, empty, refl, refl, refl)
+  drain (first ∷ rest) {p} {tid} current pending =
+      let (next, flush, left) = flush_first p tid first rest current.active.alive pending in
+      let (same, perms, trace, ledger) = after_flush current flush in
+      let (q, later, silent, done, empty, rights, events, used) = drain rest same left in
+      (q, step_then flush later, silent, done, empty, rights ∙ perms, events ∙ trace, used ∙ ledger)
+
+  pub execute :
+      {p : DarwinProcess} {tid : ThreadId} {Then : Cpu Registers → Type 0} (now : State (cpu link))
+      (rights : Rights)
+      → Executing p tid now.cpu
+      → Covers p.perms rights
+      → ((a n : ℕ) → (image link).bytes a ≡ some n → may_write_at rights a ≡ false)
+      → Executes (cpu link) (host link).setting rights now Then
+      → (q : DarwinProcess) × (steps : Reachable p q) × (advances steps ≡ 1)
+        × (after : Cpu Registers) × ProcessorStep (image link) rights now.cpu after
+        × Then after
+        × Executing q tid after
+        × (q.perms ≡ p.perms)
+        × (q.trace ≡ p.trace)
+        × (q.ledger ≡ p.ledger)
+  execute now rights cur covers forbids (may, proceed) =
+      let (middle, prior, silent, ready_at, empty, perms, trace, ledger) = drain _ cur refl in
+      let runs = linked_instruction ready_at rights (rw perms covers) may in
+      let (q, step, _) = runs.advances (rw empty) in
+      let (after, moved, done, same, events, used) = after_instruction ready_at forbids runs step in
+      (q, continue_from prior (step_then step stays),
+        omega only (count_from prior (step_then step stays), silent), after, moved,
+        proceed after moved, done, same ∙ perms, events ∙ trace, used ∙ ledger)
+
+  pub drain_for_exit : {p : DarwinProcess} {before : Cpu Registers}
+      → Executing p 0 before
+      → (q : DarwinProcess) × Reachable p q
+        × Returned (file link) link.launch q before.registers
+        × (q.trace ≡ p.trace)
+        × (q.ledger ≡ p.ledger)
+  drain_for_exit current =
+      let (q, steps, _, cur, empty, _, trace, ledger) = drain _ current refl in
+      (q, steps,
+        record {
+          active = cur.active;
+          current = cur.task;
+          visible = slots cur 7 omega;
+          drained = empty;
+          stack = cur.stack;
+        },
+        trace, ledger)
+
+  mod _ (config : DarwinRuntimeConfig) where
+    abbrev source : DarwinSource
+    source = launched link config
+
+    pub record Invocation : Type 1 where
+      pub entry : EntersMain link
+      pub blocks : Blocks link (encode link)
+      pub memory : Agreement link blocks
+      pub initial :
+          StartsIn source
+            (running [ new_thread source.main ] (first_world (entry_state entry blocks).memory))
+      pub called :
+          let now = entry_state entry blocks in
+          let world = first_world now.memory in
+          Step source.program
+            (running [ new_thread source.main ] world)
+            (running [ now.thread ] world)
+      pub valid : IsValid (cpu link) (host link).setting (entry_state entry blocks)
+      pub entered :
+          IsEntry (cpu link) (host link).setting (main_site link) (entry_state entry blocks)
+      pub runs :
+          let now = entry_state entry blocks in
+          WholeSimulation
+            (cpu link)
+            (host link).setting
+            now
+            (IsExit (cpu link) (host link).setting (main_site link) now)
+
+    mod _ (run : Invocation) where
+      abbrev start : State (cpu link)
+      start = entry_state run.entry run.blocks
+
+      abbrev first : RattleMachine.Machine.State
+      first = running [ new_thread source.main ] (first_world start.memory)
+
+      abbrev process : DarwinProcess
+      process = init_process (file link) link.launch
+
+      pub entry_access : Covers process.perms (plain_rights (cpu link) (host link).setting start)
+      entry_access = covers (host link).setting process.perms (cpu link) start run.memory.mapped
+
+      abbrev pub at_call : DarwinProcess
+      at_call = at_regs process run.entry.registers (at_main link)
+
+      pub executing : Executing at_call 0 start.cpu
+      executing =
+          let active =
+            starting process (at_main link) refl
+              λ a low. run.entry.preserved.0 a (omega only low) in
+          record {
+            active = record { alive = refl; bindings = refl; fetch = active.fetch };
+            task = refl;
+            view = refl;
+            wx = init_process_preserves_wx (file link) link.launch;
+            clean = λ _ _ _. refl;
+            bounded = run.valid.0.has_bytes;
+            sealed = λ a n present. (run.valid.0.has_image a n present, refl, λ _. refl);
+            stack = refl;
+          }
+
+      pub first_instruction :
+          RunsInstruction at_call 0
+            (image link)
+            (plain_rights (cpu link) (host link).setting start)
+            start.cpu
+      first_instruction =
+          linked_instruction executing (plain_rights (cpu link) (host link).setting start)
+            entry_access
+            (can_enter link (main_site link).callee (core link).main
+              (plain_rights (cpu link) (host link).setting start) start.cpu (core link).has_main
+              run.entry.pc)
+
+      pub entry_defined : DefinedAt at_call
+      entry_defined _ zero _ empty = first_instruction.advances empty
+      entry_defined _ (suc _) active _ = absurd (grind_qf only active)
+
+      -- Given matching executions up to the return, safety forces a u8
+      -- result. The remaining MIR and Darwin steps preserve the trace.
+      pub matches_return :
+          IsSafe source
+          → (after : State (cpu link))
+            (out : IsExit (cpu link) (host link).setting (main_site link) start after) (w : World)
+            (others : List Thread)
+          → is_asleep w 0 ≡ false
+          → Steps source.program
+              (running [ start.thread ] (first_world start.memory))
+              (running (after.thread ∷ others) w)
+          → (p : DarwinProcess) → Reachable at_call p
+          → Returned (file link) link.launch p after.cpu.registers
+          → calls_in p.trace ≡ calls_in w.trace
+          → let last = halted (returned out.result) w.trace in
+            Steps source.program first last
+            × ∥ (
+                (code : ℕ) × (code < 256)
+                × (out.result ≡ Value.int u8 (pos code))
+                × (s : Registers) × let final = record (resume p s) {
+                  ended = some (exited code);
+                } in
+                    Reachable process final
+                    × Shows last (snapshot final).status (snapshot final).trace) ∥₁
+      matches_return safe after out w others awake mir p body context trace =
+          let result = out.result in
+          let returning = at_node (ret result) [ pure ] in
+          let done = at_node (ret result) [] in
+          let pop : Step source.program (running (returning ∷ others) w)
+              (running (done ∷ others) w) =
+            schedules (returning ∷ others) w 0 returning refl awake (
+              moves (
+                subst (λ node. ThreadStep source.program returning (at_node node [])) (root-node _)
+                  (returns result pure []))) in
+          let stop : Step source.program (running (done ∷ others) w)
+              (halted (returned result) w.trace) =
+            schedules (done ∷ others) w 0 done refl awake (halts done (returned result) refl) in
+          let to_return = rw out.is_returning at mir in
+          let steps = first_step run.called (last_step (last_step to_return pop) stop) in
+          let reached = continue_from run.entry.reached body in
+          let alive = reachable_unkilled_when_alive reached (λ _. refl) context.active.alive in
+          (steps,
+            ∥∥₁_map (safe (returned result) w.trace (first, run.initial, steps)) λ (_, _, shown).
+              let (code, same) = shows_exit_code shown in
+              let (s, low, exit) = run.entry.on_return start after refl out code same p context in
+              let shows =
+                subst (λ v. Shows (halted (returned v) w.trace) (exited code) (calls_in p.trace))
+                  (sym same)
+                  (subst (Shows (halted (returned (Value.int u8 (pos code))) w.trace) (exited code))
+                    (sym trace) has_returned) in
+              (code, low, same, s, (continue_from reached exit, rw alive shows)))
+
+  abbrev pub RunsMain : Type 1
+  RunsMain =
+      (config : DarwinRuntimeConfig)
+      → IsSafe (launched link config)
+      → StackRoom (file link) link.launch
+      → Invocation config
+
+  pub runs_main :
+      Starts link
+      → MainMemory link
+      → ((id : ℕ) → Implements (cpu link) (host link).setting id)
+      → RunsMain
+  runs_main (inr (short, _, _)) _ _ _ _ room = absurd (short room)
+  runs_main (inl (_, entry)) init implements config safe _ =
+      let (blocks, loaded, agreement) = init config safe in
+      let target = cpu link in
+      let setting = (host link).setting in
+      let now = entry_state entry blocks in
+      let site = main_site link in
+      let (address, passes) = entry.convention now refl in
+      let unowned = initially_unowned (program link) (place link) setting now.memory loaded in
+      let at_entry : IsEntry target setting site now = record {
+        has_entered = refl;
+        has_frame = refl;
+        is_call = record {
+          is_at = address;
+          in_sync = agreement.bytes;
+          passes = passes;
+          stack_is_free = λ id block owned. absurd (none-ne-some block (sym (unowned id) ∙ owned));
+        };
+      } in
+      record {
+        entry = entry;
+        blocks = blocks;
+        memory = agreement;
+        initial = (place link, rw loaded);
+        called = call_main link now.memory;
+        valid = (agreement.well_formed, no_updates, λ _ never. absurd (grind_qf only never));
+        entered = at_entry;
+        runs = functions_compose implements site now at_entry;
+      }

@@ -1,0 +1,206 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 16 KiB-paged Darwin runtime budget, observable snapshots, and MIR behavior matching.
+-- Reuses page-independent types and lemmas from `RattleBehavior` without Linux dependencies.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
+from RattleBehavior.Behavior use HangingCalls, Shows, Snapshot, Status, crashed, deadlocked
+from RattleBehavior.Budget use Resource, Usage, mapped_bytes, unmappings
+from RattleBehavior.Proofs.Behavior use
+    IsRunning, IsUnfinished, Means, ran_earlier, shows_means, steps_to
+from RattleDarwinInputs.Inputs use Inputs, input_statics
+from RattleDarwinProcess.MachO use darwin_page_size
+from RattleDenotation.Operations use Builtin, Invocation, on_world, plain, remap_pages, spawn
+from RattleDenotation.Platform use Event, map_refused, spawn_refused
+from RattleDenotation.Program use Program
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Static
+from RattleMachine.Fairness use IsFair, Run, in_calls
+from RattleMachine.Machine use Starts, State, Steps, is_asleep, running, trace_of
+from RattleMachine.Thread use Thread, at_node
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use op
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use subst, ◌≡◌
+
+-- ## 16 KiB Darwin runtime budget
+
+pub record DarwinRuntimeConfig : Type 0 where
+  pub stack_size : ℕ
+  pub thread_overhead : ℕ
+  pub table_space : ℕ
+  pub inputs : Option Inputs
+
+-- Round `size` up to whole 16 KiB Darwin pages. Sizes exceeding the user VA ceiling count as 0.
+abbrev pub darwin_bytes_for : (size : ℕ) → ℕ
+darwin_bytes_for size =
+    cond (leb size (2 ^ 47 - 2 * darwin_page_size))
+      ((max 1 size + (darwin_page_size - 1)) / darwin_page_size * darwin_page_size) 0
+
+abbrev pub darwin_thread_size : DarwinRuntimeConfig → (asked : ℕ) → ℕ
+darwin_thread_size config asked =
+    darwin_bytes_for (cond (eqb asked 0) config.stack_size asked) + config.thread_overhead
+
+abbrev pub darwin_asks : DarwinRuntimeConfig → Thread → Resource → ℕ
+darwin_asks _ (at_node (op (inl (on_world (plain (map_pages size)))) _) _) mapped_bytes =
+    darwin_bytes_for size
+darwin_asks _ (at_node (op (inl (on_world (plain (map_pages _)))) _) _) unmappings = 1
+darwin_asks _ (at_node (op (inl (on_world (plain (unmap_pages _ _)))) _) _) unmappings = 1
+darwin_asks _ (at_node (op (inl (on_world (remap_pages _ _ size))) _) _) mapped_bytes =
+    darwin_bytes_for size
+darwin_asks _ (at_node (op (inl (on_world (remap_pages _ _ _))) _) _) unmappings = 1
+darwin_asks config (at_node (op (inl (spawn _ asked)) _) _) mapped_bytes =
+    darwin_thread_size config asked
+darwin_asks _ (at_node (op (inl (spawn _ _)) _) _) _ = 1
+darwin_asks _ _ _ = 0
+
+abbrev pub darwin_usage_after : DarwinRuntimeConfig → Option (ThreadId × Thread) → Usage → Usage
+darwin_usage_after config (some (_, thread)) used =
+    λ resource. used resource + darwin_asks config thread resource
+darwin_usage_after _ none used = used
+
+mod _ {program : Program} where
+  abbrev pub darwin_usage : DarwinRuntimeConfig → Run program → (time : ℕ) → Usage
+  darwin_usage _ _ zero = λ _. 0
+  darwin_usage config run (suc time) =
+      darwin_usage_after config (RattleMachine.Fairness.mover (run.step time))
+        (darwin_usage config run time)
+
+-- ## Observable Darwin behavior matching
+
+abbrev pub darwin_refusals_in : (has_size counts_spawn : ℕ → Bool) → List Event → ℕ
+darwin_refusals_in _ _ [] = 0
+darwin_refusals_in has_size counts_spawn (first ∷ rest) =
+    darwin_refusals_in has_size counts_spawn rest + elim first [
+      | map_refused size ↦
+          cond (ltb 0 (darwin_bytes_for size) && has_size (darwin_bytes_for size)) 1 0
+      | spawn_refused asked ↦ cond (counts_spawn asked) 1 0
+      | _ ↦ 0
+    ]
+
+abbrev pub at_most : (most size : ℕ) → Bool
+at_most most size = leb size most
+
+abbrev pub darwin_takes_at_most : DarwinRuntimeConfig → (most asked : ℕ) → Bool
+darwin_takes_at_most config most asked =
+    ltb 0 (darwin_bytes_for (asked + config.thread_overhead))
+    && at_most most (darwin_thread_size config asked)
+
+abbrev pub all_darwin_asks :
+    DarwinRuntimeConfig → (sleeps : ThreadId → Bool) → List Thread → Resource → ℕ
+all_darwin_asks _ _ [] _ = 0
+all_darwin_asks config sleeps (first ∷ rest) resource =
+    cond (sleeps 0) 0 (darwin_asks config first resource)
+    + all_darwin_asks config (λ id. sleeps (suc id)) rest resource
+
+abbrev pub DarwinMayAsk : DarwinRuntimeConfig → State → (earlier asked : Usage) → Type 0
+DarwinMayAsk config (running threads world) earlier asked =
+    (resource : Resource)
+    → asked resource ≤ earlier resource + all_darwin_asks config (is_asleep world) threads resource
+DarwinMayAsk _ (RattleMachine.Machine.halted _ _) _ _ = Unit
+
+pub record DarwinSource : Type 0 where
+  pub program : Program
+  pub main : Invocation
+  pub config : DarwinRuntimeConfig
+
+abbrev pub darwin_all_statics : Option Inputs → (own : List Static) → List Static
+darwin_all_statics (some inputs) own = own ++ input_statics inputs
+darwin_all_statics none own = own
+
+abbrev pub darwin_as_loaded : DarwinRuntimeConfig → Program → Program
+darwin_as_loaded config program = record program {
+  statics = darwin_all_statics config.inputs program.statics;
+}
+
+mod _ (source : DarwinSource) where
+  abbrev pub StartsIn : State → Type 0
+  StartsIn = Starts (darwin_as_loaded source.config source.program) source.main
+
+  abbrev pub Explains : Run source.program → (time : ℕ) → Snapshot → Type 0
+  Explains run time seen =
+      Shows (run.state time) seen.status seen.trace
+      × DarwinMayAsk source.config (run.state time) (darwin_usage source.config run time)
+          seen.ledger.asked
+      × ((has_size : ℕ → Bool)
+          → darwin_refusals_in has_size (λ _. false) (trace_of (run.state time))
+            ≤ seen.ledger.refused_maps has_size)
+      × ((most : ℕ)
+          → darwin_refusals_in (at_most most) (darwin_takes_at_most source.config most)
+              (trace_of (run.state time))
+            ≤ seen.ledger.refused_maps (at_most most) + seen.ledger.refused_threads)
+
+  pub record Explanation (may_hang : HangingCalls) (behavior : RattleBehavior.Behavior.Behavior)
+      : Type 0 where
+    pub run : Run source.program
+    pub starts : StartsIn (run.state 0)
+    pub is_fair : IsFair (in_calls may_hang) run
+    pub clock : (time : ℕ) → ℕ
+    pub never_goes_back : (time : ℕ) → clock time ≤ clock (suc time)
+    pub never_stops : (target : ℕ) → (time : ℕ) × target ≤ clock time
+    pub explains : (time : ℕ) → Explains run (clock time) (behavior time)
+
+  abbrev pub Allows : HangingCalls → RattleBehavior.Behavior.Behavior → Type 0
+  Allows may_hang behavior = ∥ Explanation may_hang behavior ∥₁
+
+  pub record MayReach (operation : Builtin) : Type 0 where
+    pub first : State
+    pub starts : StartsIn first
+    pub threads : List Thread
+    pub world : RattleMachine.World.World
+    pub steps : Steps source.program first (running threads world)
+    pub id : ThreadId
+    pub is_next :
+        bind (get_elem? threads id) RattleBehavior.Behavior.next_operation ≡ some operation
+
+  abbrev pub IsSafe : Type 0
+  IsSafe =
+      (outcome : RattleMachine.Machine.Outcome) (trace : List Event)
+      → ((first : State) × StartsIn first
+          × Steps source.program first (RattleMachine.Machine.halted outcome trace))
+      → ∥ (
+          (status : Status) × (shown : List Event) × Shows
+            (RattleMachine.Machine.halted outcome trace) status shown) ∥₁
+
+mod _ {source : DarwinSource} {may_hang : HangingCalls}
+    {behavior : RattleBehavior.Behavior.Behavior} (it : Explanation source may_hang behavior) where
+  pub keeps_safety : (time : ℕ)
+      → (first last : State) × StartsIn source first
+        × Steps source.program first last
+        × Shows last (behavior time).status (behavior time).trace
+  keeps_safety time = (_, _, it.starts, steps_to it.run (it.clock time), (it.explains time).0)
+
+  pub status_means : (time : ℕ) (status : Status)
+      → (behavior time).status ≡ status
+      → Means status (it.run.state (it.clock time))
+  status_means time _ same =
+      subst (λ status. Means status (it.run.state (it.clock time))) same
+        (shows_means (it.explains time).0)
+
+  pub never_crashes : (time : ℕ) → ¬ ((behavior time).status ≡ crashed)
+  never_crashes time = status_means time crashed
+
+  pub keeps_termination :
+      ((time : ℕ) → IsUnfinished (behavior time).status)
+      → (time : ℕ) → IsRunning (it.run.state time)
+  keeps_termination endless time =
+      let later = it.never_stops time in
+      ran_earlier it.run time (it.clock later.0) later.1
+        (unfinished_runs _ _ (endless later.0) (shows_means (it.explains later.0).0))
+    where
+      unfinished_runs : (status : Status) (state : State)
+          → IsUnfinished status
+          → Means status state
+          → IsRunning state
+      unfinished_runs _ (running _ _) _ _ = tt
+      unfinished_runs RattleBehavior.Behavior.running (RattleMachine.Machine.halted _ _) _ never =
+          never
+      unfinished_runs deadlocked (RattleMachine.Machine.halted _ _) _ never = never
+      unfinished_runs _ (RattleMachine.Machine.halted _ _) never _ = never

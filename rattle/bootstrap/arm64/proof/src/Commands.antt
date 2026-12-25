@@ -1,0 +1,1749 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Alignment and execution proofs for `RattleMiniArm64.Commands`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.assembler.specs.Lemmas.Bytes use load-one, load_cong
+from Rattle.assembler.specs.Machine use byte_count, load, stored
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-load
+from RattleArm64.Processor use Abi, arm64
+from RattleArm64.Step use Registers, all_read, all_write, exec_instr, read_sp, write_xzr
+from RattleArm64.Syntax use add_sub_shift, bitfield, mul_add_sub, ubfm
+from RattleArm64.Words use Condition, cond_holds, lsl, sub_with_borrow, trunc
+from RattleFunction.Processor use Cpu, Image, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Simulation use Reaches, State, plain_rights
+from RattleLanguage.Bytes use in_range, range
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMini.Commands use widest
+from RattleMini.Frames use image_depth, temporary_bytes
+from RattleMini.Item use Places
+from RattleMini.Streams use down, fill, up
+from RattleMini.Words use
+    Command, Word, branch, copy, fill_bytes, move_bytes, number, skip, spread, store, store_long,
+    ◌⨾◌
+from RattleMiniArm64.A64 use
+    compared, into, is_chain, jump_if_zero, r_acc, r_fp, r_sec, r_tp, reload, skipping, spill
+from RattleMiniArm64.Code use
+    emit, jump, jump_if_size, jump_size, lea_above, load_at, mov64, mov_reg, nothing, scratch0,
+    scratch1, store_at
+from RattleMiniArm64.Commands use
+    Wanted, branch_code, command_code, copying, either_way, filling, from_acc, in_order,
+    in_registers, jump_over, moves, spreading
+from RattleMiniArm64.Streams use all_down, all_filled, all_up, bytes_up, r_dst, r_len, r_src
+from RattleMiniArm64Proof.A64 use
+    into_runs, jump_if_zero_runs, size_of_compared_mod4, size_of_into_mod4, size_of_jump_if_mod4,
+    size_of_jump_mod4, size_of_reload_mod4, size_of_skipping_mod4, size_of_spill_mod4
+from RattleMiniArm64Proof.A64.State use
+    BytesWellFormed, IsAside, IsAt, Kept, SameStateRegs, Station, WordsWellFormed, all_read_of_in,
+    all_write_of_in, changed_is_kept, is_saved_gpr, kept_shallower, kept_trans, may_read_at,
+    may_read_same, may_write_at, may_write_same, reload_runs, same_state_refl, same_state_trans,
+    spill_runs, station_same, still_at, stored_is_bytes, wf_after_keep_gpr, wf_after_set_gpr,
+    working_is_kept
+from RattleMiniArm64Proof.Decode use rt_add_sub_shift64, rt_mul_add_sub64, rt_ubfm64
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, first_arm64, jump_at, jump_if_at, moved_arm64, rest_arm64,
+    size_of_add_imm_mod4, size_of_emit_mod4, size_of_emit_valid, size_of_join_mod4,
+    size_of_load_at_mod4, size_of_mov64_mod4, size_of_store_at_mod4, split_arm64, was_given_arm64
+from RattleMiniArm64Proof.Step use
+    Runs, SameMeta, emit_runs, jump_if_runs, jump_runs, lea_above_runs, load_at_runs, load_lt_2_64,
+    mov64_runs, mov_reg_runs, runs_nothing, same_meta_refl, same_meta_trans, store_at_runs
+from RattleMiniArm64Proof.Streams use
+    CanTouch, Finds, KeptSaved, kept_saved_refl, kept_saved_trans, run_all, run_bytes,
+    size_of_all_down_mod4, size_of_all_filled_mod4, size_of_all_up_mod4, size_of_bytes_up_mod4,
+    starts, word_bytes_trunc
+from RattleMiniProof.Machine.Commands.Bulk use repeats
+from RattleMiniProof.Machine.Commands.Ending use high_bytes, low_bytes, stored_is_written
+from RattleMiniProof.Machine.Commands.Moves use widest_fits
+from RattleMiniProof.Machine.Commands.Steps use byte_count-range
+from RattleMiniProof.Machine.Commands.Written use Written, is_written, nothing_written, written_more
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, joined, value, written
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-join, size_of-nothing
+from RattleMiniProof.Machine.Words use value_is_word
+from native.Bool use eqb, leb, ltb
+from native.Nat use mod-eq-sub-mod, mod-eq_of_lt, mod-lt, mul-suc, one-mul
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- Every instruction starts on a four-byte boundary.
+
+size_of_from_acc_mod4 : (r : ℕ) → size_of (from_acc r) % 4 ≡ 0
+unfolding from_acc RattleMini.Code.nothing
+size_of_from_acc_mod4 r =
+    elim (eqb r r_acc)
+      as (λ b. size_of (elim b [ true ↦ nothing | false ↦ mov_reg r r_acc ]) % 4 ≡ 0) [
+        | true ↦ refl
+        | false ↦ size_of_emit_mod4 _
+      ]
+
+size_of_moves_mod4 : (fuel done left : ℕ) → size_of (moves fuel done left) % 4 ≡ 0
+unfolding moves RattleMini.Code.nothing
+size_of_moves_mod4 _ _ zero = refl
+size_of_moves_mod4 zero _ _ = refl
+size_of_moves_mod4 (suc fuel) done (suc less) =
+    size_of_join_mod4 _ _ (size_of_load_at_mod4 _ false r_src done r_acc) (
+      size_of_join_mod4 _ _ (size_of_store_at_mod4 _ r_dst done r_acc) (
+        size_of_moves_mod4 fuel (done + byte_count (widest (suc less)))
+          (suc less - byte_count (widest (suc less)))))
+
+size_of_either_way_mod4 : size_of either_way % 4 ≡ 0
+unfolding either_way
+size_of_either_way_mod4 =
+    let sz_down =
+      size_of_join_mod4 _ _ (size_of_emit_mod4 _)
+        (size_of_join_mod4 _ _ (size_of_emit_mod4 _) size_of_all_down_mod4) in
+    size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+      size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+        size_of_join_mod4 _ _ (size_of_jump_if_mod4 _ _) (
+          size_of_join_mod4 _ _ size_of_all_up_mod4
+            (size_of_join_mod4 _ _ (size_of_jump_mod4 _) sz_down))))
+
+size_of_filling_mod4 : size_of filling % 4 ≡ 0
+unfolding filling
+size_of_filling_mod4 = size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+    size_of_join_mod4 _ _ (size_of_mov64_mod4 r_sec _)
+      (size_of_join_mod4 _ _ (size_of_emit_mod4 _) size_of_all_filled_mod4))
+
+size_of_spreading_mod4 : (size count : ℕ) → size_of (spreading size count) % 4 ≡ 0
+unfolding spreading
+size_of_spreading_mod4 size count =
+    elim (eqb size 1)
+      as (λ b.
+        size_of (elim b [
+          | true ↦
+              mov_reg r_dst r_src
+              ++ load_at Bits8 false r_src 0 r_acc
+              ++ mov64 r_len count
+              ++ filling
+          | false ↦
+              lea_above r_src size r_dst
+              ++ mov64 r_len (size * (count - 1))
+              ++ elim (ltb size 8) [ true ↦ bytes_up | false ↦ all_up ]
+        ])
+          % 4
+        ≡ 0) [
+          | true ↦ size_of_join_mod4 _ _ (size_of_emit_mod4 _) (
+              size_of_join_mod4 _ _ (size_of_load_at_mod4 Bits8 false r_src 0 r_acc)
+                (size_of_join_mod4 _ _ (size_of_mov64_mod4 r_len count) size_of_filling_mod4))
+          | false ↦ size_of_join_mod4 _ _ (size_of_add_imm_mod4 _ _ _ _) (
+              size_of_join_mod4 _ _ (size_of_mov64_mod4 r_len _)
+                (elim (ltb size 8)
+                  as (λ c. size_of (elim c [ true ↦ bytes_up | false ↦ all_up ]) % 4 ≡ 0) [
+                    | true ↦ size_of_bytes_up_mod4
+                    | false ↦ size_of_all_up_mod4
+                  ]))
+        ]
+
+size_of_jump_over_mod4 : (distance : ℕ) → size_of (jump_over distance) % 4 ≡ 0
+unfolding jump_over RattleMini.Code.nothing
+size_of_jump_over_mod4 zero = refl
+size_of_jump_over_mod4 (suc less) = size_of_jump_mod4 (suc less)
+
+size_of_in_order_mod4 :
+    (places : Places) (simple : Bool) (r : ℕ) (word : Word) (rest : Option (ℕ → Code)) (depth : ℕ)
+    → ((d : ℕ) → elim rest [ none ↦ 0 | some f ↦ size_of (f d) % 4 ] ≡ 0)
+    → size_of (in_order places simple r word rest depth) % 4 ≡ 0
+unfolding in_order
+size_of_in_order_mod4 places true r word none depth _ = size_of_into_mod4 places word r depth
+size_of_in_order_mod4 places true r word (some rest) depth hr =
+    size_of_join_mod4 _ _ (hr depth) (size_of_into_mod4 places word r depth)
+size_of_in_order_mod4 places false r word none depth _ =
+    size_of_join_mod4 _ _ (size_of_into_mod4 places word r_acc depth) (size_of_from_acc_mod4 r)
+size_of_in_order_mod4 places false r word (some rest) depth hr =
+    size_of_join_mod4 _ _ (size_of_into_mod4 places word r_acc depth) (
+      size_of_join_mod4 _ _ (size_of_spill_mod4 depth)
+        (size_of_join_mod4 _ _ (hr (depth + 1)) (size_of_reload_mod4 r depth)))
+
+pub size_of_in_registers_mod4 : (places : Places) (wanted : Wanted) (depth : ℕ)
+    → size_of (in_registers places wanted depth) % 4 ≡ 0
+unfolding in_registers RattleMini.Code.nothing
+size_of_in_registers_mod4 _ [] _ = refl
+size_of_in_registers_mod4 places [ it ] depth =
+    size_of_in_order_mod4 places (is_chain it.1) it.0 it.1 none depth λ _. refl
+size_of_in_registers_mod4 places (it ∷ next ∷ rest) depth =
+    size_of_in_order_mod4 places (is_chain it.1) it.0 it.1
+      (some (in_registers places (next ∷ rest))) depth
+      (size_of_in_registers_mod4 places (next ∷ rest))
+
+size_of_copying_mod4 : (places : Places) (is_short : Bool) (size : ℕ) (to from : Word)
+    → size_of (copying places is_short size to from) % 4 ≡ 0
+unfolding copying
+size_of_copying_mod4 places true size to from =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) (size_of_moves_mod4 size 0 size)
+size_of_copying_mod4 places false size to from =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) size_of_all_up_mod4
+
+size_of_jump_if_zero_mod4 : (places : Places) (word : Word) (depth distance : ℕ)
+    → size_of (jump_if_zero places word depth distance) % 4 ≡ 0
+size_of_jump_if_zero_mod4 places word depth distance =
+    size_of_skipping_mod4 _ _ depth distance (size_of_compared_mod4 places word depth)
+      (size_of_into_mod4 places word)
+
+-- The encoded jump certifies the size of the skipped arm, even if that arm
+-- returns before ever reaching its end.
+skip_aligned : {image : Image} {from : ℕ} (places : Places) (test : Word) (distance : ℕ)
+    → AtArm64 image (jump_if_zero places test 0 distance) from
+    → distance % 4 ≡ 0
+unfolding skipping
+skip_aligned {image} {from} places test distance = check (compared places test 0) refl
+  where
+    check : (found : Option (Code × Condition))
+        → compared places test 0 ≡ found
+        → AtArm64 image (skipping found (into places test) 0 distance) from
+        → distance % 4 ≡ 0
+    check (some it) has code =
+        (jump_if_at it.1 distance (rest_arm64 (size_of_compared_mod4 places test 0 it has) code)).0
+    check none _ code =
+        (jump_if_at Condition.eq distance (
+          rest_arm64 (size_of_emit_mod4 _)
+            (rest_arm64 (size_of_into_mod4 places test r_acc 0) code))).0
+
+pub split_branch : {image : Image} {from : ℕ} (places : Places) (test : Word) (first second : Code)
+    → AtArm64 image (branch_code places test first second) from
+    → let over = jump_over (size_of second) in
+      let skips = first ++ over in
+      let check = jump_if_zero places test 0 (size_of skips) in
+      let start = past check from in
+      AtArm64 image check from
+      × AtArm64 image first start
+      × AtArm64 image over (past first start)
+      × AtArm64 image second (past skips start)
+split_branch places test first second placed =
+    let over = jump_over (size_of second) in
+    let skips = first ++ over in
+    let (check, rest) = split_arm64 _ _ (size_of_jump_if_zero_mod4 places test 0 _) placed in
+    let aligned = skip_aligned places test (size_of skips) check in
+    let (early, late) = split_arm64 skips second aligned rest in
+    let (body, placed_over) =
+      split_arm64 first over
+        (omega only (aligned, size_of-join first over, size_of_jump_over_mod4 (size_of second)))
+        early in
+    (check, body, placed_over, late)
+
+pub size_of_command_code_mod4 :
+    (places : Places) (cmd : Command) → size_of (command_code places cmd) % 4 ≡ 0
+unfolding command_code RattleMini.Code.nothing
+size_of_command_code_mod4 _ skip = refl
+size_of_command_code_mod4 places (first ⨾ rest) =
+    size_of_join_mod4 _ _ (size_of_command_code_mod4 places first)
+      (size_of_command_code_mod4 places rest)
+size_of_command_code_mod4 places (branch test a b) =
+    let sz_b = size_of_command_code_mod4 places b in
+    let sz_a =
+      size_of_join_mod4 _ _ (size_of_command_code_mod4 places a)
+        (size_of_jump_over_mod4 (size_of (command_code places b))) in
+    size_of_join_mod4 _ _ (size_of_jump_if_zero_mod4 places test 0 _)
+      (size_of_join_mod4 _ _ sz_a sz_b)
+size_of_command_code_mod4 places (store w _ _) =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0)
+      (size_of_store_at_mod4 w r_dst 0 r_acc)
+size_of_command_code_mod4 places (store_long _ _ _) =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) (
+      size_of_join_mod4 _ _ (size_of_store_at_mod4 Bits64 r_dst 0 r_acc)
+        (size_of_store_at_mod4 Bits64 r_dst 8 r_sec))
+size_of_command_code_mod4 places (copy size to from) =
+    size_of_copying_mod4 places (leb size 64) size to from
+size_of_command_code_mod4 places (move_bytes _ _ _) =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) size_of_either_way_mod4
+size_of_command_code_mod4 places (fill_bytes _ _ _) =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) size_of_filling_mod4
+size_of_command_code_mod4 places (spread _ size count) =
+    size_of_join_mod4 _ _ (size_of_in_registers_mod4 places _ 0) (size_of_spreading_mod4 size count)
+
+pub kept_is_saved : {stack depth : ℕ} {s t : Cpu Registers} → Kept stack depth s t → KeptSaved s t
+kept_is_saved k = record { words = k.words; cpu_bytes = k.cpu_bytes; gpr = k.gpr; state = k.state }
+
+kept_of_parts : {stack depth : ℕ} {s t : Cpu Registers}
+    → WordsWellFormed t.registers
+    → BytesWellFormed t.bytes
+    → ((i : ℕ) → is_saved_gpr i ≡ true → t.registers.x i ≡ s.registers.x i)
+    → SameStateRegs s.registers t.registers
+    → ((addr : ℕ) → IsAside stack depth addr → t.bytes addr ≡ s.bytes addr)
+    → Kept stack depth s t
+kept_of_parts wf bf gpr st bs = record {
+  words = wf;
+  cpu_bytes = bf;
+  gpr = gpr;
+  state = st;
+  bytes = bs;
+}
+
+kept_refl : {stack depth : ℕ} {s : Cpu Registers}
+    → WordsWellFormed s.registers
+    → BytesWellFormed s.bytes
+    → Kept stack depth s s
+kept_refl {s} wf bf = record {
+  words = wf;
+  cpu_bytes = bf;
+  gpr = λ _ _. refl;
+  state = same_state_refl {s = s.registers};
+  bytes = λ _ _. refl;
+}
+
+same_state_of_reg_eq : {a b : Registers} → b ≡ a → SameStateRegs a b
+same_state_of_reg_eq r_eq = (ap (λ (rg : Registers). rg.sp) r_eq,
+    ap (λ (rg : Registers). rg.v) r_eq, ap (λ (rg : Registers). rg.tpidrro) r_eq,
+    ap (λ (rg : Registers). rg.fpcr) r_eq, ap (λ (rg : Registers). rg.fpsr) r_eq)
+
+transfer : {before after : ℕ → Bool} {address size : ℕ}
+    → ((a : ℕ) → after a ≡ before a)
+    → CanTouch before address size
+    → CanTouch after address size
+transfer same can = record { each = λ a lo hi. same a ∙ can.each a lo hi; is_low = can.is_low }
+
+part_of : {test : ℕ → Bool} {base whole : ℕ} (start size : ℕ)
+    → CanTouch test base whole
+    → start + size ≤ whole
+    → CanTouch test (base + start) size
+part_of start size can fits = record {
+  each = λ a above below. can.each a (omega only above) (omega only (below, fits));
+  is_low = λ some_bytes. omega only (fits, can.is_low (omega only (some_bytes, fits)));
+}
+
+-- Registers reserved for earlier operands must survive later evaluations.
+
+abbrev pub Avoids : ℕ → Wanted → Type 0
+Avoids _ [] = Unit
+Avoids r (it ∷ rest) = (eqb r it.0 ≡ false) × Avoids r rest
+
+abbrev pub AreFree : Wanted → Type 0
+AreFree [] = Unit
+AreFree (it ∷ rest) =
+    (it.0 < 31)
+    × (it.0 ≢ scratch0)
+    × (it.0 ≢ scratch1)
+    × (is_saved_gpr it.0 ≡ false)
+    × Avoids it.0 rest
+    × AreFree rest
+
+mod _ {abi : Abi} {setting : Setting} {Goal : State (arm64 abi) → Type 0} where
+  mod _ {base_now : State (arm64 abi)} (station : Station setting base_now) (bytes : ℕ → ℕ) where
+    abbrev pub CanComputeAll : Wanted → Type 0
+    CanComputeAll [] = Unit
+    CanComputeAll (it ∷ rest) =
+        CanCompute station.frame station.rights bytes it.1 × CanComputeAll rest
+
+    abbrev pub HoldAll : Wanted → Cpu Registers → Type 0
+    HoldAll [] _ = Unit
+    HoldAll (it ∷ rest) cpu =
+        (cpu.registers.x it.0 ≡ value station.frame bytes it.1) × HoldAll rest cpu
+
+    still_hold_by : (r : ℕ) (wanted : Wanted) (t u : Cpu Registers)
+        → Avoids r wanted
+        → AreFree wanted
+        → ((i : ℕ)
+            → i < 31
+            → i ≢ r
+            → i ≢ scratch0
+            → i ≢ scratch1
+            → u.registers.x i ≡ t.registers.x i)
+        → HoldAll wanted t
+        → HoldAll wanted u
+    still_hold_by _ [] _ _ _ _ _ _ = tt
+    still_hold_by r (it ∷ rest) t u avoids free same held =
+        (same it.0 free.0 (grind_qf only avoids.0) free.1 free.2 ∙ held.0,
+          still_hold_by r rest t u avoids.1 free.5 same held.1)
+
+    from_acc_runs : (r depth from : ℕ) (cur : State (arm64 abi))
+        → r < 31
+        → r ≢ scratch0
+        → is_saved_gpr r ≡ false
+        → WordsWellFormed cur.cpu.registers
+        → BytesWellFormed cur.cpu.bytes
+        → AtArm64 setting.image (from_acc r) from
+        → Runs {setting = setting} {Goal = Goal} (from_acc r) from cur λ cpu.
+          (cpu.registers.x r ≡ cur.cpu.registers.x r_acc) × Kept station.stack depth cur.cpu cpu
+    unfolding from_acc RattleMini.Code.nothing
+    from_acc_runs r depth from cur r_lt ns0 not_s wf bf placed at_pc next =
+        elim (eqb r r_acc)
+            as (λ b.
+              eqb r r_acc ≡ b
+              → AtArm64 setting.image (elim b [ true ↦ nothing | false ↦ mov_reg r r_acc ]) from
+              → Runs {setting = setting} {Goal = Goal}
+                  (elim b [ true ↦ nothing | false ↦ mov_reg r r_acc ]) from cur
+                  λ cpu.
+                    (cpu.registers.x r ≡ cur.cpu.registers.x r_acc)
+                    × Kept station.stack depth cur.cpu cpu) [
+                      | true ↦ λ is_acc _ pc_here k.
+                          let eq_r : r ≡ r_acc = grind_qf only is_acc in
+                          runs_nothing from cur pc_here λ later m pc eq.
+                            k later m pc
+                              (ap (λ (c : Cpu Registers). c.registers.x r) eq
+                                  ∙ ap cur.cpu.registers.x eq_r,
+                                subst (Kept station.stack depth cur.cpu) (sym eq) (kept_refl wf bf))
+                      | false ↦ λ _ pl pc_here k.
+                          mov_reg_runs r r_acc from cur (omega only r_lt) omega pl pc_here
+                            λ later m pc (b_eq, r_eq).
+                              let x_r : later.cpu.registers.x r ≡ cur.cpu.registers.x r_acc =
+                                ap (λ (rg : Registers). rg.x r) r_eq
+                                ∙ grind_qf only (r_lt, wf.0 r_acc omega) in
+                              let x_other : (i : ℕ)
+                                  → i ≢ r
+                                  → later.cpu.registers.x i ≡ cur.cpu.registers.x i =
+                                λ i ne.
+                                  ap (λ (rg : Registers). rg.x i) r_eq ∙ grind_qf only (r_lt, ne) in
+                              let sp_eq : later.cpu.registers.sp ≡ cur.cpu.registers.sp =
+                                ap (λ (rg : Registers). rg.sp) r_eq ∙ grind_qf only r_lt in
+                              let base_eq : SameStateRegs cur.cpu.registers later.cpu.registers =
+                                (sp_eq, ap (λ (rg : Registers). rg.v) r_eq ∙ grind_qf only r_lt,
+                                  ap (λ (rg : Registers). rg.tpidrro) r_eq ∙ grind_qf only r_lt,
+                                  ap (λ (rg : Registers). rg.fpcr) r_eq ∙ grind_qf only r_lt,
+                                  ap (λ (rg : Registers). rg.fpsr) r_eq ∙ grind_qf only r_lt) in
+                              let wf_l =
+                                wf_after_set_gpr {r = r} {val = cur.cpu.registers.x r_acc}
+                                  {s = cur.cpu.registers} {t = later.cpu.registers}
+                                  (wf.0 r_acc omega) wf x_r (λ i ner _. x_other i ner)
+                                  (λ h.
+                                    subst (λ v. v < 2 ^ 64)
+                                      (sym (x_other scratch0 λ e. ns0 (sym e))) h)
+                                  sp_eq in
+                              k later m pc (x_r,
+                                kept_of_parts wf_l (subst BytesWellFormed (sym b_eq) bf)
+                                  (λ i hs. x_other i (grind_qf only (hs, not_s))) base_eq
+                                  λ addr _. ap (λ f. f addr) b_eq)
+                    ]
+          refl placed at_pc next
+
+    alone_runs : (r : ℕ) (word : Word)
+        → r < 31
+        → r ≢ scratch0
+        → r ≢ scratch1
+        → is_saved_gpr r ≡ false
+        → CanCompute station.frame station.rights bytes word
+        → (simple : Bool) → is_chain word ≡ simple
+        → (depth from : ℕ) (cur : State (arm64 abi)) (m : SameMeta base_now cur)
+        → AtArm64 setting.image (in_order station.frame.places simple r word none depth) from
+        → IsAt station.frame station.stack bytes cur.cpu
+        → Runs {setting = setting} {Goal = Goal}
+            (in_order station.frame.places simple r word none depth)
+            from cur
+            λ cpu.
+              (cpu.registers.x r ≡ value station.frame bytes word)
+              × Kept station.stack depth cur.cpu cpu
+    unfolding in_order RattleMini.Code.given spill
+    alone_runs r word r_lt ns0 ns1 not_s can true chain depth from cur m placed at at_pc next =
+        let stn = station_same {setting = setting} m station in
+        into_runs stn bytes word can r depth from (inr (chain, r_lt, ns0, ns1, not_s)) placed at
+          at_pc
+          λ st1 m1 pc1 (has, ch1).
+            next st1 m1 pc1 (has, changed_is_kept (is_chain word) r not_s ch1)
+    alone_runs r word r_lt ns0 _ not_s can false _ depth from cur m placed at at_pc next =
+        let (p_into, p_mv) =
+          split_arm64 _ (from_acc r) (size_of_into_mod4 station.frame.places word r_acc depth)
+            placed in
+        let stn = station_same {setting = setting} m station in
+        into_runs stn bytes word can r_acc depth from (inl refl) p_into at at_pc
+          λ st1 m1 pc1 (has1, ch1).
+            let kept1 = changed_is_kept (is_chain word) r_acc refl ch1 in
+            let at1 = still_at at kept1 in
+            from_acc_runs r depth _ st1 r_lt ns0 not_s at1.words at1.cpu_bytes p_mv pc1
+              λ st2 m2 pc2 (mv_eq, kept2).
+                let end_eq = past-join _ (from_acc r) from in
+                next st2 (same_meta_trans m1 m2)
+                  (subst (λ p. st2.cpu.registers.pc ≡ p) (sym end_eq) pc2)
+                  (mv_eq ∙ has1, kept_trans kept1 kept2)
+
+    with_others_runs : (r : ℕ) (word : Word) (rc : ℕ → Code) (Then : Cpu Registers → Type 0)
+        → r < 31
+        → r ≢ scratch0
+        → r ≢ scratch1
+        → is_saved_gpr r ≡ false
+        → CanCompute station.frame station.rights bytes word
+        → ((d : ℕ) → size_of (rc d) % 4 ≡ 0)
+        → ((t u : Cpu Registers)
+            → ((i : ℕ)
+                → i < 31
+                → i ≢ r
+                → i ≢ scratch0
+                → i ≢ scratch1
+                → u.registers.x i ≡ t.registers.x i)
+            → Then t
+            → Then u)
+        → ((d f : ℕ) (cur : State (arm64 abi)) (m : SameMeta base_now cur)
+            → AtArm64 setting.image (rc d) f
+            → IsAt station.frame station.stack bytes cur.cpu
+            → Runs {setting = setting} {Goal = Goal}
+                (rc d)
+                f cur
+                λ cpu. Then cpu × Kept station.stack d cur.cpu cpu)
+        → (simple : Bool) → is_chain word ≡ simple
+        → (depth from : ℕ) (cur : State (arm64 abi)) (m : SameMeta base_now cur)
+        → AtArm64 setting.image (in_order station.frame.places simple r word (some rc) depth) from
+        → IsAt station.frame station.stack bytes cur.cpu
+        → Runs {setting = setting} {Goal = Goal}
+            (in_order station.frame.places simple r word (some rc) depth)
+            from cur
+            λ cpu.
+              (cpu.registers.x r ≡ value station.frame bytes word)
+              × Then cpu
+              × Kept station.stack depth cur.cpu cpu
+    unfolding in_order RattleMini.Code.given spill
+    with_others_runs r word rc Then r_lt ns0 ns1 not_s can sz_rc stays run_rc true chain depth from
+          cur m placed at at_pc next =
+        let (p_rest, p_into) = split_arm64 (rc depth) _ (sz_rc depth) placed in
+        run_rc depth from cur m p_rest at at_pc λ st1 m1 pc1 (then1, kept1).
+          let m01 = same_meta_trans m m1 in
+          let stn1 = station_same {setting = setting} m01 station in
+          let at1 = still_at at kept1 in
+          into_runs stn1 bytes word can r depth _ (inr (chain, r_lt, ns0, ns1, not_s)) p_into at1
+            pc1
+            λ st2 m2 pc2 (has2, ch2).
+              let end_eq = past-join (rc depth) _ from in
+              let eq_x : (i : ℕ)
+                  → i < 31
+                  → i ≢ r
+                  → i ≢ scratch0
+                  → i ≢ scratch1
+                  → st2.cpu.registers.x i ≡ st1.cpu.registers.x i =
+                λ i lt ner n0 n1. ch2.gpr i lt (grind_qf only (chain, ner, n0, n1)) in
+              next st2 (same_meta_trans m1 m2)
+                (subst (λ p. st2.cpu.registers.pc ≡ p) (sym end_eq) pc2) (has2,
+                  stays st1.cpu st2.cpu eq_x then1,
+                  kept_trans kept1 (changed_is_kept (is_chain word) r not_s ch2))
+    with_others_runs r word rc Then r_lt ns0 _ not_s can sz_rc stays run_rc false _ depth from cur m
+          placed at at_pc next =
+        let (p_into, r1) =
+          split_arm64 _ _ (size_of_into_mod4 station.frame.places word r_acc depth) placed in
+        let (p_sp, r2) = split_arm64 (spill depth) _ (size_of_spill_mod4 depth) r1 in
+        let (p_rc, p_rel) = split_arm64 (rc (depth + 1)) (reload r depth) (sz_rc (depth + 1)) r2 in
+        let (ok_b, _) =
+          was_given_arm64 (leb (8 * depth + 8) temporary_bytes)
+            (store_at Bits64 31 (8 * depth) r_acc) p_sp in
+        let fits : 8 * depth + 8 ≤ temporary_bytes = grind_qf only ok_b in
+        let stn = station_same {setting = setting} m station in
+        into_runs stn bytes word can r_acc depth from (inl refl) p_into at at_pc
+          λ st1 m1 pc1 (has1, ch1).
+            let m01 = same_meta_trans m m1 in
+            let stn1 = station_same {setting = setting} m01 station in
+            let kept1 = changed_is_kept (is_chain word) r_acc refl ch1 in
+            let at1 = still_at at kept1 in
+            spill_runs stn1 depth _ at1 p_sp pc1
+              λ st2 m2 pc2 (in_slot, _, x2, st2_eq, bs2, wf2, bf2).
+                let m02 = same_meta_trans m01 m2 in
+                let stn2 = station_same {setting = setting} m02 station in
+                let kept2 = kept_of_parts wf2 bf2 (λ i hs. x2 i (grind_qf only hs)) st2_eq bs2 in
+                let so_far = kept_trans kept1 kept2 in
+                let at2 = still_at at so_far in
+                run_rc (depth + 1) _ st2 m02 p_rc at2 pc2 λ st3 m3 pc3 (then3, kept3).
+                  let m03 = same_meta_trans m02 m3 in
+                  let stn3 = station_same {setting = setting} m03 station in
+                  let slot = station.stack + 8 * depth in
+                  let is_there : load 8 slot st3.cpu.bytes ≡ value station.frame bytes word =
+                    load_cong 8 slot slot st2.cpu.bytes st3.cpu.bytes (λ i inside.
+                      ap (λ n. n % 256) (kept3.bytes (slot + i) (inl (omega only inside))))
+                    ∙ in_slot
+                    ∙ has1 in
+                  let all_kept = kept_trans so_far (kept_shallower (omega only) kept3) in
+                  let at3 = still_at at all_kept in
+                  reload_runs stn3 r depth _ r_lt ns0 fits at3 p_rel pc3
+                    λ st4 m4 pc4 (xr4, _, xo4, st4_eq, b4, wf4, bf4).
+                      let kept4 =
+                        kept_of_parts wf4 bf4
+                          (λ i hs. xo4 i (grind_qf only (hs, not_s)) (grind_qf only hs)) st4_eq
+                          λ addr _. ap (λ f. f addr) b4 in
+                      let end_eq = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+                      next st4 (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4)))
+                        (subst (λ p. st4.cpu.registers.pc ≡ p) (sym end_eq) pc4) (xr4 ∙ is_there,
+                          stays st3.cpu st4.cpu (λ i _ ner n0 _. xo4 i ner n0) then3,
+                          kept_trans all_kept kept4)
+
+    pub in_registers_run : (wanted : Wanted)
+        → AreFree wanted
+        → CanComputeAll wanted
+        → (depth from : ℕ) (cur : State (arm64 abi)) (m : SameMeta base_now cur)
+        → AtArm64 setting.image (in_registers station.frame.places wanted depth) from
+        → IsAt station.frame station.stack bytes cur.cpu
+        → Runs {setting = setting} {Goal = Goal}
+            (in_registers station.frame.places wanted depth)
+            from cur
+            λ cpu. HoldAll wanted cpu × Kept station.stack depth cur.cpu cpu
+    unfolding in_registers RattleMini.Code.nothing
+    in_registers_run [] _ _ depth from cur _ placed at at_pc next =
+        runs_nothing from cur at_pc λ later m pc eq.
+          next later m pc (tt,
+            subst (Kept station.stack depth cur.cpu) (sym eq) (kept_refl at.words at.cpu_bytes))
+    in_registers_run [ it ] free can depth from cur m placed at at_pc next =
+        alone_runs it.0 it.1 free.0 free.1 free.2 free.3 can.0 (is_chain it.1) refl depth from cur m
+          placed at at_pc λ st1 m1 pc1 (has, kept). next st1 m1 pc1 ((has, tt), kept)
+    in_registers_run (it ∷ next_it ∷ others) free can depth from cur m placed at at_pc next =
+        with_others_runs it.0 it.1 (in_registers station.frame.places (next_it ∷ others))
+          (HoldAll (next_it ∷ others)) free.0 free.1 free.2 free.3 can.0
+          (size_of_in_registers_mod4 station.frame.places (next_it ∷ others))
+          (λ t u. still_hold_by it.0 (next_it ∷ others) t u free.4 free.5)
+          (in_registers_run (next_it ∷ others) free.5 can.1) (is_chain it.1) refl depth from cur m
+          placed at at_pc
+          λ later meta pc (head, rest, kept). next later meta pc ((head, rest), kept)
+
+  can_write_of :
+      {base_now : State (arm64 abi)} (station : Station setting base_now) (start size : ℕ)
+      → AllIn station.rights.may_write start size
+      → CanTouch (may_write_at {abi = abi} setting base_now) start size
+  can_write_of station start size all = record {
+    each = λ a lo hi. (station.writes a (all a lo hi)).0;
+    is_low =
+        λ some_s. omega only (some_s, (station.writes (start + size - 1) (all _ omega omega)).1);
+  }
+
+  can_read_of : {base_now : State (arm64 abi)} (station : Station setting base_now) (start size : ℕ)
+      → AllIn station.rights.may_read start size
+      → CanTouch (may_read_at {abi = abi} setting base_now) start size
+  can_read_of station start size all = record {
+    each = λ a lo hi. (station.reads a (all a lo hi)).0;
+    is_low =
+        λ some_s. omega only (some_s, (station.reads (start + size - 1) (all _ omega omega)).1);
+  }
+
+  run_moves : {base_now : State (arm64 abi)} (first : Cpu Registers) (target source size : ℕ)
+      → CanTouch (may_write_at {abi = abi} setting base_now) target size
+      → CanTouch (may_read_at {abi = abi} setting base_now) source size
+      → (size ≡ 0) ⊎ (target ≤ source) ⊎ (source + size ≤ target)
+      → (fuel done left from : ℕ) (cur : State (arm64 abi)) (m : SameMeta base_now cur)
+      → (done + left ≡ size) × (left ≤ fuel)
+      → (cur.cpu.registers.x r_dst ≡ target) × (cur.cpu.registers.x r_src ≡ source)
+      → KeptSaved first cur.cpu
+      → Written target 0 done (λ i. first.bytes (source + i) % 256) first.bytes cur.cpu.bytes
+      → AtArm64 setting.image (moves fuel done left) from
+      → Runs {setting = setting} {Goal = Goal} (moves fuel done left) from cur λ cpu.
+        KeptSaved first cpu
+        × Written target 0 size (λ i. first.bytes (source + i) % 256) first.bytes cpu.bytes
+  unfolding moves RattleMini.Code.nothing
+  run_moves first target source size _ _ _ _ done zero from cur _ counts _ keeps written placed
+        at_pc next =
+      runs_nothing from cur at_pc λ later m pc eq.
+        next later m pc (subst (KeptSaved first) (sym eq) keeps,
+          subst
+            (λ n.
+              Written target 0 n (λ i. first.bytes (source + i) % 256) first.bytes later.cpu.bytes)
+            (omega only counts)
+            (subst (λ (c : Cpu Registers). Written target 0 done _ _ c.bytes) (sym eq) written))
+  run_moves _ _ _ _ _ _ _ zero _ (suc _) _ _ _ counts _ _ _ _ _ _ = absurd (omega only counts)
+  run_moves {base_now} first target source size can_w can_r apart (suc fuel) done (suc less) from
+        cur m counts (d0, s0) keeps written placed at_pc next =
+      let w = widest (suc less) in
+      let more = byte_count w in
+      let fits : (0 < more) × (more ≤ suc less) =
+        ((byte_count-range w).0, widest_fits (suc less) (omega only)) in
+      let some_bytes : 0 < size = omega only (fits, counts) in
+      let src_low = can_r.is_low some_bytes in
+      let dst_low = can_w.is_low some_bytes in
+      let (p_ld, r1) =
+        split_arm64 (load_at w false r_src done r_acc) _ (size_of_load_at_mod4 _ false _ _ _)
+          placed in
+      let (p_st, p_rest) =
+        split_arm64 (store_at w r_dst done r_acc) _ (size_of_store_at_mod4 _ _ _ _) r1 in
+      let src_ea : trunc 64 (read_sp cur.cpu.registers r_src + done) ≡ source + done =
+        omega only (s0, src_low, fits, counts, keeps.words.0 r_src omega) in
+      let r_ok : all_read (plain_rights (arm64 abi) setting cur)
+            (trunc 64 (read_sp cur.cpu.registers r_src + done)) more
+          ≡ true =
+        rw src_ea (
+          all_read_of_in {abi = abi} {setting = setting} {now = cur} (source + done) more λ a lo hi.
+            may_read_same {setting = setting} m a
+            ∙ can_r.each a (omega only lo) (omega only (hi, fits, counts))) in
+      let word = load more (source + done) cur.cpu.bytes in
+      let w_lt : word < 2 ^ 64 = load_lt_2_64 w (source + done) cur.cpu.bytes in
+      load_at_runs w r_src done r_acc from cur omega omega omega (λ h. absurd (omega only h)) r_ok
+        p_ld at_pc
+        λ st1 m1 pc1 (b1, rm1).
+          let m01 = same_meta_trans m m1 in
+          let v1 : st1.cpu.registers.x r_acc ≡ word =
+            rm1.rd_val omega ∙ ap (λ a. load more a cur.cpu.bytes) src_ea in
+          let d1 : st1.cpu.registers.x r_dst ≡ target = rm1.x r_dst omega ∙ grind_qf only d0 in
+          let s1 : st1.cpu.registers.x r_src ≡ source = rm1.x r_src omega ∙ grind_qf only s0 in
+          let sp1 : st1.cpu.registers.sp ≡ cur.cpu.registers.sp = rm1.sp ∙ grind_qf only in
+          let wf1 =
+            wf_after_set_gpr {r = r_acc} {val = word} {s = cur.cpu.registers}
+              {t = st1.cpu.registers} w_lt keeps.words v1
+              (λ i ner nes. rm1.x i nes ∙ grind_qf only ner) rm1.tmp_word sp1 in
+          let dst_ea : trunc 64 (read_sp st1.cpu.registers r_dst + done) ≡ target + done =
+            omega only (d1, dst_low, fits, counts, wf1.0 r_dst omega) in
+          let w_ok : all_write (plain_rights (arm64 abi) setting st1)
+                (trunc 64 (read_sp st1.cpu.registers r_dst + done)) more
+              ≡ true =
+            rw dst_ea (
+              all_write_of_in {abi = abi} {setting = setting} {now = st1} (target + done) more
+                λ a lo hi.
+                  may_write_same {setting = setting} m01 a
+                  ∙ can_w.each a (omega only lo) (omega only (hi, fits, counts))) in
+          store_at_runs w r_dst done r_acc _ st1 omega omega omega omega
+            (λ h. absurd (omega only h)) w_ok p_st pc1
+            λ st2 m2 pc2 (b2, sp2, x2, s0_2, base2).
+              let b2' : st2.cpu.bytes ≡ stored more (target + done) (trunc (8 * more) word)
+                    cur.cpu.bytes =
+                b2
+                ∙ ap
+                    (λ x.
+                      stored more x (trunc (8 * more) (st1.cpu.registers.x r_acc)) st1.cpu.bytes)
+                    dst_ea
+                ∙ ap (λ y. stored more (target + done) (trunc (8 * more) y) st1.cpu.bytes) v1
+                ∙ ap (λ bs. stored more (target + done) (trunc (8 * more) word) bs) b1 in
+              let wf2 =
+                wf_after_keep_gpr {s = st1.cpu.registers} {t = st2.cpu.registers} wf1 x2 s0_2 sp2 in
+              let k2 : KeptSaved first st2.cpu = record {
+                words = wf2;
+                cpu_bytes = subst BytesWellFormed (sym b2') (
+                    stored_is_bytes more (target + done) (trunc (8 * more) word) cur.cpu.bytes
+                      keeps.cpu_bytes);
+                gpr = λ i hs.
+                    let ne_s : i ≢ scratch0 = grind_qf only hs in
+                    x2 i ne_s ∙ (rm1.x i ne_s ∙ grind_qf only hs) ∙ keeps.gpr i hs;
+                state =
+                    same_state_trans {a = first.registers} {b = cur.cpu.registers}
+                      {c = st2.cpu.registers} keeps.state (sp2 ∙ sp1, base2.v ∙ rm1.base.v,
+                        base2.tpidrro ∙ rm1.base.tpidrro, base2.fpcr ∙ rm1.base.fpcr,
+                        base2.fpsr ∙ rm1.base.fpsr);
+              } in
+              let w2 : Written target 0 (done + more) (λ i. first.bytes (source + i) % 256)
+                  first.bytes st2.cpu.bytes =
+                subst
+                  (Written target 0 (done + more) (λ i. first.bytes (source + i) % 256) first.bytes)
+                  (sym b2')
+                  (written_more written done more (trunc (8 * more) word) 0 (done + more)
+                    (omega only)
+                    λ i inside.
+                      word_bytes_trunc w word i inside
+                      ∙ word_bytes-load more (source + done) i cur.cpu.bytes inside
+                      ∙ ap (λ n. n % 256)
+                          (written.keeps (source + done + i)
+                              (omega only (apart, inside, fits, counts))
+                            ∙ ap first.bytes {x = source + done + i} {y = source + (done + i)}
+                                (omega only))) in
+              let after_st =
+                past (store_at w r_dst done r_acc) (past (load_at w false r_src done r_acc) from) in
+              run_moves first target source size can_w can_r apart fuel (done + more)
+                (suc less - more) after_st st2 (same_meta_trans m01 m2) (omega only (fits, counts))
+                (x2 r_dst omega ∙ d1, x2 r_src omega ∙ s1) k2 w2 p_rest pc2
+                λ st3 m3 pc3 res.
+                  let end_eq = past-join _ _ from ∙ past-join _ _ _ in
+                  next st3 (same_meta_trans m1 (same_meta_trans m2 m3)) (pc3 ∙ sym end_eq) res
+
+  copies_up : {base_now : State (arm64 abi)} (target source size from : ℕ) (cur : State (arm64 abi))
+      → SameMeta base_now cur
+      → CanTouch (may_write_at {abi = abi} setting base_now) target size
+      → CanTouch (may_read_at {abi = abi} setting base_now) source size
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
+      → (cur.cpu.registers.x r_dst ≡ target)
+        × (cur.cpu.registers.x r_src ≡ source)
+        × (cur.cpu.registers.x r_len ≡ size)
+      → (size ≡ 0) ⊎ (target ≤ source) ⊎ (source + size ≤ target)
+      → AtArm64 setting.image all_up from
+      → Runs {setting = setting} {Goal = Goal} all_up from cur λ cpu.
+        KeptSaved cur.cpu cpu
+        × Written target 0 size (λ i. cur.cpu.bytes (source + i) % 256) cur.cpu.bytes cpu.bytes
+  unfolding all_up bytes_up
+  copies_up target source size from cur meta can_w can_r wf bf has apart placed at_pc next =
+      let old = λ (i : ℕ). cur.cpu.bytes (source + i) % 256 in
+      let finds : (more : ℕ)
+          → Finds {abi = abi} {setting = setting} {Goal = Goal} cur.cpu target size source old up
+              more =
+        λ more count now fits written i inside.
+          ap (λ n. n % 256)
+            (written.keeps (source + count + i) (omega only (apart, inside, fits))
+              ∙ ap cur.cpu.bytes {x = source + count + i} {y = source + (count + i)}
+                  (omega only)) in
+      let can_w' = transfer (may_write_same {setting = setting} meta) can_w in
+      let can_r' = transfer (may_read_same {setting = setting} meta) can_r in
+      run_all cur.cpu target size source old up from cur can_w' (can_r', finds 8) (can_r', finds 1)
+        placed (starts cur.cpu target size source old up wf bf (omega only has) (omega only has))
+        at_pc next
+
+  copies_down :
+      {base_now : State (arm64 abi)} (target source size from : ℕ) (cur : State (arm64 abi))
+      → SameMeta base_now cur
+      → CanTouch (may_write_at {abi = abi} setting base_now) target size
+      → CanTouch (may_read_at {abi = abi} setting base_now) source size
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
+      → (cur.cpu.registers.x r_dst ≡ target + size)
+        × (cur.cpu.registers.x r_src ≡ source + size)
+        × (cur.cpu.registers.x r_len ≡ size)
+      → source ≤ target
+      → AtArm64 setting.image all_down from
+      → Runs {setting = setting} {Goal = Goal} all_down from cur λ cpu.
+        KeptSaved cur.cpu cpu
+        × Written target 0 size (λ i. cur.cpu.bytes (source + i) % 256) cur.cpu.bytes cpu.bytes
+  unfolding all_down
+  copies_down target source size from cur meta can_w can_r wf bf has is_below placed at_pc next =
+      let old = λ (i : ℕ). cur.cpu.bytes (source + i) % 256 in
+      let finds : (more : ℕ)
+          → Finds {abi = abi} {setting = setting} {Goal = Goal} cur.cpu target size source old down
+              more =
+        λ more count now fits written i inside.
+          let start = size - (count + more) in
+          ap (λ n. n % 256)
+            (written.keeps (source + start + i) (omega only (is_below, inside, fits))
+              ∙ ap cur.cpu.bytes {x = source + start + i} {y = source + (start + i)}
+                  (omega only)) in
+      let can_w' = transfer (may_write_same {setting = setting} meta) can_w in
+      let can_r' = transfer (may_read_same {setting = setting} meta) can_r in
+      run_all cur.cpu target size source old down from cur can_w' (can_r', finds 8)
+        (can_r', finds 1) placed
+        (starts cur.cpu target size source old down wf bf (omega only has) (omega only has)) at_pc
+        next
+
+  moves_either_way :
+      {base_now : State (arm64 abi)} (target source size from : ℕ) (cur : State (arm64 abi))
+      → SameMeta base_now cur
+      → CanTouch (may_write_at {abi = abi} setting base_now) target size
+      → CanTouch (may_read_at {abi = abi} setting base_now) source size
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
+      → (cur.cpu.registers.x r_dst ≡ target)
+        × (cur.cpu.registers.x r_src ≡ source)
+        × (cur.cpu.registers.x r_len ≡ size)
+      → AtArm64 setting.image either_way from
+      → Runs {setting = setting} {Goal = Goal} either_way from cur λ cpu.
+        KeptSaved cur.cpu cpu
+        × Written target 0 size (λ i. cur.cpu.bytes (source + i) % 256) cur.cpu.bytes cpu.bytes
+  unfolding either_way
+  moves_either_way target source size from cur meta can_w can_r wf bf has placed at_pc next =
+      let i_sub = add_sub_shift true true false lsl r_src 0 r_dst r_acc in
+      let i_cmp = add_sub_shift true true true lsl r_len 0 r_acc 31 in
+      let i_ad = add_sub_shift true false false lsl r_len 0 r_dst r_dst in
+      let i_as = add_sub_shift true false false lsl r_len 0 r_src r_src in
+      let downward = emit i_ad ++ emit i_as ++ all_down in
+      let (p_sub, r1) = split_arm64 (emit i_sub) _ (size_of_emit_mod4 _) placed in
+      let (p_cmp, r2) = split_arm64 (emit i_cmp) _ (size_of_emit_mod4 _) r1 in
+      let (_, _, sz_jif, _, _) = jump_if_at Condition.cc _ (first_arm64 r2) in
+      let (p_jif, r3) = split_arm64 _ _ (omega only sz_jif) r2 in
+      let (p_up, r4) = split_arm64 all_up _ size_of_all_up_mod4 r3 in
+      let (p_jmp, p_down) =
+        split_arm64 (jump (size_of downward)) downward (size_of_jump_mod4 _) r4 in
+      let sz_jmp = (jump_at (size_of downward) p_jmp).2 in
+      let sz_sub : size_of (emit i_sub) ≡ 4 = size_of_emit_valid _ p_sub.placed.is_valid in
+      let sz_cmp : size_of (emit i_cmp) ≡ 4 = size_of_emit_valid _ p_cmp.placed.is_valid in
+      let d_off = from + 8 + jump_if_size + size_of all_up + jump_size in
+      let after_copy : past either_way from ≡ past downward d_off =
+        past-join _ _ from
+        ∙ past-join _ _ _
+        ∙ past-join _ _ _
+        ∙ past-join _ _ _
+        ∙ past-join _ _ _
+        ∙ ap (past downward) (omega only (sz_sub, sz_cmp, sz_jif, sz_jmp)) in
+      -- Unsigned subtraction wraps when the destination precedes the source.
+      let gap = (target + (2 ^ 64 - source % 2 ^ 64)) % 2 ^ 64 in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_xzr true r_acc gap cur.cpu.registers) { pc = from + 4 };
+      } in
+      let ok1 : exec_instr (plain_rights (arm64 abi) setting cur) i_sub cur.cpu ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 p_sub, has, wf.0 r_dst omega, wf.0 r_src omega) in
+      emit_runs i_sub from cur c1 p_sub (rt_add_sub_shift64 true false r_src r_dst r_acc) (λ _ f. f)
+        ok1 refl at_pc
+        λ st1 m1 pc1 eq1.
+          let m01 = same_meta_trans meta m1 in
+          let (_, f_cc) = sub_with_borrow 64 gap size true in
+          let c2 : Cpu Registers = record st1.cpu {
+            registers = record st1.cpu.registers { pc = from + 8; nzcv = f_cc };
+          } in
+          let p_cmp' = moved_arm64 {other = from + 4} (omega only sz_sub) p_cmp in
+          let pc1' : st1.cpu.registers.pc ≡ from + 4 =
+            subst (λ p. st1.cpu.registers.pc ≡ p) (omega only sz_sub) pc1 in
+          let ok2 : exec_instr (plain_rights (arm64 abi) setting st1) i_cmp st1.cpu ≡ some c2 =
+            grind_qf only (eq1, pc1', ends_low_arm64 p_cmp', has, wf.0 r_len omega) in
+          emit_runs i_cmp (from + 4) st1 c2 p_cmp' (rt_add_sub_shift64 true true r_len r_acc 31)
+            (λ _ f. f) ok2 (omega only) pc1'
+            λ st2 m2 pc2 eq2.
+              let m02 = same_meta_trans m01 m2 in
+              let p_jif' = moved_arm64 {other = from + 8} (omega only (sz_sub, sz_cmp)) p_jif in
+              let pc2' : st2.cpu.registers.pc ≡ from + 8 =
+                subst (λ p. st2.cpu.registers.pc ≡ p) (omega only sz_cmp) pc2 in
+              let cc_eq : cond_holds Condition.cc st2.cpu.registers.nzcv ≡ ltb gap size =
+                grind_qf only (eq2, has, wf.0 r_dst omega, wf.0 r_src omega, wf.0 r_len omega) in
+              let b2_eq : st2.cpu.bytes ≡ cur.cpu.bytes =
+                ap (λ (c : Cpu Registers). c.bytes) eq2 ∙ ap (λ (c : Cpu Registers). c.bytes) eq1 in
+              let k2 : KeptSaved cur.cpu st2.cpu = record {
+                words =
+                    (λ i lt.
+                        subst (λ v. v < 2 ^ 64)
+                          (sym (
+                            ap (λ (c : Cpu Registers). c.registers.x i) eq2
+                            ∙ ap (λ (c : Cpu Registers). c.registers.x i) eq1))
+                          (grind_qf only (wf.0 i lt)),
+                      subst (λ v. v < 2 ^ 64)
+                        (sym (
+                          ap (λ (c : Cpu Registers). c.registers.sp) eq2
+                          ∙ ap (λ (c : Cpu Registers). c.registers.sp) eq1))
+                        wf.1);
+                cpu_bytes = subst BytesWellFormed (sym b2_eq) bf;
+                gpr = λ i hs.
+                    ap (λ (c : Cpu Registers). c.registers.x i) eq2
+                    ∙ ap (λ (c : Cpu Registers). c.registers.x i) eq1
+                    ∙ grind_qf only hs;
+                state =
+                    (ap (λ (c : Cpu Registers). c.registers.sp) eq2
+                        ∙ ap (λ (c : Cpu Registers). c.registers.sp) eq1,
+                      ap (λ (c : Cpu Registers). c.registers.v) eq2
+                        ∙ ap (λ (c : Cpu Registers). c.registers.v) eq1,
+                      ap (λ (c : Cpu Registers). c.registers.tpidrro) eq2
+                        ∙ ap (λ (c : Cpu Registers). c.registers.tpidrro) eq1,
+                      ap (λ (c : Cpu Registers). c.registers.fpcr) eq2
+                        ∙ ap (λ (c : Cpu Registers). c.registers.fpcr) eq1,
+                      ap (λ (c : Cpu Registers). c.registers.fpsr) eq2
+                        ∙ ap (λ (c : Cpu Registers). c.registers.fpsr) eq1);
+              } in
+              jump_if_runs Condition.cc (size_of all_up + jump_size) (from + 8) st2
+                (λ h. absurd (cc only h)) (λ h. absurd (cc only h)) p_jif' pc2'
+                (λ cc_true st3 m3 b3 r3.
+                  let near : gap < size = grind_qf only (cc_true, cc_eq) in
+                  let some_bytes : 0 < size = omega only near in
+                  let dst_low = can_w.is_low some_bytes in
+                  let src_low = can_r.is_low some_bytes in
+                  let body =
+                    moved_arm64 {other = d_off} (omega only (sz_sub, sz_cmp, sz_jif, sz_jmp))
+                      p_down in
+                  let (p_ad, dr1) = split_arm64 (emit i_ad) _ (size_of_emit_mod4 _) body in
+                  let (p_as, p_all_down) =
+                    split_arm64 (emit i_as) all_down (size_of_emit_mod4 _) dr1 in
+                  let sz_ad : size_of (emit i_ad) ≡ 4 = size_of_emit_valid _ p_ad.placed.is_valid in
+                  let sz_as : size_of (emit i_as) ≡ 4 = size_of_emit_valid _ p_as.placed.is_valid in
+                  let pc3' : st3.cpu.registers.pc ≡ d_off =
+                    subst (λ p. st3.cpu.registers.pc ≡ p) (omega only)
+                      (ap (λ (rg : Registers). rg.pc) r3) in
+                  let d3_eq : st3.cpu.registers.x r_dst ≡ target =
+                    ap (λ (rg : Registers). rg.x r_dst) r3 ∙ grind_qf only (eq2, eq1, has) in
+                  let s3_eq : st3.cpu.registers.x r_src ≡ source =
+                    ap (λ (rg : Registers). rg.x r_src) r3 ∙ grind_qf only (eq2, eq1, has) in
+                  let l3_eq : st3.cpu.registers.x r_len ≡ size =
+                    ap (λ (rg : Registers). rg.x r_len) r3 ∙ grind_qf only (eq2, eq1, has) in
+                  let b3_eq : st3.cpu.bytes ≡ cur.cpu.bytes = b3 ∙ b2_eq in
+                  let c4 : Cpu Registers = record st3.cpu {
+                    registers = record (write_xzr true r_dst (target + size) st3.cpu.registers) {
+                      pc = d_off + 4;
+                    };
+                  } in
+                  let ok4 : exec_instr (plain_rights (arm64 abi) setting st3) i_ad st3.cpu
+                      ≡ some c4 =
+                    grind_qf only (pc3', ends_low_arm64 p_ad, d3_eq, l3_eq, dst_low) in
+                  emit_runs i_ad d_off st3 c4 p_ad
+                    (rt_add_sub_shift64 false false r_len r_dst r_dst) (λ _ f. f) ok4 refl pc3'
+                    λ st4 m4 pc4 eq4.
+                      let p_as' = moved_arm64 {other = d_off + 4} (omega only sz_ad) p_as in
+                      let pc4' : st4.cpu.registers.pc ≡ d_off + 4 =
+                        subst (λ p. st4.cpu.registers.pc ≡ p) (omega only sz_ad) pc4 in
+                      let c5 : Cpu Registers = record st4.cpu {
+                        registers =
+                            record (write_xzr true r_src (source + size) st4.cpu.registers) {
+                              pc = d_off + 8;
+                            };
+                      } in
+                      let ok5 : exec_instr (plain_rights (arm64 abi) setting st4) i_as st4.cpu
+                          ≡ some c5 =
+                        grind_qf only (eq4, pc4', ends_low_arm64 p_as', s3_eq, l3_eq, src_low) in
+                      emit_runs i_as (d_off + 4) st4 c5 p_as'
+                        (rt_add_sub_shift64 false false r_len r_src r_src) (λ _ f. f) ok5
+                        (omega only) pc4'
+                        λ st5 m5 pc5 eq5.
+                          let p_down' =
+                            moved_arm64 {other = d_off + 8} (omega only (sz_ad, sz_as))
+                              p_all_down in
+                          let pc5' : st5.cpu.registers.pc ≡ d_off + 8 =
+                            subst (λ p. st5.cpu.registers.pc ≡ p) (omega only sz_as) pc5 in
+                          let b5_eq : st5.cpu.bytes ≡ cur.cpu.bytes =
+                            ap (λ (c : Cpu Registers). c.bytes) eq5
+                            ∙ ap (λ (c : Cpu Registers). c.bytes) eq4
+                            ∙ b3_eq in
+                          let wf5 : WordsWellFormed st5.cpu.registers =
+                            (λ i lt.
+                                grind_qf only (eq5, eq4, r3, k2.words.0 i lt, dst_low, src_low),
+                              grind_qf only (eq5, eq4, r3, k2.words.1)) in
+                          let k5 : KeptSaved cur.cpu st5.cpu = kept_saved_trans k2 (record {
+                            words = wf5;
+                            cpu_bytes = subst BytesWellFormed (sym b5_eq) bf;
+                            gpr = λ i hs. grind_qf only (eq5, eq4, r3, hs);
+                            state = grind_qf only (eq5, eq4, r3);
+                          }) in
+                          copies_down target source size (d_off + 8) st5
+                            (same_meta_trans m02 (same_meta_trans m3 (same_meta_trans m4 m5))) can_w
+                            can_r wf5 (subst BytesWellFormed (sym b5_eq) bf)
+                            (grind_qf only (eq5, eq4, dst_low), grind_qf only (eq5, src_low),
+                              grind_qf only (eq5, eq4, l3_eq))
+                            (omega only (near, dst_low, src_low)) p_down' pc5'
+                            λ st6 m6 pc6 (k6, w6).
+                              next st6
+                                (same_meta_trans m1 (
+                                  same_meta_trans m2 (
+                                    same_meta_trans m3
+                                      (same_meta_trans m4 (same_meta_trans m5 m6)))))
+                                (pc6
+                                  ∙ sym (
+                                      after_copy
+                                      ∙ past-join _ _ d_off
+                                      ∙ past-join _ _ _
+                                      ∙ ap (past all_down) (omega only (sz_ad, sz_as))))
+                                (kept_saved_trans k5 k6,
+                                  subst
+                                    (λ bs.
+                                      Written target 0 size (λ i. bs (source + i) % 256) bs
+                                        st6.cpu.bytes)
+                                    b5_eq w6))
+                λ cc_false st3 m3 b3 r3.
+                  let far : size ≤ gap = grind_qf only (cc_false, cc_eq) in
+                  let p_up' =
+                    moved_arm64 {other = from + 8 + jump_if_size}
+                      (omega only (sz_sub, sz_cmp, sz_jif)) p_up in
+                  let pc3' : st3.cpu.registers.pc ≡ from + 8 + jump_if_size =
+                    subst (λ p. st3.cpu.registers.pc ≡ p) (omega only)
+                      (ap (λ (rg : Registers). rg.pc) r3) in
+                  let b3_eq : st3.cpu.bytes ≡ cur.cpu.bytes = b3 ∙ b2_eq in
+                  let k3 : KeptSaved cur.cpu st3.cpu = kept_saved_trans k2 (record {
+                    words =
+                        (λ i lt.
+                            subst (λ v. v < 2 ^ 64) (sym (ap (λ (rg : Registers). rg.x i) r3))
+                              (k2.words.0 i lt),
+                          subst (λ v. v < 2 ^ 64) (sym (ap (λ (rg : Registers). rg.sp) r3))
+                            k2.words.1);
+                    cpu_bytes = subst BytesWellFormed (sym b3_eq) bf;
+                    gpr = λ i _. ap (λ (rg : Registers). rg.x i) r3;
+                    state = grind_qf only r3;
+                  }) in
+                  copies_up target source size (from + 8 + jump_if_size) st3
+                    (same_meta_trans m02 m3) can_w can_r k3.words k3.cpu_bytes
+                    (ap (λ (rg : Registers). rg.x r_dst) r3 ∙ grind_qf only (eq2, eq1, has),
+                      ap (λ (rg : Registers). rg.x r_src) r3 ∙ grind_qf only (eq2, eq1, has),
+                      ap (λ (rg : Registers). rg.x r_len) r3 ∙ grind_qf only (eq2, eq1, has))
+                    (omega only (far, wf.0 r_dst omega, wf.0 r_src omega, has)) p_up' pc3'
+                    λ st4 m4 pc4 (k4, w4).
+                      let p_jmp' =
+                        moved_arm64 {other = from + 8 + jump_if_size + size_of all_up}
+                          (omega only (sz_sub, sz_cmp, sz_jif)) p_jmp in
+                      jump_runs (size_of downward) (from + 8 + jump_if_size + size_of all_up) st4
+                        p_jmp' pc4
+                        λ st5 m5 b5 r5.
+                          let k5 : KeptSaved st4.cpu st5.cpu = record {
+                            words =
+                                (λ i lt.
+                                    subst (λ v. v < 2 ^ 64)
+                                      (sym (ap (λ (rg : Registers). rg.x i) r5)) (k4.words.0 i lt),
+                                  subst (λ v. v < 2 ^ 64) (sym (ap (λ (rg : Registers). rg.sp) r5))
+                                    k4.words.1);
+                            cpu_bytes = subst BytesWellFormed (sym b5) k4.cpu_bytes;
+                            gpr = λ i _. ap (λ (rg : Registers). rg.x i) r5;
+                            state = grind_qf only r5;
+                          } in
+                          next st5
+                            (same_meta_trans m1
+                              (same_meta_trans m2 (same_meta_trans m3 (same_meta_trans m4 m5))))
+                            (ap (λ (rg : Registers). rg.pc) r5 ∙ sym after_copy)
+                            (kept_saved_trans k3 (kept_saved_trans k4 k5),
+                              subst
+                                (λ bs.
+                                  Written target 0 size (λ i. bs (source + i) % 256) bs
+                                    st5.cpu.bytes)
+                                b3_eq
+                                (subst
+                                  (λ bs.
+                                    Written target 0 size (λ i. st3.cpu.bytes (source + i) % 256)
+                                      st3.cpu.bytes bs)
+                                  (sym b5) w4))
+
+  fills : {base_now : State (arm64 abi)} (target size from : ℕ) (cur : State (arm64 abi))
+      → SameMeta base_now cur
+      → CanTouch (may_write_at {abi = abi} setting base_now) target size
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
+      → (cur.cpu.registers.x r_dst ≡ target) × (cur.cpu.registers.x r_len ≡ size)
+      → AtArm64 setting.image filling from
+      → Runs {setting = setting} {Goal = Goal} filling from cur λ cpu.
+        KeptSaved cur.cpu cpu
+        × Written target 0 size (λ _. cur.cpu.registers.x r_acc % 256) cur.cpu.bytes cpu.bytes
+  unfolding filling all_filled
+  fills target size from cur meta can_w wf bf has placed at_pc next =
+      let i_ub = bitfield true ubfm 0 7 r_acc r_acc in
+      let i_mul = mul_add_sub true false r_sec 31 r_acc r_acc in
+      let mask : ℕ = 0x0101010101010101 in
+      let (p_ub, r1) = split_arm64 (emit i_ub) _ (size_of_emit_mod4 _) placed in
+      let (p_m, r2) = split_arm64 (mov64 r_sec mask) _ (size_of_mov64_mod4 r_sec mask) r1 in
+      let (p_mul, p_af) = split_arm64 (emit i_mul) _ (size_of_emit_mod4 _) r2 in
+      let sz_ub : size_of (emit i_ub) ≡ 4 = size_of_emit_valid _ p_ub.placed.is_valid in
+      let byte = cur.cpu.registers.x r_acc % 256 in
+      let word = byte * mask % 2 ^ 64 in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_xzr true r_acc byte cur.cpu.registers) { pc = from + 4 };
+      } in
+      let ok1 : exec_instr (plain_rights (arm64 abi) setting cur) i_ub cur.cpu ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 p_ub, wf.0 r_acc omega) in
+      emit_runs i_ub from cur c1 p_ub (rt_ubfm64 0 7 r_acc r_acc) (λ _ f. f) ok1 refl at_pc
+        λ st1 m1 pc1 eq1.
+          let m01 = same_meta_trans meta m1 in
+          let p_m' = moved_arm64 {other = from + 4} (omega only sz_ub) p_m in
+          let pc1' : st1.cpu.registers.pc ≡ from + 4 =
+            subst (λ p. st1.cpu.registers.pc ≡ p) (omega only sz_ub) pc1 in
+          mov64_runs r_sec mask (from + 4) st1 omega p_m' pc1' λ st2 m2 pc2 (b2, r2_eq).
+            let m02 = same_meta_trans m01 m2 in
+            let p_mul' =
+              moved_arm64 {other = past (mov64 r_sec mask) (from + 4)} (omega only sz_ub) p_mul in
+            let c3 : Cpu Registers = record st2.cpu {
+              registers = record (write_xzr true r_acc word st2.cpu.registers) {
+                pc = past (mov64 r_sec mask) (from + 4) + 4;
+              };
+            } in
+            let ok3 : exec_instr (plain_rights (arm64 abi) setting st2) i_mul st2.cpu ≡ some c3 =
+              grind_qf only (eq1, r2_eq, pc2, ends_low_arm64 p_mul', wf.0 r_acc omega) in
+            emit_runs i_mul (past (mov64 r_sec mask) (from + 4)) st2 c3 p_mul'
+              (rt_mul_add_sub64 false r_sec 31 r_acc r_acc) (λ _ f. f) ok3 refl pc2
+              λ st3 m3 pc3 eq3.
+                let b3_eq : st3.cpu.bytes ≡ cur.cpu.bytes =
+                  ap (λ (c : Cpu Registers). c.bytes) eq3
+                  ∙ b2
+                  ∙ ap (λ (c : Cpu Registers). c.bytes) eq1 in
+                let k3 : KeptSaved cur.cpu st3.cpu = record {
+                  words = (λ i lt. grind_qf only (eq3, r2_eq, eq1, wf.0 i lt),
+                      grind_qf only (eq3, r2_eq, eq1, wf.1));
+                  cpu_bytes = subst BytesWellFormed (sym b3_eq) bf;
+                  gpr = λ i hs. grind_qf only (eq3, r2_eq, eq1, hs);
+                  state = grind_qf only (eq3, r2_eq, eq1);
+                } in
+                let can_go : (i j : ℕ) → i < 8 → word_bytes word i ≡ byte =
+                  λ i _ lt. repeats byte i (omega only) lt in
+                let writable =
+                  transfer (may_write_same {setting = setting} (same_meta_trans m02 m3)) can_w in
+                run_all st3.cpu target size word (λ _. byte) fill _ st3 writable can_go can_go p_af
+                  (starts st3.cpu target size word (λ _. byte) fill k3.words k3.cpu_bytes
+                    (grind_qf only (eq3, r2_eq, eq1, has)) (grind_qf only (eq3, r2_eq, eq1)))
+                  (subst (λ p. st3.cpu.registers.pc ≡ p) (omega only sz_ub) pc3)
+                  λ st4 m4 pc4 (k4, w4).
+                    let end_eq = past-join _ _ from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+                    next st4 (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4)))
+                      (pc4 ∙ sym end_eq) (kept_saved_trans k3 k4,
+                        subst (λ bs. Written target 0 size (λ _. byte) bs st4.cpu.bytes) b3_eq w4)
+
+  spreads : {base_now : State (arm64 abi)} (source size count from : ℕ) (cur : State (arm64 abi))
+      → SameMeta base_now cur
+      → 0 < size
+      → CanTouch (may_write_at {abi = abi} setting base_now) source (size * suc count)
+      → CanTouch (may_read_at {abi = abi} setting base_now) source (size * suc count)
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
+      → cur.cpu.registers.x r_src ≡ source
+      → AtArm64 setting.image (spreading size (suc count)) from
+      → Runs {setting = setting} {Goal = Goal} (spreading size (suc count)) from cur λ cpu.
+        KeptSaved cur.cpu cpu
+        × Written source 0
+            (size * suc count)
+            (λ i. cur.cpu.bytes (source + i % size) % 256)
+            cur.cpu.bytes cpu.bytes
+  unfolding spreading all_up bytes_up
+  spreads {base_now} source size count cur_from cur meta is_some can_w can_r wf bf has placed at_pc
+        next =
+      let wanted = λ (i : ℕ). cur.cpu.bytes (source + i % size) % 256 in
+      let left = size * count in
+      let fewer : size * (suc count - 1) ≡ left = ap (size *◌) (omega only) in
+      let whole : size * suc count ≡ size + left = omega only (mul-suc size count) in
+      let low = can_w.is_low (omega only (is_some, whole)) in
+      let can_w_rest = part_of size left can_w (omega only whole) in
+      let can_r_rest : CanTouch (may_read_at {abi = abi} setting base_now) source left = record {
+        each = λ a lo hi. can_r.each a lo (omega only (hi, whole));
+        is_low = λ _. omega only (low, whole);
+      } in
+      -- A load reads either the first copy or bytes a previous iteration already wrote.
+      let finds_earlier : (first_cpu : Cpu Registers)
+          → first_cpu.bytes ≡ cur.cpu.bytes
+          → (more : ℕ) → more ≤ size
+          → Finds {abi = abi} {setting = setting} {Goal = Goal} first_cpu (source + size) left
+              source wanted up more =
+        λ first_cpu fb_eq more is_short c now _ written i inside.
+          let written' = subst (λ bs. Written (source + size) 0 c wanted bs now) fb_eq written in
+          by_test (ltb (c + i) size)
+            (λ is_first.
+              let first : c + i < size = grind_qf only is_first in
+              ap (λ n. n % 256)
+                (written'.keeps (source + c + i) (omega only first)
+                  ∙ ap cur.cpu.bytes {x = source + c + i} {y = source + (c + i) % size}
+                      (omega only (mod-eq_of_lt first))))
+            λ is_later.
+              let later : size ≤ c + i = grind_qf only is_later in
+              ap (λ a. now a % 256) {x = source + c + i} {y = source + size + (c + i - size)}
+                (omega only later)
+              ∙ ap (λ n. n % 256)
+                  (written'.each (c + i - size) (omega only) (omega only (later, inside, is_short)))
+              ∙ ap (λ n. cur.cpu.bytes (source + n) % 256 % 256) (sym (mod-eq-sub-mod later))
+              ∙ omega only in
+      let with_first : (new : ℕ → ℕ)
+          → Written (source + size) 0 left wanted cur.cpu.bytes new
+          → Written source 0 (size * suc count) wanted cur.cpu.bytes new =
+        λ new written. record {
+          keeps = λ a outside. written.keeps a (omega only (whole, outside));
+          each = λ i _ inside.
+              by_test (ltb i size)
+                (λ is_first.
+                  let first : i < size = grind_qf only is_first in
+                  written.keeps (source + i) (omega only first)
+                  ∙ omega only (bf (source + i))
+                  ∙ ap (λ n. cur.cpu.bytes (source + n) % 256) (sym (mod-eq_of_lt first)))
+                λ is_later.
+                  let later : size ≤ i = grind_qf only is_later in
+                  ap new {x = source + i} {y = source + size + (i - size)} (omega only later)
+                  ∙ written.each (i - size) (omega only) (omega only (later, inside, whole))
+                  ∙ ap (λ n. cur.cpu.bytes (source + n) % 256) (sym (mod-eq-sub-mod later));
+        } in
+      by_test (eqb size 1)
+        (λ is_one.
+          let one : size ≡ 1 = grind_qf only is_one in
+          let pl = rw is_one at placed in
+          let finish = rw is_one at next in
+          let (p_mv, r1) = split_arm64 (mov_reg r_dst r_src) _ (size_of_emit_mod4 _) pl in
+          let (p_ld, r2) =
+            split_arm64 (load_at Bits8 false r_src 0 r_acc) _
+              (size_of_load_at_mod4 Bits8 false r_src 0 r_acc) r1 in
+          let (p_len, p_fill) =
+            split_arm64 (mov64 r_len (suc count)) filling (size_of_mov64_mod4 r_len (suc count))
+              r2 in
+          mov_reg_runs r_dst r_src cur_from cur omega omega p_mv at_pc λ st1 m1 pc1 (b1, r1_eq).
+            let m01 = same_meta_trans meta m1 in
+            let src_ea : trunc 64 (read_sp st1.cpu.registers r_src + 0) ≡ source =
+              grind_qf only (r1_eq, has, low, wf.0 r_src omega) in
+            let r_ok : all_read (plain_rights (arm64 abi) setting st1)
+                  (trunc 64 (read_sp st1.cpu.registers r_src + 0)) 1
+                ≡ true =
+              rw src_ea (
+                all_read_of_in {abi = abi} {setting = setting} {now = st1} source 1 λ a lo hi.
+                  may_read_same {setting = setting} m01 a
+                  ∙ can_r.each a lo (omega only (hi, whole, one))) in
+            load_at_runs Bits8 r_src 0 r_acc _ st1 omega omega omega (λ h. absurd (omega only h))
+              r_ok p_ld pc1
+              λ st2 m2 pc2 (b2, rm2).
+                mov64_runs r_len (suc count) _ st2 omega p_len pc2 λ st3 m3 pc3 (b3, r3_eq).
+                  let b3_eq : st3.cpu.bytes ≡ cur.cpu.bytes = b3 ∙ b2 ∙ b1 in
+                  let wf1 : WordsWellFormed st1.cpu.registers =
+                    (λ i lt. grind_qf only (r1_eq, wf.0 i lt, wf.0 r_src omega),
+                      grind_qf only (r1_eq, wf.1)) in
+                  let v2 : st2.cpu.registers.x r_acc ≡ load 1 source cur.cpu.bytes =
+                    rm2.rd_val omega
+                    ∙ ap (λ a. load 1 a st1.cpu.bytes) src_ea
+                    ∙ ap (load 1 source) b1 in
+                  let wf2 =
+                    wf_after_set_gpr {r = r_acc} {val = load 1 source cur.cpu.bytes}
+                      {s = st1.cpu.registers} {t = st2.cpu.registers}
+                      (load_lt_2_64 Bits8 source cur.cpu.bytes) wf1 v2
+                      (λ i ner nes. rm2.x i nes ∙ grind_qf only ner) rm2.tmp_word
+                      (rm2.sp ∙ grind_qf only) in
+                  let k3 : KeptSaved cur.cpu st3.cpu = record {
+                    words =
+                        (λ i lt. grind_qf only (r3_eq, wf2.0 i lt), grind_qf only (r3_eq, wf2.1));
+                    cpu_bytes = subst BytesWellFormed (sym b3_eq) bf;
+                    gpr = λ i hs. grind_qf only (r3_eq, rm2.x i (grind_qf only hs), r1_eq, hs);
+                    state = grind_qf only (r3_eq, rm2.sp, rm2.base.v, rm2.base.tpidrro,
+                        rm2.base.fpcr, rm2.base.fpsr, r1_eq);
+                  } in
+                  fills source (size * suc count) _ st3
+                    (same_meta_trans m01 (same_meta_trans m2 m3)) can_w k3.words k3.cpu_bytes
+                    (grind_qf only (r3_eq, rm2.x r_dst omega, r1_eq, has, wf.0 r_src omega),
+                      grind_qf only (r3_eq, low, one, one-mul (suc count)))
+                    p_fill pc3
+                    λ st4 m4 pc4 (k4, w4).
+                      let end_eq = past-join _ _ cur_from ∙ past-join _ _ _ ∙ past-join _ _ _ in
+                      finish st4 (same_meta_trans m1 (same_meta_trans m2 (same_meta_trans m3 m4)))
+                        (pc4 ∙ sym end_eq) (kept_saved_trans k3 k4,
+                          record {
+                            keeps = λ a out. w4.keeps a out ∙ ap (λ f. f a) b3_eq;
+                            each = λ i lo hi.
+                                w4.each i lo hi
+                                ∙ grind_qf only (r3_eq, v2, load-one source cur.cpu.bytes, one,
+                                    mod-lt i is_some);
+                          }))
+        λ not_one.
+          let pl = rw not_one at placed in
+          let rest = rw not_one at next in
+          let (p_lea, r1) =
+            split_arm64 (lea_above r_src size r_dst) _ (size_of_add_imm_mod4 _ _ _ _) pl in
+          let (p_len, p_loop) =
+            split_arm64 (mov64 r_len (size * (suc count - 1))) _
+              (size_of_mov64_mod4 r_len (size * (suc count - 1))) r1 in
+          lea_above_runs r_src size r_dst cur_from cur omega omega omega (wf.0 r_src omega) p_lea
+            at_pc
+            λ st1 m1 pc1 (b1, rm1).
+              let m01 = same_meta_trans meta m1 in
+              mov64_runs r_len (size * (suc count - 1)) _ st1 omega p_len pc1
+                λ st2 m2 pc2 (b2, r2_eq).
+                  let b2_eq : st2.cpu.bytes ≡ cur.cpu.bytes = b2 ∙ b1 in
+                  let wf1 =
+                    wf_after_set_gpr {r = r_dst} {val = source + size} {s = cur.cpu.registers}
+                      {t = st1.cpu.registers} (omega only (low, whole)) wf
+                      (grind_qf only (rm1.rd_val omega, has, low, whole))
+                      (λ i ner nes. rm1.x i nes ∙ grind_qf only ner) rm1.tmp_word
+                      (rm1.sp ∙ grind_qf only) in
+                  let k2 : KeptSaved cur.cpu st2.cpu = record {
+                    words =
+                        (λ i lt. grind_qf only (r2_eq, wf1.0 i lt), grind_qf only (r2_eq, wf1.1));
+                    cpu_bytes = subst BytesWellFormed (sym b2_eq) bf;
+                    gpr = λ i hs. grind_qf only (r2_eq, rm1.x i (grind_qf only hs), hs);
+                    state =
+                        grind_qf only (r2_eq, rm1.sp, rm1.base.v, rm1.base.tpidrro, rm1.base.fpcr,
+                          rm1.base.fpsr);
+                  } in
+                  let m02 = same_meta_trans m01 m2 in
+                  let writable = transfer (may_write_same {setting = setting} m02) can_w_rest in
+                  let readable = transfer (may_read_same {setting = setting} m02) can_r_rest in
+                  let st_inv =
+                    starts st2.cpu (source + size) left source wanted up k2.words k2.cpu_bytes
+                      (grind_qf only (r2_eq, rm1.rd_val omega, has, low, whole),
+                        grind_qf only (r2_eq, fewer, low, whole))
+                      (grind_qf only (r2_eq, rm1.x r_src omega, has)) in
+                  by_test (ltb size 8)
+                    (λ is_small.
+                      let p_b = rw is_small at p_loop in
+                      let finish = rw is_small at rest in
+                      run_bytes st2.cpu (source + size) left source wanted up _ writable
+                        (readable, finds_earlier st2.cpu b2_eq 1 is_some) p_b
+                        (λ st3 m3 pc3 k3 w3.
+                          finish st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                            (pc3 ∙ sym (past-join _ _ cur_from ∙ past-join _ _ _))
+                            (kept_saved_trans k2 k3,
+                              with_first st3.cpu.bytes (
+                                subst (λ bs. Written (source + size) 0 left wanted bs st3.cpu.bytes)
+                                  b2_eq w3)))
+                        0 st2 same_meta_refl st_inv pc2)
+                    λ is_large.
+                      let p_a = rw is_large at p_loop in
+                      let finish = rw is_large at rest in
+                      run_all st2.cpu (source + size) left source wanted up _ st2 writable
+                        (readable, finds_earlier st2.cpu b2_eq 8 (grind_qf only is_large))
+                        (readable, finds_earlier st2.cpu b2_eq 1 is_some) p_a st_inv pc2
+                        λ st3 m3 pc3 (k3, w3).
+                          finish st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                            (pc3 ∙ sym (past-join _ _ cur_from ∙ past-join _ _ _))
+                            (kept_saved_trans k2 k3,
+                              with_first st3.cpu.bytes (
+                                subst (λ bs. Written (source + size) 0 left wanted bs st3.cpu.bytes)
+                                  b2_eq w3))
+
+  abbrev pub Ends :
+      {base_now : State (arm64 abi)} (station : Station setting base_now) (new : ℕ → ℕ)
+      (s t : Cpu Registers)
+      → Type 0
+  Ends station new s t = IsAt station.frame station.stack new t × KeptSaved s t
+
+  ends :
+      {base_now : State (arm64 abi)} (station : Station setting base_now) {bytes wanted : ℕ → ℕ}
+      {s u : Cpu Registers} {target size : ℕ} (t : Cpu Registers) (new result : ℕ → ℕ)
+      → IsAt station.frame station.stack bytes s
+      → Kept station.stack 0 s u
+      → KeptSaved u t
+      → Written target 0 size wanted u.bytes t.bytes
+      → AllIn station.rights.may_write target size
+      → ((i : ℕ) → i < size → wanted i ≡ new i)
+      → ((a : ℕ) → result a ≡ written target size new bytes a)
+      → Ends station result s t
+  ends station {bytes} {wanted} {u} {target} {size} t new result at kept keeps whole all same
+        is_result =
+      let before = still_at at kept in
+      let outside : (a : ℕ) → in_range (range target size) a ≡ false → result a ≡ bytes a =
+        λ a is_outside.
+          is_result a ∙ ap (λ test. cond test (new (a - target)) (bytes a)) is_outside in
+      let word = station.frame.pointer - image_depth in
+      (record {
+        words = keeps.words;
+        cpu_bytes = keeps.cpu_bytes;
+        pointer = keeps.gpr r_fp refl ∙ before.pointer;
+        thread = keeps.gpr r_tp refl ∙ before.thread;
+        stack_pointer = keeps.state.0 ∙ before.stack_pointer;
+        image =
+            load_cong 8 word word bytes result (λ i inside.
+              ap (λ n. n % 256)
+                (outside (word + i) (
+                  by_test (in_range (range target size) (word + i))
+                    (λ is_inside. absurd (
+                      omega only (inside, station.has_room,
+                        (station.writes (word + i)
+                          (all _ (grind_qf only is_inside) (grind_qf only is_inside))).3)))
+                    λ is_outside. is_outside)))
+            ∙ at.image;
+        has_bytes = λ a aside.
+            by_test (in_range (range target size) a)
+              (λ inside.
+                is_written whole a
+                ∙ ap (λ test. cond test (wanted (a - target)) (u.bytes a)) inside
+                ∙ same (a - target) (grind_qf only inside)
+                ∙ sym (is_result a ∙ ap (λ test. cond test (new (a - target)) (bytes a)) inside))
+              λ is_outside.
+                whole.keeps a (grind_qf only is_outside)
+                ∙ before.has_bytes a aside
+                ∙ sym (outside a is_outside);
+      },
+        kept_saved_trans (kept_is_saved kept) keeps)
+
+  finds :
+      {base_now : State (arm64 abi)} (station : Station setting base_now) {bytes : ℕ → ℕ}
+      {u : Cpu Registers} (source size i : ℕ)
+      → IsAt station.frame station.stack bytes u
+      → AllIn station.rights.may_read source size
+      → i < size
+      → u.bytes (source + i) % 256 ≡ bytes (source + i)
+  finds station source _ i at all inside =
+      omega only (at.cpu_bytes (source + i))
+      ∙ at.has_bytes (source + i)
+          (station.reads (source + i) (all _ (omega only) (omega only inside))).2
+
+  pub passes : (distance from : ℕ) (cur : State (arm64 abi))
+      → AtArm64 setting.image (jump_over distance) from
+      → cur.cpu.registers.pc ≡ from
+      → WordsWellFormed cur.cpu.registers
+      → BytesWellFormed cur.cpu.bytes
+      → ((later : State (arm64 abi))
+          → SameMeta cur later
+          → later.cpu.bytes ≡ cur.cpu.bytes
+          → later.cpu.registers.pc ≡ past (jump_over distance) from + distance
+          → (past (jump_over distance) from + distance) % 4 ≡ 0
+          → KeptSaved cur.cpu later.cpu
+          → Reaches (arm64 abi) setting Goal later)
+      → Reaches (arm64 abi) setting Goal cur
+  unfolding jump_over RattleMini.Code.nothing
+  passes zero from cur placed at_pc words bytes next =
+      next cur same_meta_refl refl (omega only (at_pc, size_of-nothing))
+        (omega only (placed.aligned, size_of-nothing)) (kept_saved_refl words bytes)
+  passes (suc less) from cur placed at_pc words bytes next =
+      let (aligned, _, sz_j, _) = jump_at (suc less) placed in
+      jump_runs (suc less) from cur placed at_pc λ later m b r.
+        next later m b
+          (subst (λ p. later.cpu.registers.pc ≡ p) (omega only sz_j)
+            (ap (λ (rg : Registers). rg.pc) r))
+          (omega only (placed.aligned, aligned, sz_j))
+          (record {
+            words = subst⁻¹ WordsWellFormed r words;
+            cpu_bytes = subst⁻¹ BytesWellFormed b bytes;
+            gpr = λ i _. ap (λ (rg : Registers). rg.x i) r;
+            state = same_state_of_reg_eq r;
+          })
+
+  pub command_runs :
+      {base_now : State (arm64 abi)} (station : Station setting base_now) (command : Command)
+      (bytes : ℕ → ℕ) (from : ℕ) (cur : State (arm64 abi))
+      → SameMeta base_now cur
+      → CanRun station.frame station.rights bytes command
+      → AtArm64 setting.image (command_code station.frame.places command) from
+      → IsAt station.frame station.stack bytes cur.cpu
+      → Runs {setting = setting} {Goal = Goal}
+          (command_code station.frame.places command)
+          from cur
+          λ cpu. Ends station (after station.frame command bytes) cur.cpu cpu
+  unfolding command_code CanRun after CanCompute value RattleMini.Code.nothing copying
+  command_runs station skip bytes from cur _ _ placed at at_pc next =
+      runs_nothing from cur at_pc λ later m pc eq.
+        next later m pc (subst (IsAt station.frame station.stack bytes) (sym eq) at,
+          subst (KeptSaved cur.cpu) (sym eq) (kept_saved_refl at.words at.cpu_bytes))
+  command_runs station (first ⨾ second) bytes from cur meta can placed at at_pc next =
+      let (p_1, p_2) =
+        split_arm64 _ _ (size_of_command_code_mod4 station.frame.places first) placed in
+      command_runs station first bytes from cur meta can.0 p_1 at at_pc λ mid m1 pc1 (at1, k1).
+        command_runs station second (after station.frame first bytes) _ mid
+          (same_meta_trans meta m1) can.1 p_2 at1 pc1
+          λ last m2 pc2 (at2, k2).
+            next last (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from))
+              (at2, kept_saved_trans k1 k2)
+  command_runs station (branch test a b) bytes from cur meta can placed at at_pc next =
+      let cb = command_code station.frame.places b in
+      let ca = command_code station.frame.places a ++ jump_over (size_of cb) in
+      let done =
+        past-join (jump_if_zero station.frame.places test 0 (size_of ca)) (ca ++ cb) from
+        ∙ past-join ca cb _ in
+      let (p_jif, p_a, p_over, p_cb) =
+        split_branch station.frame.places test (command_code station.frame.places a) cb placed in
+      let stn = station_same {setting = setting} meta station in
+      jump_if_zero_runs stn bytes test 0 (size_of ca) from can.0 p_jif at at_pc
+        (λ is_zero st1 m1 pc1 ch1.
+          let k1 = kept_is_saved (working_is_kept ch1) in
+          let at1 = still_at at (working_is_kept ch1) in
+          command_runs station b bytes _ st1 (same_meta_trans meta m1) (can.2 is_zero) p_cb at1 pc1
+            λ st2 m2 pc2 (at2, k2).
+              next st2 (same_meta_trans m1 m2) (pc2 ∙ sym done)
+                (subst⁻¹
+                    (λ it.
+                      IsAt station.frame station.stack
+                        (cond it (after station.frame b bytes) (after station.frame a bytes))
+                        st2.cpu)
+                    {y = true} (grind_qf only is_zero) at2,
+                  kept_saved_trans k1 k2))
+        λ not_zero st1 m1 pc1 ch1.
+          let k1 = kept_is_saved (working_is_kept ch1) in
+          let at1 = still_at at (working_is_kept ch1) in
+          command_runs station a bytes _ st1 (same_meta_trans meta m1) (can.1 not_zero) p_a at1 pc1
+            λ st2 m2 pc2 (at2, k2).
+              passes (size_of cb) _ st2 p_over pc2 k2.words k2.cpu_bytes λ st3 m3 b3 pc3 _ k3.
+                let at3 : IsAt station.frame station.stack (after station.frame a bytes) st3.cpu =
+                  record {
+                    words = k3.words;
+                    cpu_bytes = k3.cpu_bytes;
+                    pointer = k3.gpr r_fp refl ∙ at2.pointer;
+                    thread = k3.gpr r_tp refl ∙ at2.thread;
+                    stack_pointer = k3.state.0 ∙ at2.stack_pointer;
+                    image = at2.image;
+                    has_bytes = λ addr aside. ap (λ f. f addr) b3 ∙ at2.has_bytes addr aside;
+                  } in
+                next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                  (pc3 ∙ sym (done ∙ ap (past cb) (past-join _ _ _)))
+                  (subst⁻¹
+                      (λ it.
+                        IsAt station.frame station.stack
+                          (cond it (after station.frame b bytes) (after station.frame a bytes))
+                          st3.cpu)
+                      {y = false} (grind_qf only not_zero) at3,
+                    kept_saved_trans k1 (kept_saved_trans k2 k3))
+  command_runs station (store w to a) bytes from cur meta (can_to, can_a, all) placed at at_pc
+        next =
+      let target = value station.frame bytes to in
+      let word = value station.frame bytes a in
+      let size = byte_count w in
+      let (p_in, p_st) =
+        split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) placed in
+      in_registers_run station bytes [ (r_dst, to), (r_acc, a) ]
+        (omega, omega, omega, refl, (refl, tt), (omega, omega, omega, refl, tt, tt))
+        (can_to, (can_a, tt)) 0 from cur meta p_in at at_pc
+        λ st1 m1 pc1 ((h_dst, (h_acc, _)), kept1).
+          let m01 = same_meta_trans meta m1 in
+          let stn1 = station_same {setting = setting} m01 station in
+          let can_w = can_write_of stn1 target size all in
+          let some_b : 0 < size = (byte_count-range w).0 in
+          let dst_low = can_w.is_low some_b in
+          let dst_ea : trunc 64 (read_sp st1.cpu.registers r_dst + 0) ≡ target =
+            omega only (h_dst, dst_low, kept1.words.0 r_dst omega) in
+          let w_ok : all_write (plain_rights (arm64 abi) setting st1)
+                (trunc 64 (read_sp st1.cpu.registers r_dst + 0)) size
+              ≡ true =
+            rw dst_ea (
+              all_write_of_in {abi = abi} {setting = setting} {now = st1} target size can_w.each) in
+          store_at_runs w r_dst 0 r_acc _ st1 omega omega omega omega (λ h. absurd (omega only h))
+            w_ok p_st pc1
+            λ st2 m2 pc2 (b2, sp2, x2, s0_2, base2).
+              let b2' : st2.cpu.bytes ≡ stored size (target + 0) (trunc (8 * size) word)
+                    st1.cpu.bytes =
+                b2
+                ∙ ap
+                    (λ x.
+                      stored size x (trunc (8 * size) (st1.cpu.registers.x r_acc)) st1.cpu.bytes)
+                    (dst_ea ∙ omega only)
+                ∙ ap (λ y. stored size (target + 0) (trunc (8 * size) y) st1.cpu.bytes) h_acc in
+              let wf2 =
+                wf_after_keep_gpr {s = st1.cpu.registers} {t = st2.cpu.registers} kept1.words x2
+                  s0_2 sp2 in
+              let k2 : KeptSaved st1.cpu st2.cpu = record {
+                words = wf2;
+                cpu_bytes = subst BytesWellFormed (sym b2') (
+                    stored_is_bytes size (target + 0) (trunc (8 * size) word) st1.cpu.bytes
+                      kept1.cpu_bytes);
+                gpr = λ i hs. x2 i (grind_qf only hs);
+                state = (sp2, base2.v, base2.tpidrro, base2.fpcr, base2.fpsr);
+              } in
+              next st2 (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from)) (
+                ends station st2.cpu (word_bytes word) _ at kept1 k2
+                  (subst (Written target 0 size (word_bytes word) st1.cpu.bytes) (sym b2') (
+                    written_more
+                      (nothing_written target 0 0 (word_bytes word) st1.cpu.bytes (omega only)) 0
+                      size (trunc (8 * size) word) 0 size (omega only)
+                      λ i inside.
+                        word_bytes_trunc w word i inside ∙ ap (word_bytes word) (omega only)))
+                  all (λ _ _. refl) (stored_is_written size target word bytes))
+  command_runs station (store_long to a b) bytes from cur meta (can_to, can_a, can_b, all) placed at
+        at_pc next =
+      let target = value station.frame bytes to in
+      let low_w = value station.frame bytes a in
+      let high_w = value station.frame bytes b in
+      let both = joined low_w high_w in
+      let (p_in, r1) =
+        split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) placed in
+      let (p_s0, p_s8) =
+        split_arm64 (store_at Bits64 r_dst 0 r_acc) _ (size_of_store_at_mod4 Bits64 r_dst 0 r_acc)
+          r1 in
+      in_registers_run station bytes [ (r_dst, to), (r_sec, b), (r_acc, a) ] (omega, omega, omega,
+          refl, (refl, (refl, tt)), (omega, omega, omega, refl, (refl, tt), (omega, omega, omega,
+          refl, tt, tt)))
+        (can_to, (can_b, (can_a, tt))) 0 from cur meta p_in at at_pc
+        λ st1 m1 pc1 ((h_dst, (h_sec, (h_acc, _))), kept1).
+          let m01 = same_meta_trans meta m1 in
+          let stn1 = station_same {setting = setting} m01 station in
+          let can_w = can_write_of stn1 target 16 all in
+          let dst_low = can_w.is_low omega in
+          let dst_ea0 : trunc 64 (read_sp st1.cpu.registers r_dst + 0) ≡ target =
+            omega only (h_dst, dst_low, kept1.words.0 r_dst omega) in
+          let w_ok0 : all_write (plain_rights (arm64 abi) setting st1)
+                (trunc 64 (read_sp st1.cpu.registers r_dst + 0)) 8
+              ≡ true =
+            rw dst_ea0 (
+              all_write_of_in {abi = abi} {setting = setting} {now = st1} target 8
+                λ addr lo hi. can_w.each addr lo (omega only hi)) in
+          store_at_runs Bits64 r_dst 0 r_acc _ st1 omega omega omega omega
+            (λ h. absurd (omega only h)) w_ok0 p_s0 pc1
+            λ st2 m2 pc2 (b2, sp2, x2, s0_2, base2).
+              let m02 = same_meta_trans m01 m2 in
+              let wf2 =
+                wf_after_keep_gpr {s = st1.cpu.registers} {t = st2.cpu.registers} kept1.words x2
+                  s0_2 sp2 in
+              let d2 : st2.cpu.registers.x r_dst ≡ target = x2 r_dst omega ∙ h_dst in
+              let sec2 : st2.cpu.registers.x r_sec ≡ high_w = x2 r_sec omega ∙ h_sec in
+              let dst_ea8 : trunc 64 (read_sp st2.cpu.registers r_dst + 8) ≡ target + 8 =
+                omega only (d2, dst_low, wf2.0 r_dst omega) in
+              let w_ok8 : all_write (plain_rights (arm64 abi) setting st2)
+                    (trunc 64 (read_sp st2.cpu.registers r_dst + 8)) 8
+                  ≡ true =
+                rw dst_ea8 (
+                  all_write_of_in {abi = abi} {setting = setting} {now = st2} (target + 8) 8
+                    λ addr lo hi.
+                      may_write_same {setting = setting} m2 addr
+                      ∙ can_w.each addr (omega only lo) (omega only hi)) in
+              store_at_runs Bits64 r_dst 8 r_sec _ st2 omega omega omega omega
+                (λ h. absurd (omega only h)) w_ok8 p_s8 pc2
+                λ st3 m3 pc3 (b3, sp3, x3, s0_3, base3).
+                  let wf3 =
+                    wf_after_keep_gpr {s = st2.cpu.registers} {t = st3.cpu.registers} wf2 x3 s0_3
+                      sp3 in
+                  let b_all : st3.cpu.bytes ≡ stored 8 (target + 8) (trunc 64 high_w)
+                        (stored 8 (target + 0) (trunc 64 low_w) st1.cpu.bytes) =
+                    b3
+                    ∙ ap (λ x. stored 8 x (trunc 64 (st2.cpu.registers.x r_sec)) st2.cpu.bytes)
+                        dst_ea8
+                    ∙ ap (λ y. stored 8 (target + 8) (trunc 64 y) st2.cpu.bytes) sec2
+                    ∙ ap (λ bs. stored 8 (target + 8) (trunc 64 high_w) bs)
+                        (b2
+                          ∙ ap
+                              (λ x. stored 8 x (trunc 64 (st1.cpu.registers.x r_acc)) st1.cpu.bytes)
+                              (dst_ea0 ∙ omega only)
+                          ∙ ap (λ y. stored 8 (target + 0) (trunc 64 y) st1.cpu.bytes) h_acc) in
+                  let k23 : KeptSaved st1.cpu st3.cpu = record {
+                    words = wf3;
+                    cpu_bytes = subst BytesWellFormed (sym b_all) (
+                        stored_is_bytes 8 (target + 8) (trunc 64 high_w) _ (
+                          stored_is_bytes 8 (target + 0) (trunc 64 low_w) st1.cpu.bytes
+                            kept1.cpu_bytes));
+                    gpr = λ i hs. x3 i (grind_qf only hs) ∙ x2 i (grind_qf only hs);
+                    state = (sp3 ∙ sp2, base3.v ∙ base2.v, base3.tpidrro ∙ base2.tpidrro,
+                        base3.fpcr ∙ base2.fpcr, base3.fpsr ∙ base2.fpsr);
+                  } in
+                  let w_all =
+                    written_more
+                      (written_more
+                        (nothing_written target 0 0 (word_bytes both) st1.cpu.bytes (omega only)) 0
+                        8 (trunc 64 low_w) 0 8 (omega only)
+                        λ i inside.
+                          word_bytes_trunc Bits64 low_w i inside ∙ low_bytes low_w high_w i inside)
+                      8 8 (trunc 64 high_w) 0 16 (omega only)
+                      λ i inside.
+                        word_bytes_trunc Bits64 high_w i inside
+                        ∙ high_bytes low_w high_w i
+                            (value_is_word {rights = station.rights} station.fits a can_a) in
+                  next st3 (same_meta_trans m1 (same_meta_trans m2 m3))
+                    (pc3 ∙ sym (past-join _ _ from ∙ past-join _ _ _))
+                    (ends station st3.cpu (word_bytes both) _ at kept1 k23
+                      (subst (Written target 0 16 (word_bytes both) st1.cpu.bytes) (sym b_all)
+                        w_all)
+                      all (λ _ _. refl) (stored_is_written 16 target both bytes))
+  command_runs station (copy size to origin) bytes from cur meta
+        (can_to, can_from, writes, reads, apart) placed at at_pc next =
+      let target = value station.frame bytes to in
+      let source = value station.frame bytes origin in
+      by_test (leb size 64)
+        (λ is_short.
+          let pl = rw is_short at placed in
+          let finish = rw is_short at next in
+          let (p_in, p_mv) =
+            split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) pl in
+          in_registers_run station bytes [ (r_dst, to), (r_src, origin) ]
+            (omega, omega, omega, refl, (refl, tt), (omega, omega, omega, refl, tt, tt))
+            (can_to, (can_from, tt)) 0 from cur meta p_in at at_pc
+            λ st1 m1 pc1 ((h_dst, (h_src, _)), kept1).
+              let m01 = same_meta_trans meta m1 in
+              let stn1 = station_same {setting = setting} m01 station in
+              let now1 = still_at at kept1 in
+              let can_w = can_write_of stn1 target size writes in
+              let can_r = can_read_of stn1 source size reads in
+              run_moves st1.cpu target source size can_w can_r (omega only apart) size 0 size _ st1
+                same_meta_refl (omega only) (h_dst, h_src)
+                (kept_saved_refl kept1.words kept1.cpu_bytes)
+                (nothing_written target 0 0 _ st1.cpu.bytes (omega only)) p_mv pc1
+                λ st2 m2 pc2 (k2, w2).
+                  finish st2 (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from)) (
+                    ends station st2.cpu _ _ at kept1 k2 w2 writes
+                      (λ i inside. finds stn1 source size i now1 reads inside) λ _. refl))
+        λ is_long.
+          let pl = rw is_long at placed in
+          let finish = rw is_long at next in
+          let (p_in, p_up) =
+            split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) pl in
+          in_registers_run station bytes [ (r_len, number size), (r_dst, to), (r_src, origin) ]
+            (omega, omega, omega, refl, (refl, (refl, tt)), (omega, omega, omega, refl, (refl, tt),
+              (omega, omega, omega, refl, tt, tt)))
+            (tt, (can_to, (can_from, tt))) 0 from cur meta p_in at at_pc
+            λ st1 m1 pc1 ((h_len, (h_dst, (h_src, _))), kept1).
+              let m01 = same_meta_trans meta m1 in
+              let stn1 = station_same {setting = setting} m01 station in
+              let now1 = still_at at kept1 in
+              let can_w = can_write_of stn1 target size writes in
+              let is_small : size < 2 ^ 64 =
+                by_test (eqb size 0) (λ z. grind_qf only z)
+                  λ nz. omega only (can_w.is_low (grind_qf only nz)) in
+              copies_up target source size _ st1 same_meta_refl can_w
+                (can_read_of stn1 source size reads) kept1.words kept1.cpu_bytes
+                (h_dst, h_src, omega only (h_len, is_small)) (omega only apart) p_up pc1
+                λ st2 m2 pc2 (k2, w2).
+                  finish st2 (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from)) (
+                    ends station st2.cpu _ _ at kept1 k2 w2 writes
+                      (λ i inside. finds stn1 source size i now1 reads inside) λ _. refl)
+  command_runs station (move_bytes to origin count) bytes from cur meta
+        (can_to, can_from, can_count, writes, reads) placed at at_pc next =
+      let target = value station.frame bytes to in
+      let source = value station.frame bytes origin in
+      let size = value station.frame bytes count in
+      let (p_in, p_ew) =
+        split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) placed in
+      in_registers_run station bytes [ (r_dst, to), (r_src, origin), (r_len, count) ] (omega, omega,
+          omega, refl, (refl, (refl, tt)), (omega, omega, omega, refl, (refl, tt), (omega, omega,
+          omega, refl, tt, tt)))
+        (can_to, (can_from, (can_count, tt))) 0 from cur meta p_in at at_pc
+        λ st1 m1 pc1 ((h_dst, (h_src, (h_len, _))), kept1).
+          let m01 = same_meta_trans meta m1 in
+          let stn1 = station_same {setting = setting} m01 station in
+          let now1 = still_at at kept1 in
+          moves_either_way target source size _ st1 same_meta_refl
+            (can_write_of stn1 target size writes) (can_read_of stn1 source size reads) kept1.words
+            kept1.cpu_bytes (h_dst, h_src, h_len) p_ew pc1
+            λ st2 m2 pc2 (k2, w2).
+              next st2 (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from)) (
+                ends station st2.cpu _ _ at kept1 k2 w2 writes
+                  (λ i inside. finds stn1 source size i now1 reads inside) λ _. refl)
+  command_runs station (fill_bytes to byte count) bytes from cur meta
+        (can_to, can_byte, can_count, writes) placed at at_pc next =
+      let target = value station.frame bytes to in
+      let size = value station.frame bytes count in
+      let (p_in, p_fl) =
+        split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) placed in
+      in_registers_run station bytes [ (r_dst, to), (r_acc, byte), (r_len, count) ] (omega, omega,
+          omega, refl, (refl, (refl, tt)), (omega, omega, omega, refl, (refl, tt), (omega, omega,
+          omega, refl, tt, tt)))
+        (can_to, (can_byte, (can_count, tt))) 0 from cur meta p_in at at_pc
+        λ st1 m1 pc1 ((h_dst, (h_byte, (h_len, _))), kept1).
+          let m01 = same_meta_trans meta m1 in
+          let stn1 = station_same {setting = setting} m01 station in
+          fills target size _ st1 same_meta_refl (can_write_of stn1 target size writes) kept1.words
+            kept1.cpu_bytes (h_dst, h_len) p_fl pc1
+            λ st2 m2 pc2 (k2, w2).
+              next st2 (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from)) (
+                ends station st2.cpu _ _ at kept1 k2 w2 writes (λ _ _. ap (λ n. n % 256) h_byte)
+                  λ _. refl)
+  command_runs _ (spread _ _ zero) _ _ _ _ can _ _ _ _ = absurd (omega only can.2)
+  command_runs station (spread to size (suc count)) bytes from cur meta
+        (can_to, has_size, _, writes, reads) placed at at_pc next =
+      let source = value station.frame bytes to in
+      let whole_size = size * suc count in
+      let (p_in, p_sp) =
+        split_arm64 _ _ (size_of_in_registers_mod4 station.frame.places _ 0) placed in
+      in_registers_run station bytes [ (r_src, to) ] (omega, omega, omega, refl, tt, tt)
+        (can_to, tt) 0 from cur meta p_in at at_pc
+        λ st1 m1 pc1 ((h_src, _), kept1).
+          let m01 = same_meta_trans meta m1 in
+          let stn1 = station_same {setting = setting} m01 station in
+          let now1 = still_at at kept1 in
+          spreads source size count _ st1 same_meta_refl has_size
+            (can_write_of stn1 source whole_size writes) (can_read_of stn1 source whole_size reads)
+            kept1.words kept1.cpu_bytes h_src p_sp pc1
+            λ st2 m2 pc2 (k2, w2).
+              next st2 (same_meta_trans m1 m2) (pc2 ∙ sym (past-join _ _ from)) (
+                ends station st2.cpu _ _ at kept1 k2 w2 writes
+                  (λ i _.
+                    finds stn1 source whole_size (i % size) now1 reads
+                      (omega only (mod-lt i has_size, mul-suc size count)))
+                  λ _. refl)

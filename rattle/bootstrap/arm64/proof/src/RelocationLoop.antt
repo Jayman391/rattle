@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The startup loop writes base-relative pointers. This execution drains
+-- each store before advancing to the next relocation.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use load, stored
+from Rattle.object.specs.Code use little_endian
+from Rattle.runtime_theory.specs.Lemmas.Start use Entry, IsListed, filled_in
+from RattleArm64.Decode use decode
+from RattleArm64.Memory use Arm64Memory, empty_arm64_memory, plain_store, seen_by
+from RattleArm64.Processor use code_bytes, fetch_same_code
+from RattleArm64.Step use Registers, Step, advance, exec_instr, write_xzr
+from RattleArm64.Syntax use
+    Instr, a8, add_sub_imm, add_sub_shift, branch_cond, branch_imm, load_store, load_u, store_m,
+    unsigned_off
+from RattleArm64.Words use cc, lsl, read_congr, sub_with_borrow, write_le
+from RattleDarwinProcess.MachO use word
+from RattleDarwinProcess.Process use
+    DarwinProcess, DarwinStep, MemStep, Reachable, absent, advancing, fetch_exec_word, flushing,
+    image_of_process, instruction_rights, ready, set_task, stays, step_then
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use end_of, in_range, range
+from RattleMini.Code use Code, bytes_before, bytes_of
+from RattleMiniArm64.Code use emit, jump, jump_back, jump_if, load_at, store_at
+from RattleMiniArm64.Runtime use relocation_loop
+from RattleMiniArm64Proof.Step use read_le_eq_load, write_le_eq_stored
+from native.Bool use all_below_of_forall
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use none, some
+from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub opcode : Code → ℕ → ℕ
+opcode body = word (bytes_of body)
+
+abbrev pub resume : DarwinProcess → Registers → DarwinProcess
+resume p r = record p { tasks = set_task 0 (ready r) p.tasks }
+
+abbrev pub boot : DarwinProcess → (ℕ → ℕ) → DarwinProcess
+boot p bytes = record p { tasks = λ _. absent; mem = empty_arm64_memory bytes }
+
+abbrev pub state : DarwinProcess → Registers → Arm64Memory → DarwinProcess
+state p r memory = record p { tasks = set_task 0 (ready r) λ _. absent; mem = memory }
+
+abbrev pub at_regs : DarwinProcess → Registers → (ℕ → ℕ) → DarwinProcess
+at_regs p r bytes = state p r (empty_arm64_memory bytes)
+
+pub user_step :
+    (p : DarwinProcess) (r : Registers) (w : ℕ) (instr : Instr) (s : Registers) (after : ℕ → ℕ)
+    (memory : Arm64Memory)
+    → p.ended ≡ none
+    → p.loaded.table.resolve r.pc ≡ none
+    → fetch_exec_word (resume p r) r.pc ≡ some w
+    → decode w ≡ some instr
+    → exec_instr
+        (instruction_rights p.perms r instr)
+        instr
+        (record { registers = r; bytes = seen_by p.mem 0 })
+      ≡ some (record { registers = s; bytes = after })
+    → MemStep p.mem 0 instr r s memory
+    → DarwinStep (resume p r) (advancing 0) (record (resume p s) { mem = memory })
+user_step p r w instr s after memory live user fetched decoded ok effect =
+    let now = resume p r in
+    let tasks : set_task 0 (ready s) now.tasks ≡ (record (resume p s) { mem = memory }).tasks =
+      fun_ext λ tid. grind_qf in
+    subst (λ tasks. DarwinStep now (advancing 0) (record now { tasks = tasks; mem = memory })) tasks
+      (DarwinStep.exec_user 0 r w instr (record { registers = s; bytes = after }) memory live refl
+        user fetched decoded (Step.retires w instr (grind_qf only fetched) decoded ok) effect)
+
+abbrev pub Kept : Registers → Registers → Type 0
+Kept before after =
+    (after.sp ≡ before.sp)
+    × (after.x 19 ≡ before.x 19)
+    × (after.x 20 ≡ before.x 20)
+    × (after.x 21 ≡ before.x 21)
+    × (after.x 22 ≡ before.x 22)
+    × ((i : ℕ) → before.x i < 2 ^ 64 → after.x i < 2 ^ 64)
+
+pub kept_then : (r s t : Registers) → Kept r s → Kept s t → Kept r t
+kept_then _ _ _ a b =
+    (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, b.3 ∙ a.3, b.4 ∙ a.4, λ i ok. b.5 i (a.5 i ok))
+
+pub record Located (p : DarwinProcess) (pc : ℕ) (body : Code) (width : ℕ) : Type 0 where
+  pub live : p.ended ≡ none
+  pub low : pc + width < 2 ^ 47
+  pub fetch : (i : ℕ)
+      → i % 4 ≡ 0
+      → i < width
+      → (p.loaded.table.resolve (pc + i) ≡ none)
+        × (fetch_exec_word p (pc + i) ≡ some (opcode body i))
+
+abbrev pub Same : DarwinProcess → ℕ → (ℕ → ℕ) → Type 0
+Same p end bytes = (a : ℕ) → a < end → bytes a ≡ p.mem.ram a
+
+pub fetch_preserved : (p : DarwinProcess) (r : Registers) (bytes : ℕ → ℕ) (w : ℕ)
+    → Same p (end_of (image_of_process p).code) bytes
+    → fetch_exec_word p r.pc ≡ some w
+    → fetch_exec_word (at_regs p r bytes) r.pc ≡ some w
+fetch_preserved p r bytes w same fetched =
+    let now = at_regs p r bytes in
+    let kept : code_bytes (image_of_process now) ≡ code_bytes (image_of_process p) = fun_ext λ a.
+      by_test (in_range (image_of_process p).code a) (λ yes. rw (yes, same a (grind_qf only yes)))
+        λ no. rw no in
+    let code = fetch_same_code (image_of_process p) (image_of_process now) r.pc kept in
+    grind_qf only (code, fetched)
+
+mod _ {p : DarwinProcess} {pc end : ℕ} {body : Code} {width : ℕ}
+    (sealed : end_of (image_of_process p).code ≤ end) (placed : Located p pc body width)
+    (bytes : ℕ → ℕ) (same : Same p end bytes) where
+  pub execute :
+      (r : Registers) (i : ℕ) (instr : Instr) (s : Registers) (after : ℕ → ℕ) (memory : Arm64Memory)
+      → r.pc ≡ pc + i
+      → i % 4 ≡ 0
+      → i < width
+      → decode (opcode body i) ≡ some instr
+      → exec_instr
+          (instruction_rights p.perms r instr)
+          instr
+          (record { registers = r; bytes = bytes })
+        ≡ some (record { registers = s; bytes = after })
+      → MemStep (empty_arm64_memory bytes) 0 instr r s memory
+      → DarwinStep (at_regs p r bytes) (advancing 0) (state p s memory)
+  execute r i instr s after memory at aligned inside decoded ok effect =
+      let (free, fetched) = placed.fetch i aligned inside in
+      user_step (boot p bytes) r (opcode body i) instr s after memory placed.live (rw at free)
+        (fetch_preserved p r bytes _ (λ a lt. same a (omega only (lt, sealed))) (rw at fetched))
+        decoded ok effect
+
+  pub next : (r : Registers) (i : ℕ) (instr : Instr) (s : Registers)
+      → r.pc ≡ pc + i
+      → i % 4 ≡ 0
+      → i < width
+      → decode (opcode body i) ≡ some instr
+      → exec_instr
+          (instruction_rights p.perms r instr)
+          instr
+          (record { registers = r; bytes = bytes })
+        ≡ some (record { registers = s; bytes = bytes })
+      → MemStep (empty_arm64_memory bytes) 0 instr r s (empty_arm64_memory bytes)
+      → DarwinStep (at_regs p r bytes) (advancing 0) (at_regs p s bytes)
+  next r i instr s = execute r i instr s bytes (empty_arm64_memory bytes)
+
+pub flush : (p : DarwinProcess)
+    → p.ended ≡ none
+    → (r : Registers) (bytes : ℕ → ℕ) (place target : ℕ)
+    → DarwinStep
+        (state p r (plain_store (empty_arm64_memory bytes) 0 place 8 target))
+        (flushing 0)
+        (at_regs p r (write_le 8 target place bytes))
+flush p live r bytes place target =
+    let next_mem = empty_arm64_memory (write_le 8 target place bytes) in
+    DarwinStep.flush_store 0 0 next_mem live
+      (ap some (ap (λ ps. record next_mem { pending_stores = ps }) (fun_ext λ tid. grind_qf)))
+
+mod _ (p : DarwinProcess) (pc base end : ℕ) (sealed : end_of (image_of_process p).code ≤ end)
+    (placed : Located p pc relocation_loop 40) where
+  pub run : (entries : List Entry) (cursor : ℕ) (r : Registers) (bytes : ℕ → ℕ)
+      → IsListed
+          (λ a. (p.perms a).readable)
+          (λ a. (p.perms a).writable)
+          p.mem.ram base end entries cursor
+      → Same p end bytes
+      → end < 2 ^ 47
+      → r.pc ≡ pc
+      → r.x 22 ≡ base
+      → r.x 23 ≡ cursor
+      → r.x 24 ≡ end
+      → (s : Registers) × (s.pc ≡ pc + 40)
+        × Kept r s
+        × Reachable (at_regs p r bytes) (at_regs p s (filled_in base entries bytes))
+  unfolding emit load_at store_at jump_if jump jump_back bytes_before little_endian
+      RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before RattleMini.Code.given
+  run [] cursor r bytes done same bound here has_base at_cursor limit =
+      let low = placed.low in
+      let nzcv = (sub_with_borrow 64 cursor end true).1 in
+      let test = record r { pc = pc + 4; nzcv = nzcv } in
+      let skip = record test { pc = pc + 8 } in
+      let out = record test { pc = pc + 40 } in
+      (out, refl, (refl, refl, refl, refl, refl, λ _ ok. ok),
+        step_then
+          (next sealed placed bytes same r 0 (add_sub_shift true true true lsl 24 0 23 31) test
+            (omega only here) refl omega refl
+            (grind_qf only (done, at_cursor, limit, here, bound, low)) refl)
+          (step_then
+            (next sealed placed bytes same test 4 (branch_cond 2 cc) skip refl refl omega refl
+              (grind_qf only (done, bound, low)) refl)
+            (step_then
+              (next sealed placed bytes same skip 8 (branch_imm false 8) out refl refl omega refl
+                (grind_qf only low) refl)
+              stays)))
+  run (entry ∷ rest) cursor r bytes (may, values, bounds, more) same bound here has_base at_cursor
+        limit =
+      let place = base + entry.place in
+      let target = base + entry.target in
+      let allowed = λ (ok : ℕ → Bool) (a : ℕ) (access : AllPass ok (range a 8)).
+        all_below_of_forall 8 (λ i. ok (a + i))
+          λ i below. access.each _ (omega only) (omega only below) in
+      let reads =
+        λ (addr value : ℕ) (before : addr + 8 ≤ end) (has : load 8 addr p.mem.ram ≡ value).
+          read_congr 8 addr bytes p.mem.ram
+            (λ i within. same (addr + i) (omega only (within, before)))
+          ∙ read_le_eq_load 8 addr p.mem.ram
+          ∙ has in
+      let first = reads cursor entry.place (omega only bounds) values.0 in
+      let second = reads (cursor + 16) entry.target (omega only bounds) values.1 in
+      let low = placed.low in
+      let nzcv = (sub_with_borrow 64 cursor end true).1 in
+      let test = record r { pc = pc + 4; nzcv = nzcv } in
+      let body = record test { pc = pc + 12 } in
+      let dest = advance (write_xzr true 16 entry.place body) in
+      let rel = advance (write_xzr true 17 entry.target dest) in
+      let write_to = advance (write_xzr true 16 place rel) in
+      let both = advance (write_xzr true 17 target write_to) in
+      let saved = advance both in
+      let increment = advance (write_xzr true 23 (cursor + 24) saved) in
+      let again = record increment { pc = pc } in
+      let changed = stored 8 place target bytes in
+      let kept : Same p end changed = λ a before.
+        (stored_writes 8 place target bytes).keeps a (inl (omega only (bounds, before)))
+        ∙ same a before in
+      let (s, last, regs, suffix) =
+        run rest (cursor + 24) again changed more kept bound refl has_base
+          (grind_qf only (bounds, bound)) limit in
+      let test_step =
+        next sealed placed bytes same r 0 (add_sub_shift true true true lsl 24 0 23 31) test
+          (omega only here) refl omega refl
+          (grind_qf only (bounds, at_cursor, limit, here, bound, low)) refl in
+      let enter =
+        next sealed placed bytes same test 4 (branch_cond 2 cc) body refl refl omega refl
+          (grind_qf only (bounds, bound, low)) refl in
+      let load_place =
+        next sealed placed bytes same body 12 (load_store a8 load_u (unsigned_off 0) 23 16) dest
+          refl refl omega refl (grind_qf only (first, at_cursor, bounds, bound, allowed _ _ may.0))
+          refl in
+      let load_target =
+        next sealed placed bytes same dest 16 (load_store a8 load_u (unsigned_off 2) 23 17) rel
+          (omega only low) refl omega refl
+          (grind_qf only (second, at_cursor, bounds, bound, allowed _ _ may.1)) refl in
+      let add_place =
+        next sealed placed bytes same rel 20 (add_sub_shift true false false lsl 22 0 16 16)
+          write_to (omega only low) refl omega refl (grind_qf only (has_base, may.2.is_low)) refl in
+      let add_target =
+        next sealed placed bytes same write_to 24 (add_sub_shift true false false lsl 22 0 17 17)
+          both (omega only low) refl omega refl (grind_qf only (has_base, bounds)) refl in
+      let put =
+        execute sealed placed bytes same both 28 (load_store a8 store_m (unsigned_off 0) 16 17)
+          saved (write_le 8 target place bytes)
+          (plain_store (empty_arm64_memory bytes) 0 place 8 target) (omega only low) refl omega refl
+          (grind_qf only (may.2.is_low, bounds, allowed _ _ may.2))
+          (grind_qf only (may.2.is_low, bounds)) in
+      let publish =
+        rw (write_le_eq_stored 8 target place bytes) at
+          (flush p placed.live saved bytes place target) in
+      let advance_by =
+        next sealed placed changed kept saved 32 (add_sub_imm 1 0 0 0 24 23 23) increment
+          (omega only low) refl omega refl (grind_qf only (at_cursor, bounds, bound)) refl in
+      let back =
+        next sealed placed changed kept increment 36 (branch_imm false (2 ^ 64 - 9)) again
+          (omega only low) refl omega refl (grind_qf only low) refl in
+      (s, last, kept_then r again s (refl, refl, refl, refl, refl, λ _ ok. grind_qf only ok) regs,
+        step_then test_step (
+          step_then enter (
+            step_then load_place (
+              step_then load_target (
+                step_then add_place (
+                  step_then add_target (
+                    step_then put
+                      (step_then publish (step_then advance_by (step_then back suffix))))))))))

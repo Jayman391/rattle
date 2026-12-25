@@ -1,0 +1,1077 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Darwin system calls (getpid, write, close) in MIR.
+-- pid_t is positive signed 32-bit; write returns -1 or 0..len; close returns -1 or 0.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use
+    Allows, HangingCalls, at_most, exited, has_returned, refusals_in, takes_at_most
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use
+    Call, Invocation, Op, await_reply, on_world, plain, reserve, system_call
+from RattleDenotation.Platform use
+    Buffer, Event, Footprint, OpenCall, SystemCall, SystemRequest, calls_in, replied, requested
+from RattleDenotation.Program use Program, enter
+from RattleGuarantees.Calls use is_named
+from RattleGuarantees.Guarantee use Claim, IsCorrect, main_call
+from RattleGuarantees.Proofs.Threads use staying, staying_is_fair
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Layout.Rules use largest, round_up
+from RattleLanguage.MemoryOp use MemoryOp, allocate_stack, load, map_pages, store
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use i32, i64, u64, u8
+from RattleLanguage.Target use Target, apple_arm64
+from RattleLanguage.Value use Pointer, Value, fits, int, ptr, to_bits
+from RattleMachine.Fairness use in_calls
+from RattleMachine.History use History
+from RattleMachine.Machine use
+    MayEnd, Starts, Steps, calls_platform, first_step, halted, halts, moves, no_steps, performs,
+    returned, running, schedules, start
+use RattleMachine.Thread as Thread
+from RattleMachine.Thread use Caller, Computation, at_node, new_thread, reserves, returns
+from RattleMachine.World use RequestChoice, World, perform, start_call
+from RattleMachineTests.Run use
+    ScriptCaller, callers_of, first_memory, first_world, fuel_limit, placement
+from RattleMachineTests.Script use
+    Script, choose_script, no_scripts, op_script, ret_script, scripted_enter, tree_of
+from RattleMemory.Memory use Block, Memory, perform_memory
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from RattleTrees.Node use Choice, Node, choose, fin, op, ret, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node, pure, root
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_map
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+from text.TextEquality use path_by_compare
+
+abbrev empty : Buffer
+empty = record { start = null; size = 0 }
+
+abbrev getpid : SystemCall
+getpid = record {
+  header = λ _. empty;
+  list = λ _ _. empty;
+  footprint =
+      λ _ _. elim [ [] ↦ some (record { arguments = []; sent = []; filled = [] }) | _ ↦ none ];
+  accepts = elim [ [] ↦ true | _ ↦ false ];
+  exits = false;
+  allows = λ _ reply. elim reply.received [
+    | [] ↦ elim reply.result [ pos pid ↦ ltb 0 pid && ltb pid (2 ^ 31) | _ ↦ false ]
+    | _ ↦ false
+  ];
+  can_answer = λ _ _. (pos 1, refl, refl);
+}
+
+abbrev write_buffers : List Value → Option Footprint
+write_buffers [ int i32 fd, ptr start, int u64 (pos count) ] =
+    only_if (fits i32 fd && fits u64 (pos count)) (record {
+      arguments = [ to_bits i32 fd, count ];
+      sent = [ record { start = start; size = count } ];
+      filled = [];
+    })
+write_buffers _ = none
+
+abbrev wrote : ℤ → List (List ℕ) → Bool
+wrote (negsuc zero) _ = true
+wrote (pos count) [ bytes ] = leb count (length bytes)
+wrote _ _ = false
+
+abbrev pub write : SystemCall
+write = record getpid {
+  footprint = λ _ _. write_buffers;
+  accepts = elim [ [ _ ] ↦ true | _ ↦ false ];
+  allows =
+      λ _ reply. elim reply.received [ [] ↦ wrote reply.result reply.request.sent | _ ↦ false ];
+  can_answer = λ _ _. (negsuc 0, refl, refl);
+}
+
+abbrev close_args : List Value → Option Footprint
+close_args [ int i32 fd ] =
+    only_if (fits i32 fd) (record { arguments = [ to_bits i32 fd ]; sent = []; filled = [] })
+close_args _ = none
+
+abbrev closed : ℤ → Bool
+closed (negsuc zero) = true
+closed (pos zero) = true
+closed _ = false
+
+abbrev close : SystemCall
+close = record getpid {
+  footprint = λ _ _. close_args;
+  allows = λ _ reply. elim reply.received [ [] ↦ closed reply.result | _ ↦ false ];
+  can_answer = λ _ _. (negsuc 0, refl, refl);
+}
+
+abbrev pub calls : String → Option SystemCall
+calls name = elim (is_named "getpid" name) [
+  | true ↦ some getpid
+  | false ↦ elim (is_named "write" name) [
+    | true ↦ some write
+    | false ↦ only_if (is_named "close" name) close
+  ]
+]
+
+abbrev pub exchange : List Event → SystemRequest → ℤ → List Event
+exchange seen request result =
+    (seen ++ [ requested 0 request ])
+    ++ [ replied 0 (record { request = request; received = []; result = result }) ]
+
+abbrev pub reply_value : ℕ → ℤ
+reply_value zero = negsuc 0
+reply_value (suc count) = pos count
+
+abbrev pub pid_request : SystemRequest
+pid_request = record { name = "getpid"; arguments = []; sent = [] }
+
+abbrev pub write_request : (fd : ℕ) (bytes : List ℕ) → SystemRequest
+write_request fd bytes = record {
+  name = "write";
+  arguments = [ fd, length bytes ];
+  sent = [ bytes ];
+}
+
+abbrev pub close_request : (fd : ℕ) → SystemRequest
+close_request fd = record { name = "close"; arguments = [ fd ]; sent = [] }
+
+refusals_append : (mapped spawned : ℕ → Bool) (xs ys : List Event)
+    → refusals_in mapped spawned (xs ++ ys)
+      ≡ refusals_in mapped spawned xs + refusals_in mapped spawned ys
+refusals_append mapped spawned [] ys = sym (native.Nat.zero-add _)
+refusals_append mapped spawned (first ∷ rest) ys =
+    grind_qf only (refusals_append mapped spawned rest ys)
+
+pub refusals_exchange :
+    (mapped spawned : ℕ → Bool) (seen : List Event) (request : SystemRequest) (result : ℤ)
+    → refusals_in mapped spawned (exchange seen request result) ≡ refusals_in mapped spawned seen
+refusals_exchange mapped spawned seen request result =
+    let one =
+      refusals_append mapped spawned (seen ++ [ requested 0 request ])
+        [ replied 0 (record { request = request; received = []; result = result }) ] in
+    let two = refusals_append mapped spawned seen [ requested 0 request ] in omega only (one, two)
+
+-- World with empty sleepers so thread 0 is always awake without extra obligations.
+abbrev pub world_of : Memory → History → List Event → World
+world_of mem hist trace = record { memory = mem; history = hist; sleepers = []; trace = trace }
+
+-- Direct single-step constructors for multi-call Darwin MIR trees.
+mod _ (program : Program) (final_value : Value) (final_trace : List Event) where
+  abbrev pub TargetState : World → Node (Op ⊕ Call) Value Computation → List Caller → Type 0
+  TargetState world n stack =
+      Steps program (running [ at_node n stack ] world) (halted (returned final_value) final_trace)
+
+  abbrev pub ScriptState : World → Script Value → List ScriptCaller → Type 0
+  ScriptState world script stack = TargetState world (root (tree_of script)) (callers_of stack)
+
+  pub done_ret : (world : World) (v : Value)
+      → world.sleepers ≡ []
+      → v ≡ final_value
+      → world.trace ≡ final_trace
+      → TargetState world (ret v) []
+  done_ret world v awake hv ht =
+      subst
+        (λ val.
+          Steps program (running [ at_node (ret v) [] ] world) (halted (returned val) final_trace))
+        hv
+        (subst (λ tr. Steps program (running [ at_node (ret v) [] ] world) (halted (returned v) tr))
+          ht
+          (first_step (schedules _ _ 0 _ refl (rw awake) (halts _ (returned v) refl)) (no_steps _)))
+
+  pub step_return : (world : World) (v : Value) (next : Value → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → TargetState world (root (next v)) stack
+      → TargetState world (ret v) (next ∷ stack)
+  step_return world v next stack awake rest =
+      first_step (schedules _ _ 0 _ refl (rw awake) (moves (returns v next stack))) rest
+
+  pub step_choose_fin :
+      (world : World) (n : ℕ) (next : Choice (fin n) → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → TargetState world (root (next (0, native.Nat.zero-lt-suc n))) stack
+      → TargetState world (choose (fin n) next) stack
+  step_choose_fin world n next stack awake rest =
+      first_step
+        (schedules _ _ 0 _ refl (rw awake)
+          (moves (Thread.chooses (fin n) next stack (0, native.Nat.zero-lt-suc n))))
+        rest
+
+  pub step_choose_omega : (world : World) (next : ℕ → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → TargetState world (root (next 0)) stack
+      → TargetState world (choose ω next) stack
+  step_choose_omega world next stack awake rest =
+      first_step (schedules _ _ 0 _ refl (rw awake) (moves (Thread.chooses ω next stack 0))) rest
+
+  pub step_reserve :
+      (world : World) (room : _) (next : Unit {0} → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → TargetState world (root (next tt)) stack
+      → TargetState world (op (inl (reserve room)) next) stack
+  step_reserve world room next stack awake rest =
+      first_step (schedules _ _ 0 _ refl (rw awake) (moves (reserves room next stack))) rest
+
+  pub step_call :
+      (world : World) (i : Invocation) (next : Value → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → TargetState world (root (enter program i)) (next ∷ stack)
+      → TargetState world (op (inr i) next) stack
+  step_call world i next stack awake rest =
+      first_step (schedules _ _ 0 _ refl (rw awake) (moves (Thread.calls i next stack))) rest
+
+  pub step_plain :
+      (world after : World) (o : MemoryOp) (choice : RequestChoice (plain o)) (ans : _)
+      (next : _ → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → perform program.declarations.target 0 (plain o) choice world ≡ done (ans, after)
+      → TargetState after (root (next ans)) stack
+      → TargetState world (op (inl (on_world (plain o))) next) stack
+  step_plain world after o choice ans next stack awake ok rest =
+      first_step
+        (schedules _ _ 0 _ refl (rw awake) (performs (plain o) next stack choice ans after ok)) rest
+
+  pub step_getpid : (world : World) (pid : ℕ) (next : ℤ → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → program.declarations.target ≡ apple_arm64
+      → program.system_calls "getpid" ≡ calls "getpid"
+      → 0 < pid
+      → pid < 2 ^ 31
+      → TargetState
+          (record world { trace = exchange world.trace pid_request (pos pid) })
+          (root (next (pos pid)))
+          stack
+      → TargetState world (op (inl (system_call "getpid" [])) next) stack
+  step_getpid world pid next stack awake target offered positive small rest =
+      let pending_call : OpenCall = record { row = getpid; request = pid_request; filled = [] } in
+      let asked = record world { trace = world.trace ++ [ requested 0 pid_request ] } in
+      let after = record world { trace = exchange world.trace pid_request (pos pid) } in
+      let opened : start_call program.declarations.target 0 (program.system_calls "getpid") "getpid"
+            [] (λ _. 0) world
+          ≡ done (pending_call, asked) =
+        rw (target, offered) in
+      let legal : fits i64 (pos pid) && (ltb 0 pid && ltb pid (2 ^ 31)) ≡ true =
+        grind_qf only (positive, small) in
+      let answered : perform program.declarations.target 0 (await_reply pending_call) ([], pos pid)
+            asked
+          ≡ done (pos pid, after) =
+        rw (target, legal) in
+      first_step
+        (schedules _ _ 0 _ refl (rw awake)
+          (calls_platform "getpid" [] next stack (λ _. 0) pending_call asked opened))
+        (first_step
+          (schedules _ _ 0 _ refl (rw awake)
+            (performs (await_reply pending_call) next stack ([], pos pid) (pos pid) after answered))
+          rest)
+
+  pub step_write :
+      (world asked : World) (fd : ℤ) (count index : ℕ) (buf : Pointer) (bytes : List ℕ)
+      (next : ℤ → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → asked.sleepers ≡ []
+      → program.declarations.target ≡ apple_arm64
+      → program.system_calls "write" ≡ calls "write"
+      → fits i32 fd ≡ true
+      → count < 2 ^ 63
+      → length bytes ≡ count
+      → index < count + 2
+      → start_call apple_arm64 0
+          (some write)
+          "write"
+          [ int i32 fd, ptr buf, int u64 (pos count) ]
+          (λ _. 0)
+          world
+        ≡ done (record { row = write; request = write_request (to_bits i32 fd) bytes; filled = [] },
+            asked)
+      → TargetState
+          (record asked {
+            trace =
+                asked.trace
+                ++ [ replied 0 (record {
+                  request = write_request (to_bits i32 fd) bytes;
+                  received = [];
+                  result = reply_value index;
+                }) ];
+          })
+          (root (next (reply_value index)))
+          stack
+      → TargetState world
+          (op (inl (system_call "write" [ int i32 fd, ptr buf, int u64 (pos count) ])) next)
+          stack
+  step_write world asked fd count index buf bytes next stack awake asked_awake target offered _
+        count_small len_eq idx_ok opened rest =
+      let req = write_request (to_bits i32 fd) bytes in
+      let pending_call : OpenCall = record { row = write; request = req; filled = [] } in
+      let after = record asked {
+        trace =
+            asked.trace
+            ++ [ replied 0 (record { request = req; received = []; result = reply_value index }) ];
+      } in
+      let legal : fits i64 (reply_value index) && wrote (reply_value index) [ bytes ] ≡ true =
+        elim index
+            as (λ k.
+              k < count + 2 → fits i64 (reply_value k) && wrote (reply_value k) [ bytes ] ≡ true) [
+                | zero ↦ λ _. refl
+                | suc n ↦ λ h. grind_qf only (count_small, len_eq, h)
+              ]
+          idx_ok in
+      let answered : perform program.declarations.target 0 (await_reply pending_call)
+            ([], reply_value index) asked
+          ≡ done (reply_value index, after) =
+        rw (target, legal) in
+      first_step
+        (schedules _ _ 0 _ refl (rw awake) (
+          calls_platform "write" [ int i32 fd, ptr buf, int u64 (pos count) ] next stack (λ _. 0)
+            pending_call asked (rw (target, offered) opened)))
+        (first_step
+          (schedules _ _ 0 _ refl (rw asked_awake) (
+            performs (await_reply pending_call) next stack ([], reply_value index)
+              (reply_value index) after answered))
+          rest)
+
+  pub step_close :
+      (world : World) (fd : ℤ) (index : ℕ) (next : ℤ → Computation) (stack : List Caller)
+      → world.sleepers ≡ []
+      → program.declarations.target ≡ apple_arm64
+      → program.system_calls "close" ≡ calls "close"
+      → fits i32 fd ≡ true
+      → index < 2
+      → TargetState
+          (record world {
+            trace = exchange world.trace (close_request (to_bits i32 fd)) (reply_value index);
+          })
+          (root (next (reply_value index)))
+          stack
+      → TargetState world (op (inl (system_call "close" [ int i32 fd ])) next) stack
+  step_close world fd index next stack awake target offered fd_ok idx_ok rest =
+      let req = close_request (to_bits i32 fd) in
+      let pending_call : OpenCall = record { row = close; request = req; filled = [] } in
+      let asked = record world { trace = world.trace ++ [ requested 0 req ] } in
+      let after = record world { trace = exchange world.trace req (reply_value index) } in
+      let opened : start_call program.declarations.target 0 (program.system_calls "close") "close"
+            [ int i32 fd ] (λ _. 0) world
+          ≡ done (pending_call, asked) =
+        rw (target, offered, fd_ok) in
+      let legal : fits i64 (reply_value index) && closed (reply_value index) ≡ true =
+        elim index as (λ k. k < 2 → fits i64 (reply_value k) && closed (reply_value k) ≡ true) [
+          | zero ↦ λ _. refl
+          | suc zero ↦ λ _. refl
+          | suc (suc _) ↦ λ h. absurd (omega only h)
+        ]
+          idx_ok in
+      let answered : perform program.declarations.target 0 (await_reply pending_call)
+            ([], reply_value index) asked
+          ≡ done (reply_value index, after) =
+        rw (target, legal) in
+      first_step
+        (schedules _ _ 0 _ refl (rw awake)
+          (calls_platform "close" [ int i32 fd ] next stack (λ _. 0) pending_call asked opened))
+        (first_step
+          (schedules _ _ 0 _ refl (rw awake) (
+            performs (await_reply pending_call) next stack ([], reply_value index)
+              (reply_value index) after answered))
+          rest)
+
+  pub end_from_steps : (i : Invocation) (memory : Memory)
+      → first_memory program (no_scripts program) ≡ done memory
+      → TargetState (first_world memory) (root (enter program i)) [ pure ]
+      → MayEnd program i (returned final_value) final_trace
+  end_from_steps i memory boot steps = (running [ new_thread i ] (first_world memory),
+      (placement program (no_scripts program), ap (start i) boot),
+      first_step (schedules _ _ 0 _ refl refl (moves (Thread.calls i pure []))) steps)
+
+  pub end_from_script : (i : Invocation) (memory : Memory)
+      → first_memory program (no_scripts program) ≡ done memory
+      → ScriptState
+          (first_world memory)
+          (scripted_enter program (no_scripts program) i).script
+          [ ret_script ]
+      → MayEnd program i (returned final_value) final_trace
+  end_from_script i memory boot steps =
+      let entry = scripted_enter program (no_scripts program) i in
+      end_from_steps i memory boot (
+        subst (λ t. TargetState (first_world memory) (root t) (callers_of [ ret_script ]))
+          (entry.denotes tt) steps)
+
+-- Deterministic segment runner over scripts (avoids stuck `Tree.root`).
+pub data MirStop : Type 0 where
+  mir_done : Value → World → MirStop
+  mir_getpid : World → (ℤ → Script Value) → List ScriptCaller → MirStop
+  mir_write :
+      World → (fd : ℤ) → Pointer → (count : ℕ) → (ℤ → Script Value) → List ScriptCaller → MirStop
+  mir_close : (fd : ℤ) → World → (ℤ → Script Value) → List ScriptCaller → MirStop
+
+abbrev next_addr : Target → World → ℕ
+next_addr target world =
+    round_up
+      (max 1 (largest (λ (old : Block). cond old.live (end_of old.addresses) 0) world.memory))
+      target.page_size
+
+abbrev plain_choice : Target → World → (o : MemoryOp) → RequestChoice (plain o)
+plain_choice target world (allocate_stack _ _) = next_addr target world
+plain_choice target world (map_pages _) = some (next_addr target world)
+plain_choice _ _ _ = tt
+
+mem_bind_done : {A B : Type 0} (r : Result A) (k : A → Result B) (b : B)
+    → (r >>= k) ≡ done b
+    → (a : A) × (r ≡ done a) × (k a ≡ done b)
+mem_bind_done (done a) _ _ eq = (a, refl, eq)
+mem_bind_done impossible _ _ never = absurd (cc only never)
+mem_bind_done undefined _ _ never = absurd (cc only never)
+
+refusals_plain : (target : Target) (world : World) (o : MemoryOp) (ans : _) (mem : Memory)
+    → perform_memory target o (plain_choice target world o) world.memory ≡ done (ans, mem)
+    → RattleMachine.World.refusals o ans world.trace ≡ world.trace
+refusals_plain target world (map_pages size) ans mem ok =
+    let (mapped, _, eq) =
+      mem_bind_done
+        (RattleMemory.Memory.allocate target
+          (RattleMemory.Memory.new_block RattleMemory.Memory.pages
+            (RattleLanguage.Bytes.range (next_addr target world) size)
+            λ _. RattleLanguage.Value.byte 0 RattleLanguage.Value.no_provenance)
+          target.page_size world.memory)
+        _ (ans, mem) ok in
+    grind_qf only eq
+refusals_plain _ _ (load _ _ _) _ _ _ = refl
+refusals_plain _ _ (store _ _ _ _) _ _ _ = refl
+refusals_plain _ _ (allocate_stack _ _) _ _ _ = refl
+refusals_plain _ _ (RattleLanguage.MemoryOp.free_stack _ _) _ _ _ = refl
+refusals_plain _ _ (RattleLanguage.MemoryOp.free_thread_local _ _) _ _ _ = refl
+refusals_plain _ _ (RattleLanguage.MemoryOp.unmap_pages _ _) _ _ _ = refl
+refusals_plain _ _ (RattleLanguage.MemoryOp.expose _) _ _ _ = refl
+refusals_plain _ _ (RattleLanguage.MemoryOp.find_exposed _) _ _ _ = refl
+refusals_plain _ _ (RattleLanguage.MemoryOp.find_static _) _ _ _ = refl
+
+plain_preserves : (target : Target) (world after : World) (o : MemoryOp) (ans : _)
+    → world.sleepers ≡ []
+    → perform target 0 (plain o) (plain_choice target world o) world ≡ done (ans, after)
+    → (after.sleepers ≡ []) × (after.trace ≡ world.trace)
+plain_preserves target world after o ans awake ok =
+    let ((p_ans, p_mem), h1, h2) =
+      mem_bind_done (perform_memory target o (plain_choice target world o) world.memory) _
+        (ans, after) ok in
+    let (_, _, h3) =
+      mem_bind_done
+        (elim (RattleMachine.World.plain_access o p_ans) [
+          | none ↦ done world.history
+          | some new ↦ RattleMachine.History.record_access 0 new world.history
+        ])
+        _ (ans, after) h2 in
+    let ref_eq = refusals_plain target world o p_ans p_mem h1 in grind_qf only (h3, awake, ref_eq)
+
+abbrev pub sym_fuel : ℕ
+sym_fuel = 400
+
+abbrev pub pure_fuel : ℕ
+pure_fuel = 400
+
+mod _ (program : Program) where
+  abbrev step_until : (go : Unit {0} → World → Script Value → List ScriptCaller → Option MirStop)
+      → World
+      → Script Value
+      → List ScriptCaller
+      → Option MirStop
+  step_until _ world (ret_script v) [] = some (mir_done v world)
+  step_until go world (ret_script v) (next ∷ stack) = go tt world (next v) stack
+  step_until go world (choose_script (fin n) next) stack =
+      go tt world (next (0, native.Nat.zero-lt-suc n)) stack
+  step_until go world (choose_script ω next) stack = go tt world (next 0) stack
+  step_until go world (op_script (inl (reserve _)) next) stack = go tt world (next tt) stack
+  step_until go world (op_script (inr i) next) stack =
+      go tt world (scripted_enter program (no_scripts program) i).script (next ∷ stack)
+  step_until go world (op_script (inl (on_world (plain o))) next) stack =
+      elim (perform program.declarations.target 0 (plain o)
+        (plain_choice program.declarations.target world o) world) [
+          | done (ans, after) ↦ go tt after (next ans) stack
+          | _ ↦ none
+        ]
+  step_until _ world (op_script (inl (system_call name [])) next) stack =
+      only_if (is_named "getpid" name) (mir_getpid world next stack)
+  step_until _ world
+        (op_script (inl (system_call name [ int i32 fd, ptr start, int u64 (pos count) ])) next)
+        stack =
+      only_if (is_named "write" name && fits i32 fd && ltb count (2 ^ 63))
+        (mir_write world fd start count next stack)
+  step_until _ world (op_script (inl (system_call name [ int i32 fd ])) next) stack =
+      only_if (is_named "close" name && fits i32 fd) (mir_close fd world next stack)
+  step_until _ _ _ _ = none
+
+  abbrev pub reduce_until : ℕ → World → Script Value → List ScriptCaller → Option MirStop
+  reduce_until zero = λ _ _ _. none
+  reduce_until (suc fuel) = step_until λ _. reduce_until fuel
+
+  abbrev pub run_until_call : World → Script Value → List ScriptCaller → Option MirStop
+  run_until_call = reduce_until fuel_limit
+
+  mod _ (final_value : Value) (final_trace : List Event) where
+    abbrev TS : World → Script Value → List ScriptCaller → Type 0
+    TS = ScriptState program final_value final_trace
+
+    abbrev StopPost : MirStop → Type 0
+    StopPost (mir_done v w) = (v ≡ final_value) × (w.trace ≡ final_trace)
+    StopPost (mir_getpid w next st) =
+        TargetState program final_value final_trace w
+          (op (inl (system_call "getpid" [])) λ a. tree_of (next a)) (callers_of st)
+    StopPost (mir_write w fd buf count next st) =
+        (fits i32 fd ≡ true)
+        × (count < 2 ^ 63)
+        × TargetState program final_value final_trace w
+            (op (inl (system_call "write" [ int i32 fd, ptr buf, int u64 (pos count) ]))
+              λ a. tree_of (next a))
+            (callers_of st)
+    StopPost (mir_close fd w next st) =
+        (fits i32 fd ≡ true)
+        × TargetState program final_value final_trace w
+            (op (inl (system_call "close" [ int i32 fd ])) λ a. tree_of (next a)) (callers_of st)
+
+    abbrev SoundUntil : (World → Script Value → List ScriptCaller → Option MirStop) → Type 0
+    SoundUntil run =
+        (world : World) (s : Script Value) (stack : List ScriptCaller) (stop : MirStop)
+        → world.sleepers ≡ []
+        → program.declarations.target ≡ apple_arm64
+        → run world s stack ≡ some stop
+        → StopPost stop
+        → TS world s stack
+
+    sound_step_until : (go : World → Script Value → List ScriptCaller → Option MirStop)
+        → SoundUntil go
+        → SoundUntil (step_until λ _. go)
+    sound_step_until _ _ world (ret_script v) [] stop awake _ found after =
+        let same : mir_done v world ≡ stop = some-injective _ _ found in
+        let (hv, ht) = subst StopPost (sym same) after in
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m []) (root-node (ret v))
+          (done_ret program final_value final_trace world v awake hv ht)
+    sound_step_until go ih world (ret_script v) (next ∷ stack) stop awake t found after =
+        subst⁻¹
+          (λ m. TargetState program final_value final_trace world m (callers_of (next ∷ stack)))
+          (root-node (ret v))
+          (step_return program final_value final_trace world v (λ a. tree_of (next a))
+            (callers_of stack) awake (ih world _ stack stop awake t found after))
+    sound_step_until go ih world (choose_script (fin n) next) stack stop awake t found after =
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (choose (fin n) λ c. tree_of (next c)))
+          (step_choose_fin program final_value final_trace world n (λ c. tree_of (next c))
+            (callers_of stack) awake (ih world _ stack stop awake t found after))
+    sound_step_until go ih world (choose_script ω next) stack stop awake t found after =
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (choose ω λ c. tree_of (next c)))
+          (step_choose_omega program final_value final_trace world (λ c. tree_of (next c))
+            (callers_of stack) awake (ih world _ stack stop awake t found after))
+    sound_step_until go ih world (op_script (inl (reserve room)) next) stack stop awake t found
+          after =
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (op (inl (reserve room)) λ a. tree_of (next a)))
+          (step_reserve program final_value final_trace world room (λ a. tree_of (next a))
+            (callers_of stack) awake (ih world _ stack stop awake t found after))
+    sound_step_until go ih world (op_script (inr i) next) stack stop awake t found after =
+        let callee = scripted_enter program (no_scripts program) i in
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (op (inr i) λ a. tree_of (next a)))
+          (step_call program final_value final_trace world i (λ a. tree_of (next a))
+            (callers_of stack) awake
+            (subst
+              (λ tr.
+                TargetState program final_value final_trace world (root tr)
+                  (callers_of (next ∷ stack)))
+              (callee.denotes tt) (ih world callee.script (next ∷ stack) stop awake t found after)))
+    sound_step_until go ih world (op_script (inl (on_world (plain o))) next) stack stop awake t
+          found after =
+        elim (perform program.declarations.target 0 (plain o)
+              (plain_choice program.declarations.target world o) world)
+            as (λ res.
+              perform program.declarations.target 0 (plain o)
+                  (plain_choice program.declarations.target world o) world
+                ≡ res
+              → (elim res as (λ _. Option MirStop) [
+                | done (ans, next_world) ↦ go next_world (next ans) stack
+                | _ ↦ none
+              ])
+                ≡ some stop
+              → TS world (op_script (inl (on_world (plain o))) next) stack) [
+                | done (ans, next_world) ↦ λ ok hit.
+                    let next_awake =
+                      (plain_preserves program.declarations.target world next_world o ans awake
+                        ok).0 in
+                    subst⁻¹
+                      (λ m. TargetState program final_value final_trace world m (callers_of stack))
+                      (root-node (op (inl (on_world (plain o))) λ a. tree_of (next a)))
+                      (step_plain program final_value final_trace world next_world o
+                        (plain_choice program.declarations.target world o) ans
+                        (λ a. tree_of (next a)) (callers_of stack) awake ok
+                        (ih next_world _ stack stop next_awake t hit after))
+                | _ ↦ λ _ never. absurd (none-ne-some stop never)
+              ]
+          refl found
+    sound_step_until _ _ world (op_script (inl (system_call name [])) next) stack stop _ _ found
+          after =
+        let named : is_named "getpid" name ≡ true = grind_qf only found in
+        let same = path_by_compare "getpid" name (grind_qf only named) in
+        let stop_eq : mir_getpid world next stack ≡ stop = some-injective _ _ (rw named at found) in
+        let cont = subst StopPost (sym stop_eq) after in
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (op (inl (system_call name [])) λ a. tree_of (next a))) (rw (sym same) cont)
+    sound_step_until _ _ world
+          (op_script (inl (system_call name [ int i32 fd, ptr buf, int u64 (pos count) ])) next)
+          stack stop _ _ found after =
+        let ok : is_named "write" name && fits i32 fd && ltb count (2 ^ 63) ≡ true =
+          grind_qf only found in
+        let named : is_named "write" name ≡ true = grind_qf only ok in
+        let same = path_by_compare "write" name (grind_qf only named) in
+        let stop_eq : mir_write world fd buf count next stack ≡ stop =
+          some-injective _ _ (rw ok at found) in
+        let cont = subst StopPost (sym stop_eq) after in
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (
+            op (inl (system_call name [ int i32 fd, ptr buf, int u64 (pos count) ]))
+              λ a. tree_of (next a)))
+          (rw (sym same) cont.2)
+    sound_step_until _ _ world (op_script (inl (system_call name [ int i32 fd ])) next) stack stop _
+          _ found after =
+        let ok : is_named "close" name && fits i32 fd ≡ true = grind_qf only found in
+        let named : is_named "close" name ≡ true = grind_qf only ok in
+        let same = path_by_compare "close" name (grind_qf only named) in
+        let stop_eq : mir_close fd world next stack ≡ stop = some-injective _ _ (rw ok at found) in
+        let cont = subst StopPost (sym stop_eq) after in
+        subst⁻¹ (λ m. TargetState program final_value final_trace world m (callers_of stack))
+          (root-node (op (inl (system_call name [ int i32 fd ])) λ a. tree_of (next a)))
+          (rw (sym same) cont.1)
+    sound_step_until _ _ _ _ _ _ _ _ never _ = absurd (none-ne-some _ never)
+
+    pub sound_until : (fuel : ℕ) → SoundUntil (reduce_until fuel)
+    sound_until zero = λ _ _ _ _ _ _ never _. absurd (none-ne-some _ never)
+    sound_until (suc fuel) = sound_step_until (reduce_until fuel) (sound_until fuel)
+
+    pub sound_until_call : SoundUntil run_until_call
+    sound_until_call = sound_until fuel_limit
+
+  abbrev pub StopFacts : World → MirStop → Type 0
+  StopFacts w (mir_done _ end_w) = (end_w.sleepers ≡ []) × (end_w.trace ≡ w.trace)
+  StopFacts w (mir_getpid mw _ _) = (mw.sleepers ≡ []) × (mw.trace ≡ w.trace)
+  StopFacts w (mir_write mw fd _ count _ _) =
+      (mw.sleepers ≡ []) × (mw.trace ≡ w.trace) × (fits i32 fd ≡ true) × (count < 2 ^ 63)
+  StopFacts w (mir_close fd mw _ _) =
+      (mw.sleepers ≡ []) × (mw.trace ≡ w.trace) × (fits i32 fd ≡ true)
+
+  abbrev FactsUntil : (World → Script Value → List ScriptCaller → Option MirStop) → Type 0
+  FactsUntil run =
+      (world : World) (s : Script Value) (stack : List ScriptCaller) (stop : MirStop)
+      → world.sleepers ≡ []
+      → run world s stack ≡ some stop
+      → StopFacts world stop
+
+  facts_step_until : (go : World → Script Value → List ScriptCaller → Option MirStop)
+      → FactsUntil go
+      → FactsUntil (step_until λ _. go)
+  facts_step_until _ _ world (ret_script v) [] stop awake found =
+      let same : mir_done v world ≡ stop = some-injective _ _ found in
+      subst (StopFacts world) same (awake, refl)
+  facts_step_until go ih world (ret_script v) (next ∷ stack) stop awake found =
+      ih world _ stack stop awake found
+  facts_step_until go ih world (choose_script (fin _) next) stack stop awake found =
+      ih world _ stack stop awake found
+  facts_step_until go ih world (choose_script ω next) stack stop awake found =
+      ih world _ stack stop awake found
+  facts_step_until go ih world (op_script (inl (reserve _)) next) stack stop awake found =
+      ih world _ stack stop awake found
+  facts_step_until go ih world (op_script (inr i) next) stack stop awake found =
+      ih world _ (next ∷ stack) stop awake found
+  facts_step_until go ih world (op_script (inl (on_world (plain o))) next) stack stop awake found =
+      elim (perform program.declarations.target 0 (plain o)
+            (plain_choice program.declarations.target world o) world)
+          as (λ res.
+            perform program.declarations.target 0 (plain o)
+                (plain_choice program.declarations.target world o) world
+              ≡ res
+            → (elim res as (λ _. Option MirStop) [
+              | done (ans, next_world) ↦ go next_world (next ans) stack
+              | _ ↦ none
+            ])
+              ≡ some stop
+            → StopFacts world stop) [
+              | done (ans, next_world) ↦ λ ok hit.
+                  let (next_awake, next_trace) =
+                    plain_preserves program.declarations.target world next_world o ans awake ok in
+                  let sub = ih next_world _ stack stop next_awake hit in
+                  elim stop as (λ st. StopFacts next_world st → StopFacts world st) [
+                    | mir_done _ _ ↦ λ (sl, tr). (sl, tr ∙ next_trace)
+                    | mir_getpid _ _ _ ↦ λ (sl, tr). (sl, tr ∙ next_trace)
+                    | mir_write _ _ _ _ _ _ ↦
+                        λ (sl, tr, fd_ok, cnt_ok). (sl, tr ∙ next_trace, fd_ok, cnt_ok)
+                    | mir_close _ _ _ _ ↦ λ (sl, tr, fd_ok). (sl, tr ∙ next_trace, fd_ok)
+                  ]
+                    sub
+              | _ ↦ λ _ never. absurd (none-ne-some stop never)
+            ]
+        refl found
+  facts_step_until _ _ world (op_script (inl (system_call name [])) next) stack stop awake found =
+      let named : is_named "getpid" name ≡ true = grind_qf only found in
+      let same : mir_getpid world next stack ≡ stop = some-injective _ _ (rw named at found) in
+      subst (StopFacts world) same (awake, refl)
+  facts_step_until _ _ world
+        (op_script (inl (system_call name [ int i32 fd, ptr buf, int u64 (pos count) ])) next) stack
+        stop awake found =
+      let ok : is_named "write" name && fits i32 fd && ltb count (2 ^ 63) ≡ true =
+        grind_qf only found in
+      let same : mir_write world fd buf count next stack ≡ stop =
+        some-injective _ _ (rw ok at found) in
+      subst (StopFacts world) same (awake, refl, grind_qf only ok, grind_qf only ok)
+  facts_step_until _ _ world (op_script (inl (system_call name [ int i32 fd ])) next) stack stop
+        awake found =
+      let ok : is_named "close" name && fits i32 fd ≡ true = grind_qf only found in
+      let same : mir_close fd world next stack ≡ stop = some-injective _ _ (rw ok at found) in
+      subst (StopFacts world) same (awake, refl, grind_qf only ok)
+  facts_step_until _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+
+  pub facts_until : (fuel : ℕ) → FactsUntil (reduce_until fuel)
+  facts_until zero = λ _ _ _ _ _ never. absurd (none-ne-some _ never)
+  facts_until (suc fuel) = facts_step_until (reduce_until fuel) (facts_until fuel)
+
+  pub run_until_call_facts : FactsUntil run_until_call
+  run_until_call_facts = facts_until fuel_limit
+
+-- Lazy runner over raw trees for symbolic framed mains (avoids Scripted proof fields).
+pub data TreeStop : Type 0 where
+  tmir_done : Value → World → TreeStop
+  tmir_getpid : World → (ℤ → Computation) → List Caller → TreeStop
+  tmir_write : World → (fd : ℤ) → Pointer → (count : ℕ) → (ℤ → Computation) → List Caller → TreeStop
+  tmir_close : (fd : ℤ) → World → (ℤ → Computation) → List Caller → TreeStop
+
+mod _ (program : Program) where
+  abbrev step_tree_until :
+      (go : Unit {0} → World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop)
+      → World
+      → Node (Op ⊕ Call) Value Computation
+      → List Caller
+      → Option TreeStop
+  step_tree_until _ world (ret v) [] = some (tmir_done v world)
+  step_tree_until go world (ret v) (next ∷ stack) = go tt world (root (next v)) stack
+  step_tree_until go world (choose (fin n) next) stack =
+      go tt world (root (next (0, native.Nat.zero-lt-suc n))) stack
+  step_tree_until go world (choose ω next) stack = go tt world (root (next 0)) stack
+  step_tree_until go world (op (inl (reserve _)) next) stack = go tt world (root (next tt)) stack
+  step_tree_until go world (op (inr i) next) stack =
+      go tt world (root (enter program i)) (next ∷ stack)
+  step_tree_until go world (op (inl (on_world (plain o))) next) stack =
+      elim (perform program.declarations.target 0 (plain o)
+        (plain_choice program.declarations.target world o) world) [
+          | done (ans, after) ↦ go tt after (root (next ans)) stack
+          | _ ↦ none
+        ]
+  step_tree_until _ world (op (inl (system_call name [])) next) stack =
+      only_if (is_named "getpid" name) (tmir_getpid world next stack)
+  step_tree_until _ world
+        (op (inl (system_call name [ int i32 fd, ptr start, int u64 (pos count) ])) next) stack =
+      only_if (is_named "write" name && fits i32 fd && ltb count (2 ^ 63))
+        (tmir_write world fd start count next stack)
+  step_tree_until _ world (op (inl (system_call name [ int i32 fd ])) next) stack =
+      only_if (is_named "close" name && fits i32 fd) (tmir_close fd world next stack)
+  step_tree_until _ _ _ _ = none
+
+  abbrev reduce_tree_until :
+      ℕ → World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop
+  reduce_tree_until zero = λ _ _ _. none
+  reduce_tree_until (suc fuel) = step_tree_until λ _. reduce_tree_until fuel
+
+  abbrev pub sym_run_until :
+      World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop
+  sym_run_until = reduce_tree_until sym_fuel
+
+  mod _ (final_value : Value) (final_trace : List Event) where
+    abbrev TStopPost : TreeStop → Type 0
+    TStopPost (tmir_done v w) = (v ≡ final_value) × (w.trace ≡ final_trace)
+    TStopPost (tmir_getpid w next st) =
+        TargetState program final_value final_trace w (op (inl (system_call "getpid" [])) next) st
+    TStopPost (tmir_write w fd buf count next st) =
+        (fits i32 fd ≡ true)
+        × (count < 2 ^ 63)
+        × TargetState program final_value final_trace w
+            (op (inl (system_call "write" [ int i32 fd, ptr buf, int u64 (pos count) ])) next) st
+    TStopPost (tmir_close fd w next st) =
+        (fits i32 fd ≡ true)
+        × TargetState program final_value final_trace w
+            (op (inl (system_call "close" [ int i32 fd ])) next) st
+
+    abbrev SoundTreeUntil :
+        (World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop) → Type 0
+    SoundTreeUntil run =
+        (world : World) (n : Node (Op ⊕ Call) Value Computation) (stack : List Caller)
+        (stop : TreeStop)
+        → world.sleepers ≡ []
+        → program.declarations.target ≡ apple_arm64
+        → run world n stack ≡ some stop
+        → TStopPost stop
+        → TargetState program final_value final_trace world n stack
+
+    sound_step_tree :
+        (go : World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop)
+        → SoundTreeUntil go
+        → SoundTreeUntil (step_tree_until λ _. go)
+    sound_step_tree _ _ world (ret v) [] stop awake _ found after =
+        let same : tmir_done v world ≡ stop = some-injective _ _ found in
+        let (hv, ht) = subst TStopPost (sym same) after in
+        done_ret program final_value final_trace world v awake hv ht
+    sound_step_tree go ih world (ret v) (next ∷ stack) stop awake t found after =
+        step_return program final_value final_trace world v next stack awake
+          (ih world _ stack stop awake t found after)
+    sound_step_tree go ih world (choose (fin n) next) stack stop awake t found after =
+        step_choose_fin program final_value final_trace world n next stack awake
+          (ih world _ stack stop awake t found after)
+    sound_step_tree go ih world (choose ω next) stack stop awake t found after =
+        step_choose_omega program final_value final_trace world next stack awake
+          (ih world _ stack stop awake t found after)
+    sound_step_tree go ih world (op (inl (reserve room)) next) stack stop awake t found after =
+        step_reserve program final_value final_trace world room next stack awake
+          (ih world _ stack stop awake t found after)
+    sound_step_tree go ih world (op (inr i) next) stack stop awake t found after =
+        step_call program final_value final_trace world i next stack awake
+          (ih world _ (next ∷ stack) stop awake t found after)
+    sound_step_tree go ih world (op (inl (on_world (plain o))) next) stack stop awake t found
+          after =
+        elim (perform program.declarations.target 0 (plain o)
+              (plain_choice program.declarations.target world o) world)
+            as (λ res.
+              perform program.declarations.target 0 (plain o)
+                  (plain_choice program.declarations.target world o) world
+                ≡ res
+              → (elim res as (λ _. Option TreeStop) [
+                | done (ans, next_world) ↦ go next_world (root (next ans)) stack
+                | _ ↦ none
+              ])
+                ≡ some stop
+              → TargetState program final_value final_trace world
+                  (op (inl (on_world (plain o))) next) stack) [
+                    | done (ans, next_world) ↦ λ ok hit.
+                        let next_awake =
+                          (plain_preserves program.declarations.target world next_world o ans awake
+                            ok).0 in
+                        step_plain program final_value final_trace world next_world o
+                          (plain_choice program.declarations.target world o) ans next stack awake ok
+                          (ih next_world _ stack stop next_awake t hit after)
+                    | _ ↦ λ _ never. absurd (none-ne-some stop never)
+                  ]
+          refl found
+    sound_step_tree _ _ world (op (inl (system_call name [])) next) stack stop _ _ found after =
+        let named : is_named "getpid" name ≡ true = grind_qf only found in
+        let same = path_by_compare "getpid" name (grind_qf only named) in
+        let stop_eq : tmir_getpid world next stack ≡ stop =
+          some-injective _ _ (rw named at found) in
+        rw (sym same) (subst TStopPost (sym stop_eq) after)
+    sound_step_tree _ _ world
+          (op (inl (system_call name [ int i32 fd, ptr buf, int u64 (pos count) ])) next) stack stop
+          _ _ found after =
+        let ok : is_named "write" name && fits i32 fd && ltb count (2 ^ 63) ≡ true =
+          grind_qf only found in
+        let named : is_named "write" name ≡ true = grind_qf only ok in
+        let same = path_by_compare "write" name (grind_qf only named) in
+        let stop_eq : tmir_write world fd buf count next stack ≡ stop =
+          some-injective _ _ (rw ok at found) in
+        rw (sym same) (subst TStopPost (sym stop_eq) after).2
+    sound_step_tree _ _ world (op (inl (system_call name [ int i32 fd ])) next) stack stop _ _ found
+          after =
+        let ok : is_named "close" name && fits i32 fd ≡ true = grind_qf only found in
+        let named : is_named "close" name ≡ true = grind_qf only ok in
+        let same = path_by_compare "close" name (grind_qf only named) in
+        let stop_eq : tmir_close fd world next stack ≡ stop = some-injective _ _ (rw ok at found) in
+        rw (sym same) (subst TStopPost (sym stop_eq) after).1
+    sound_step_tree _ _ _ _ _ _ _ _ never _ = absurd (none-ne-some _ never)
+
+    sound_tree_until : (fuel : ℕ) → SoundTreeUntil (reduce_tree_until fuel)
+    sound_tree_until zero = λ _ _ _ _ _ _ never _. absurd (none-ne-some _ never)
+    sound_tree_until (suc fuel) = sound_step_tree (reduce_tree_until fuel) (sound_tree_until fuel)
+
+    pub sym_sound_until : SoundTreeUntil sym_run_until
+    sym_sound_until = sound_tree_until sym_fuel
+
+  abbrev pub TStopFacts : World → TreeStop → Type 0
+  TStopFacts w (tmir_done _ end_w) = (end_w.sleepers ≡ []) × (end_w.trace ≡ w.trace)
+  TStopFacts w (tmir_getpid mw _ _) = (mw.sleepers ≡ []) × (mw.trace ≡ w.trace)
+  TStopFacts w (tmir_write mw fd _ count _ _) =
+      (mw.sleepers ≡ []) × (mw.trace ≡ w.trace) × (fits i32 fd ≡ true) × (count < 2 ^ 63)
+  TStopFacts w (tmir_close fd mw _ _) =
+      (mw.sleepers ≡ []) × (mw.trace ≡ w.trace) × (fits i32 fd ≡ true)
+
+  abbrev FactsTreeUntil :
+      (World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop) → Type 0
+  FactsTreeUntil run =
+      (world : World) (n : Node (Op ⊕ Call) Value Computation) (stack : List Caller)
+      (stop : TreeStop)
+      → world.sleepers ≡ []
+      → run world n stack ≡ some stop
+      → TStopFacts world stop
+
+  facts_step_tree :
+      (go : World → Node (Op ⊕ Call) Value Computation → List Caller → Option TreeStop)
+      → FactsTreeUntil go
+      → FactsTreeUntil (step_tree_until λ _. go)
+  facts_step_tree _ _ world (ret v) [] stop awake found =
+      let same : tmir_done v world ≡ stop = some-injective _ _ found in
+      subst (TStopFacts world) same (awake, refl)
+  facts_step_tree go ih world (ret v) (next ∷ stack) stop awake found =
+      ih world _ stack stop awake found
+  facts_step_tree go ih world (choose (fin _) next) stack stop awake found =
+      ih world _ stack stop awake found
+  facts_step_tree go ih world (choose ω next) stack stop awake found =
+      ih world _ stack stop awake found
+  facts_step_tree go ih world (op (inl (reserve _)) next) stack stop awake found =
+      ih world _ stack stop awake found
+  facts_step_tree go ih world (op (inr i) next) stack stop awake found =
+      ih world _ (next ∷ stack) stop awake found
+  facts_step_tree go ih world (op (inl (on_world (plain o))) next) stack stop awake found =
+      elim (perform program.declarations.target 0 (plain o)
+            (plain_choice program.declarations.target world o) world)
+          as (λ res.
+            perform program.declarations.target 0 (plain o)
+                (plain_choice program.declarations.target world o) world
+              ≡ res
+            → (elim res as (λ _. Option TreeStop) [
+              | done (ans, next_world) ↦ go next_world (root (next ans)) stack
+              | _ ↦ none
+            ])
+              ≡ some stop
+            → TStopFacts world stop) [
+              | done (ans, next_world) ↦ λ ok hit.
+                  let (next_awake, next_trace) =
+                    plain_preserves program.declarations.target world next_world o ans awake ok in
+                  let sub = ih next_world _ stack stop next_awake hit in
+                  elim stop as (λ st. TStopFacts next_world st → TStopFacts world st) [
+                    | tmir_done _ _ ↦ λ (sl, tr). (sl, tr ∙ next_trace)
+                    | tmir_getpid _ _ _ ↦ λ (sl, tr). (sl, tr ∙ next_trace)
+                    | tmir_write _ _ _ _ _ _ ↦
+                        λ (sl, tr, fd_ok, cnt_ok). (sl, tr ∙ next_trace, fd_ok, cnt_ok)
+                    | tmir_close _ _ _ _ ↦ λ (sl, tr, fd_ok). (sl, tr ∙ next_trace, fd_ok)
+                  ]
+                    sub
+              | _ ↦ λ _ never. absurd (none-ne-some stop never)
+            ]
+        refl found
+  facts_step_tree _ _ world (op (inl (system_call name [])) next) stack stop awake found =
+      let named : is_named "getpid" name ≡ true = grind_qf only found in
+      let same : tmir_getpid world next stack ≡ stop = some-injective _ _ (rw named at found) in
+      subst (TStopFacts world) same (awake, refl)
+  facts_step_tree _ _ world
+        (op (inl (system_call name [ int i32 fd, ptr buf, int u64 (pos count) ])) next) stack stop
+        awake found =
+      let ok : is_named "write" name && fits i32 fd && ltb count (2 ^ 63) ≡ true =
+        grind_qf only found in
+      let same : tmir_write world fd buf count next stack ≡ stop =
+        some-injective _ _ (rw ok at found) in
+      subst (TStopFacts world) same (awake, refl, grind_qf only ok, grind_qf only ok)
+  facts_step_tree _ _ world (op (inl (system_call name [ int i32 fd ])) next) stack stop awake
+        found =
+      let ok : is_named "close" name && fits i32 fd ≡ true = grind_qf only found in
+      let same : tmir_close fd world next stack ≡ stop = some-injective _ _ (rw ok at found) in
+      subst (TStopFacts world) same (awake, refl, grind_qf only ok)
+  facts_step_tree _ _ _ _ _ _ _ never = absurd (none-ne-some _ never)
+
+  facts_tree_until : (fuel : ℕ) → FactsTreeUntil (reduce_tree_until fuel)
+  facts_tree_until zero = λ _ _ _ _ _ never. absurd (none-ne-some _ never)
+  facts_tree_until (suc fuel) = facts_step_tree (reduce_tree_until fuel) (facts_tree_until fuel)
+
+  pub sym_facts_until : FactsTreeUntil sym_run_until
+  sym_facts_until = facts_tree_until sym_fuel
+
+-- Pure evaluator for symbolic export proofs (and leaf main with zero syscalls).
+abbrev Reduce : Type 0
+Reduce = Node (Op ⊕ Call) Value Computation → List Caller → Option Value
+
+mod _ (program : Program) where
+  abbrev advance : (Unit {0} → Reduce) → Reduce
+  advance _ (ret value) [] = some value
+  advance go (ret value) (next ∷ stack) = go tt (root (next value)) stack
+  advance go (choose (fin n) next) stack = go tt (root (next (0, native.Nat.zero-lt-suc n))) stack
+  advance go (choose ω next) stack = go tt (root (next 0)) stack
+  advance go (op (inl (reserve _)) next) stack = go tt (root (next tt)) stack
+  advance go (op (inr i) next) stack = go tt (root (enter program i)) (next ∷ stack)
+  advance _ _ _ = none
+
+  abbrev reduce : ℕ → Reduce
+  reduce zero = λ _ _. none
+  reduce (suc fuel) = advance λ _. reduce fuel
+
+  abbrev pub pure_run : Computation → Option Value
+  pure_run body = reduce pure_fuel (root body) [ λ x. node (ret x) ]
+
+  mod _ (memory : Memory) (v : Value) where
+    abbrev Sound : Reduce → Type 0
+    Sound run =
+        (n : Node (Op ⊕ Call) Value Computation) (stack : List Caller)
+        → run n stack ≡ some v
+        → Steps program (running [ at_node n stack ] (first_world memory)) (halted (returned v) [])
+
+    sound_step : (go : Reduce) → Sound go → Sound (advance λ _. go)
+    sound_step _ _ (ret value) [] found =
+        let same = some-injective value v found in
+        first_step (schedules _ _ 0 _ refl refl (halts _ (returned v) (rw same))) (no_steps _)
+    sound_step _ rest (ret value) (next ∷ stack) found =
+        first_step (schedules _ _ 0 _ refl refl (moves (returns value next stack)))
+          (rest _ stack found)
+    sound_step _ rest (choose (fin n) next) stack found =
+        first_step
+          (schedules _ _ 0 _ refl refl
+            (moves (Thread.chooses (fin n) next stack (0, native.Nat.zero-lt-suc n))))
+          (rest _ stack found)
+    sound_step _ rest (choose ω next) stack found =
+        first_step (schedules _ _ 0 _ refl refl (moves (Thread.chooses ω next stack 0)))
+          (rest _ stack found)
+    sound_step _ rest (op (inl (reserve room)) next) stack found =
+        first_step (schedules _ _ 0 _ refl refl (moves (reserves room next stack)))
+          (rest _ stack found)
+    sound_step _ rest (op (inr i) next) stack found =
+        first_step (schedules _ _ 0 _ refl refl (moves (Thread.calls i next stack)))
+          (rest _ (next ∷ stack) found)
+    sound_step _ _ _ _ never = absurd (none-ne-some v never)
+
+    sound : (fuel : ℕ) → Sound (reduce fuel)
+    sound zero = λ _ _ never. absurd (none-ne-some v never)
+    sound (suc fuel) = sound_step (reduce fuel) (sound fuel)
+
+  pub pure_end : (i : Invocation) (memory : Memory) (v : Value)
+      → first_memory program (no_scripts program) ≡ done memory
+      → pure_run (enter program i) ≡ some v
+      → MayEnd program i (returned v) []
+  pure_end i memory v boot result = (running [ new_thread i ] (first_world memory),
+      (placement program (no_scripts program), ap (start i) boot),
+      first_step (schedules _ _ 0 _ refl refl (moves (Thread.calls i pure [])))
+        (sound memory v pure_fuel _ [ pure ] result))
+
+mod _ (program : Program) (main status : ℕ) (events : List Event)
+    (permitted : MayEnd program (main_call main) (returned (int u8 (pos status))) events) where
+  pub meets_claim {κ μ} : (claim : Claim {κ, μ})
+      → IsCorrect program main claim
+      → ∥ claim.ensures status (calls_in events) ∥₁
+  meets_claim claim correct = ∥∥₁_map (correct.ends_well _ events permitted) λ it.
+      let same : it.0 ≡ status = grind_qf only it.2 in
+      subst (λ code. claim.ensures code (calls_in events)) same it.3
+
+  pub exit_allowed :
+      ((mapped spawned : ℕ → Bool) → refusals_in mapped spawned events ≡ 0)
+      → (config : RuntimeConfig) (may_hang : HangingCalls)
+      → Allows
+          (record {
+            program = program;
+            main = main_call main;
+            config = record config { inputs = none };
+          })
+          may_hang
+          λ _. record {
+            status = exited status;
+            trace = calls_in events;
+            ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 };
+          }
+  exit_allowed no_refusals config may_hang =
+      let it = staying program permitted.2 in
+      ∣ record {
+        run = it.run;
+        starts = subst (Starts program (main_call main)) it.starts permitted.1;
+        is_fair = staying_is_fair program it (in_calls may_hang) λ _. refl;
+        clock = λ time. time + it.since;
+        never_goes_back = λ time. omega;
+        never_stops = λ target. (target, omega);
+        explains = λ time. rw (sym (it.stays (time + it.since) omega).0) (has_returned, tt,
+            λ size. omega only (no_refusals size λ _. false),
+            λ most. omega only (no_refusals (at_most most) (takes_at_most config most)));
+      } ∣₁

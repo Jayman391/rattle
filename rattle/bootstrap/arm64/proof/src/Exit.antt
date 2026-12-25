@@ -1,0 +1,123 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The return address saved by BLR leads to a call of _exit with the low
+-- byte of X0. The handoff preserves the trace and the resource ledger.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
+from RattleArm64.Step use Registers, advance, write_xzr
+from RattleArm64.Syntax use bitfield, trap, ubfm, udf
+from RattleBehavior.Behavior use exited
+from RattleDarwinProcess.Dyld use sym_exit
+from RattleDarwinProcess.MachO use Destination, MachOFile
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, DarwinStep, Reachable, image_of_process, init_process,
+    is_valid_launch, ready, stays, step_then
+from RattleFunction.Function use IsExit
+from RattleFunction.Simulation use State
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Value use Value
+from RattleMini.Code use ◌++◌
+from RattleMiniArm64.Code use emit
+from RattleMiniArm64.Directory use Sizes, places, text_end
+from RattleMiniArm64.MachO use bound_imports, got_slots_of, import_names
+from RattleMiniArm64.Runtime use call_got_x22, return_from_main
+from RattleMiniArm64Proof.Bindings use aligned, dispatch, via, visible as slot_visible
+from RattleMiniArm64Proof.Decode use rt_ubfm64
+from RattleMiniArm64Proof.Linker use Loaded, base, cpu, file, host, main_site
+from RattleMiniArm64Proof.Placed use AtArm64, ends_low_arm64, moved_arm64, split_arm64
+from RattleMiniArm64Proof.RelocationLoop use resume
+from RattleMiniArm64Proof.Startup use Active, continue_from, single
+from RattleMiniArm64Proof.TargetBridge use as_x86, holds_to_x86
+from RattleMiniProof.Host use Describes
+from std.Bool use Bool, true
+from std.List use []
+from std.Option use some
+from std.Path use ap, fun_ext, refl, subst, ◌∙◌, ◌≡◌
+
+mod _ (f : MachOFile) (l : DarwinLaunch) where
+  abbrev initial : DarwinProcess
+  initial = init_process f l
+
+  pub record Returned (p : DarwinProcess) (r : Registers) : Type 0 where
+    pub active : Active initial p
+    pub current : p.tasks 0 ≡ ready r
+    pub visible : slot_visible f l p 7
+    pub drained : p.mem.pending_stores 0 ≡ []
+    pub stack : (p.envs 0).stack ≡ (initial.envs 0).stack
+
+  abbrev pub Stops : ℕ → Type 0
+  Stops pc =
+      (p : DarwinProcess) (r : Registers)
+      → r.pc ≡ pc
+      → r.sp ≡ l.sp_init
+      → r.x 22 ≡ l.slide + f.text.vmaddr
+      → Returned p r
+      → (s : Registers) × Reachable p (record (resume p s) { ended = some (exited (r.x 0 % 256)) })
+
+  pub exits : (dest : Destination) (sizes : Sizes) (calls : ℕ → Bool) (pc : ℕ)
+      → is_valid_launch dest f l ≡ true
+      → f.text.vmsize ≡ f.text.filesize
+      → f.data_const.vmaddr ≡ f.text.vmaddr + text_end sizes
+      → f.got ≡ got_slots_of f.data_const.vmaddr 0 (bound_imports calls) import_names
+      → AtArm64 (image_of_process initial) (return_from_main sizes) pc
+      → Stops pc
+  unfolding call_got_x22 emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+  exits dest sizes calls pc valid backed dc slots placed p r here sp base_reg returned =
+      let gets = bitfield true ubfm 0 7 0 0 in
+      let end = emit (trap udf 0) in
+      let (byte_at, more) = split_arm64 (emit gets) (via sizes 7 ++ end) refl placed in
+      let (lookup, _) = split_arm64 (via sizes 7) end (aligned sizes 7) more in
+      let code = r.x 0 % 256 in
+      let r1 = advance (write_xzr true 0 code r) in
+      let (out, _, target, _, stack, arg, _, _, _, _, called) =
+        dispatch f l dest sizes calls valid backed dc slots p returned.active returned.drained 7
+          "__exit" sym_exit (grind_qf only valid) refl refl refl refl returned.visible (pc + 4) r1
+          (moved_arm64 (omega only) lookup) (omega only (here, ends_low_arm64 byte_at)) base_reg in
+      let goal = record (resume p out) { ended = some (exited code) } in
+      let done : Reachable (resume p out) goal =
+        step_then
+          (DarwinStep.call_exit 0 sym_exit out code returned.active.alive refl
+            (rw (returned.active.bindings, target) (l.table.round_trip sym_exit refl)) refl
+            (grind_qf only (returned.drained, returned.stack, stack, sp, valid))
+            (record { exit_code = omega only arg }))
+          stays in
+      let task : (resume p r).tasks ≡ p.tasks = fun_ext λ i. grind_qf only returned.current in
+      (out,
+        subst (λ tasks. Reachable (record p { tasks = tasks }) goal) task
+          (single dest f l valid backed p returned.active goal gets pc r r1 byte_at
+            (rt_ubfm64 0 7 0 0) here (grind_qf only) refl (continue_from called done)))
+
+-- The ABI constrains only the low byte of a returned u8.
+mod _ (link : Loaded) where
+  abbrev pub Completes : Registers → Type 0
+  Completes entry =
+      (before after : State (cpu link))
+      → before.cpu.registers ≡ entry
+      → (out : IsExit (cpu link) (host link).setting (main_site link) before after) (code : ℕ)
+      → out.result ≡ Value.int u8 (pos code)
+      → (p : DarwinProcess) → Returned (file link) link.launch p after.cpu.registers
+      → (s : Registers) × (code < 256)
+        × Reachable p (record (resume p s) { ended = some (exited code) })
+
+  pub complete : (entry : Registers)
+      → entry.sp ≡ link.launch.sp_init
+      → entry.x 22 ≡ base link
+      → Stops (file link) link.launch (entry.x 30)
+      → Completes entry
+  complete entry stack image stop before after starts out code result p context =
+      let r = after.cpu.registers in
+      let abi = out.is_return.returns in
+      let pc = abi.is_back.0 ∙ ap (λ (s : Registers). s.x 30) starts in
+      let sp = abi.is_back.1 ∙ ap (λ (s : Registers). s.sp) starts ∙ stack in
+      let base_reg = abi.keeps_gpr 22 omega omega ∙ ap (λ (s : Registers). s.x 22) starts ∙ image in
+      let (s, steps) = stop p r pc sp base_reg context in
+      let returned = rw result at abi.has_result in
+      let facts =
+        (holds_int (as_x86 (host link).setting.program.declarations) refl
+            (Describes (base link) (places link.hints)) after.memory u8 (pos code) (r.x 0)).0
+          (holds_to_x86 (host link).is_for_arm64 returned) in
+      let same : (code < 256) × (r.x 0 % 256 ≡ code) = grind_qf only facts in
+      (s, same.0, rw same.1 at steps)

@@ -1,0 +1,1077 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Multi-threaded Darwin arm64 user-space process model over `LoadedMachO`, `Arm64Memory`,
+-- non-interposed `/usr/lib/libSystem.B.dylib` trampolines, and `darwin_calls`, with proved
+-- W^X preservation across all reachable states.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArm64.Decode use decode
+from RattleArm64.Memory use
+    Arm64Memory, PendingStore, acquire_load, clrex_mem, dmb_ish, empty_arm64_memory,
+    flush_unordered, is_empty_pending, load_exclusive, lse_cas, lse_rmw, plain_store, release_store,
+    seen_by, store_exclusive_fail, store_exclusive_ok
+from RattleArm64.Step use
+    Registers, Step, addr_of_mode, all_read, all_write, exclusive_result, fetch_word, pair_addr,
+    read_sp, read_xzr, store_value
+use RattleArm64.Syntax as A64
+from RattleArm64.Syntax use
+    Instr, atomic_cas, atomic_rmw, atomic_size_bytes, brk, clrex, dmb, load_acquire, load_store,
+    load_store_pair, load_store_simd, store_exclusive, store_m, store_release, trap, udf
+from RattleArm64.Words use read_le, trunc, unpack_le
+from RattleBehavior.Behavior use
+    HangingCalls, Ledger, Snapshot, Status, crashed, deadlocked, exited, overflowed, panicked,
+    running
+from RattleBehavior.Budget use Resource, mapped_bytes, new_threads, unmappings
+from RattleDarwin.Rows use DarwinRow
+from RattleDarwin.SystemCalls use darwin_row
+from RattleDarwinInputs.Inputs use
+    Inputs, are_bytes, are_possible, input_bytes, pointer_vector, terminated
+from RattleDarwinProcess.Behavior use darwin_bytes_for
+from RattleDarwinProcess.Dyld use
+    LibSysSym, LoadedMachO, PageProt, PthreadQuery, TrampolineTable, bound_byte,
+    dyld_load_preserves_wx, imports_resolve, is_valid_slide, is_wx_prot, load_macho, load_segments,
+    main_registers, outside_bindings, outside_got, prot_none, prot_ro, prot_rw, prot_rx, slid_range,
+    sym_abort, sym_error, sym_exit, sym_main_return_exit, sym_mmap, sym_mprotect, sym_munmap,
+    sym_os_sync_wait, sym_os_sync_wait_deadline, sym_os_sync_wait_timeout, sym_os_sync_wake_all,
+    sym_os_sync_wake_any, sym_pthread, sym_pthread_create, sym_pthread_detach, sym_pthread_exit,
+    sym_sched_yield, sym_tlv_bootstrap, sym_ulock_wait, sym_ulock_wait2, sym_ulock_wake
+from RattleDarwinProcess.LibSystem use
+    AbortCallEffect, ErrorCallEffect, ExitCallEffect, MmapOutcome, MprotectOutcome, MunmapEffect,
+    PosixCallEffect, PthreadCreateOutcome, PthreadDetachEffect, PthreadExitEffect,
+    PthreadQueryEffect, SchedYieldEffect, TlvCallEffect, UlockWaitOutcome, UlockWakeEffect,
+    can_call_libsystem, posix_key_of, prepare_call, valid_call_stack
+from RattleDarwinProcess.MachO use
+    Destination, MachOFile, align_up_16k, byte_bound, darwin_page_size, get_byte,
+    is_valid_executable, read_file_byte, word as file_word
+from RattleDenotation.Platform use
+    Event, Exchange, OpenCall, calls_in, replied, requested, spawn_refused
+from RattleFunction.Processor use Cpu, Image, Rights, atomic, plain, updates
+from RattleLanguage.Bytes use Range, in_range, overlap, range
+from RattleLanguage.Options use all, is_some
+from RattleMemory.Memory use ThreadId
+from native.Bool use all_below, eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Launch configuration and thread environments
+
+pub record ThreadEnv : Type 0 where
+  pub guard : Range
+  pub stack : Range
+  pub tls_base : ℕ
+  pub errno_addr : ℕ
+  pub handle : ℕ
+
+pub record DarwinLaunch : Type 0 where
+  pub args : List (List ℕ)
+  pub env : List (List ℕ)
+  pub slide : ℕ
+  pub stack_top : ℕ
+  pub stack_size : ℕ
+  pub tls_base : ℕ
+  pub errno_addr : ℕ
+  pub argv_addr : ℕ
+  pub envp_addr : ℕ
+  pub strings_addr : ℕ
+  pub sp_init : ℕ
+  pub table : TrampolineTable
+  pub open_fds : ℕ → Bool
+
+abbrev pub inputs_of_launch : DarwinLaunch → Inputs
+inputs_of_launch launch = record { arguments = launch.args; environment = launch.env }
+
+abbrev vector_size : List (List ℕ) → ℕ
+vector_size strings = 8 * (length strings + 1)
+
+-- Both pointer vectors end in a null word. Apple-specific pointers and the
+-- executable path can occupy the gap before the first argument string.
+abbrev input_layout : DarwinLaunch → Bool
+input_layout launch =
+    leb launch.sp_init launch.argv_addr
+    && eqb (launch.argv_addr % 8) 0
+    && eqb (launch.argv_addr + vector_size launch.args) launch.envp_addr
+    && leb (launch.envp_addr + vector_size launch.env) launch.strings_addr
+    && leb (launch.strings_addr + length (input_bytes (inputs_of_launch launch))) launch.stack_top
+
+abbrev argv : DarwinLaunch → List ℕ
+argv l = pointer_vector (λ a. l.strings_addr + a) 0 0 l.args
+
+abbrev envp : DarwinLaunch → List ℕ
+envp l = pointer_vector (λ a. l.strings_addr + a) 0 (length (terminated l.args)) l.env
+
+abbrev vector_byte : List ℕ → ℕ → ℕ
+vector_byte pointers off = get_or (unpack_le 8 (get_or pointers (off / 8) 0)) (off % 8) 0
+
+unfoldable pub with_inputs : DarwinLaunch → (ℕ → ℕ) → ℕ → ℕ
+with_inputs launch image addr =
+    let strings = input_bytes (inputs_of_launch launch) in
+    cond (in_range (range launch.argv_addr (vector_size launch.args)) addr)
+      (vector_byte (argv launch) (addr - launch.argv_addr))
+      (cond (in_range (range launch.envp_addr (vector_size launch.env)) addr)
+        (vector_byte (envp launch) (addr - launch.envp_addr))
+        (cond (in_range (range launch.strings_addr (length strings)) addr)
+          (get_or strings (addr - launch.strings_addr) 0) (image addr)))
+
+abbrev pub is_valid_launch : Destination → MachOFile → DarwinLaunch → Bool
+is_valid_launch dest f launch =
+    let stack_sz = align_up_16k launch.stack_size in
+    let stack_base = launch.stack_top - stack_sz in
+    let stack_r = range stack_base stack_sz in
+    let guard_r = range (stack_base - darwin_page_size) darwin_page_size in
+    let errno = range launch.errno_addr 4 in
+    let outside_image = λ (r : Range).
+      not (overlap r (slid_range launch.slide f.text))
+      && not (overlap r (slid_range launch.slide f.data_const))
+      && not (overlap r (slid_range launch.slide f.data_seg))
+      && not (overlap r launch.table.island) in
+    is_valid_executable dest f
+    && imports_resolve f.got
+    && is_valid_slide f launch.table launch.slide
+    && are_possible (inputs_of_launch launch)
+    && input_layout launch
+    && ltb 0 launch.stack_size
+    && leb f.requested_stack stack_sz
+    && leb (2 ^ 32 + darwin_page_size + stack_sz) launch.stack_top
+    && leb launch.stack_top (2 ^ 47 - darwin_page_size)
+    && eqb (launch.stack_top % darwin_page_size) 0
+    && eqb (launch.sp_init % 16) 0
+    && leb stack_base launch.sp_init
+    && leb launch.sp_init launch.stack_top
+    && outside_image stack_r
+    && outside_image guard_r
+    && outside_image errno
+    && not (overlap errno stack_r)
+    && not (overlap errno guard_r)
+    && eqb (launch.errno_addr % 4) 0
+    && leb (2 ^ 32) launch.errno_addr
+    && leb (launch.errno_addr + 4) (2 ^ 47 - darwin_page_size)
+
+-- ## Per-thread tasks and process state
+
+pub data DarwinTask : Type 0 where
+  ready : Registers → DarwinTask
+  blocked_ulock : (addr expected : ℕ) (has_timeout : Bool) (regs : Registers) → DarwinTask
+  awaiting_posix :
+      (spec : DarwinRow) (pending : OpenCall) (errno_addr : ℕ) (regs : Registers) → DarwinTask
+  absent : DarwinTask
+
+pub record DarwinProcess : Type 0 where
+  pub loaded : LoadedMachO
+  pub tasks : ThreadId → DarwinTask
+  pub envs : ThreadId → ThreadEnv
+  pub task_count : ℕ
+  pub mem : Arm64Memory
+  pub perms : ℕ → PageProt
+  pub trace : List Event
+  pub ledger : Ledger
+  pub ended : Option Status
+  pub was_killed : Bool
+  pub open_fds : ℕ → Bool
+
+abbrev pub empty_ledger : Ledger
+empty_ledger = record { asked = λ _. 0; refused_maps = λ _. 0; refused_threads = 0 }
+
+abbrev pub set_task : ThreadId → DarwinTask → (ThreadId → DarwinTask) → ThreadId → DarwinTask
+set_task tid t all_t other = cond (eqb other tid) t (all_t other)
+
+abbrev pub set_env : ThreadId → ThreadEnv → (ThreadId → ThreadEnv) → ThreadId → ThreadEnv
+set_env tid e all_e other = cond (eqb other tid) e (all_e other)
+
+abbrev same_res : Resource → Resource → Bool
+same_res mapped_bytes mapped_bytes = true
+same_res unmappings unmappings = true
+same_res new_threads new_threads = true
+same_res _ _ = false
+
+abbrev pub charge_ledger : Ledger → Resource → ℕ → Ledger
+charge_ledger ledger res amount = record ledger {
+  asked = λ r. ledger.asked r + cond (same_res r res) amount 0;
+}
+
+abbrev pub record_refused_map : Ledger → (size : ℕ) → Ledger
+record_refused_map ledger size = record ledger {
+  refused_maps = λ has_size.
+      ledger.refused_maps has_size
+      + cond (ltb 0 (darwin_bytes_for size) && has_size (darwin_bytes_for size)) 1 0;
+}
+
+abbrev pub record_refused_thread : Ledger → Ledger
+record_refused_thread ledger = record ledger { refused_threads = suc ledger.refused_threads }
+
+abbrev pub init_process : MachOFile → DarwinLaunch → DarwinProcess
+init_process f launch =
+    let loaded =
+      load_macho f launch.table launch.slide launch.stack_top launch.stack_size launch.tls_base
+        launch.errno_addr in
+    let main_env : ThreadEnv = record {
+      guard = loaded.stack_guard;
+      stack = loaded.stack;
+      tls_base = launch.tls_base;
+      errno_addr = launch.errno_addr;
+      handle = 1;
+    } in
+    let main_regs =
+      main_registers loaded (length launch.args) launch.argv_addr launch.envp_addr launch.sp_init in
+    record {
+      loaded = loaded;
+      tasks = set_task 0 (ready main_regs) λ _. absent;
+      envs = λ _. main_env;
+      task_count = 1;
+      mem = empty_arm64_memory (with_inputs launch loaded.ram);
+      perms = loaded.perms;
+      trace = [];
+      ledger = empty_ledger;
+      ended = none;
+      was_killed = false;
+      open_fds = launch.open_fds;
+    }
+
+abbrev pub IsDarwinStart : Destination → MachOFile → DarwinLaunch → DarwinProcess → Type 0
+IsDarwinStart dest f launch start =
+    (is_valid_launch dest f launch ≡ true) × (start ≡ init_process f launch)
+
+-- Recover one pointer from the eight bytes that a vector contributed.
+vector_word : (ptrs : List ℕ) (index address : ℕ) (ram : ℕ → ℕ)
+    → ((i : ℕ) → i < 8 → ram (address + i) ≡ vector_byte ptrs (index * 8 + i))
+    → read_le 8 ram address ≡ get_or ptrs index 0 % 2 ^ 64
+vector_word ptrs index address ram bytes =
+    let word = get_or ptrs index 0 in
+    let at : (i : ℕ) → i < 8 → ram (address + i) ≡ get_or (unpack_le 8 word) i 0 = λ i low.
+      let q : (index * 8 + i) / 8 ≡ index = omega only low in
+      let r : (index * 8 + i) % 8 ≡ i = omega only low in bytes i low ∙ (rw (q, r)) in
+    grind_qf only (at 0 omega, at 1 omega, at 2 omega, at 3 omega, at 4 omega, at 5 omega,
+      at 6 omega, at 7 omega)
+
+mod _ (dest : Destination) (f : MachOFile) (l : DarwinLaunch)
+    (ok : is_valid_launch dest f l ≡ true) where
+  pub initial_byte : (a : ℕ) → (init_process f l).mem.ram a < 256
+  unfolding with_inputs
+  initial_byte a =
+      let inputs = inputs_of_launch l in
+      let bytes = input_bytes inputs in
+      let text = get_byte bytes (are_bytes inputs (grind_qf only ok)) (a - l.strings_addr) in
+      grind_qf only (vector (argv l) (a - l.argv_addr), vector (envp l) (a - l.envp_addr), text,
+        bound_byte f l.table l.slide a (grind_qf only ok))
+    where
+      unpacked : (n value i : ℕ) → get_or (unpack_le n value) i 0 < 256
+      unpacked zero _ _ = omega only
+      unpacked (suc _) _ zero = omega only
+      unpacked (suc n) value (suc i) = unpacked n (value / 256) i
+
+      vector : (ptrs : List ℕ) (offset : ℕ) → vector_byte ptrs offset < 256
+      vector ptrs offset = unpacked 8 (get_or ptrs (offset / 8) 0) (offset % 8)
+
+  pub argv_word : (i : ℕ)
+      → i ≤ length l.args
+      → read_le 8 (init_process f l).mem.ram (l.argv_addr + i * 8) ≡ get_or (argv l) i 0 % 2 ^ 64
+  unfolding with_inputs
+  argv_word i inside =
+      vector_word (argv l) i (l.argv_addr + i * 8) (init_process f l).mem.ram λ j low.
+        let at = l.argv_addr + i * 8 + j in
+        let within : in_range (range l.argv_addr (vector_size l.args)) at ≡ true =
+          grind_qf only (inside, low) in
+        let offset : at - l.argv_addr ≡ i * 8 + j = omega only in rw (within, offset)
+
+  pub envp_word : (i : ℕ)
+      → i ≤ length l.env
+      → read_le 8 (init_process f l).mem.ram (l.envp_addr + i * 8) ≡ get_or (envp l) i 0 % 2 ^ 64
+  unfolding with_inputs
+  envp_word i inside =
+      vector_word (envp l) i (l.envp_addr + i * 8) (init_process f l).mem.ram λ j low.
+        let at = l.envp_addr + i * 8 + j in
+        let prev : in_range (range l.argv_addr (vector_size l.args)) at ≡ false =
+          grind_qf only ok in
+        let within : in_range (range l.envp_addr (vector_size l.env)) at ≡ true =
+          grind_qf only (inside, low) in
+        let offset : at - l.envp_addr ≡ i * 8 + j = omega only in rw (prev, within, offset)
+
+  pub string_byte : (i : ℕ)
+      → i < length (input_bytes (inputs_of_launch l))
+      → (init_process f l).mem.ram (l.strings_addr + i)
+        ≡ get_or (input_bytes (inputs_of_launch l)) i 0
+  unfolding with_inputs
+  string_byte i inside = grind_qf only (ok, inside)
+
+-- ## Labels, memory permissions, and instruction fetch
+
+pub data DarwinLabel : Type 0 where
+  advancing : ThreadId → DarwinLabel
+  flushing : ThreadId → DarwinLabel
+  external_step : DarwinLabel
+  halted_step : DarwinLabel
+
+abbrev pub image_of_process : DarwinProcess → Image
+image_of_process p = record {
+  code = range (p.loaded.slide + p.loaded.file.text.vmaddr) p.loaded.file.text.vmsize;
+  bytes = λ addr. cond (p.perms addr).readable (some (p.mem.ram addr)) none;
+  entry = λ _. none;
+  static_address = λ _. 0;
+  thread_local_offset = λ _ _ _. none;
+  cache_words = range 0 0;
+  table_space = range 0 0;
+  instance = λ _. [];
+}
+
+abbrev pub rights_of_perms : (ℕ → PageProt) → Rights
+rights_of_perms perms = plain (λ a. (perms a).readable) λ a. (perms a).writable
+
+abbrev pub is_exec_pc : (ℕ → PageProt) → (pc : ℕ) → Bool
+is_exec_pc perms pc = all_below 4 λ i. (perms (pc + i)).executable && (perms (pc + i)).readable
+
+abbrev pub fetch_exec_word : DarwinProcess → (pc : ℕ) → Option ℕ
+fetch_exec_word p pc = cond (is_exec_pc p.perms pc) (fetch_word (image_of_process p) pc) none
+
+-- Every file-backed instruction in __TEXT survives the slide, zero-fill
+-- and GOT binding. The stack, guard, errno and trampoline island stay out.
+mod _ (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
+    (valid : is_valid_launch dest f launch ≡ true) where
+  pub sealed_read_only : (a : ℕ)
+      → in_range (slid_range launch.slide f.text) a
+          || in_range (slid_range launch.slide f.data_const) a
+        ≡ true
+      → ((init_process f launch).perms a).writable ≡ false
+  sealed_read_only a part =
+      let text : in_range (slid_range launch.slide f.text) a ≡ true
+          ⊎ in_range (slid_range launch.slide f.data_const) a ≡ true =
+        grind_qf only part in
+      elim text [
+        | std.Logic.inl here ↦ grind_qf only (here, valid)
+        | std.Logic.inr here ↦ grind_qf only (here, valid)
+      ]
+
+  pub loaded_byte : (off : ℕ)
+      → off < f.text.filesize
+      → let addr = launch.slide + f.text.vmaddr + off in
+        let initial = init_process f launch in
+        (initial.mem.ram addr ≡ read_file_byte f.bytes off)
+        × (initial.perms addr ≡ prot_rx)
+        × (in_range (slid_range launch.slide f.text) addr ≡ true)
+        × (read_file_byte f.bytes off < 256)
+  unfolding with_inputs
+  loaded_byte off fits =
+      let addr = launch.slide + f.text.vmaddr + off in
+      let inside : in_range (slid_range launch.slide f.text) addr ≡ true =
+        grind_qf only (valid, fits) in
+      let preserved =
+        outside_got launch.table launch.slide f.data_const f.got (load_segments f launch.slide) addr
+          (grind_qf only valid) (grind_qf only (valid, inside)) in
+      let outside_dc : in_range (slid_range launch.slide f.data_const) addr ≡ false =
+        grind_qf only (valid, inside) in
+      let outside_ds : in_range (slid_range launch.slide f.data_seg) addr ≡ false =
+        grind_qf only (valid, inside) in
+      let mapped : load_segments f launch.slide addr ≡ read_file_byte f.bytes off =
+        grind_qf only (valid, fits, inside, outside_dc, outside_ds) in
+      ((grind_qf only (valid, inside)) ∙ preserved ∙ mapped, grind_qf only (valid, inside), inside,
+        byte_bound f (grind_qf only valid) off)
+
+  pub loaded_constant : (off : ℕ)
+      → off < f.data_const.filesize
+      → all (λ slot. leb (slot.vmaddr + 8) (f.data_const.vmaddr + off)) f.got ≡ true
+      → let addr = launch.slide + f.data_const.vmaddr + off in
+        let initial = init_process f launch in
+        (initial.mem.ram addr ≡ read_file_byte f.bytes (f.data_const.fileoff + off))
+        × (initial.perms addr ≡ prot_ro)
+  unfolding with_inputs
+  loaded_constant off fits after =
+      let addr = launch.slide + f.data_const.vmaddr + off in
+      let inside : in_range (slid_range launch.slide f.data_const) addr ≡ true =
+        grind_qf only (valid, fits) in
+      let above =
+        outside_bindings launch.table launch.slide
+          (λ slot. leb (slot.vmaddr + 8) (f.data_const.vmaddr + off)) f.got
+          (load_segments f launch.slide) addr after λ _ low. grind_qf only low in
+      let outside : in_range (slid_range launch.slide f.data_seg) addr ≡ false =
+        grind_qf only (valid, inside) in
+      ((grind_qf only (valid, inside)) ∙ above ∙ (grind_qf only (inside, outside, fits)),
+        grind_qf only (valid, inside))
+
+  data_byte : (addr : ℕ)
+      → in_range (slid_range launch.slide f.data_seg) addr ≡ true
+      → let off = addr - (launch.slide + f.data_seg.vmaddr) in
+        let initial = init_process f launch in
+        (initial.mem.ram addr
+          ≡ cond
+              (ltb off f.data_seg.filesize)
+              (read_file_byte f.bytes (f.data_seg.fileoff + off))
+              0)
+        × (initial.perms addr ≡ prot_rw)
+  unfolding with_inputs
+  data_byte addr inside =
+      let after_fixups =
+        outside_got launch.table launch.slide f.data_const f.got (load_segments f launch.slide) addr
+          (grind_qf only valid) (grind_qf only (valid, inside)) in
+      ((grind_qf only (valid, inside)) ∙ after_fixups ∙ (rw inside), grind_qf only (valid, inside))
+
+  pub loaded_variable : (off : ℕ)
+      → off < f.data_seg.filesize
+      → let addr = launch.slide + f.data_seg.vmaddr + off in
+        let initial = init_process f launch in
+        (initial.mem.ram addr ≡ read_file_byte f.bytes (f.data_seg.fileoff + off))
+        × (initial.perms addr ≡ prot_rw)
+  loaded_variable off fits =
+      let addr = launch.slide + f.data_seg.vmaddr + off in
+      let inside : in_range (slid_range launch.slide f.data_seg) addr ≡ true =
+        grind_qf only (valid, fits) in
+      let (mapped, perms) = data_byte addr inside in (mapped ∙ (grind_qf only fits), perms)
+
+  pub zero_filled : (addr : ℕ)
+      → launch.slide + f.data_seg.vmaddr + f.data_seg.filesize ≤ addr
+      → addr < launch.slide + f.data_seg.vmaddr + f.data_seg.vmsize
+      → let initial = init_process f launch in
+        (initial.mem.ram addr ≡ 0) × (initial.perms addr ≡ prot_rw)
+  zero_filled addr low high =
+      let inside : in_range (slid_range launch.slide f.data_seg) addr ≡ true =
+        grind_qf only (low, high) in
+      let (mapped, perms) = data_byte addr inside in (mapped ∙ (grind_qf only low), perms)
+
+  pub fetch_text_word : (off : ℕ)
+      → off % 4 ≡ 0
+      → off + 4 ≤ f.text.filesize
+      → let pc = launch.slide + f.text.vmaddr + off in
+        (launch.table.resolve pc ≡ none)
+        × (fetch_exec_word (init_process f launch) pc ≡ some (file_word f.bytes off))
+  fetch_text_word off aligned fits =
+      let pc = launch.slide + f.text.vmaddr + off in
+      let b0 = loaded_byte off (omega only fits) in
+      let b1 = loaded_byte (off + 1) (omega only fits) in
+      let b2 = loaded_byte (off + 2) (omega only fits) in
+      let b3 = loaded_byte (off + 3) (omega only fits) in
+      let al : pc % 4 ≡ 0 = grind_qf only (valid, aligned) in
+      (launch.table.outside_island pc (grind_qf only (valid, b0.2)),
+        grind_qf only (b0, b1, b2, b3, al))
+
+  pub fetch_entry :
+      let start = init_process f launch in
+      (launch.table.resolve start.loaded.entry_pc ≡ none)
+      × (fetch_exec_word start start.loaded.entry_pc ≡ some (file_word f.bytes f.entryoff))
+  fetch_entry = fetch_text_word f.entryoff (grind_qf only valid) (grind_qf only valid)
+
+-- ## Weak-memory coupling of an A64 instruction step to `Arm64Memory`
+
+-- LSE reads and writes the same bytes in one step. Grant that range only
+-- when every byte has both permissions, even for a failing compare-and-swap.
+abbrev update_rights : (ℕ → PageProt) → Registers → A64.AtomicSize → ℕ → Rights
+update_rights perms regs sz rn =
+    let plain_access = rights_of_perms perms in
+    let addr = read_sp regs rn in
+    let size = atomic_size_bytes sz in
+    cond (all_read plain_access addr size && all_write plain_access addr size)
+      (atomic (updates (range addr size))) plain_access
+
+abbrev pub instruction_rights : (ℕ → PageProt) → Registers → Instr → Rights
+instruction_rights perms regs (atomic_cas sz _ _ _ rn _) = update_rights perms regs sz rn
+instruction_rights perms regs (atomic_rmw sz _ _ _ _ rn _) = update_rights perms regs sz rn
+instruction_rights perms _ _ = rights_of_perms perms
+
+-- The CPU step determines the registers. Its companion memory step uses
+-- the same operands before writeback, including when Rn is SP or Rt is ZR.
+mod _ (mem : Arm64Memory) (tid : ThreadId) where
+  abbrev pub MemStep : Instr → Registers → Registers → Arm64Memory → Type 0
+  MemStep (load_store sz store_m mode rn rt) r _ next =
+      let size = atomic_size_bytes sz in
+      next ≡ plain_store mem tid (addr_of_mode size mode r rn).0 size (store_value false size r rt)
+  MemStep (load_store_simd size false mode rn rt) r _ next =
+      next ≡ plain_store mem tid (addr_of_mode size mode r rn).0 size (store_value true size r rt)
+  MemStep (load_store_pair simd false _ size mode off rn rt rt2) r _ next =
+      let addr = (pair_addr size mode off r rn).0 in
+      let first = plain_store mem tid addr size (store_value simd size r rt) in
+      next ≡ plain_store first tid (trunc 64 (addr + size)) size (store_value simd size r rt2)
+  MemStep (load_acquire sz rn _) r _ next =
+      let addr = read_sp r rn in
+      let size = atomic_size_bytes sz in
+      (acquire_load mem tid addr size ≡ some (read_le size (seen_by mem tid) addr)) × (next ≡ mem)
+  MemStep (store_release sz rn rt) r _ next =
+      let size = atomic_size_bytes sz in
+      release_store mem tid (read_sp r rn) size (store_value false size r rt) ≡ some next
+  MemStep (A64.load_exclusive sz acq rn _) r _ next =
+      let addr = read_sp r rn in
+      let size = atomic_size_bytes sz in
+      load_exclusive mem tid acq addr size ≡ some (read_le size (seen_by mem tid) addr, next)
+  MemStep (store_exclusive sz rel rs rn rt) r after next =
+      let addr = read_sp r rn in
+      let size = atomic_size_bytes sz in
+      ((after ≡ exclusive_result r rs 0)
+        × (r.exclusive ≡ some (record { address = addr; size = size }))
+        × (store_exclusive_ok mem tid rel addr size (store_value false size r rt) ≡ some next))
+      ⊎ ((after ≡ exclusive_result r rs 1) × (next ≡ store_exclusive_fail mem tid))
+  MemStep (clrex _) _ _ next = next ≡ clrex_mem mem tid
+  MemStep (atomic_cas sz acq rel rs rn rt) r _ next =
+      let addr = read_sp r rn in
+      let size = atomic_size_bytes sz in
+      lse_cas mem tid acq rel addr size (read_xzr r rs) (read_xzr r rt)
+      ≡ some (read_le size (seen_by mem tid) addr, next)
+  MemStep (atomic_rmw sz op acq rel rs rn rt) r _ next =
+      let addr = read_sp r rn in
+      let size = atomic_size_bytes sz in
+      lse_rmw mem tid op acq rel addr size (read_xzr r rs)
+      ≡ some (read_le size (seen_by mem tid) addr, next)
+  MemStep (dmb _) _ _ next = dmb_ish mem tid ≡ some next
+  MemStep (trap _ _) _ _ _ = ⊥
+  MemStep _ _ _ next = next ≡ mem
+
+abbrev pub is_ulock_wait_sym : LibSysSym → Bool
+is_ulock_wait_sym sym_ulock_wait = true
+is_ulock_wait_sym sym_ulock_wait2 = true
+is_ulock_wait_sym sym_os_sync_wait = true
+is_ulock_wait_sym sym_os_sync_wait_deadline = true
+is_ulock_wait_sym sym_os_sync_wait_timeout = true
+is_ulock_wait_sym _ = false
+
+abbrev pub is_ulock_wake_sym : LibSysSym → Bool
+is_ulock_wake_sym sym_ulock_wake = true
+is_ulock_wake_sym sym_os_sync_wake_any = true
+is_ulock_wake_sym sym_os_sync_wake_all = true
+is_ulock_wake_sym _ = false
+
+abbrev pub is_exit_sym : LibSysSym → Bool
+is_exit_sym sym_main_return_exit = true
+is_exit_sym sym_exit = true
+is_exit_sym _ = false
+
+abbrev pub is_ulock_wait_has_timeout : LibSysSym → Bool
+is_ulock_wait_has_timeout sym_ulock_wait2 = true
+is_ulock_wait_has_timeout sym_os_sync_wait_deadline = true
+is_ulock_wait_has_timeout sym_os_sync_wait_timeout = true
+is_ulock_wait_has_timeout _ = false
+
+-- ## Single-step transition relation
+
+pub data DarwinStep (p : DarwinProcess) : DarwinLabel → DarwinProcess → Type 0 where
+  -- User-space A64 instruction executing from an R-X page with `PageProt` checks and `Arm64Memory`.
+  exec_user :
+      (tid : ThreadId) (regs : Registers) (word : ℕ) (instr : Instr) (after_cpu : Cpu Registers)
+      (next_mem : Arm64Memory)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready regs
+      → p.loaded.table.resolve regs.pc ≡ none
+      → fetch_exec_word p regs.pc ≡ some word
+      → decode word ≡ some instr
+      → Step
+          (image_of_process p)
+          (instruction_rights p.perms regs instr)
+          (record { registers = regs; bytes = seen_by p.mem tid })
+          after_cpu
+      → MemStep p.mem tid instr regs after_cpu.registers next_mem
+      → DarwinStep p
+          (advancing tid)
+          (record p { tasks = set_task tid (ready after_cpu.registers) p.tasks; mem = next_mem })
+  -- Out-of-order propagation of a buffered plain store to shared RAM.
+  flush_store : (tid : ThreadId) (idx : ℕ) (next_mem : Arm64Memory)
+      → p.ended ≡ none
+      → flush_unordered p.mem tid idx ≡ some next_mem
+      → DarwinStep p (flushing tid) (record p { mem = next_mem })
+  -- Hardware trap instructions: `udf #imm` (`SIGILL`/panic), `brk #imm` (`SIGTRAP`/overflow).
+  trap_panic : (tid : ThreadId) (regs : Registers) (word imm : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready regs
+      → p.loaded.table.resolve regs.pc ≡ none
+      → fetch_exec_word p regs.pc ≡ some word
+      → decode word ≡ some (trap udf imm)
+      → DarwinStep p (advancing tid) (record p { ended = some panicked })
+  trap_overflow : (tid : ThreadId) (regs : Registers) (word imm : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready regs
+      → p.loaded.table.resolve regs.pc ≡ none
+      → fetch_exec_word p regs.pc ≡ some word
+      → decode word ≡ some (trap brk imm)
+      → DarwinStep p (advancing tid) (record p { ended = some overflowed })
+  -- Fault: unmapped/non-exec fetch, undecodable word (including `svc`), or invalid `libSystem` call.
+  trap_fault : (tid : ThreadId) (regs : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready regs
+      → (((p.loaded.table.resolve regs.pc ≡ none) × (fetch_exec_word p regs.pc ≡ none))
+          ⊎ ((p.loaded.table.resolve regs.pc ≡ none)
+              × (word : ℕ) × (fetch_exec_word p regs.pc ≡ some word)
+              × (decode word ≡ none))
+          ⊎ ((sym : LibSysSym) × (p.loaded.table.resolve regs.pc ≡ some sym)
+              × (valid_call_stack regs (p.envs tid).stack ≡ false)))
+      → DarwinStep p (advancing tid) (record p { ended = some crashed })
+  -- `___error()`
+  call_error : (tid : ThreadId) (before after : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_error
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → ErrorCallEffect before after (p.envs tid).errno_addr
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
+  -- `__tlv_bootstrap` (preserves all registers except X0, X16, X17, NZCV)
+  call_tlv : (tid : ThreadId) (before after : Registers) (tls_offset : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_tlv_bootstrap
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → TlvCallEffect before after tls_offset
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
+  -- `_mmap` (16 KiB granularity + W^X enforcement)
+  call_mmap :
+      (tid : ThreadId) (before after : Registers) (next_ram : ℕ → ℕ) (next_perms : ℕ → PageProt)
+      (events : List Event)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_mmap
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → MmapOutcome before after p.mem.ram next_ram p.perms next_perms
+          (p.envs tid).errno_addr
+          events
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        mem = record p.mem { ram = next_ram };
+        perms = next_perms;
+        trace = p.trace ++ events;
+        ledger =
+            let charged = charge_ledger p.ledger mapped_bytes (darwin_bytes_for (before.x 1)) in
+            elim events [ [] ↦ charged | _ ↦ record_refused_map charged (before.x 1) ];
+      })
+  -- `_munmap`
+  call_munmap :
+      (tid : ThreadId) (before after : Registers) (next_ram : ℕ → ℕ) (next_perms : ℕ → PageProt)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_munmap
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → MunmapEffect before after p.mem.ram next_ram p.perms next_perms (p.envs tid).errno_addr
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        mem = record p.mem { ram = next_ram };
+        perms = next_perms;
+        ledger = charge_ledger p.ledger unmappings 1;
+      })
+  -- `_mprotect` (16 KiB granularity + W^X enforcement)
+  call_mprotect :
+      (tid : ThreadId) (before after : Registers) (next_ram : ℕ → ℕ) (next_perms : ℕ → PageProt)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_mprotect
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → MprotectOutcome before after p.mem.ram next_ram p.perms next_perms (p.envs tid).errno_addr
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        mem = record p.mem { ram = next_ram };
+        perms = next_perms;
+      })
+  -- `_pthread_create` (spawns child with 16 KiB guard page + stack + TLS + errno cell, or EAGAIN)
+  call_pthread_create_ok :
+      (tid : ThreadId) (before after child_regs : Registers) (guard_r stack_r : Range)
+      (tls_base errno_addr asked_stack : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_pthread_create
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → PthreadCreateOutcome before after []
+      → (guard_r.size ≡ darwin_page_size)
+      → (stack_r.start % darwin_page_size ≡ 0)
+      → (stack_r.size % darwin_page_size ≡ 0)
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task p.task_count (ready child_regs) (set_task tid (ready after) p.tasks);
+        envs =
+            set_env p.task_count
+              (record {
+                guard = guard_r;
+                stack = stack_r;
+                tls_base = tls_base;
+                errno_addr = errno_addr;
+                handle = suc p.task_count;
+              })
+              p.envs;
+        task_count = suc p.task_count;
+        perms = λ a.
+            cond (in_range stack_r a) prot_rw (cond (in_range guard_r a) prot_none (p.perms a));
+        ledger =
+            charge_ledger
+              (charge_ledger p.ledger new_threads 1)
+              mapped_bytes
+              (darwin_bytes_for asked_stack);
+      })
+  call_pthread_create_refused : (tid : ThreadId) (before after : Registers) (asked_stack : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_pthread_create
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → PthreadCreateOutcome before after [ spawn_refused asked_stack ]
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        trace = p.trace ++ [ spawn_refused asked_stack ];
+        ledger = record_refused_thread (charge_ledger p.ledger new_threads 1);
+      })
+  call_pthread_detach : (tid : ThreadId) (before after : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_pthread_detach
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → PthreadDetachEffect before after
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
+  call_pthread_query : (tid : ThreadId) (query : PthreadQuery) (before after : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some (sym_pthread query)
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → PthreadQueryEffect query before after (p.envs tid).handle (p.envs tid).stack
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
+  call_pthread_exit : (tid : ThreadId) (before : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_pthread_exit
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → PthreadExitEffect tid
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid absent p.tasks })
+  call_sched_yield : (tid : ThreadId) (before after : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_sched_yield
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → SchedYieldEffect before after
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
+  -- `___ulock_wait*` and `_os_sync_wait*`: mismatch returns immediately, match sleeps.
+  call_ulock_wait_mismatch :
+      (tid : ThreadId) (sym : LibSysSym) (before after : Registers) (addr expected : ℕ)
+      (next_ram : ℕ → ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym
+      → is_ulock_wait_sym sym ≡ true
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → UlockWaitOutcome addr expected
+          (is_ulock_wait_has_timeout sym)
+          before after p.mem.ram next_ram
+          (p.envs tid).errno_addr
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        mem = record p.mem { ram = next_ram };
+      })
+  call_ulock_wait_sleep :
+      (tid : ThreadId) (sym : LibSysSym) (before : Registers) (addr expected : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym
+      → is_ulock_wait_sym sym ≡ true
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → addr % 4 ≡ 0
+      → read_le 4 p.mem.ram addr ≡ trunc 32 expected
+      → DarwinStep p (advancing tid) (record p {
+        tasks =
+            set_task tid
+              (blocked_ulock addr expected (is_ulock_wait_has_timeout sym) before)
+              p.tasks;
+      })
+  wake_ulock_woken :
+      (tid : ThreadId) (addr expected : ℕ) (has_timeout : Bool) (before after : Registers)
+      (next_ram : ℕ → ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ blocked_ulock addr expected has_timeout before
+      → UlockWaitOutcome addr expected has_timeout before after p.mem.ram next_ram
+          (p.envs tid).errno_addr
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        mem = record p.mem { ram = next_ram };
+      })
+  call_ulock_wake : (tid : ThreadId) (sym : LibSysSym) (before after : Registers) (addr : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym
+      → is_ulock_wake_sym sym ≡ true
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → UlockWakeEffect addr before after
+      → DarwinStep p (advancing tid) (record p { tasks = set_task tid (ready after) p.tasks })
+  -- The request snapshots the caller's bytes. Keep the same output buffers
+  -- until the reply even if a different thread runs in between.
+  call_posix_request :
+      (tid : ThreadId) (sym : LibSysSym) (key : String) (spec : DarwinRow) (before : Registers)
+      (pending : OpenCall)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym
+      → posix_key_of sym ≡ some key
+      → darwin_row key ≡ some spec
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → prepare_call spec before (rights_of_perms p.perms) p.mem.ram ≡ some pending
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (awaiting_posix spec pending (p.envs tid).errno_addr before) p.tasks;
+        trace = p.trace ++ [ requested tid pending.request ];
+      })
+  call_posix_reply :
+      (tid : ThreadId) (spec : DarwinRow) (pending : OpenCall) (errno_addr : ℕ)
+      (before after : Registers) (next_mem : Arm64Memory) (ex : Exchange)
+      → p.ended ≡ none
+      → p.tasks tid ≡ awaiting_posix spec pending errno_addr before
+      → ex.request ≡ pending.request
+      → pending.row.allows p.trace ex ≡ true
+      → PosixCallEffect spec pending.filled before after
+          (rights_of_perms p.perms)
+          p.mem next_mem errno_addr ex
+      → DarwinStep p (advancing tid) (record p {
+        tasks = set_task tid (ready after) p.tasks;
+        mem = next_mem;
+        trace = p.trace ++ [ replied tid ex ];
+      })
+  -- Process exit (`_exit` or returning from `_main` into `sym_main_return_exit`).
+  call_exit : (tid : ThreadId) (sym : LibSysSym) (before : Registers) (code : ℕ)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym
+      → is_exit_sym sym ≡ true
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → ExitCallEffect before code
+      → DarwinStep p (advancing tid) (record p { ended = some (exited code) })
+  -- `_abort()` raises `SIGABRT`.
+  call_abort : (tid : ThreadId) (before : Registers)
+      → p.ended ≡ none
+      → p.tasks tid ≡ ready before
+      → p.loaded.table.resolve before.pc ≡ some sym_abort
+      → can_call_libsystem before p.mem tid (p.envs tid).stack ≡ true
+      → AbortCallEffect
+      → DarwinStep p (advancing tid) (record p { ended = some panicked })
+  -- External fatal signal (e.g. `SIGKILL`/`SIGTERM`).
+  external_kill :
+      p.ended ≡ none
+      → DarwinStep p external_step (record p { ended = some (exited 137); was_killed = true })
+  -- Stutter step once the process has terminated, enabling infinite `DarwinRun`s.
+  ended_stays : (st : Status) → p.ended ≡ some st → DarwinStep p halted_step p
+
+-- ## Reachability, runs, fairness, and observable snapshot
+
+pub data DarwinSteps : DarwinProcess → DarwinProcess → Type 0 where
+  stays : {p : DarwinProcess} → DarwinSteps p p
+  step_then : {a b c : DarwinProcess} {lbl : DarwinLabel}
+      → DarwinStep a lbl b
+      → DarwinSteps b c
+      → DarwinSteps a c
+
+abbrev pub Reachable : DarwinProcess → DarwinProcess → Type 0
+Reachable = DarwinSteps
+
+pub record DarwinRun (start : DarwinProcess) : Type 0 where
+  pub state : ℕ → DarwinProcess
+  pub label : ℕ → DarwinLabel
+  pub starts : state 0 ≡ start
+  pub step : (time : ℕ) → DarwinStep (state time) (label time) (state (suc time))
+
+abbrev pub is_tid_adv : ThreadId → DarwinLabel → Bool
+is_tid_adv tid (advancing t) = eqb t tid
+is_tid_adv _ _ = false
+
+abbrev pub is_tid_flush : ThreadId → DarwinLabel → Bool
+is_tid_flush tid (flushing t) = eqb t tid
+is_tid_flush _ _ = false
+
+abbrev pub is_task_stuck : DarwinTask → Bool
+is_task_stuck absent = true
+is_task_stuck (blocked_ulock _ _ false _) = true
+is_task_stuck _ = false
+
+abbrev pub may_stay_darwin : HangingCalls → DarwinTask → Bool
+may_stay_darwin may_hang (awaiting_posix _ pending _ _) =
+    may_hang pending.request.name pending.request.arguments
+may_stay_darwin _ task = is_task_stuck task
+
+-- A runnable thread must have a non-faulting step of its own. An external
+-- kill or progress by a different thread cannot discharge this obligation.
+abbrev pub CanAdvance : DarwinProcess → ThreadId → Type 0
+CanAdvance p tid =
+    (next : DarwinProcess) × DarwinStep p (advancing tid) next × (next.ended ≡ some crashed → ⊥)
+
+abbrev pub DefinedAt : DarwinProcess → Type 0
+DefinedAt p =
+    p.ended ≡ none
+    → (tid : ThreadId) → is_task_stuck (p.tasks tid) ≡ false
+    → is_empty_pending (p.mem.pending_stores tid) ≡ true
+    → CanAdvance p tid
+
+abbrev pub Defined : DarwinProcess → Type 0
+Defined start = (now : DarwinProcess) → Reachable start now → DefinedAt now
+
+-- The oldest store can propagate even when later stores overlap it.
+pub flush_first :
+    (p : DarwinProcess) (tid : ThreadId) (first : PendingStore) (rest : List PendingStore)
+    → p.ended ≡ none
+    → p.mem.pending_stores tid ≡ first ∷ rest
+    → (next : DarwinProcess) × DarwinStep p (flushing tid) next
+      × (next.mem.pending_stores tid ≡ rest)
+flush_first p tid first rest live pending =
+    let found : std.Option.IsSome (flush_unordered p.mem tid 0) = rw pending tt in
+    let moved = sym (std.Option.some-get {o = flush_unordered p.mem tid 0} found) in
+    (_, flush_store tid 0 _ live moved, grind_qf only (pending, moved))
+
+-- Barriers and release stores can wait for earlier stores. When the buffer
+-- isn't empty its oldest store can always propagate, regardless of overlap.
+pub progress : {p : DarwinProcess}
+    → DefinedAt p
+    → p.ended ≡ none
+    → (tid : ThreadId) → is_task_stuck (p.tasks tid) ≡ false
+    → CanAdvance p tid ⊎ ((next : DarwinProcess) × DarwinStep p (flushing tid) next)
+progress {p} defined live tid active = go (p.mem.pending_stores tid) refl
+  where
+    go : (stores : List PendingStore)
+        → p.mem.pending_stores tid ≡ stores
+        → CanAdvance p tid ⊎ ((next : DarwinProcess) × DarwinStep p (flushing tid) next)
+    go [] empty = std.Logic.inl (defined live tid active (rw empty))
+    go (first ∷ rest) pending =
+        let (next, flush, _) = flush_first p tid first rest live pending in
+        std.Logic.inr (next, flush)
+
+pub record DarwinFairRun (may_hang : HangingCalls) {start : DarwinProcess} (run : DarwinRun start)
+    : Type 0 where
+  pub to_threads : (tid : ThreadId) (now : ℕ)
+      → (later : ℕ) × (now ≤ later)
+        × (is_some (run.state later).ended
+              || is_tid_adv tid (run.label later)
+              || may_stay_darwin may_hang ((run.state later).tasks tid)
+            ≡ true)
+  pub to_stores : (tid : ThreadId) (now : ℕ)
+      → (later : ℕ) × (now ≤ later)
+        × (is_some (run.state later).ended
+              || is_tid_flush tid (run.label later)
+              || is_empty_pending ((run.state later).mem.pending_stores tid)
+            ≡ true)
+
+abbrev pub IsNeverKilled : (ℕ → DarwinProcess) → Type 0
+IsNeverKilled state = (time : ℕ) → (state time).was_killed ≡ false
+
+abbrev pub all_tasks_stuck : (ℕ → DarwinTask) → (count : ℕ) → Bool
+all_tasks_stuck _ zero = true
+all_tasks_stuck tasks (suc n) = is_task_stuck (tasks n) && all_tasks_stuck tasks n
+
+abbrev pub snapshot : DarwinProcess → Snapshot
+snapshot p = record {
+  status = elim p.ended [
+    | some st ↦ cond p.was_killed running st
+    | none ↦ cond (all_tasks_stuck p.tasks p.task_count) deadlocked running
+  ];
+  trace = calls_in p.trace;
+  ledger = p.ledger;
+}
+
+-- ## W^X preservation theorem across all reachable states
+
+abbrev pub HasWxFreePerms : DarwinProcess → Type 0
+HasWxFreePerms p = (addr : ℕ) → is_wx_prot (p.perms addr) ≡ false
+
+wx_bool_split : (test : Bool) (pr : PageProt)
+    → (test ≡ true → is_wx_prot pr ≡ false)
+    → (test ≡ false → is_wx_prot pr ≡ false)
+    → is_wx_prot pr ≡ false
+wx_bool_split true _ ht _ = ht refl
+wx_bool_split false _ _ hf = hf refl
+
+step_preserves_wx : {a b : DarwinProcess} {lbl : DarwinLabel}
+    → DarwinStep a lbl b
+    → HasWxFreePerms a
+    → HasWxFreePerms b
+step_preserves_wx
+      (call_mmap _ before _ _ next_perms _ _ _ _ _
+        (MmapOutcome.mmap_ok base aligned_len _ _ _ _ _ valid_prot _ _ _ _ _ in_p out_p _))
+      wx =
+    λ addr.
+      wx_bool_split (in_range (range base aligned_len) addr) (next_perms addr)
+        (λ eq. subst (λ pr. is_wx_prot pr ≡ false) (sym (in_p addr eq)) (grind_qf only valid_prot))
+        λ eq. subst (λ pr. is_wx_prot pr ≡ false) (sym (out_p addr eq)) (wx addr)
+step_preserves_wx (call_mmap _ _ _ _ _ _ _ _ _ _ (MmapOutcome.mmap_refused _ _ _ keep _)) wx =
+    λ addr. subst (λ fn. is_wx_prot (fn addr) ≡ false) (sym keep) (wx addr)
+step_preserves_wx (call_mmap _ _ _ _ _ _ _ _ _ _ (MmapOutcome.mmap_invalid_wx _ _ _ _ keep _)) wx =
+    λ addr. subst (λ fn. is_wx_prot (fn addr) ≡ false) (sym keep) (wx addr)
+step_preserves_wx (call_munmap _ before _ _ next_perms _ _ _ _ eff) wx = λ addr.
+    wx_bool_split (in_range (range (before.x 0) (align_up_16k (before.x 1))) addr) (next_perms addr)
+      (λ eq. subst (λ pr. is_wx_prot pr ≡ false) (sym (eff.unmapped addr eq)) refl)
+      λ eq. subst (λ pr. is_wx_prot pr ≡ false) (sym (eff.kept_perms addr eq)) (wx addr)
+step_preserves_wx
+      (call_mprotect _ before _ _ next_perms _ _ _ _
+        (MprotectOutcome.mprotect_ok _ _ valid_prot _ _ _ in_p out_p))
+      wx =
+    λ addr.
+      wx_bool_split (in_range (range (before.x 0) (align_up_16k (before.x 1))) addr)
+        (next_perms addr)
+        (λ eq. subst (λ pr. is_wx_prot pr ≡ false) (sym (in_p addr eq)) (grind_qf only valid_prot))
+        λ eq. subst (λ pr. is_wx_prot pr ≡ false) (sym (out_p addr eq)) (wx addr)
+step_preserves_wx
+      (call_mprotect _ _ _ _ _ _ _ _ _ (MprotectOutcome.mprotect_wx_denied _ _ _ _ keep)) wx =
+    λ addr. subst (λ fn. is_wx_prot (fn addr) ≡ false) (sym keep) (wx addr)
+step_preserves_wx (call_pthread_create_ok _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _) wx =
+    λ addr. grind_qf only (wx addr)
+step_preserves_wx (exec_user _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (flush_store _ _ _ _ _) wx = wx
+step_preserves_wx (trap_panic _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (trap_overflow _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (trap_fault _ _ _ _ _) wx = wx
+step_preserves_wx (call_error _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_tlv _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_pthread_create_refused _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_pthread_detach _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_pthread_query _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_pthread_exit _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_sched_yield _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_ulock_wait_mismatch _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_ulock_wait_sleep _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (wake_ulock_woken _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_ulock_wake _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_posix_request _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_posix_reply _ _ _ _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_exit _ _ _ _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (call_abort _ _ _ _ _ _ _) wx = wx
+step_preserves_wx (external_kill _) wx = wx
+step_preserves_wx (ended_stays _ _) wx = wx
+
+pub init_process_preserves_wx :
+    (f : MachOFile) (launch : DarwinLaunch) → HasWxFreePerms (init_process f launch)
+init_process_preserves_wx f launch addr =
+    grind_qf only (dyld_load_preserves_wx (init_process f launch).loaded addr)
+
+pub darwin_process_preserves_wx :
+    {start now : DarwinProcess} → Reachable start now → HasWxFreePerms start → HasWxFreePerms now
+darwin_process_preserves_wx stays wx = wx
+darwin_process_preserves_wx (step_then st rest) wx =
+    darwin_process_preserves_wx rest (step_preserves_wx st wx)
+
+-- Only `external_kill` sets `was_killed = true`, and it simultaneously sets `ended = some _`.
+step_keeps_unkilled : {a b : DarwinProcess} {lbl : DarwinLabel}
+    → DarwinStep a lbl b
+    → (a.ended ≡ none → a.was_killed ≡ false)
+    → b.ended ≡ none
+    → b.was_killed ≡ false
+step_keeps_unkilled (exec_user _ _ _ _ _ _ e _ _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (flush_store _ _ _ e _) ih _ = ih e
+step_keeps_unkilled (trap_panic _ _ _ _ _ _ _ _ _) _ never = absurd (cc only never)
+step_keeps_unkilled (trap_overflow _ _ _ _ _ _ _ _ _) _ never = absurd (cc only never)
+step_keeps_unkilled (trap_fault _ _ _ _ _) _ never = absurd (cc only never)
+step_keeps_unkilled (call_error _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_tlv _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_mmap _ _ _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_munmap _ _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_mprotect _ _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_pthread_create_ok _ _ _ _ _ _ _ _ _ e _ _ _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_pthread_create_refused _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_pthread_detach _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_pthread_query _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_pthread_exit _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_sched_yield _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_ulock_wait_mismatch _ _ _ _ _ _ _ e _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_ulock_wait_sleep _ _ _ _ _ e _ _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (wake_ulock_woken _ _ _ _ _ _ _ e _ _) ih _ = ih e
+step_keeps_unkilled (call_ulock_wake _ _ _ _ _ e _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_posix_request _ _ _ _ _ _ e _ _ _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_posix_reply _ _ _ _ _ _ _ _ e _ _ _ _) ih _ = ih e
+step_keeps_unkilled (call_exit _ _ _ _ e _ _ _ _ _) _ never = absurd (cc only never)
+step_keeps_unkilled (call_abort _ _ e _ _ _ _) _ never = absurd (cc only never)
+step_keeps_unkilled (external_kill _) _ never = absurd (cc only never)
+step_keeps_unkilled (ended_stays _ e) _ never = absurd (cc only (sym e ∙ never))
+
+pub reachable_unkilled_when_alive : {start now : DarwinProcess}
+    → Reachable start now
+    → (start.ended ≡ none → start.was_killed ≡ false)
+    → now.ended ≡ none
+    → now.was_killed ≡ false
+reachable_unkilled_when_alive stays init = init
+reachable_unkilled_when_alive (step_then step rest) init =
+    reachable_unkilled_when_alive rest (step_keeps_unkilled step init)
+
+pub run_unkilled_when_alive : {start : DarwinProcess} (run : DarwinRun start)
+    → start.was_killed ≡ false
+    → (time : ℕ) → (run.state time).ended ≡ none
+    → (run.state time).was_killed ≡ false
+run_unkilled_when_alive run init_u zero _ = ap (λ p. p.was_killed) run.starts ∙ init_u
+run_unkilled_when_alive run init_u (suc time) alive =
+    step_keeps_unkilled (run.step time) (run_unkilled_when_alive run init_u time) alive

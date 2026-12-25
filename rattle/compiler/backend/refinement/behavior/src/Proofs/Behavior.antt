@@ -3,7 +3,7 @@
 
 -- What an allowed behavior inherits from its MIR.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
 from RattleBehavior.Behavior use
     Behavior, Explanation, HangingCalls, Shows, Source, StartsIn, Status, crashed, deadlocked,
     has_aborted, has_exited, has_returned, is_deadlocked, is_running, running
@@ -24,6 +24,22 @@ mod _ {program : Program} where
   pub last_step : {a b c : State} → Steps program a b → Step program b c → Steps program a c
   last_step (no_steps _) last = first_step last (no_steps _)
   last_step (first_step first rest) last = first_step first (last_step rest last)
+
+  -- Count only scheduled MIR steps. Pauses and spurious wakes do not
+  -- establish that a program has made progress.
+  abbrev pub scheduled : {a b : State} → Step program a b → ℕ
+  scheduled (schedules _ _ _ _ _ _ _) = 1
+  scheduled _ = 0
+
+  abbrev pub schedule_count : {a b : State} → Steps program a b → ℕ
+  schedule_count (no_steps _) = 0
+  schedule_count (first_step step more) = scheduled step + schedule_count more
+
+  pub count_last : {a b c : State} (past : Steps program a b) (step : Step program b c)
+      → schedule_count (last_step past step) ≡ schedule_count past + scheduled step
+  unfolding last_step
+  count_last (no_steps _) step = omega only
+  count_last (first_step first rest) step = omega only (count_last rest step)
 
 abbrev pub IsRunning : State → Type 0
 IsRunning (running _ _) = Unit

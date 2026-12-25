@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![targets("aarch64-macos", "aarch64-ios")]
+
+#[lang = "copy"]
+pub trait Copy {}
+
+#[derive(Copy)]
+pub enum Option<T> {
+    None,
+    Some(T),
+}
+
+#[derive(Copy)]
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+#[lang = "prelude"]
+pub mod prelude {
+    pub use crate::Copy;
+    pub use crate::Option::{self, None, Some};
+    pub use crate::Result::{self, Err, Ok};
+}
+
+pub mod mem {
+    #[intrinsic = "size_of"]
+    pub const fn size_of<T>() -> usize;
+
+    #[intrinsic = "align_of"]
+    pub const fn align_of<T>() -> usize;
+}
+
+pub mod hint {
+    #[intrinsic = "black_box"]
+    pub fn black_box<T>(value: T) -> T;
+
+    #[intrinsic = "select"]
+    pub fn select_unpredictable<T>(condition: bool, true_val: T, false_val: T) -> T;
+}
+
+pub mod ptr {
+    #[lang = "non_null"]
+    pub struct NonNull<T>;
+
+    impl<T> crate::Copy for NonNull<T> {}
+}
+
+pub mod operations {
+    use crate::ptr::NonNull;
+
+    /// The argument start, environment start and end, first for the strings
+    /// and then for the pointer vectors. All three arrays are read-only.
+    #[intrinsic = "inputs"]
+    pub unsafe fn inputs() -> NonNull<[NonNull<u8>; 6]>;
+}
+
+pub mod intrinsics {
+    /// The two types must represent the same MIR value. Converting to
+    /// NonNull also requires a non-null pointer.
+    #[intrinsic = "retype"]
+    pub unsafe fn retype<From, To>(value: From) -> To;
+
+    #[intrinsic = "addr"]
+    pub fn addr<T>(pointer: *const T) -> usize;
+
+    #[intrinsic = "wrapping_add"]
+    pub const fn wrapping_add<T>(a: T, b: T) -> T;
+
+    #[intrinsic = "wrapping_sub"]
+    pub const fn wrapping_sub<T>(a: T, b: T) -> T;
+
+    #[intrinsic = "wrapping_mul"]
+    pub const fn wrapping_mul<T>(a: T, b: T) -> T;
+
+    #[intrinsic = "wrapping_shl"]
+    pub const fn wrapping_shl<T>(a: T, b: u32) -> T;
+
+    #[intrinsic = "wrapping_shr"]
+    pub const fn wrapping_shr<T>(a: T, b: u32) -> T;
+
+    #[intrinsic = "wrapping_abs"]
+    pub const fn wrapping_abs<T>(a: T) -> T;
+
+    #[intrinsic = "abs"]
+    pub const fn abs<T>(a: T) -> T;
+
+    #[intrinsic = "min"]
+    pub const fn min<T>(a: T, b: T) -> T;
+
+    #[intrinsic = "max"]
+    pub const fn max<T>(a: T, b: T) -> T;
+
+    #[intrinsic = "rotate_left"]
+    pub const fn rotate_left<T>(a: T, b: u32) -> T;
+
+    #[intrinsic = "rotate_right"]
+    pub const fn rotate_right<T>(a: T, b: u32) -> T;
+
+    #[intrinsic = "truncating_cast"]
+    pub const fn truncating_cast<From, To>(a: From) -> To;
+}
+
+pub mod darwin {
+    #[system_call = "getpid"]
+    pub unsafe fn getpid() -> isize;
+
+    #[system_call = "write"]
+    pub unsafe fn write(fd: i32, buffer: *const u8, count: usize) -> isize;
+
+    #[system_call = "close"]
+    pub unsafe fn close(fd: i32) -> isize;
+}

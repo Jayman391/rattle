@@ -1,0 +1,508 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Thin arm64 executables and single-section objects, as in mach-o/{loader,nlist}.h.
+-- The loaded code is assumed to match the checked file bytes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.String use String
+from RattleApple.Dyld use exported
+from RattleLanguage.Bytes use Range, byte_number, digits, end_of, is_inside, range
+from RattleLanguage.Options use all, is_some, only_if, repeat, traverse, ◌>>=◌
+from RattleLanguage.Value use no_provenance
+from RattleReference.Prelude.Actions use if◌then◌else◌
+from RattleReference.Prelude.Lists use
+    count_from, filter_map, flat_map, numbered, reverse, same_list, text as bytes_of
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+pub data Destination : Type 0 where
+  mac device simulator : Destination
+
+abbrev platform : Destination → ℕ
+platform mac = 1
+platform device = 2
+platform simulator = 7
+
+-- Rows of 64 little-endian words keep both indexing and proof terms shallow.
+abbrev pub File : Type 0
+File = List (List ℕ)
+
+abbrev word : File → (offset : ℕ) → Option ℕ
+word file offset = do row ← get_elem? file (offset / 256); get_elem? row (offset / 4 % 64)
+
+abbrev wide : File → (offset : ℕ) → Option ℕ
+wide file offset = do
+  low ← word file offset
+  high ← word file (offset + 4)
+  some (low + 2 ^ 32 * high)
+
+abbrev pub byte_at : File → (offset : ℕ) → Option ℕ
+byte_at file offset = do
+  value ← word file offset
+  byte_number (digits value no_provenance (offset % 4))
+
+abbrev build_version : File → Destination → (offset size : ℕ) → Bool → Option Bool
+build_version file destination offset size seen = do
+  _ ← only_if (not seen && leb 24 size) tt
+  target ← word file (offset + 8)
+  tools ← word file (offset + 20)
+  only_if (eqb target (platform destination) && eqb size (24 + 8 * tools)) true
+
+abbrev matches : (read : ℕ → Option ℕ) (stride offset : ℕ) → List ℕ → Bool
+matches read stride offset expected =
+    elim (traverse (λ i. read (offset + stride * i)) (count_from 0 (length expected))) [
+      | some actual ↦ same_list eqb actual expected
+      | none ↦ false
+    ]
+
+abbrev named : File → (at : ℕ) → String → Bool
+named file at name =
+    let bytes = bytes_of name in matches (byte_at file) 1 at (bytes ++ repeat (16 - length bytes) 0)
+
+abbrev in_text : File → (section : ℕ) → String → Bool
+in_text file section name = named file section name && named file (section + 16) "__TEXT"
+
+abbrev mapped_section : File → (section vmaddr : ℕ) → Range → (alignment : ℕ) → Option Range
+mapped_section file section vmaddr segment minimum = do
+  address ← wide file (section + 32)
+  size ← wide file (section + 40)
+  offset ← word file (section + 48)
+  alignment ← word file (section + 52)
+  relocations ← word file (section + 60)
+  _ ← only_if (leb minimum alignment && ltb alignment 32 && eqb (address % 2 ^ alignment) 0) tt
+  _ ← only_if (eqb (offset % 2 ^ minimum) 0 && eqb (size % 2 ^ minimum) 0 && eqb relocations 0) tt
+  _ ←
+      only_if
+        (is_inside (range offset size) segment && eqb address (vmaddr + offset - segment.start)) tt
+  some (range offset size)
+
+abbrev code_section : File → (section vmaddr filesize kind : ℕ) → Option Range
+code_section file section vmaddr filesize kind = do
+  code ← mapped_section file section vmaddr (range 0 filesize) 2
+  flags ← word file (section + 64)
+  only_if (eqb flags (0x80000000 + kind) || eqb flags (0x80000400 + kind)) code
+
+pub record Commands : Type 0 where
+  pub segment : Option ℕ  -- __TEXT in an executable, the only segment in an object
+  pub symbols : Option ℕ
+  pub dynamic : Option ℕ
+  pub libraries : List ℕ
+  pub data_segments : List ℕ
+  pub text : Option Range
+  pub linkedit : Option Range
+  pub entry : Option ℕ
+  pub exports : Option Range
+  pub starts : Option Range
+  pub version : Bool
+  pub file_end : ℕ
+  pub vm_end : ℕ
+
+abbrev empty : Commands
+empty = record {
+  segment = none;
+  symbols = none;
+  dynamic = none;
+  libraries = [];
+  data_segments = [];
+  text = none;
+  linkedit = none;
+  entry = none;
+  exports = none;
+  starts = none;
+  version = false;
+  file_end = 0;
+  vm_end = 0;
+}
+
+-- Accept ordered, nonoverlapping segments. In the SDK linker layout __text
+-- comes first in __TEXT, whose start is both the header and file offset zero.
+abbrev segment : File → (offset size : ℕ) → Commands → Option Commands
+segment file offset size seen = do
+  _ ← only_if (leb 72 size) tt
+  vmaddr ← wide file (offset + 24)
+  vmsize ← wide file (offset + 32)
+  fileoff ← wide file (offset + 40)
+  filesize ← wide file (offset + 48)
+  maxprot ← word file (offset + 56)
+  initprot ← word file (offset + 60)
+  sections ← word file (offset + 64)
+  flags ← word file (offset + 68)
+  _ ← only_if (eqb size (72 + 80 * sections) && leb filesize vmsize) tt
+  _ ← only_if (leb seen.vm_end vmaddr && leb (vmaddr + vmsize) (2 ^ 64)) tt
+  _ ←
+      only_if
+        (eqb filesize 0
+          || leb seen.file_end fileoff && is_some (word file (fileoff + filesize - 1)))
+        tt
+  let next = record seen {
+    file_end = cond (eqb filesize 0) seen.file_end (fileoff + filesize);
+    vm_end = vmaddr + vmsize;
+  }
+  let is = named file (offset + 8)
+  if is "__TEXT"
+      then do
+        _ ← only_if (not (is_some seen.text) && eqb fileoff 0 && eqb flags 0 && ltb 0 sections) tt
+        _ ← only_if (eqb maxprot 5 && eqb initprot 5) tt
+        _ ← only_if (in_text file (offset + 72) "__text") tt
+        code ← code_section file (offset + 72) vmaddr filesize 0
+        some (record next { text = some code; segment = some offset })
+      else if is "__LINKEDIT"
+      then do
+        _ ← only_if (not (is_some seen.linkedit) && eqb flags 0 && eqb sections 0) tt
+        only_if (eqb maxprot 1 && eqb initprot 1)
+            (record next { linkedit = some (range fileoff filesize) })
+      else do
+        _ ← only_if (eqb (initprot / 4 % 2) 0) tt
+        if is "__DATA" || is "__DATA_CONST"
+            then some (record next { data_segments = offset ∷ seen.data_segments })
+            else some next
+
+abbrev read_command : File → Destination → (offset size kind : ℕ) → Commands → Option Commands
+read_command file destination offset size kind seen =
+    if eqb kind 0x19 then segment file offset size seen
+    else if eqb kind 2
+    then only_if (eqb size 24 && not (is_some seen.symbols)) (record seen { symbols = some offset })
+    else if eqb kind 0xb
+    then only_if (eqb size 80 && not (is_some seen.dynamic)) (record seen { dynamic = some offset })
+    -- Every dependency counts towards the one-based library ordinal in n_desc.
+    else if eqb kind 0xc
+        || eqb kind 0x80000018
+        || eqb kind 0x8000001f
+        || eqb kind 0x20
+        || eqb kind 0x80000023
+    then only_if (leb 24 size) (record seen { libraries = offset ∷ seen.libraries })
+    else if eqb kind 0x80000028
+    then do
+      _ ← only_if (eqb size 24 && not (is_some seen.entry)) tt
+      entry ← wide file (offset + 8)
+      some (record seen { entry = some entry })
+    else if eqb kind 0x32
+    then do
+      valid ← build_version file destination offset size seen.version
+      some (record seen { version = valid })
+    else if eqb kind 0x26
+    then do found ← payload 16 seen.starts; some (record seen { starts = some found })
+    else if eqb kind 0x80000033 || eqb kind 0x80000022 || eqb kind 0x22
+    then do
+      found ← payload (cond (eqb kind 0x80000033) 16 48) seen.exports
+      some (record seen { exports = some found })
+    else if eqb kind 0x2c
+    then do cryptid ← word file (offset + 16); only_if (eqb size 24 && eqb cryptid 0) seen
+    else if eqb kind 0x29
+    then do bytes ← word file (offset + 12); only_if (eqb size 16 && eqb bytes 0) seen
+    else only_if (not (eqb kind 4 || eqb kind 5 || eqb kind 0x21 || eqb kind 0x37 || eqb kind 0x38))
+        seen
+  where
+    -- The last two fields of LC_DYLD_INFO[_ONLY] describe the same export
+    -- trie that LC_DYLD_EXPORTS_TRIE names in newer executables.
+    payload : ℕ → Option Range → Option Range
+    payload expected old = do
+      _ ← only_if (eqb size expected && not (is_some old)) tt
+      start ← word file (offset + size - 8)
+      count ← word file (offset + size - 4)
+      some (range start count)
+
+mod _ {A : Type 0} (file : File) (read : (offset size kind : ℕ) → A → Option A) where
+  abbrev scan : (count offset limit : ℕ) → A → Option A
+  scan zero offset limit seen = only_if (eqb offset limit) seen
+  scan (suc count) offset limit seen = do
+    kind ← word file offset
+    size ← word file (offset + 4)
+    _ ← only_if (leb 8 size && eqb (size % 8) 0 && leb (offset + size) limit) tt
+    next ← read offset size kind seen
+    scan count (offset + size) limit next
+
+  abbrev commands : (filetype : ℕ) → A → Option (ℕ × A)
+  commands filetype initial = do
+    magic ← word file 0
+    cpu ← word file 4
+    subtype ← word file 8
+    kind ← word file 12
+    _ ← only_if (eqb magic 0xfeedfacf && eqb cpu 0x100000c && eqb subtype 0 && eqb kind filetype) tt
+    count ← word file 16
+    size ← word file 20
+    _ ← only_if (is_some (word file (32 + size - 1))) tt
+    seen ← scan count 32 (32 + size) initial
+    some (32 + size, seen)
+
+abbrev executable : Destination → File → Option Commands
+executable destination file = do
+  found ← commands file (read_command file destination) 2 empty
+  let seen = found.1
+  text ← seen.text
+  entry ← seen.entry
+  _ ← only_if (seen.version && leb found.0 text.start && eqb (entry % 4) 0) tt
+  only_if (is_inside (range entry 4) text) seen
+
+abbrev pub entry_offset : Destination → File → (size : ℕ) → Option ℕ
+entry_offset destination file size = do
+  seen ← executable destination file
+  text ← seen.text
+  entry ← seen.entry
+  only_if (ltb 0 size && eqb (size % 4) 0 && is_inside (range entry size) text) entry
+
+-- MH_OBJECT has one unnamed segment and no dependency commands.
+abbrev object_command : File → Destination → (offset size kind : ℕ) → Commands → Option Commands
+object_command file destination offset size kind seen =
+    if eqb kind 0x19
+    then only_if (eqb size 152 && not (is_some seen.segment))
+        (record seen { segment = some offset })
+    else if eqb kind 2 || eqb kind 0xb || eqb kind 0x32
+    then read_command file destination offset size kind seen
+    else none
+
+record Symbols : Type 0 where
+  entries : ℕ
+  count : ℕ
+  strings : Range
+
+abbrev symbol_table : File → (symbols after_text : ℕ) → Option Symbols
+symbol_table file symbols after_text = do
+  entries ← word file (symbols + 8)
+  count ← word file (symbols + 12)
+  strings ← word file (symbols + 16)
+  size ← word file (symbols + 20)
+  _ ← only_if (leb after_text entries && eqb (entries % 8) 0 && ltb 0 count) tt
+  _ ← only_if (leb (entries + count * 16) strings && ltb 0 size) tt
+  last ← byte_at file (strings + size - 1)
+  only_if (eqb last 0) (record { entries = entries; count = count; strings = range strings size })
+
+abbrev symbol_name : File → Range → List ℕ → Option (ℕ → Bool)
+symbol_name file strings name = do
+  _ ← only_if (ltb 0 (length name) && all (ltb 0) name) tt
+  let wanted = 95 ∷ (name ++ [ 0 ])
+  some λ at.
+      leb (at + length wanted) strings.size && matches (byte_at file) 1 (strings.start + at) wanted
+
+abbrev unique : {A : Type 0} → List A → (A → Option Bool) → Option A
+unique candidates test = do
+  found ← traverse (λ it. do keep ← test it; some (only_if keep it)) candidates
+  elim (filter_map (λ it. it) found) [ [ it ] ↦ some it | _ ↦ none ]
+
+-- LC_DYSYMTAB must partition the table into locals followed by 1..N external
+-- definitions, with no undefined symbols, indirect entries or relocations.
+-- Each external definition must lie in __TEXT,__text and not overlap `name`.
+abbrev symbol : File → (symbols dynamic after_text address size bytes : ℕ) → List ℕ → Option ℕ
+symbol file symbols dynamic after_text address size bytes name = do
+  table ← symbol_table file symbols after_text
+  locals ← word file (dynamic + 12)
+  definitions ← word file (dynamic + 20)
+  _ ← only_if (ltb 0 definitions && eqb (locals + definitions) table.count) tt
+  let partition = [ 0, locals, locals, definitions, table.count ] ++ repeat 13 0
+  _ ← only_if (matches (word file) 4 (dynamic + 8) partition) tt
+  _ ← only_if (ltb 0 bytes && eqb (bytes % 4) 0) tt
+  named ← symbol_name file table.strings name
+  _ ←
+      traverse
+        (λ i. do
+          let local = table.entries + 16 * i
+          at ← word file local
+          kind ← word file (local + 4)
+          start ← wide file (local + 8)
+          _ ← only_if (ltb at table.strings.size && not (named at)) tt
+          only_if (eqb kind 0x10e && leb address start && leb start (address + size)) tt)
+        (count_from 0 locals)
+  let ext_indices = count_from locals definitions
+  hit ← unique ext_indices λ i. do
+    at ← word file (table.entries + 16 * i)
+    only_if (ltb 0 at && ltb at table.strings.size) (named at)
+  let exported = table.entries + 16 * hit
+  info ← word file (exported + 4)
+  value ← wide file (exported + 8)
+  -- N_SECT | N_EXT, section 1, no descriptor flags. Names carry a leading underscore.
+  _ ← only_if (eqb info 0x10f) tt
+  _ ← only_if (leb address value && leb (value + bytes) (address + size) && eqb (value % 4) 0) tt
+  _ ←
+      traverse
+        (λ j. do
+          let other = table.entries + 16 * j
+          other_info ← word file (other + 4)
+          other_val ← wide file (other + 8)
+          _ ←
+              only_if
+                (eqb other_info 0x10f
+                  && leb address other_val
+                  && ltb other_val (address + size)
+                  && eqb (other_val % 4) 0)
+                tt
+          only_if (eqb j hit || leb (other_val + 4) value || leb (value + bytes) other_val) tt)
+        ext_indices
+  some value
+
+-- Only an ordinary LC_LOAD_DYLIB can provide the binding. The other kinds
+-- of dependency still occupy their slots, in load-command order.
+abbrev system_ordinal : File → List ℕ → Option ℕ
+system_ordinal file libraries = do
+  let path = bytes_of "/usr/lib/libSystem.B.dylib" ++ [ 0 ]
+  (index, offset) ← unique (numbered (reverse libraries)) λ it. do
+    size ← word file (it.1 + 4)
+    start ← word file (it.1 + 8)
+    _ ← only_if (leb 24 start && ltb start size) tt
+    some (leb (start + length path) size && matches (byte_at file) 1 (it.1 + start) path)
+  kind ← word file offset
+  start ← word file (offset + 8)
+  marker ← word file (offset + 12)
+  -- The newer dylib_use_command can request weak linking in a flags field.
+  _ ←
+      if eqb marker 0x1a741800
+      then do flags ← word file (offset + 24); only_if (eqb start 28 && eqb flags 0) tt
+      else only_if (eqb start 24) tt
+  only_if (eqb kind 0xc && leb (index + 1) 0xfd) (index + 1)
+
+abbrev undefined_symbol : File → Symbols → (dynamic ordinal : ℕ) → List ℕ → Option ℕ
+undefined_symbol file table dynamic ordinal name = do
+  locals ← word file (dynamic + 12)
+  definitions ← word file (dynamic + 20)
+  let first = locals + definitions
+  let count = table.count - first
+  _ ←
+      only_if (matches (word file) 4 (dynamic + 8) [ 0, locals, locals, definitions, first, count ])
+        tt
+  named ← symbol_name file table.strings name
+  index ← unique (count_from first count) λ i. do
+    at ← word file (table.entries + 16 * i)
+    only_if (ltb 0 at && ltb at table.strings.size) (named at)
+  let entry = table.entries + 16 * index
+  info ← word file (entry + 4)
+  value ← wide file (entry + 8)
+  -- N_UNDF | N_EXT, NO_SECT, lazy or non-lazy, no weak or private flags.
+  let strong = 1 + ordinal * 2 ^ 24
+  only_if (eqb value 0 && (eqb info strong || eqb info (strong + 0x10000))) index
+
+-- reserved1 supplies the first indirect symbol index. Addresses are relative
+-- to the image header, even if segment file and VM offsets differ.
+abbrev slots : File → (section entries stride : ℕ) → Range → Option (List (ℕ × ℕ))
+slots file section entries stride area = do
+  base ← word file (section + 68)
+  let count = area.size / stride
+  _ ← only_if (eqb (area.size % stride) 0 && leb (base + count) entries) tt
+  some (map (λ i. (base + i, area.start + i * stride)) (count_from 0 count))
+
+abbrev pointers : File → (image entries segment : ℕ) → Option (List (ℕ × ℕ))
+pointers file image entries segment = do
+  let constant = named file (segment + 8) "__DATA_CONST"
+  let section_name = cond constant "__got" "__la_symbol_ptr"
+  let kind = cond constant 6 7
+  vmaddr ← wide file (segment + 24)
+  fileoff ← wide file (segment + 40)
+  filesize ← wide file (segment + 48)
+  sections ← word file (segment + 64)
+  let segment_name = cond constant "__DATA_CONST" "__DATA"
+  groups ←
+      traverse
+        (λ i. do
+          let section = segment + 72 + 80 * i
+          flags ← word file (section + 64)
+          if named file section section_name || eqb (flags % 256) kind
+              then do
+                _ ←
+                    only_if
+                      (named file section section_name && named file (section + 16) segment_name) tt
+                _ ← only_if (eqb flags kind && matches (word file) 4 (section + 72) [ 0, 0 ]) tt
+                -- SG_READ_ONLY makes __DATA_CONST read-only after dyld's fixups.
+                _ ←
+                    only_if
+                      (matches (word file) 4 (segment + 56) [ 3, 3, sections, cond constant 16 0 ])
+                      tt
+                _ ← only_if (leb image vmaddr) tt
+                area ← mapped_section file section vmaddr (range fileoff filesize) 3
+                slots file section entries 8
+                    (range (vmaddr - image + (area.start - fileoff)) area.size)
+              else some [])
+        (count_from 0 sections)
+  some (flat_map (λ group. group) groups)
+
+-- dyld is trusted to bind the selected pointer, without interposition.
+abbrev pub imported_stub : Destination → File → (name : List ℕ) → Option (ℕ × ℕ)
+imported_stub destination file name = do
+  seen ← executable destination file
+  flags ← word file 24
+  _ ← only_if (eqb (flags / 0x80 % 4) 1) tt  -- MH_TWOLEVEL without MH_FORCE_FLAT
+  text ← seen.text
+  linkedit ← seen.linkedit
+  segment ← seen.segment
+  symbols ← seen.symbols
+  dynamic ← seen.dynamic
+  vmaddr ← wide file (segment + 24)
+  filesize ← wide file (segment + 48)
+  sections ← word file (segment + 64)
+  -- __TEXT,__stubs uses S_SYMBOL_STUBS. reserved1 indexes indirect symbols
+  -- and reserved2 gives the size of an arm64 stub.
+  let header = λ (i : ℕ). segment + 72 + 80 * i
+  number ← unique (count_from 0 sections) λ i. do
+    attributes ← word file (header i + 64)
+    some (eqb (attributes % 256) 8 || in_text file (header i) "__stubs")
+  let section = header number
+  _ ← only_if (in_text file section "__stubs") tt
+  stubs ← code_section file section vmaddr filesize 8
+  _ ← only_if (leb (end_of text) stubs.start) tt
+  _ ← only_if (matches (word file) 4 (section + 72) [ 12, 0 ]) tt
+  table ← symbol_table file symbols linkedit.start
+  indirect ← word file (dynamic + 56)
+  entries ← word file (dynamic + 60)
+  _ ← only_if (leb (table.entries + table.count * 16) indirect && eqb (indirect % 4) 0) tt
+  _ ← only_if (leb (indirect + entries * 4) table.strings.start) tt
+  _ ← only_if (is_inside table.strings linkedit) tt
+  ordinal ← system_ordinal file seen.libraries
+  id ← undefined_symbol file table dynamic ordinal name
+  let refers = λ (slot : ℕ × ℕ). do
+    index ← word file (indirect + 4 * slot.0)
+    only_if (ltb index table.count && ltb index 0x40000000) (eqb index id)
+  stub ← unique (← slots file section entries 12 stubs) refers
+  groups ← traverse (pointers file vmaddr entries) seen.data_segments
+  pointer ← unique (flat_map (λ group. group) groups) refers
+  only_if (not (eqb stub.0 pointer.0)) (stub.1, pointer.1)
+
+pub data Artifact : Type 0 where
+  relocatable linked : Artifact
+
+abbrev pub export_offset : Artifact → Destination → (name : List ℕ) → File → (bytes : ℕ) → Option ℕ
+export_offset linked destination name file bytes = do
+  seen ← executable destination file
+  text ← seen.text
+  linkedit ← seen.linkedit
+  trie ← seen.exports
+  starts ← seen.starts
+  _ ← only_if (is_inside trie linkedit && is_inside starts linkedit) tt
+  offset ← exported (byte_at file) trie starts name bytes
+  only_if (is_inside (range offset bytes) text) offset
+export_offset relocatable destination name file bytes = do
+  found ← commands file (object_command file destination) 1 empty
+  segment ← found.1.segment
+  symbols ← found.1.symbols
+  dynamic ← found.1.dynamic
+  let has_words = matches (word file) 4
+  _ ←
+      only_if
+        (found.1.version
+          && has_words (segment + 8) [ 0, 0, 0, 0 ]
+          && has_words (segment + 56) [ 7, 7, 1, 0 ])
+        tt
+  let section = segment + 72
+  -- __TEXT,__text is the entire segment. It is aligned code with no relocations.
+  address ← wide file (section + 32)
+  size ← wide file (section + 40)
+  offset ← word file (section + 48)
+  _ ← only_if (in_text file section "__text") tt
+  _ ← only_if (has_words (section + 52) [ 2, 0, 0, 0x80000000, 0, 0, 0 ]) tt
+  _ ← only_if (leb found.0 offset && eqb (offset % 4) 0 && eqb (size % 4) 0) tt
+  _ ← only_if (eqb (address % 4) 0 && leb (address + size) (2 ^ 64)) tt
+  base ← wide file (segment + 24)
+  span ← wide file (segment + 32)
+  _ ←
+      only_if (eqb base address && eqb span size && has_words (segment + 40) [ offset, 0, size, 0 ])
+        tt
+  value ← symbol file symbols dynamic (offset + size) address size bytes name
+  some (offset + value - address)
+
+abbrev pub object_info : Destination → File → Option (ℕ × ℕ)
+object_info destination file = do
+  found ← commands file (object_command file destination) 1 empty
+  segment ← found.1.segment
+  dynamic ← found.1.dynamic
+  definitions ← word file (dynamic + 20)
+  size ← wide file (segment + 72 + 40)
+  some (definitions, size)

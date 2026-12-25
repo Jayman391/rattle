@@ -1,0 +1,1043 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Recover the file-backed text and the zero-fill slots from successful Mach-O jobs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Item use item_id
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Sections use section_of
+from Rattle.link.specs.Lemmas.Bytes use HasAt-left, HasAt-move, HasAt-right, HasAt-self
+from Rattle.link.types use Bss, Data, Rodata, Text, ThreadLocals, section-Section as Section
+from Rattle.object.specs.Code use little_endian
+from Rattle.object.specs.Contents use size_of as contents_size
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    Start, contents-Contents as Kinds, symbol-Runtime as Runtime, symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from RattleArm64.Processor use arm64, code_bytes
+from RattleArm64.Syntax use brk, trap, udf
+from RattleBehavior.Locals use layout_of_local
+from RattleDarwin.Rows use DarwinRow, darwin_rows
+from RattleDarwinInputs.Inputs use input_bounds_id, input_bytes_id, input_pointers_id
+from RattleDarwinProcess.Dyld use prot_rw, slid_range
+from RattleDarwinProcess.MachO use Destination, MachOFile, darwin_page_size
+from RattleDarwinProcess.Process use
+    DarwinLaunch, image_of_process, init_process, is_valid_launch, zero_filled
+from RattleFunction.Function use CallSite
+from RattleFunction.Processor use Image, Processor, function
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use StaticId, int, u8
+from RattleLanguage.Target use apple_arm64
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee
+from RattleLemmas.Lists use flat_map
+from RattleLemmas.Proofs.Quantifiers use
+    All-Contains, All_of_all, Contains-append_right, Contains-cons, Contains-cons_cases,
+    Contains-head
+from RattleLemmas.Proofs.Tests use eqb_self
+from RattleLemmas.Quantifiers use Contains
+from RattleLemmas.Text use codes
+from RattleMini.Chunks use Datum, contents_of
+from RattleMini.Code use Code, bytes_of, is_valid, size_of
+from RattleMini.Control use routine_named
+from RattleMini.Data use descriptor_datum, table_datum
+from RattleMini.Item use
+    Item, descriptor_item, function_item, local_item, routine_item, static_item, table_item
+from RattleMini.Linker use batches_in, is_placed, pack
+from RattleMini.Linker.Directory use Entry, Hints, places
+from RattleMini.Linker.Slots use definition_at, first_named, named
+from RattleMini.Program use is_among
+from RattleMini.Source use Source
+from RattleMini.Symbols use symbol_at
+use RattleMiniArm64.Code as A64
+from RattleMiniArm64.Control use compiled, function_code
+from RattleMiniArm64.Directory use
+    calls_made, end_of_image, in_pages_16k, offset_of, start_of, text_end
+from RattleMiniArm64.Linker use
+    Job, bytes_for, bytes_from_pieces, bytes_from_words, is_whole, items, jobs, jobs_in, linkedit,
+    macho, padding, piece, piece_count, piece_for, pointers
+from RattleMiniArm64.MachO use
+    bound_imports, got_entries, got_page_bytes, header_page, linkedit_layout, macho_file_from
+use RattleMiniArm64.Program
+from RattleMiniArm64.Program use
+    as_contents, code_for, define, is_complete, may_keep, runtime_or_nothing
+from RattleMiniArm64.Runtime use
+    as_def, calls_among, map_pages_code, remap_pages_code, row_code, row_definition,
+    runtime_definitions, spawn_code, start_code, unmap_pages_code, wait_code, wake_code
+from RattleMiniArm64Proof.Host use Host, Linkage, RuntimeLinked, mini_abi
+from RattleMiniArm64Proof.InputBounds use strings
+from RattleMiniArm64Proof.Placed use AtArm64, loaded_code
+from RattleMiniProof.Control.Atomics.Spelling use some_found
+from RattleMiniProof.Data.Loaded use address_in, relocated
+from RattleMiniProof.Data.Statics use local_found
+from RattleMiniProof.Host use HasTables, item_for
+from RattleMiniProof.Link.Claim use bytes_in, file_from
+from RattleMiniProof.Link.Directory use placed_is_listed
+from RattleMiniProof.Link.Entries use all_entries, entries_in
+from RattleMiniProof.Link.Items use HasItems, IsLaid, laid_in, laid_sections, size_in
+from RattleMiniProof.Link.Origins use has_symbol, is_first, origin
+from RattleMiniProof.Link.Pieces use
+    Yields, all_yield, items_are_run, pointers_are_listed, pointers_at, unpacks, yields_both
+from RattleMiniProof.Link.Sections use padded
+from RattleMiniProof.Link.Slots use IsRun, contents_at
+from RattleMiniProof.Machine.Placed use has_size
+from RattleTrees.Tree use pure
+from native.Bool use eqb
+from native.List use get_elem?, get_or, length, length-append, length-replicate, replicate
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+unpacked : (pieces : List (List ℕ)) → bytes_from_pieces pieces ≡ file_from pieces
+unfolding little_endian
+unpacked [] = refl
+unpacked (first ∷ rest) = ap₂ ◌++◌ (words first) (unpacked rest)
+  where
+    words : (xs : List ℕ) → bytes_from_words xs ≡ flat_map bytes_in xs
+    words [] = refl
+    words (n ∷ xs) = ap (λ tail. bytes_in n ++ tail) (words xs)
+
+header_fills_page : (dest : Destination) (hints : Hints)
+    → length
+        (header_page dest hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start)))
+      ≡ darwin_page_size
+unfolding header_page replicate
+header_fills_page _ _ = refl
+
+got_fills_page : (calls : ℕ → Bool) → length (got_page_bytes calls) ≡ darwin_page_size
+got_fills_page calls =
+    let bytes = got_entries 0 (bound_imports calls) in
+    let room : 8 * length (bound_imports calls) ≤ darwin_page_size = omega in
+    let padding = darwin_page_size - length bytes in
+    omega only (room, entries_size 0 (bound_imports calls),
+      length-append bytes (replicate padding 0), length-replicate {A = ℕ} padding 0)
+  where
+    entries_size :
+        (ordinal : ℕ) (used : List Bool) → length (got_entries ordinal used) ≡ 8 * length used
+    entries_size _ [] = refl
+    entries_size n (false ∷ rest) = omega only (entries_size n rest)
+    entries_size n (true ∷ rest) = omega only (entries_size (suc n) rest)
+
+mod _ (hints : Hints) (row : DarwinRow) (offset : ℕ)
+    (placed : places hints (routine_item (routine_named row.name)) ≡ some offset) where
+  abbrev requested : DarwinRow → Bool
+  requested r = calls_made hints (item_id [ codes r.name ])
+
+  abbrev included : List Definition → Type 0
+  included defs =
+      (it : Definition) × (as_def (Symbol.Runtime (routine_named row.name))
+          (row_code hints.sizes row offset)
+        ≡ some it)
+      × Contains defs it
+
+  -- A directory entry for a Darwin call selects the wrapper at that offset.
+  listed_call : (rows : List DarwinRow) (defs : List Definition)
+      → calls_among hints.sizes (places hints) (calls_made hints) rows ≡ some defs
+      → Contains rows row
+      → included defs
+  unfolding calls_among row_definition
+  listed_call [] _ _ (_, never, _) = absurd (omega only never)
+  listed_call (first ∷ rest) defs made member =
+      let (later, emitted, step) =
+        bind_found (calls_among hints.sizes (places hints) (calls_made hints) rest) _ made in
+      let one = row_definition hints.sizes (places hints) first in
+      let choose : Bool → Option (List Definition) =
+        λ b. elim b [ false ↦ some later | true ↦ bind one λ d. some (d ∷ later) ] in
+      let selected : (requested first ≡ true)
+          → (d : Definition) × (one ≡ some d) × (some (d ∷ later) ≡ some defs) =
+        λ yes. bind_found one _ (sym (ap choose yes) ∙ step) in
+      elim (Contains-cons_cases first rest row member) [
+        | inl same ↦
+            let has : requested first ≡ true = ap requested same ∙ rw placed in
+            let (it, code, found) = selected has in
+            let own = sym (ap (row_definition hints.sizes (places hints)) same) ∙ code in
+            (it, rw placed at own,
+              subst (λ all. Contains all it) (some-injective _ _ found) (Contains-head it later))
+        | inr more ↦
+            let (it, code, belongs) = listed_call rest later emitted more in
+            (it, code,
+              by_test (requested first)
+                (λ yes.
+                  let (d, _, found) = selected yes in
+                  subst (λ all. Contains all it) (some-injective _ _ found)
+                    (Contains-cons d later it belongs))
+                λ no.
+                  subst (λ all. Contains all it) (some-injective _ _ (sym (ap choose no) ∙ step))
+                    belongs)
+      ]
+
+mod _ (source : Source) (ids : List ℕ) (hints : Hints) (dest : Destination) where
+  abbrev runtime : Unit {0} → List Definition
+  runtime = runtime_or_nothing source ids hints
+
+  abbrev emit : Job → Option (List ℕ)
+  emit = bytes_for hints dest runtime (define source ids (places hints))
+
+  abbrev pub Built : List (List ℕ) → Type 0
+  Built pieces =
+      (length pieces ≡ piece_count hints)
+      × ((index : ℕ)
+          → index < length pieces
+          → Program.piece source ids hints dest index ≡ some (get_or pieces index []))
+
+  pub complete : (pieces : List (List ℕ)) → Built pieces → is_complete source ids hints ≡ true
+  unfolding jobs piece_count Program.piece
+  complete pieces built =
+      let head = built.1 0 (omega only built.0) in
+      by_test (is_complete source ids hints) (λ holds. holds)
+        λ bad. absurd (cc only (rw bad at head))
+
+  pub has_main : (pieces : List (List ℕ))
+      → Built pieces
+      → (main : ℕ) × (places hints (function_item (Program.main_callee source)) ≡ some main)
+        × (runtime_definitions hints.sizes
+              (places hints)
+              (calls_made hints)
+              main Program.usual_config.stack_size
+            ≡ some (runtime tt))
+  unfolding is_complete
+  has_main pieces built =
+      let ok = complete pieces built in
+      let (definitions, made) = some_found (Program.runtime source ids hints) (grind_qf only ok) in
+      let (main, found, built_rt) =
+        bind_found (places hints (function_item (Program.main_callee source))) _ made in
+      (main, found,
+        built_rt
+          ∙ ap some (
+              sym
+                (ap (λ (r : Option (List Definition)). elim r [ some ds ↦ ds | none ↦ [] ]) made)))
+
+  each_job : (index : ℕ) (words : List ℕ)
+      → Program.piece source ids hints dest index ≡ some words
+      → (job : Job) × (get_elem? (jobs hints) index ≡ some job)
+        × (emit job ≡ some (flat_map bytes_in words))
+  unfolding Program.piece piece piece_for
+  each_job index words made =
+      let linked : Program.linked_piece source ids hints dest index ≡ some words =
+        from_program index made in
+      let (job, found, produced) = bind_found (get_elem? (jobs hints) index) _ linked in
+      let (bytes, wrote, packed) = bind_found (emit job) pack produced in
+      (job, found, wrote ∙ ap some (sym (unpacks bytes words packed)))
+    where
+      from_program : (i : ℕ)
+          → Program.piece source ids hints dest i ≡ some words
+          → Program.linked_piece source ids hints dest i ≡ some words
+      from_program zero found =
+          by_test (is_complete source ids hints) (λ ok. rw ok at found)
+            λ bad. absurd (cc only (rw bad at found))
+      from_program (suc _) found = found
+
+  pub pieces_yield :
+      (pieces : List (List ℕ)) → Built pieces → Yields emit (jobs hints) (bytes_from_pieces pieces)
+  unfolding piece_count
+  pieces_yield pieces built =
+      rw (unpacked pieces)
+        (all_yield emit (jobs hints) pieces built.0 λ i valid. each_job i _ (built.1 i valid))
+
+  abbrev layout : Section → List ℕ → Type 0
+  layout section =
+      let start = start_of hints.sizes section in
+      IsRun hints runtime (define source ids (places hints)) (macho hints) section start
+        (start + size_in hints section) (entries_in hints section)
+
+  abbrev InFile : List ℕ → Section → Type 0
+  InFile file section =
+      (bytes : List ℕ) × layout section bytes × HasAt file (start_of hints.sizes section) bytes
+
+  abbrev pub relocations : List ℕ
+  relocations =
+      flat_map (pointers_at hints runtime (define source ids (places hints)) (macho hints))
+        (entries_in hints Data)
+
+  abbrev commands : List ℕ
+  commands =
+      header_page dest hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start))
+
+  abbrev metadata : List ℕ
+  metadata =
+      (linkedit_layout hints.sizes (calls_made hints)
+        (offset_of hints (Symbol.Runtime Start))).bytes
+
+  pub record Sections (file : List ℕ) : Type 0 where
+    pub whole : is_whole hints (runtime tt) ≡ true
+    pub header : HasAt file 0 commands
+    pub text : InFile file Text
+    pub got : HasAt file (text_end hints.sizes) (got_page_bytes (calls_made hints))
+    pub pointers :
+        HasAt file (start_of hints.sizes Rattle.link.types.Pointers) relocations
+        × (length relocations ≡ hints.sizes.pointers)
+    pub rodata : InFile file Rodata
+    pub variables : InFile file Data
+    pub bss : layout Bss []
+    pub locals : layout ThreadLocals []
+    pub linkedit : HasAt file (start_of hints.sizes Bss) metadata
+    pub size : length file ≡ start_of hints.sizes Bss + length metadata
+
+  sections_of : (file : List ℕ) → Yields emit (jobs hints) file → Sections file
+  unfolding jobs bytes_for is_whole
+  sections_of file (page, body, first, rest, same) =
+      let (whole, head) = only_if_found (is_whole hints (runtime tt)) commands first in
+      let page_size = ap length (sym head) ∙ header_fills_page dest hints in
+      let after : HasAt file darwin_page_size body =
+        HasAt-move (HasAt-right {offset = 0} page body (rw same (HasAt-self _)))
+          (omega only page_size) in
+      let run = λ (section : Section).
+        let start = start_of hints.sizes section in
+        items_are_run hints runtime (define source ids (places hints)) (macho hints) emit items
+          (λ _ _. refl) section start (start + size_in hints section) (batches_in hints section) in
+      let split = padded emit padding in_pages_16k (λ _. omega) λ _. refl in
+      let (code, more, text_jobs, (table, contents, got, others, after_got), has_code, next) =
+        split (jobs_in hints Text) _ hints.sizes.text file body darwin_page_size rest
+          (after, omega only (ap length same, page_size, length-append page body)) in
+      let text = run Text code (grind_qf only whole) text_jobs in
+      let (placed, long) = next (omega only (text.in_file refl).0) in
+      let found = rw after_got at placed in
+      let table_bytes = some-injective (got_page_bytes (calls_made hints)) table got in
+      let table_size = ap length (sym table_bytes) ∙ got_fills_page (calls_made hints) in
+      let (rels, after_rels, rel_jobs, tail, has_rels, then) =
+        split (map pointers (batches_in hints Data)) _ hints.sizes.pointers file contents
+          (start_of hints.sizes Rattle.link.types.Pointers) others
+          (HasAt-move (HasAt-right table contents found) (omega only table_size),
+            omega only (long, table_size, ap length after_got, length-append table contents)) in
+      let (listed, count) =
+        pointers_are_listed hints runtime (define source ids (places hints)) (macho hints) emit
+          pointers (λ _. refl) _ rels rel_jobs in
+      let bytes : length rels ≡ hints.sizes.pointers = count ∙ (grind_qf only whole) in
+      let (constants, after_ro, ro_jobs, later, has_ro, start_data) =
+        split (jobs_in hints Rodata) _ hints.sizes.rodata file after_rels _ tail (then bytes) in
+      let ro = run Rodata constants (grind_qf only whole) ro_jobs in
+      let (values, remaining, data_jobs, zero_fill, has_values, start_bss) =
+        split (jobs_in hints Data) _ hints.sizes.variables file after_ro _ later
+          (start_data (omega only (ro.in_file refl).0)) in
+      let vars = run Data values (grind_qf only whole) data_jobs in
+      let (last, size) = start_bss (omega only (vars.in_file refl).0) in
+      let (bss_bytes, rest_zero, bss_jobs, all_tls, last_split) =
+        yields_both emit (jobs_in hints Bss) _ remaining zero_fill in
+      let (tls_bytes, ending, tls_jobs, (le, empty, end_of_file, is_empty, is_end), tls_split) =
+        yields_both emit (jobs_in hints ThreadLocals) [ linkedit ] rest_zero all_tls in
+      let bss = run Bss bss_bytes (grind_qf only whole) bss_jobs in
+      let tls = run ThreadLocals tls_bytes (grind_qf only whole) tls_jobs in
+      let end : remaining ≡ metadata =
+        rw (last_split, bss.not_in_file refl, tls_split, tls.not_in_file refl, is_end, is_empty,
+            std.List.append-nil le)
+          (sym (some-injective metadata le end_of_file)) in
+      record {
+        whole = whole;
+        header = rw (same, head) (HasAt-left page body (HasAt-self _));
+        text = (code, text, has_code);
+        got = rw table_bytes (HasAt-left table contents found);
+        pointers = (rw (← listed) has_rels, rw (← listed) bytes);
+        rodata = (constants, ro, has_ro);
+        variables = (values, vars, has_values);
+        bss = subst (layout Bss) (bss.not_in_file refl) bss;
+        locals = subst (layout ThreadLocals) (tls.not_in_file refl) tls;
+        linkedit = rw (← end) last;
+        size = omega only (size, ap length end);
+      }
+
+  pub sections : (pieces : List (List ℕ)) → Built pieces → Sections (bytes_from_pieces pieces)
+  sections pieces ok = sections_of _ (pieces_yield pieces ok)
+
+  mod _ {file : List ℕ} (placed : Sections file) where
+    abbrev Laid : Entry → Type 0
+    Laid = IsLaid hints runtime (define source ids (places hints)) (macho hints) 0 file
+
+    pub entry : (item : Item) (offset : ℕ)
+        → places hints item ≡ some offset
+        → Laid (record { item = item; offset = offset })
+    entry item offset found =
+        let part = λ (section : Section) (has : HasItems section) (present : InFile file section).
+          laid_in hints runtime (define source ids (places hints)) (macho hints) 0 section
+            {body = file} has present.1 λ _. (HasAt-move present.2 omega, omega) in
+        let each =
+          laid_sections hints runtime (define source ids (places hints)) (macho hints) 0
+            (part Rodata tt placed.rodata) (part Text tt placed.text)
+            (part Data tt placed.variables) placed.bss placed.locals in
+        All-Contains Laid (all_entries hints) _ each (placed_is_listed hints item offset found)
+
+    pub fits : (item : Item) (offset : ℕ)
+        → places hints item ≡ some offset
+        → (offset_of hints (symbol_at item offset) ≡ offset)
+          × (offset % 16 ≡ 0)
+          × (offset < end_of_image hints.sizes)
+    fits item offset found =
+        let at : Entry = record { item = item; offset = offset } in
+        let laid = entry item offset found in
+        let same =
+          has_symbol hints runtime (define source ids (places hints)) at _
+            laid.is_fine.is_defined in
+        (rw same at laid.is_fine.starts, laid.is_fine.is_aligned.4,
+          omega only (laid.is_within, last laid.section))
+      where
+        last : (s : Section) → start_of hints.sizes s + size_in hints s ≤ end_of_image hints.sizes
+        last _ = grind_qf
+
+    abbrev InText : ℕ → Code → Type 0
+    InText offset body =
+        (is_valid body ≡ true)
+        × (offset % 4 ≡ 0)
+        × (darwin_page_size ≤ offset)
+        × (offset + size_of body ≤ darwin_page_size + hints.sizes.text)
+        × HasAt file offset (bytes_of body)
+
+    code_at : (at : Entry) (body : Code)
+        → Laid at
+        → is_valid body ≡ true
+        → contents_at hints runtime (define source ids (places hints)) at ≡ as_contents body
+        → InText at.offset body
+    code_at at body laid valid bytes =
+        let section : laid.section ≡ Text = laid.is_fine.in_section ∙ ap section_of bytes in
+        let bound : (darwin_page_size ≤ at.offset)
+            × (at.offset + length (bytes_of body) ≤ darwin_page_size + hints.sizes.text)
+            × (at.offset < darwin_page_size + hints.sizes.text) =
+          rw (section, bytes) at laid.is_within in
+        let exact = (laid.is_written (rw section)).0 in
+        (valid, omega only laid.is_fine.is_aligned.4, bound.0,
+          omega only (bound, has_size body valid), HasAt-move (rw bytes at exact) omega)
+
+    pub routine_bytes : (name : Runtime) (body : Code) (it : Definition)
+        → as_def (Symbol.Runtime name) body ≡ some it
+        → Contains (runtime tt) it
+        → (offset : ℕ) × (places hints (routine_item name) ≡ some offset) × InText offset body
+    unfolding is_whole definition_at
+    routine_bytes name body it valid listed =
+        let (ok, is_it) =
+          only_if_found (is_valid body) (named (Symbol.Runtime name) (as_contents body)) valid in
+        let symbol : symbol_of it ≡ Symbol.Runtime name = ap symbol_of (sym is_it) in
+        let known =
+          All-Contains (λ d. is_placed hints d ≡ true) (runtime tt) it
+            (All_of_all (is_placed hints) (runtime tt) (grind_qf only placed.whole)) listed in
+        let (offset, found) = some_found (places hints (routine_item name)) (rw symbol at known) in
+        let at : Entry = record { item = routine_item name; offset = offset } in
+        let laid = entry at.item offset found in
+        let first = is_first (runtime tt) it (grind_qf only placed.whole) listed in
+        let same = some-injective _ it (
+          sym laid.is_fine.is_defined
+          ∙ ap (λ s. first_named s (runtime tt)) (sym symbol)
+          ∙ first) in
+        (offset, found,
+          code_at at body laid ok (ap (λ (d : Definition). d.contents) (same ∙ sym is_it)))
+
+    pub function_bytes : (callee : Callee) (offset : ℕ)
+        → places hints (function_item callee) ≡ some offset
+        → InText offset
+            (function_code source.declarations (places hints) source.functions callee offset)
+    unfolding definition_at define code_for function_code
+    function_bytes callee offset found =
+        let at : Entry = record { item = function_item callee; offset = offset } in
+        let known = places hints in
+        let laid = entry at.item offset found in
+        let body = function_code source.declarations known source.functions callee offset in
+        let raw = compiled source.declarations known (source.functions callee.id) callee offset in
+        let (contents, emitted, named) =
+          bind_found (define source ids known at.item offset) _ laid.is_fine.is_defined in
+        let (output, produced, gives) =
+          bind_found (code_for source ids known at.item offset) _ emitted in
+        let (_, _, kept) =
+          bind_found (may_keep source.declarations (source.functions callee.id) callee raw) _
+            produced in
+        let (valid, same) = only_if_found (is_valid body) body kept in
+        let bytes : contents_at hints runtime (define source ids known) at ≡ as_contents body =
+          sym (ap (λ (it : Definition). it.contents) (some-injective _ _ named))
+          ∙ sym (some-injective _ _ gives)
+          ∙ ap as_contents (sym same) in
+        code_at at body laid valid bytes
+
+    abbrev Located : Runtime → (ℕ → Code) → Type 0
+    Located name code =
+        (offset : ℕ) × (places hints (routine_item name) ≡ some offset)
+        × InText offset (code offset)
+
+    locate : (name : Runtime) (code : ℕ → Code) (offset : ℕ) (it : Definition)
+        → places hints (routine_item name) ≡ some offset
+        → as_def (Symbol.Runtime name) (code offset) ≡ some it
+        → Contains (runtime tt) it
+        → Located name code
+    locate name code offset it found valid listed =
+        let (address, present, proof) = routine_bytes name (code offset) it valid listed in
+        (offset, found, rw (some-injective _ _ (sym present ∙ found)) at proof)
+
+    abbrev BoundsSlot : ℕ → Type 0
+    BoundsSlot offset =
+        (start_of hints.sizes Bss ≤ offset)
+        × (offset + 48 ≤ start_of hints.sizes Bss + hints.sizes.bss)
+        × (contents_at hints runtime (define source ids (places hints))
+              (record { item = static_item input_bounds_id; offset = offset })
+            ≡ Kinds.Zeroed 48 8)
+
+    bounds_fit : (offset : ℕ)
+        → places hints (static_item input_bounds_id) ≡ some offset
+        → Contains (runtime tt) (named bounds_symbol (Kinds.Zeroed 48 8))
+        → BoundsSlot offset
+    unfolding definition_at is_whole
+    bounds_fit offset found listed =
+        let at : Entry = record { item = static_item input_bounds_id; offset = offset } in
+        let laid = entry at.item offset found in
+        let def = named bounds_symbol (Kinds.Zeroed 48 8) in
+        let first = is_first (runtime tt) def (grind_qf only placed.whole) listed in
+        let kind : contents_at hints runtime (define source ids (places hints)) at
+            ≡ Kinds.Zeroed 48 8 =
+          ap (λ (d : Definition). d.contents)
+            (some-injective _ _ (sym laid.is_fine.is_defined ∙ first)) in
+        let section : laid.section ≡ Bss = laid.is_fine.in_section ∙ ap section_of kind in
+        let inside = rw (section, kind) at laid.is_within in (inside.0, inside.1, kind)
+
+    -- Each runtime routine has a matching code slot.
+    pub record RuntimeText : Type 0 where
+      pub main : ℕ
+      pub has_main : places hints (function_item (Program.main_callee source)) ≡ some main
+      pub bounds : ℕ
+      pub has_bounds : places hints (static_item input_bounds_id) ≡ some bounds
+      pub input_slot : BoundsSlot bounds
+      pub start :
+          Located Start λ pc. start_code hints.sizes pc main bounds Program.usual_config.stack_size
+      pub panic : Located Runtime.Panic λ _. A64.emit (trap udf 0)
+      pub overflow : Located Runtime.Overflow λ _. A64.emit (trap brk 1)
+      pub maps : Located Runtime.MapPages (map_pages_code hints.sizes)
+      pub unmaps : Located Runtime.UnmapPages (unmap_pages_code hints.sizes)
+      pub remaps : Located Runtime.RemapPages λ _. remap_pages_code
+      pub spawns : Located Runtime.Spawn λ _. spawn_code
+      pub waits : Located Runtime.Wait (wait_code hints.sizes)
+      pub wakes : Located Runtime.Wake (wake_code hints.sizes)
+      pub system_call : (row : DarwinRow) (offset : ℕ)
+          → Contains darwin_rows row
+          → places hints (routine_item (routine_named row.name)) ≡ some offset
+          → InText offset (row_code hints.sizes row offset)
+
+    pub runtime_text : (pieces : List (List ℕ)) → Built pieces → RuntimeText
+    unfolding runtime_definitions
+    runtime_text pieces built =
+        let (main, is_main, made) = has_main pieces built in
+        let sizes = hints.sizes in
+        let known = places hints in
+        let (s, has_s, more) = bind_found (known (routine_item Start)) _ made in
+        let (m, has_m, more) = bind_found (known (routine_item Runtime.MapPages)) _ more in
+        let (u, has_u, more) = bind_found (known (routine_item Runtime.UnmapPages)) _ more in
+        let (w, has_w, more) = bind_found (known (routine_item Runtime.Wait)) _ more in
+        let (k, has_k, more) = bind_found (known (routine_item Runtime.Wake)) _ more in
+        let (bounds, has_bounds, more) = bind_found (known (static_item input_bounds_id)) _ more in
+        let init = λ (pc : ℕ). start_code sizes pc main bounds Program.usual_config.stack_size in
+        let (start, starts, more) = bind_found (as_def (Symbol.Runtime Start) (init s)) _ more in
+        let (panic, panics, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.Panic) (A64.emit (trap udf 0))) _ more in
+        let (overflow, overflows, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.Overflow) (A64.emit (trap brk 1))) _ more in
+        let (map, maps, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.MapPages) (map_pages_code sizes m)) _ more in
+        let (unmap, unmaps, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.UnmapPages) (unmap_pages_code sizes u)) _
+            more in
+        let (remap, remaps, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.RemapPages) remap_pages_code) _ more in
+        let (spawn, spawns, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.Spawn) spawn_code) _ more in
+        let (wait, waits, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.Wait) (wait_code sizes w)) _ more in
+        let (wake, wakes, more) =
+          bind_found (as_def (Symbol.Runtime Runtime.Wake) (wake_code sizes k)) _ more in
+        let (calls, issued, result) =
+          bind_found (calls_among sizes known (calls_made hints) darwin_rows) _ more in
+        let fixed = [ named bounds_symbol (Kinds.Zeroed 48 8), start, panic, overflow, map, unmap,
+          remap, spawn, wait, wake ] in
+        let listed = some-injective (fixed ++ calls) (runtime tt) result in
+        record {
+          main = main;
+          has_main = is_main;
+          bounds = bounds;
+          has_bounds = has_bounds;
+          input_slot = bounds_fit bounds has_bounds (
+              subst (λ defs. Contains defs (named bounds_symbol (Kinds.Zeroed 48 8))) listed
+                (0, omega only, refl));
+          start =
+              locate Start init s start has_s starts
+                (subst (λ defs. Contains defs start) listed (1, omega only, refl));
+          panic =
+              routine_bytes Runtime.Panic _ panic panics
+                (subst (λ defs. Contains defs panic) listed (2, omega only, refl));
+          overflow =
+              routine_bytes Runtime.Overflow _ overflow overflows
+                (subst (λ defs. Contains defs overflow) listed (3, omega only, refl));
+          maps =
+              locate Runtime.MapPages (map_pages_code sizes) m map has_m maps
+                (subst (λ defs. Contains defs map) listed (4, omega only, refl));
+          unmaps =
+              locate Runtime.UnmapPages (unmap_pages_code sizes) u unmap has_u unmaps
+                (subst (λ defs. Contains defs unmap) listed (5, omega only, refl));
+          remaps =
+              routine_bytes Runtime.RemapPages _ remap remaps
+                (subst (λ defs. Contains defs remap) listed (6, omega only, refl));
+          spawns =
+              routine_bytes Runtime.Spawn _ spawn spawns
+                (subst (λ defs. Contains defs spawn) listed (7, omega only, refl));
+          waits =
+              locate Runtime.Wait (wait_code sizes) w wait has_w waits
+                (subst (λ defs. Contains defs wait) listed (8, omega only, refl));
+          wakes =
+              locate Runtime.Wake (wake_code sizes) k wake has_k wakes
+                (subst (λ defs. Contains defs wake) listed (9, omega only, refl));
+          system_call = λ row offset in_table located.
+              let (it, code, present) =
+                listed_call hints row offset located darwin_rows calls issued in_table in
+              let (at, placed, proof) = routine_bytes (routine_named row.name) _ it code (
+                subst (λ defs. Contains defs it) listed
+                  (Contains-append_right fixed calls it present)) in
+              subst (λ start. InText start (row_code hints.sizes row offset))
+                (some-injective _ _ (sym placed ∙ located)) proof;
+        }
+
+mod _ (hints : Hints) (dest : Destination) (published : List ℕ) where
+  abbrev pub executable : MachOFile
+  executable =
+      macho_file_from dest hints.sizes (calls_made hints) (offset_of hints (Symbol.Runtime Start))
+        published
+
+-- A signed image may have a new header and link-edit segment. The instructions
+-- from the successful build must still occupy the same range.
+pub record Loaded : Type 0 where
+  pub source : Source
+  pub ids : List ℕ
+  pub hints : Hints
+  pub dest : Destination
+  pub pieces : List (List ℕ)
+  pub published : List ℕ
+  pub launch : DarwinLaunch
+  pub built : Built source ids hints dest pieces
+  pub valid : is_valid_launch dest (executable hints dest published) launch ≡ true
+  pub arm : source.declarations.target ≡ apple_arm64
+  pub small : end_of_image hints.sizes ≤ 2 ^ 31
+  pub text : (a : ℕ)
+      → darwin_page_size ≤ a
+      → a < darwin_page_size + hints.sizes.text
+      → get_or published a 0 ≡ get_or (bytes_from_pieces pieces) a 0
+
+data_end : (dest : Destination) (f : MachOFile) (launch : DarwinLaunch)
+    → is_valid_launch dest f launch ≡ true
+    → launch.slide + f.data_seg.vmaddr + f.data_seg.vmsize ≤ 2 ^ 47 - darwin_page_size
+data_end _ _ _ valid = grind_qf only valid
+
+-- Only descriptors and tables in Data are exposed as immutable relocated bytes.
+abbrev pub is_table_entry : Item → Bool
+is_table_entry (descriptor_item _) = true
+is_table_entry (table_item _) = true
+is_table_entry _ = false
+
+mod _ (link : Loaded) where
+  abbrev pub file : MachOFile
+  file = executable link.hints link.dest link.published
+
+  abbrev pub base : ℕ
+  base = link.launch.slide + file.text.vmaddr
+
+  abbrev pub checked :
+      Sections link.source link.ids link.hints link.dest (bytes_from_pieces link.pieces)
+  checked = sections link.source link.ids link.hints link.dest link.pieces link.built
+
+  abbrev initial : Image
+  initial = image_of_process (init_process file link.launch)
+
+  -- The loader supplies the input strings and vectors directly on the stack.
+  -- The six bounds have an ordinary slot in the image.
+  abbrev pub of_static : StaticId → ℕ
+  of_static id =
+      let address = address_in base (places link.hints) (static_item id) in
+      cond (is_among link.ids id) address (
+        cond (eqb id input_bytes_id) (strings link.launch)
+          (cond (eqb id input_pointers_id) link.launch.argv_addr address))
+
+  pub static_location : (id offset : ℕ)
+      → places link.hints (static_item id) ≡ some offset
+      → of_static id ≡ base + offset
+  unfolding define
+  static_location id offset found =
+      let known = places link.hints in
+      let at : Entry = record { item = static_item id; offset = offset } in
+      let laid = entry link.source link.ids link.hints link.dest checked at.item offset found in
+      let source =
+        origin link.hints (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids known) at _ laid.is_fine.is_defined in
+      elim source [
+        | inl runtime ↦ rw found (grind_qf only runtime.0)
+        | inr (_, _, made, _) ↦
+            let (_, enabled, _) = bind_found (only_if (is_among link.ids id) tt) _ made in
+            rw ((only_if_found _ _ enabled).0, found)
+      ]
+
+  abbrev pub entry_contents : Entry → Contents
+  entry_contents =
+      contents_at link.hints (runtime_or_nothing link.source link.ids link.hints)
+        (define link.source link.ids (places link.hints))
+
+  abbrev find_table_byte : List Entry → (a : ℕ) → Option ℕ
+  find_table_byte [] _ = none
+  find_table_byte (at ∷ rest) a =
+      let body = entry_contents at in
+      cond (is_table_entry at.item && in_range (range (base + at.offset) (contents_size body)) a)
+        (some (relocated base (offset_of link.hints) at.offset body a)) (find_table_byte rest a)
+
+  unfoldable pub data_table_byte : ℕ → Option ℕ
+  data_table_byte = find_table_byte (entries_in link.hints Data)
+
+  abbrev pub TableEntryShape : Item → Datum → Type 0
+  TableEntryShape (descriptor_item callee) datum = datum ≡ descriptor_datum callee
+  TableEntryShape (table_item ty) datum = table_datum link.source.declarations ty ≡ some datum
+  TableEntryShape _ _ = Unit {0}
+
+  pub table_entry_datum : (at : Entry)
+      → is_table_entry at.item ≡ true
+      → IsLaid link.hints
+          (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids (places link.hints))
+          (macho link.hints)
+          0
+          (bytes_from_pieces link.pieces)
+          at
+      → (datum : Datum) × (datum.is_writable ≡ false)
+        × (contents_of (places link.hints) datum ≡ some (entry_contents at))
+        × TableEntryShape at.item datum
+  unfolding define table_datum descriptor_datum
+  table_entry_datum at tbl laid =
+      let known = places link.hints in
+      let named =
+        origin link.hints (runtime_or_nothing link.source link.ids link.hints)
+          (define link.source link.ids known) at _ laid.is_fine.is_defined in
+      elim named [
+        | inl from_rt ↦ absurd (
+            elim at.item
+                as (λ it.
+                  is_table_entry it ≡ true
+                  → RattleMini.Linker.Slots.is_from_runtime it ≡ true
+                  → ⊥) [
+                    | descriptor_item _ ↦ λ _ never. cc only never
+                    | table_item _ ↦ λ _ never. cc only never
+                    | _ ↦ λ never _. cc only never
+                  ]
+              tbl from_rt.0)
+        | inr (_, contents, made, same) ↦
+            let is_c : contents ≡ entry_contents at =
+              ap (λ (d : Definition). d.contents)
+                (same
+                  ∙ RattleMiniProof.Link.Slots.is_it link.hints
+                      (runtime_or_nothing link.source link.ids link.hints)
+                      (define link.source link.ids known) at _ laid.is_fine.is_defined) in
+            elim at.item
+                as (λ it.
+                  is_table_entry it ≡ true
+                  → define link.source link.ids known it at.offset ≡ some contents
+                  → (datum : Datum) × (datum.is_writable ≡ false)
+                    × (contents_of known datum ≡ some (entry_contents at))
+                    × TableEntryShape it datum) [
+                      | descriptor_item callee ↦
+                          λ _ eq. (descriptor_datum callee, refl, eq ∙ ap some is_c, refl)
+                      | table_item ty ↦ λ _ eq.
+                          let (datum, is_d, built) =
+                            bind_found (table_datum link.source.declarations ty) _ eq in
+                          let (_, _, same_d) =
+                            bind_found (RattleMini.Data.table_chunks link.source.declarations ty) _
+                              is_d in
+                          let is_ro : datum.is_writable ≡ false =
+                            ap (λ (d : Datum). d.is_writable) (sym (some-injective _ _ same_d)) in
+                          (datum, is_ro, built ∙ ap some is_c, is_d)
+                      | _ ↦ λ never _. absurd (cc only never)
+                    ]
+              tbl made
+      ]
+
+  pub data_table_byte_some : (a n : ℕ)
+      → data_table_byte a ≡ some n
+      → (k : ℕ) × (d : Entry) × (k < length (entries_in link.hints Data))
+        × let at = get_or (entries_in link.hints Data) k d in
+          (is_table_entry at.item ≡ true)
+          × (in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true)
+          × (n ≡ relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+  unfolding data_table_byte
+  data_table_byte_some a n = go (entries_in link.hints Data)
+    where
+      go : (xs : List Entry)
+          → find_table_byte xs a ≡ some n
+          → (k : ℕ) × (d : Entry) × (k < length xs)
+            × let at = get_or xs k d in
+              (is_table_entry at.item ≡ true)
+              × (in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true)
+              × (n ≡ relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+      go [] never = absurd (cc only never)
+      go (at ∷ rest) found =
+          let hit =
+            is_table_entry at.item
+            && in_range (range (base + at.offset) (contents_size (entry_contents at))) a in
+          by_test hit
+            (λ yes.
+              let same = some-injective _ n (rw yes at found) in
+              (0, at, omega, (grind_qf only yes, grind_qf only yes, sym same)))
+            λ no.
+              let (k, d, lt, (tbl, inside, eq)) = go rest (rw no at found) in
+              (suc k, d, omega only lt, (tbl, inside, eq))
+
+  pub data_table_byte_none : (a : ℕ)
+      → ((k : ℕ) (d : Entry)
+          → k < length (entries_in link.hints Data)
+          → let at = get_or (entries_in link.hints Data) k d in
+            is_table_entry at.item ≡ true
+            → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ false)
+      → data_table_byte a ≡ none
+  unfolding data_table_byte
+  data_table_byte_none a = go (entries_in link.hints Data)
+    where
+      go : (xs : List Entry)
+          → ((k : ℕ) (d : Entry)
+              → k < length xs
+              → let at = get_or xs k d in
+                is_table_entry at.item ≡ true
+                → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ false)
+          → find_table_byte xs a ≡ none
+      go [] _ = refl
+      go (at ∷ rest) clear =
+          let miss : is_table_entry at.item
+                && in_range (range (base + at.offset) (contents_size (entry_contents at))) a
+              ≡ false =
+            by_test (is_table_entry at.item) (λ yes. rw (yes, clear 0 at omega yes)) λ no. rw no in
+          rw miss (go rest λ k d lt tbl. clear (suc k) d (omega only lt) tbl)
+
+  pub data_table_byte_at : (k : ℕ) (d : Entry) (a : ℕ)
+      → k < length (entries_in link.hints Data)
+      → let at = get_or (entries_in link.hints Data) k d in
+        is_table_entry at.item ≡ true
+        → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true
+        → data_table_byte a
+          ≡ some (relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+  unfolding data_table_byte
+  data_table_byte_at k d a inside tbl here =
+      let order = checked.variables.1.in_order.ascend in
+      go (entries_in link.hints Data) k order inside tbl here
+    where
+      go : (xs : List Entry) (idx : ℕ)
+          → ((i j : ℕ) (def : Entry)
+              → i < j
+              → j < length xs
+              → let x = get_or xs i def in
+                let y = get_or xs j def in
+                (x.offset + contents_size (entry_contents x) ≤ y.offset) × (x.offset < y.offset))
+          → idx < length xs
+          → let at = get_or xs idx d in
+            is_table_entry at.item ≡ true
+            → in_range (range (base + at.offset) (contents_size (entry_contents at))) a ≡ true
+            → find_table_byte xs a
+              ≡ some (relocated base (offset_of link.hints) at.offset (entry_contents at) a)
+      go [] _ _ never _ _ = absurd (omega only never)
+      go (first ∷ rest) zero _ _ tbl' here' = rw (tbl', here') refl
+      go (first ∷ rest) (suc idx) asc lt tbl' here' =
+          let apart = asc 0 (suc idx) d omega lt in
+          let miss : is_table_entry first.item
+                && in_range (range (base + first.offset) (contents_size (entry_contents first))) a
+              ≡ false =
+            grind_qf only (apart, here') in
+          rw miss (
+            go rest idx (λ i j def ij jl. asc (suc i) (suc j) def (omega only ij) (omega only jl))
+              (omega only lt) tbl' here')
+
+  -- Only sealed segments and table entries in Data are immutable. Statics in Data belong to MIR.
+  abbrev pub image : Image
+  image = record initial {
+    bytes = λ a.
+        cond (in_range initial.code a || in_range (slid_range link.launch.slide file.data_const) a)
+          (initial.bytes a) (data_table_byte a);
+    entry = λ routine.
+        bind (item_for routine)
+          λ item. bind (places link.hints item) λ offset. some (base + offset);
+    static_address = of_static;
+    thread_local_offset = λ id size align. bind (places link.hints (local_item id)) λ offset.
+        bind (define link.source link.ids (places link.hints) (local_item id) offset) λ slot.
+          elim slot [
+            | Kinds.ThreadLocal bytes alignment ↦
+                only_if (eqb bytes size && eqb alignment align) (base + offset)
+            | _ ↦ none
+          ];
+  }
+
+  pub base_pos : 0 < base
+  base_pos = grind_qf only link.valid
+
+  pub same_code : code_bytes image ≡ code_bytes initial
+  same_code =
+      fun_ext λ a. by_test (in_range initial.code a) (λ inside. rw inside) λ outside. rw outside
+
+  pub places_fit : (item : Item) (offset : ℕ)
+      → places link.hints item ≡ some offset
+      → offset < 2 ^ 31 × base + offset + 8 < 2 ^ 47
+  places_fit item offset found =
+      let within = (fits link.source link.ids link.hints link.dest checked item offset found).2 in
+      let low = data_end link.dest file link.launch link.valid in
+      omega only (within, link.small, low)
+
+  -- Stage 0 initializes X28 to zero for the main thread.
+  abbrev pub host : Host base
+  host = record {
+    places = places link.hints;
+    setting = record {
+      image = image;
+      program = Program.program_of link.source link.ids;
+      -- Only the part below the entry SP is available for call frames.
+      stack =
+          let bottom = (init_process file link.launch).loaded.stack.start in
+          range bottom (link.launch.sp_init - bottom);
+      thread_pointer = 0;
+    };
+    is_for_arm64 = link.arm;
+    is_not_null = base_pos;
+    places_fit = places_fit;
+  }
+
+  abbrev pub cpu : Processor
+  cpu = arm64 (mini_abi base (places link.hints))
+
+  abbrev pub main_site : CallSite
+  main_site = record {
+    callee = Program.main_callee link.source;
+    result_type = scalar (int u8);
+    way = 1;
+    arguments = [];
+    callers = [ pure ];
+  }
+
+  pub runtime_linked : RuntimeLinked host
+  runtime_linked _ _ _ named found = rw (named, found)
+
+  -- A local's type must describe the same slot the linker actually reserved.
+  local_slot : (id : StaticId) (offset : ℕ) (layout : Layout)
+      → places link.hints (local_item id) ≡ some offset
+      → layout_of_local link.source.declarations id ≡ some layout
+      → (define link.source link.ids (places link.hints) (local_item id) offset
+          ≡ some (Kinds.ThreadLocal layout.size layout.align))
+        × (start_of link.hints.sizes ThreadLocals ≤ offset)
+        × (offset + layout.size ≤ start_of link.hints.sizes ThreadLocals + link.hints.sizes.locals)
+        × (offset % layout.align ≡ 0)
+  unfolding definition_at define
+  local_slot id offset layout found typed =
+      let at : Entry = record { item = local_item id; offset = offset } in
+      let known = places link.hints in
+      let laid = entry link.source link.ids link.hints link.dest checked at.item offset found in
+      let (contents, has, named) =
+        bind_found (define link.source link.ids known at.item offset) _ laid.is_fine.is_defined in
+      let (actual, is_local, kind) = local_found link.source.declarations id contents has in
+      let same =
+        kind
+        ∙ ap (λ (l : Layout). Kinds.ThreadLocal l.size l.align)
+            (some-injective _ _ (sym is_local ∙ typed)) in
+      let shape : contents_at link.hints (runtime_or_nothing link.source link.ids link.hints)
+            (define link.source link.ids known) at
+          ≡ Kinds.ThreadLocal layout.size layout.align =
+        sym (ap (λ (d : Definition). d.contents) (some-injective _ _ named)) ∙ same in
+      let section : laid.section ≡ ThreadLocals = laid.is_fine.in_section ∙ ap section_of shape in
+      let range = rw (section, shape) at laid.is_within in
+      (has ∙ ap some same, range.0, range.1, rw shape at laid.is_fine.is_aligned.3)
+
+  pub local_address : (id : StaticId) (offset : ℕ) (layout : Layout)
+      → places link.hints (local_item id) ≡ some offset
+      → layout_of_local link.source.declarations id ≡ some layout
+      → image.thread_local_offset id layout.size layout.align ≡ some (base + offset)
+  local_address id offset layout found typed =
+      rw (found, (local_slot id offset layout found typed).0, eqb_self layout.size,
+          eqb_self layout.align)
+        refl
+
+  pub zero_byte : (offset : ℕ)
+      → start_of link.hints.sizes Bss ≤ offset
+      → offset < end_of_image link.hints.sizes
+      → let process = init_process file link.launch in
+        (process.mem.ram (base + offset) ≡ 0) × (process.perms (base + offset) ≡ prot_rw)
+  zero_byte offset low high =
+      zero_filled link.dest file link.launch link.valid (base + offset) (omega only low)
+        (omega only high)
+
+  pub local_zero : (id : StaticId) (offset : ℕ) (layout : Layout)
+      → places link.hints (local_item id) ≡ some offset
+      → layout_of_local link.source.declarations id ≡ some layout
+      → (i : ℕ) → i < layout.size
+      → let process = init_process file link.launch in
+        (process.mem.ram (base + offset + i) ≡ 0) × (process.perms (base + offset + i) ≡ prot_rw)
+  local_zero id offset layout found typed i inside =
+      let slot = local_slot id offset layout found typed in
+      let address : base + offset + i ≡ base + (offset + i) = omega in
+      rw address (zero_byte (offset + i) (omega only slot.1) (omega only (slot.2, inside)))
+
+  abbrev pub links : Linkage host
+  links = record {
+    functions = some λ _ _ found _. rw found;
+    routines = some runtime_linked;
+    statics = some static_location;
+    thread_locals = some local_address;
+    tables = none;
+  }
+
+  abbrev pub with_tables :
+      HasTables host.setting.program.declarations image base (places link.hints) → Linkage host
+  with_tables tables = record links { tables = some tables }
+
+  abbrev pub core : RuntimeText link.source link.ids link.hints link.dest checked
+  core = runtime_text link.source link.ids link.hints link.dest checked link.pieces link.built
+
+  abbrev pub Present : ℕ → Code → Type 0
+  Present = InText link.source link.ids link.hints link.dest checked
+
+  pub loaded_at :
+      (offset : ℕ) (body : Code) → Present offset body → AtArm64 image body (base + offset)
+  loaded_at offset body (ok, aligned, lo, hi, has) =
+      loaded_code link.dest file link.launch link.valid image same_code body offset ok aligned
+        (omega only hi)
+        λ i inside.
+          link.text (offset + i) (omega only lo) (omega only (hi, inside))
+          ∙ has.byte i (omega only (inside, has_size body ok))
+
+  pub system_call_placed : (row : DarwinRow) (offset : ℕ)
+      → Contains darwin_rows row
+      → places link.hints (routine_item (routine_named row.name)) ≡ some offset
+      → AtArm64 image (row_code link.hints.sizes row offset) (base + offset)
+  system_call_placed row offset listed found =
+      loaded_at offset _ (core.system_call row offset listed found)
+
+  pub start_placed :
+      AtArm64 initial
+        (start_code link.hints.sizes file.entryoff core.main core.bounds
+          Program.usual_config.stack_size)
+        (base + file.entryoff)
+  start_placed =
+      let offset =
+        (fits link.source link.ids link.hints link.dest checked (routine_item Start) core.start.0
+          core.start.1).0 in
+      let code = loaded_at core.start.0 _ core.start.2 in
+      rw offset (record { placed = rw same_code at code.placed; aligned = code.aligned })
+
+  pub main_address :
+      image.entry (function (Program.main_callee link.source) (scalar (int u8)) 1)
+      ≡ some (base + core.main)
+  main_address = rw core.has_main
+
+  pub function_placed : (callee : Callee) (offset : ℕ)
+      → places link.hints (function_item callee) ≡ some offset
+      → AtArm64 image
+          (function_code link.source.declarations
+            (places link.hints)
+            link.source.functions callee offset)
+          (base + offset)
+  function_placed callee offset found =
+      loaded_at offset _
+        (function_bytes link.source link.ids link.hints link.dest checked callee offset found)
+
+  pub function_entry : (callee : Callee) (result : Concrete) (way pc : ℕ)
+      → image.entry (function callee result way) ≡ some pc
+      → (offset : ℕ) × (pc ≡ base + offset)
+        × (way ≡ 1)
+        × (places link.hints (function_item callee) ≡ some offset)
+  function_entry _ _ zero _ never = absurd (cc only never)
+  function_entry callee _ (suc zero) pc at =
+      let (offset, found, same) =
+        bind_found (places link.hints (function_item callee)) (λ n. some (base + n)) at in
+      (offset, sym (some-injective _ pc same), refl, found)
+  function_entry _ _ (suc (suc _)) _ never = absurd (cc only never)

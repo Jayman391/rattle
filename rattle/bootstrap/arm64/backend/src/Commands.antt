@@ -1,0 +1,115 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 code for `RattleMini.Words.Command`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.assembler.specs.Machine use byte_count
+from RattleArm64.Syntax use add_sub_shift, bitfield, mul_add_sub, ubfm
+from RattleArm64.Words use Condition, lsl
+from RattleMini.Commands use widest
+from RattleMini.Item use Places
+from RattleMini.Words use
+    Command, Word, branch, copy, fill_bytes, move_bytes, number, skip, spread, store, store_long,
+    ◌⨾◌
+from RattleMiniArm64.A64 use into, is_chain, jump_if_zero, r_acc, r_sec, reload, spill
+from RattleMiniArm64.Code use
+    Code, emit, jump, jump_if, jump_size, lea_above, load_at, mov64, mov_reg, nothing, size_of,
+    store_at, ◌++◌
+from RattleMiniArm64.Streams use all_down, all_filled, all_up, bytes_up, r_dst, r_len, r_src
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Wanted : Type 0
+Wanted = List (ℕ × Word)
+
+unfoldable pub from_acc : (r : ℕ) → Code
+from_acc r = elim (eqb r r_acc) [ true ↦ nothing | false ↦ mov_reg r r_acc ]
+
+unfoldable pub moves : (fuel done left : ℕ) → Code
+moves _ _ zero = nothing
+moves zero _ _ = nothing
+moves (suc fuel) done (suc less) =
+    let w = widest (suc less) in
+    load_at w false r_src done r_acc
+    ++ store_at w r_dst done r_acc
+    ++ moves fuel (done + byte_count w) (suc less - byte_count w)
+
+unfoldable pub either_way : Code
+either_way =
+    let downward =
+      emit (add_sub_shift true false false lsl r_len 0 r_dst r_dst)
+      ++ emit (add_sub_shift true false false lsl r_len 0 r_src r_src)
+      ++ all_down in
+    emit (add_sub_shift true true false lsl r_src 0 r_dst r_acc)
+    ++ emit (add_sub_shift true true true lsl r_len 0 r_acc 31)
+    ++ jump_if Condition.cc (size_of all_up + jump_size)
+    ++ all_up
+    ++ jump (size_of downward)
+    ++ downward
+
+-- Fill with the low byte of `x0`.
+unfoldable pub filling : Code
+filling =
+    emit (bitfield true ubfm 0 7 r_acc r_acc)
+    ++ mov64 r_sec 0x0101010101010101
+    ++ emit (mul_add_sub true false r_sec 31 r_acc r_acc)
+    ++ all_filled
+
+unfoldable pub spreading : (size count : ℕ) → Code
+spreading size count = elim (eqb size 1) [
+  | true ↦ mov_reg r_dst r_src ++ load_at Bits8 false r_src 0 r_acc ++ mov64 r_len count ++ filling
+  | false ↦
+      lea_above r_src size r_dst
+      ++ mov64 r_len (size * (count - 1))
+      ++ elim (ltb size 8) [ true ↦ bytes_up | false ↦ all_up ]
+]
+
+unfoldable pub jump_over : (distance : ℕ) → Code
+jump_over zero = nothing
+jump_over (suc less) = jump (suc less)
+
+mod _ (places : Places) where
+  unfoldable pub in_order :
+      (is_simple : Bool) (r : ℕ) (word : Word) (rest : Option (ℕ → Code)) (depth : ℕ) → Code
+  in_order true r word none depth = into places word r depth
+  in_order true r word (some rest) depth = rest depth ++ into places word r depth
+  in_order false r word none depth = into places word r_acc depth ++ from_acc r
+  in_order false r word (some rest) depth =
+      into places word r_acc depth ++ spill depth ++ rest (depth + 1) ++ reload r depth
+
+  unfoldable pub in_registers : Wanted → (depth : ℕ) → Code
+  in_registers [] _ = nothing
+  in_registers [ it ] depth = in_order (is_chain it.1) it.0 it.1 none depth
+  in_registers (it ∷ next ∷ rest) depth =
+      in_order (is_chain it.1) it.0 it.1 (some (in_registers (next ∷ rest))) depth
+
+  unfoldable pub copying : (is_short : Bool) (size : ℕ) (to from : Word) → Code
+  copying true size to from = in_registers [ (r_dst, to), (r_src, from) ] 0 ++ moves size 0 size
+  copying false size to from =
+      in_registers [ (r_len, number size), (r_dst, to), (r_src, from) ] 0 ++ all_up
+
+  abbrev pub branch_code : Word → Code → Code → Code
+  branch_code test first second =
+      let skips = first ++ jump_over (size_of second) in
+      jump_if_zero places test 0 (size_of skips) ++ skips ++ second
+
+  unfoldable pub command_code : Command → Code
+  command_code skip = nothing
+  command_code (first ⨾ rest) = command_code first ++ command_code rest
+  command_code (branch test a b) = branch_code test (command_code a) (command_code b)
+  command_code (store w to a) =
+      in_registers [ (r_dst, to), (r_acc, a) ] 0 ++ store_at w r_dst 0 r_acc
+  command_code (store_long to a b) =
+      in_registers [ (r_dst, to), (r_sec, b), (r_acc, a) ] 0
+      ++ store_at Bits64 r_dst 0 r_acc
+      ++ store_at Bits64 r_dst 8 r_sec
+  command_code (copy size to from) = copying (leb size 64) size to from
+  command_code (move_bytes to from count) =
+      in_registers [ (r_dst, to), (r_src, from), (r_len, count) ] 0 ++ either_way
+  command_code (fill_bytes to byte count) =
+      in_registers [ (r_dst, to), (r_acc, byte), (r_len, count) ] 0 ++ filling
+  command_code (spread to size count) = in_registers [ (r_src, to) ] 0 ++ spreading size count

@@ -1,0 +1,558 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Encoder/decoder round-trips for the A64 instructions emitted by `RattleMiniArm64.{Code, A64}`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleArm64.Decode use decode, encode
+from RattleArm64.Syntax use
+    AtomicSize, LogicalOp, a1, a2, a4, a8, add_sub_carry, add_sub_ext, add_sub_imm, add_sub_shift,
+    atomic_size_code, bit_op1, bitfield, branch_cond, branch_imm, clz, cond_select, csinc,
+    decode_atomic_size, div, load_store, load_u, logical_shift, mov_wide, movk, movz, mul_add_sub,
+    mul_high, op_and, op_eor, op_orr, rbit, sbfm, shift_var, store_m, ubfm, unsigned_off
+from RattleArm64.Words use
+    Condition, ExtendKind, ShiftKind, asr, cond_decode, cond_encode, extend_decode, extend_encode,
+    lsl, lsr, ror, sign_extend, trunc
+from RattleLanguage.Options use only_if
+from native.Bool use eqb, eqb-eq-false_iff, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+-- ---- Small extraction helpers
+
+pub only_if_some : {A : Type 0} (b : Bool) (x y : A) → only_if b x ≡ some y → (b ≡ true) × (x ≡ y)
+only_if_some true _ _ eq = (refl, grind_qf only eq)
+only_if_some false _ _ eq = absurd (cc only eq)
+
+pub cond_rt : (c : Condition) → cond_decode (cond_encode c) ≡ c
+cond_rt Condition.eq = refl
+cond_rt Condition.ne = refl
+cond_rt Condition.cs = refl
+cond_rt Condition.cc = refl
+cond_rt Condition.mi = refl
+cond_rt Condition.pl = refl
+cond_rt Condition.vs = refl
+cond_rt Condition.vc = refl
+cond_rt Condition.hi = refl
+cond_rt Condition.ls = refl
+cond_rt Condition.ge = refl
+cond_rt Condition.lt = refl
+cond_rt Condition.gt = refl
+cond_rt Condition.le = refl
+cond_rt Condition.al = refl
+cond_rt Condition.nv = refl
+
+pub cond_encode_lt16 : (c : Condition) → cond_encode c < 16
+cond_encode_lt16 Condition.eq = omega
+cond_encode_lt16 Condition.ne = omega
+cond_encode_lt16 Condition.cs = omega
+cond_encode_lt16 Condition.cc = omega
+cond_encode_lt16 Condition.mi = omega
+cond_encode_lt16 Condition.pl = omega
+cond_encode_lt16 Condition.vs = omega
+cond_encode_lt16 Condition.vc = omega
+cond_encode_lt16 Condition.hi = omega
+cond_encode_lt16 Condition.ls = omega
+cond_encode_lt16 Condition.ge = omega
+cond_encode_lt16 Condition.lt = omega
+cond_encode_lt16 Condition.gt = omega
+cond_encode_lt16 Condition.le = omega
+cond_encode_lt16 Condition.al = omega
+cond_encode_lt16 Condition.nv = omega
+
+pub extend_rt : (e : ExtendKind) → extend_decode (extend_encode e) ≡ e
+extend_rt ExtendKind.uxtb = refl
+extend_rt ExtendKind.uxth = refl
+extend_rt ExtendKind.uxtw = refl
+extend_rt ExtendKind.uxtx = refl
+extend_rt ExtendKind.sxtb = refl
+extend_rt ExtendKind.sxth = refl
+extend_rt ExtendKind.sxtw = refl
+extend_rt ExtendKind.sxtx = refl
+
+pub extend_encode_lt8 : (e : ExtendKind) → extend_encode e < 8
+extend_encode_lt8 ExtendKind.uxtb = omega
+extend_encode_lt8 ExtendKind.uxth = omega
+extend_encode_lt8 ExtendKind.uxtw = omega
+extend_encode_lt8 ExtendKind.uxtx = omega
+extend_encode_lt8 ExtendKind.sxtb = omega
+extend_encode_lt8 ExtendKind.sxth = omega
+extend_encode_lt8 ExtendKind.sxtw = omega
+extend_encode_lt8 ExtendKind.sxtx = omega
+
+pub atomic_size_rt : (s : AtomicSize) → decode_atomic_size (atomic_size_code s) ≡ s
+atomic_size_rt AtomicSize.a1 = refl
+atomic_size_rt AtomicSize.a2 = refl
+atomic_size_rt AtomicSize.a4 = refl
+atomic_size_rt AtomicSize.a8 = refl
+
+pub atomic_size_lt4 : (s : AtomicSize) → atomic_size_code s < 4
+atomic_size_lt4 AtomicSize.a1 = omega
+atomic_size_lt4 AtomicSize.a2 = omega
+atomic_size_lt4 AtomicSize.a4 = omega
+atomic_size_lt4 AtomicSize.a8 = omega
+
+pub shift_rt : (s : ShiftKind) → s ≢ ror → (s ≡ lsl) ⊎ (s ≡ lsr) ⊎ (s ≡ asr)
+shift_rt lsl _ = inl refl
+shift_rt lsr _ = inr (inl refl)
+shift_rt asr _ = inr (inr refl)
+shift_rt ror ne = absurd (ne refl)
+
+-- ---- Round-trips for GPR, branch, and unsigned-offset load/store instructions
+
+pub rt_movz : (hw imm16 rd w : ℕ)
+    → encode (mov_wide true movz hw imm16 rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (mov_wide true movz hw imm16 rd))
+rt_movz hw imm16 rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (hw < 4) × (imm16 < 65536) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_movk : (hw imm16 rd w : ℕ)
+    → encode (mov_wide true movk hw imm16 rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (mov_wide true movk hw imm16 rd))
+rt_movk hw imm16 rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (hw < 4) × (imm16 < 65536) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h))
+
+pub rt_add_sub_imm : (sf sub set_flags shift imm12 rn rd w : ℕ)
+    → encode (add_sub_imm sf sub set_flags shift imm12 rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (add_sub_imm sf sub set_flags shift imm12 rn rd))
+rt_add_sub_imm sf sub set_flags shift imm12 rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let b : (sf < 2)
+        × (sub < 2)
+        × (set_flags < 2)
+        × (shift < 2)
+        × (imm12 < 4096)
+        × (rn < 32)
+        × (rd < 32) =
+      grind_qf only ok in
+    (omega only (val, b), grind_qf only (val, b))
+
+pub rt_add_sub_shift64 : (sub set_flags : Bool) (rm rn rd w : ℕ)
+    → encode (add_sub_shift true sub set_flags lsl rm 0 rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (add_sub_shift true sub set_flags lsl rm 0 rn rd))
+rt_add_sub_shift64 true true rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_shift64 true false rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_shift64 false true rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_shift64 false false rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_add_sub_ext64 : (sub set_flags : Bool) (rm rn rd w : ℕ)
+    → encode (add_sub_ext true sub set_flags rm ExtendKind.uxtx 0 rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (add_sub_ext true sub set_flags rm ExtendKind.uxtx 0 rn rd))
+rt_add_sub_ext64 true true rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_ext64 true false rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_ext64 false true rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_ext64 false false rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_add_sub_carry64 : (sub set_flags : Bool) (rm rn rd w : ℕ)
+    → encode (add_sub_carry true sub set_flags rm rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (add_sub_carry true sub set_flags rm rn rd))
+rt_add_sub_carry64 true true rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_carry64 true false rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_carry64 false true rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_add_sub_carry64 false false rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_logical_shift64 : (op : LogicalOp) (rm rn rd w : ℕ)
+    → encode (logical_shift true op false lsl rm 0 rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (logical_shift true op false lsl rm 0 rn rd))
+rt_logical_shift64 op_and rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_logical_shift64 op_orr rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_logical_shift64 op_eor rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_logical_shift64 LogicalOp.op_ands rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_ubfm64 : (immr imms rn rd w : ℕ)
+    → encode (bitfield true ubfm immr imms rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (bitfield true ubfm immr imms rn rd))
+rt_ubfm64 immr imms rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (immr < 64) × (imms < 64) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_sbfm64 : (immr imms rn rd w : ℕ)
+    → encode (bitfield true sbfm immr imms rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (bitfield true sbfm immr imms rn rd))
+rt_sbfm64 immr imms rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (immr < 64) × (imms < 64) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_shift_var64 : (kind : ShiftKind) (rm rn rd w : ℕ)
+    → encode (shift_var true kind rm rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (shift_var true kind rm rn rd))
+rt_shift_var64 lsl rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_shift_var64 lsr rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_shift_var64 asr rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_shift_var64 ror rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_mul_add_sub64 : (sub : Bool) (rm ra rn rd w : ℕ)
+    → encode (mul_add_sub true sub rm ra rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (mul_add_sub true sub rm ra rn rd))
+rt_mul_add_sub64 true rm ra rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (ra < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+rt_mul_add_sub64 false rm ra rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (ra < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_mul_high : (unsigned : Bool) (rm rn rd w : ℕ)
+    → encode (mul_high unsigned rm rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (mul_high unsigned rm rn rd))
+rt_mul_high unsigned rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in (grind_qf only (val, ok), grind_qf only (val, ok))
+
+pub rt_div : (sf signed : Bool) (rm rn rd w : ℕ)
+    → encode (div sf signed rm rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (div sf signed rm rn rd))
+rt_div sf signed rm rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in (grind_qf only (val, ok), grind_qf only (val, ok))
+
+pub rt_clz64 : (rn rd w : ℕ)
+    → encode (bit_op1 true clz rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (bit_op1 true clz rn rd))
+rt_clz64 rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_rbit64 : (rn rd w : ℕ)
+    → encode (bit_op1 true rbit rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (bit_op1 true rbit rn rd))
+rt_rbit64 rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rn < 32) × (rd < 32) = grind_qf only ok in
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+csinc64_case : (rm : ℕ) (c : Condition) (rn rd w : ℕ)
+    → (rm < 32) × (rn < 32) × (rd < 32)
+    → 0x9a800400 + rm * 2 ^ 16 + cond_encode c * 2 ^ 12 + rn * 32 + rd ≡ w
+    → (w < 2 ^ 32) × (decode w ≡ some (cond_select true csinc rm c rn rd))
+csinc64_case _ Condition.eq _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.ne _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.cs _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.cc _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.mi _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.pl _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.vs _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.vc _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.hi _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.ls _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.ge _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.lt _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.gt _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.le _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.al _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+csinc64_case _ Condition.nv _ _ _ h val =
+    (omega only (val, h), grind_qf only (val, h) steps 12800000)
+
+pub rt_csinc64 : (rm : ℕ) (c : Condition) (rn rd w : ℕ)
+    → encode (cond_select true csinc rm c rn rd) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (cond_select true csinc rm c rn rd))
+rt_csinc64 rm c rn rd w eq =
+    let (ok, val) = only_if_some _ _ w eq in
+    let h : (rm < 32) × (rn < 32) × (rd < 32) = grind_qf only ok in
+    csinc64_case rm c rn rd w h (omega only (val, h, cond_encode_lt16 c))
+
+pub rt_branch_imm : (link : Bool) (simm26 w : ℕ)
+    → encode (branch_imm link simm26) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (branch_imm link (sign_extend 26 64 simm26)))
+rt_branch_imm link simm26 w eq =
+    let val : cond link 1 0 * 2 ^ 31 + 0x14000000 + trunc 26 simm26 ≡ w = grind_qf only eq in
+    (grind_qf only val, grind_qf only val)
+
+pub rt_branch_cond : (simm19 : ℕ) (c : Condition) (w : ℕ)
+    → encode (branch_cond simm19 c) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (branch_cond (sign_extend 19 64 simm19) c))
+rt_branch_cond simm19 c w eq =
+    let val : 0x54000000 + trunc 19 simm19 * 32 + cond_encode c ≡ w = grind_qf only eq in
+    let cb = cond_encode_lt16 c in (omega only (val, cb), grind_qf only (val, cb, cond_rt c))
+
+uoff_decode_ok : (sz opc imm12 rn rt w : ℕ)
+    → sz < 4
+    → opc < 2
+    → imm12 < 4096
+    → rn < 32
+    → rt < 32
+    → sz * 2 ^ 30 + (0x39000000 + imm12 * 1024) + opc * 2 ^ 22 + rn * 32 + rt ≡ w
+    → (w < 2 ^ 32)
+      × (decode w
+          ≡ some (
+              load_store
+                (decode_atomic_size sz)
+                (cond (eqb opc 1) load_u store_m)
+                (unsigned_off imm12)
+                rn rt))
+uoff_decode_ok sz opc imm12 rn rt w hsz hopc himm hrn hrt val =
+    let w_lt : w < 2 ^ 32 = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let b_lt : ltb w (2 ^ 32) ≡ true = (ltb-eq-true_iff w (2 ^ 32)).1 w_lt in
+    let f_svc : eqb (w / 2 ^ 21 * 2 ^ 21 + w % 32) 0xd4000001 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f26 : eqb (w / 2 ^ 26 % 2 ^ 5) 5 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f24_8 : eqb (w / 2 ^ 24 % 2 ^ 8) 0x54 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f25a : eqb (w / 2 ^ 25 % 2 ^ 6) 0x1a ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f25b : eqb (w / 2 ^ 25 % 2 ^ 6) 0x1b ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f25_7 : eqb (w / 2 ^ 25 % 2 ^ 7) 0x6b ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f12_20 : eqb (w / 2 ^ 12 % 2 ^ 20) 0xd5033 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let fw1 : eqb w 0xd5033fdf ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let fw2 : eqb w 0xd503201f ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let fw3 : eqb w 0xd503203f ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f5_27 : eqb (w / 2 ^ 5 % 2 ^ 27) (0xd53bd060 / 32) ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f21_11 : eqb (w / 2 ^ 21 % 2 ^ 11) 0x6a1 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let fw_lo : ltb w 0x10000 ≡ false =
+      (ltb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f24_5 : w / 2 ^ 24 % 2 ^ 5 ≡ 0x19 = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f23_6 : w / 2 ^ 23 % 2 ^ 6 ≡ 0x32 = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f21_8d0 : eqb (w / 2 ^ 21 % 2 ^ 8) 0xd0 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f21_8d4 : eqb (w / 2 ^ 21 % 2 ^ 8) 0xd4 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f21_8d2 : eqb (w / 2 ^ 21 % 2 ^ 8) 0xd2 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f21_10a : eqb (w / 2 ^ 21 % 2 ^ 10) 0x0d6 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f21_10b : eqb (w / 2 ^ 21 % 2 ^ 10) 0x0d8 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f21_10c : eqb (w / 2 ^ 21 % 2 ^ 10) 0x2d6 ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f24_7 : eqb (w / 2 ^ 24 % 2 ^ 7) 0x1b ≡ false =
+      (eqb-eq-false_iff _ _).1 (omega only (val, hsz, hopc, himm, hrn, hrt)) in
+    let f24 : w / 2 ^ 24 % 2 ^ 6 ≡ 0x39 = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f27 : w / 2 ^ 27 % 2 ^ 3 ≡ 7 = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f30 : w / 2 ^ 30 % 2 ^ 2 ≡ sz = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f22 : w / 2 ^ 22 % 2 ^ 2 ≡ opc = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f10 : w / 2 ^ 10 % 2 ^ 12 ≡ imm12 = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f5 : w / 2 ^ 5 % 2 ^ 5 ≡ rn = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    let f0 : w / 2 ^ 0 % 2 ^ 5 ≡ rt = omega only (val, hsz, hopc, himm, hrn, hrt) in
+    (w_lt,
+      simp (b_lt, f_svc, f26, f24_8, f25a, f25b, f25_7, f12_20, fw1, fw2, fw3, f5_27, f21_11, fw_lo)
+        (grind_qf only (f24_5, f23_6, f21_8d0, f21_8d4, f21_8d2, f21_10a, f21_10b, f21_10c, f24_7,
+            f24, f27, f30, f22, f10, f5, f0, hsz, hopc)
+          steps 12800000))
+
+load_u_uoff_case : (size : AtomicSize) (imm12 rn rt w : ℕ)
+    → ltb imm12 4096 ≡ true
+    → only_if
+        (true && true && ltb rn 32 && ltb rt 32)
+        (atomic_size_code size * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 1 * 2 ^ 22 + rn * 32 + rt)
+      ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (load_store size load_u (unsigned_off imm12) rn rt))
+load_u_uoff_case a1 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (0 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 1 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 0 1 imm12 rn rt w omega omega h.0 h.1 h.2 val
+load_u_uoff_case a2 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (1 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 1 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 1 1 imm12 rn rt w omega omega h.0 h.1 h.2 val
+load_u_uoff_case a4 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (2 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 1 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 2 1 imm12 rn rt w omega omega h.0 h.1 h.2 val
+load_u_uoff_case a8 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (3 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 1 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 3 1 imm12 rn rt w omega omega h.0 h.1 h.2 val
+
+pub rt_load_u_uoff : (size : AtomicSize) (imm12 rn rt w : ℕ)
+    → encode (load_store size load_u (unsigned_off imm12) rn rt) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (load_store size load_u (unsigned_off imm12) rn rt))
+rt_load_u_uoff a1 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a1 load_u (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a1 load_u (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = load_u_uoff_case a1 imm12 rn rt w hb (rw hb at eq')
+rt_load_u_uoff a2 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a2 load_u (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a2 load_u (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = load_u_uoff_case a2 imm12 rn rt w hb (rw hb at eq')
+rt_load_u_uoff a4 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a4 load_u (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a4 load_u (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = load_u_uoff_case a4 imm12 rn rt w hb (rw hb at eq')
+rt_load_u_uoff a8 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a8 load_u (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a8 load_u (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = load_u_uoff_case a8 imm12 rn rt w hb (rw hb at eq')
+
+store_uoff_case : (size : AtomicSize) (imm12 rn rt w : ℕ)
+    → ltb imm12 4096 ≡ true
+    → only_if
+        (true && true && ltb rn 32 && ltb rt 32)
+        (atomic_size_code size * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 0 * 2 ^ 22 + rn * 32 + rt)
+      ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (load_store size store_m (unsigned_off imm12) rn rt))
+store_uoff_case a1 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (0 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 0 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 0 0 imm12 rn rt w omega omega h.0 h.1 h.2 val
+store_uoff_case a2 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (1 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 0 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 1 0 imm12 rn rt w omega omega h.0 h.1 h.2 val
+store_uoff_case a4 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (2 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 0 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 2 0 imm12 rn rt w omega omega h.0 h.1 h.2 val
+store_uoff_case a8 imm12 rn rt w hb eq =
+    let (ok, val) =
+      only_if_some (true && true && ltb rn 32 && ltb rt 32)
+        (3 * 2 ^ 30 + (0x39000000 + imm12 * 1024) + 0 * 2 ^ 22 + rn * 32 + rt) w eq in
+    let h : (imm12 < 4096) × (rn < 32) × (rt < 32) = grind_qf only (hb, ok) in
+    uoff_decode_ok 3 0 imm12 rn rt w omega omega h.0 h.1 h.2 val
+
+pub rt_store_uoff : (size : AtomicSize) (imm12 rn rt w : ℕ)
+    → encode (load_store size store_m (unsigned_off imm12) rn rt) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (load_store size store_m (unsigned_off imm12) rn rt))
+rt_store_uoff a1 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a1 store_m (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a1 store_m (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = store_uoff_case a1 imm12 rn rt w hb (rw hb at eq')
+rt_store_uoff a2 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a2 store_m (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a2 store_m (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = store_uoff_case a2 imm12 rn rt w hb (rw hb at eq')
+rt_store_uoff a4 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a4 store_m (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a4 store_m (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = store_uoff_case a4 imm12 rn rt w hb (rw hb at eq')
+rt_store_uoff a8 imm12 rn rt w eq = go (ltb imm12 4096) refl eq
+  where
+    go : (b : Bool)
+        → ltb imm12 4096 ≡ b
+        → encode (load_store a8 store_m (unsigned_off imm12) rn rt) ≡ some w
+        → (w < 2 ^ 32) × (decode w ≡ some (load_store a8 store_m (unsigned_off imm12) rn rt))
+    go false hb bad = absurd (grind_qf only (hb, bad))
+    go true hb eq' = store_uoff_case a8 imm12 rn rt w hb (rw hb at eq')

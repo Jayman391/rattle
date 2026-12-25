@@ -1,0 +1,902 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- 96-byte frame for non-leaf Apple arm64 main, plus dyld import stub dispatch
+-- and step-wise non-leaf execution over pure instructions, ADR, and BL.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleApple.Arm64 use
+    Instruction, State, at_pc, branched, changed, compare, compared, cond_changed,
+    cond_changed_true, decode, decode_bytes, execute, fetch_word, holds, instruction_at, jump,
+    read_word, regs, test, view, word_bytes, write_register
+from RattleLanguage.Bytes use Bytes, digits, from_offset, overwrite, range, read_number
+from RattleLanguage.Options use all, any, bind, only_if, traverse, ◌>>=◌
+from RattleLanguage.Proofs.Bytes use Agree, overwrite_inside, overwrite_outside, read_written_number
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Value use no_provenance
+from RattleReference.Prelude.Lists use count_from
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Saved slots at SP + 8 * index for X29, X30, X19..X28.
+abbrev saved_regs : List (ℕ × ℕ)
+saved_regs = [
+  (0, 29),
+  (1, 30),
+  (2, 19),
+  (3, 20),
+  (4, 21),
+  (5, 22),
+  (6, 23),
+  (7, 24),
+  (8, 25),
+  (9, 26),
+  (10, 27),
+  (11, 28),
+]
+
+abbrev pub prologue_words : List ℕ
+prologue_words = [
+  0xa9ba7bfd,  -- STP X29, X30, [SP, #-96]!
+  0x910003fd,  -- MOV X29, SP
+  0xa90153f3,  -- STP X19, X20, [SP, #16]
+  0xa9025bf5,  -- STP X21, X22, [SP, #32]
+  0xa90363f7,  -- STP X23, X24, [SP, #48]
+  0xa9046bf9,  -- STP X25, X26, [SP, #64]
+  0xa90573fb,  -- STP X27, X28, [SP, #80]
+]
+
+abbrev pub epilogue_words : List ℕ
+epilogue_words = [
+  0xa94573fb,  -- LDP X27, X28, [SP, #80]
+  0xa9446bf9,  -- LDP X25, X26, [SP, #64]
+  0xa94363f7,  -- LDP X23, X24, [SP, #48]
+  0xa9425bf5,  -- LDP X21, X22, [SP, #32]
+  0xa94153f3,  -- LDP X19, X20, [SP, #16]
+  0xa8c67bfd,  -- LDP X29, X30, [SP], #96
+  0xd65f03c0,  -- RET
+]
+
+abbrev words_bytes : List ℕ → List ℕ
+words_bytes [] = []
+words_bytes (w ∷ rest) = word_bytes w ++ words_bytes rest
+
+abbrev pub prologue_bytes : List ℕ
+prologue_bytes = words_bytes prologue_words
+
+abbrev pub epilogue_bytes : List ℕ
+epilogue_bytes = words_bytes epilogue_words
+
+abbrev pub prologue_size : ℕ
+prologue_size = 28
+
+abbrev pub epilogue_size : ℕ
+epilogue_size = 28
+
+abbrev check_words : (ℕ → Option ℕ) → (offset : ℕ) → List ℕ → Bool
+check_words _ _ [] = true
+check_words image offset (expected ∷ rest) = elim (fetch_word image offset) [
+  | some word ↦ eqb word expected && check_words image (offset + 4) rest
+  | none ↦ false
+]
+
+pub record Ready (initial : State) : Type 0 where
+  pub aligned : initial.sp % 16 ≡ 0
+  pub room : 96 ≤ initial.sp
+  pub stack : initial.sp < 2 ^ 64
+  pub callees : (i : ℕ) → 19 ≤ i → i ≤ 30 → initial.x i < 2 ^ 64
+  pub returns : initial.x 30 % 4 ≡ 0
+
+abbrev write_slots : List (ℕ × ℕ) → (sp : ℕ) → (ℕ → ℕ) → Bytes → Bytes
+write_slots [] _ _ mem = mem
+write_slots ((slot, reg) ∷ rest) sp xs mem =
+    overwrite (range (sp + 8 * slot) 8) (digits (xs reg) no_provenance) (write_slots rest sp xs mem)
+
+abbrev pub entered : State → State
+entered initial =
+    let sp = initial.sp - 96 in
+    record initial {
+      pc = initial.pc + prologue_size;
+      sp = sp;
+      x = λ i. cond (eqb i 29) sp (initial.x i);
+      memory = write_slots saved_regs sp initial.x initial.memory;
+    }
+
+abbrev pub check_prologue : (ℕ → Option ℕ) → (offset : ℕ) → Bool
+check_prologue image offset = check_words image offset prologue_words
+
+abbrev pub enter_frame : (ℕ → Option ℕ) → (base : ℕ) → State → Option State
+enter_frame image base initial = do
+  _ ← only_if (leb base initial.pc && eqb (initial.pc % 4) 0) tt
+  _ ← only_if (check_prologue image (initial.pc - base)) tt
+  some (entered initial)
+
+-- X18 is platform-reserved. Low halves of V8..V15 and X19..X29 survive calls.
+pub record Reply (called back : State) : Type 0 where
+  pub pc : back.pc ≡ called.x 30
+  pub stack : back.sp ≡ called.sp
+  pub kept : (i : ℕ) → 19 ≤ i → i ≤ 29 → back.x i ≡ called.x i
+  pub vectors : (i : ℕ) → 8 ≤ i → i ≤ 15 → back.vectors i % 2 ^ 64 ≡ called.vectors i % 2 ^ 64
+  pub saved : Agree 96 (from_offset called.sp back.memory) (from_offset called.sp called.memory)
+
+abbrev restore_slots : List (ℕ × ℕ) → (sp : ℕ) → Bytes → (ℕ → ℕ) → Option (ℕ → ℕ)
+restore_slots [] _ _ xs = some xs
+restore_slots ((slot, reg) ∷ rest) sp mem xs = do
+  value ← read_number little_endian 8 (from_offset (sp + 8 * slot) mem)
+  restore_slots rest sp mem λ i. cond (eqb i reg) value (xs i)
+
+abbrev pub check_epilogue : (ℕ → Option ℕ) → (offset : ℕ) → Bool
+check_epilogue image offset = check_words image offset epilogue_words
+
+abbrev pub leave_frame : (ℕ → Option ℕ) → (base : ℕ) → State → Option State
+leave_frame image base state = do
+  _ ← only_if (leb base state.pc && eqb (state.pc % 4) 0) tt
+  _ ← only_if (check_epilogue image (state.pc - base)) tt
+  xs ← restore_slots saved_regs state.sp state.memory state.x
+  only_if (eqb (xs 30 % 4) 0 && ltb (xs 30) (2 ^ 64))
+      (record state { pc = xs 30; sp = state.sp + 96; x = xs })
+
+write_slots_hit : (slots : List (ℕ × ℕ)) (target reg sp : ℕ) (xs : ℕ → ℕ) (mem : Bytes)
+    → any (λ p. eqb p.0 target && eqb p.1 reg) slots ≡ true
+    → all (λ p. not (eqb p.0 target) || eqb p.1 reg) slots ≡ true
+    → (i : ℕ) → i < 8
+    → write_slots slots sp xs mem (sp + 8 * target + i) ≡ digits (xs reg) no_provenance i
+write_slots_hit [] _ _ _ _ _ never _ _ _ = absurd (grind_qf only never)
+write_slots_hit ((slot, r) ∷ rest) target reg sp xs mem found unique i inside =
+    elim (eqb slot target)
+        as (λ b.
+          eqb slot target ≡ b
+          → write_slots ((slot, r) ∷ rest) sp xs mem (sp + 8 * target + i)
+            ≡ digits (xs reg) no_provenance i) [
+              | true ↦ λ same.
+                  let sr : slot ≡ target = grind_qf only same in
+                  let rr : r ≡ reg = grind_qf only (same, unique) in
+                  rw (sr, rr)
+                    (overwrite_inside (range (sp + 8 * target) 8) (digits (xs reg) no_provenance)
+                      (write_slots rest sp xs mem) i inside)
+              | false ↦ λ diff.
+                  let ne : ¬ (slot ≡ target) = grind_qf only diff in
+                  overwrite_outside (range (sp + 8 * slot) 8) (digits (xs r) no_provenance)
+                    (write_slots rest sp xs mem) (sp + 8 * target + i) (grind_qf only (ne, inside))
+                  ∙ write_slots_hit rest target reg sp xs mem (grind_qf only (diff, found))
+                      (grind_qf only unique) i inside
+            ]
+      refl
+
+restore_one : (initial final : State) (slot reg : ℕ)
+    → Ready initial
+    → slot < 12
+    → 19 ≤ reg
+    → reg ≤ 30
+    → any (λ p. eqb p.0 slot && eqb p.1 reg) saved_regs ≡ true
+    → all (λ p. not (eqb p.0 slot) || eqb p.1 reg) saved_regs ≡ true
+    → Agree 96 (from_offset (initial.sp - 96) final.memory) (
+        from_offset
+          (initial.sp - 96)
+          (write_slots saved_regs (initial.sp - 96) initial.x initial.memory))
+    → read_number little_endian 8 (from_offset (initial.sp - 96 + 8 * slot) final.memory)
+      ≡ some (initial.x reg)
+restore_one initial final slot reg ready bound lo hi hit unique agree =
+    read_written_number little_endian 8 (initial.x reg) no_provenance
+      (from_offset (initial.sp - 96 + 8 * slot) final.memory) (ready.callees reg lo hi)
+      λ i small.
+        let sp = initial.sp - 96 in
+        let addr : sp + 8 * slot + i ≡ sp + (8 * slot + i) = omega in
+        ap final.memory addr
+        ∙ agree (8 * slot + i) (omega only (bound, small))
+        ∙ ap (write_slots saved_regs sp initial.x initial.memory) (sym addr)
+        ∙ write_slots_hit saved_regs slot reg sp initial.x initial.memory hit unique i small
+
+restore_all : (slots : List (ℕ × ℕ)) (initial final : State) (xs : ℕ → ℕ)
+    → Ready initial
+    → Agree 96 (from_offset (initial.sp - 96) final.memory) (
+        from_offset
+          (initial.sp - 96)
+          (write_slots saved_regs (initial.sp - 96) initial.x initial.memory))
+    → all (λ p. ltb p.0 12 && leb 19 p.1 && leb p.1 30) slots ≡ true
+    → all
+        (λ p.
+          any (λ q. eqb q.0 p.0 && eqb q.1 p.1) saved_regs
+          && all (λ q. not (eqb q.0 p.0) || eqb q.1 p.1) saved_regs)
+        slots
+      ≡ true
+    → restore_slots slots (initial.sp - 96) final.memory xs
+      ≡ some λ i. cond (any (λ p. eqb p.1 i) slots) (initial.x i) (xs i)
+restore_all [] _ _ xs _ _ _ _ = ap some (fun_ext λ (_ : ℕ). refl)
+restore_all ((slot, reg) ∷ rest) initial final xs ready agree bounds entries =
+    let read =
+      restore_one initial final slot reg ready (grind_qf only bounds) (grind_qf only bounds)
+        (grind_qf only bounds) (grind_qf only entries) (grind_qf only entries) agree in
+    let next_xs : ℕ → ℕ = λ i. cond (eqb i reg) (initial.x reg) (xs i) in
+    rw read (
+      restore_all rest initial final next_xs ready agree (grind_qf only bounds)
+        (grind_qf only entries)
+      ∙ ap some (fun_ext λ (i : ℕ). grind_qf))
+
+pub restore_frame : (initial final : State)
+    → Ready initial
+    → final.sp ≡ initial.sp - 96
+    → Agree 96 (from_offset (initial.sp - 96) final.memory) (
+        from_offset
+          (initial.sp - 96)
+          (write_slots saved_regs (initial.sp - 96) initial.x initial.memory))
+    → restore_slots saved_regs final.sp final.memory final.x
+      ≡ some λ i. cond (leb 19 i && leb i 30) (initial.x i) (final.x i)
+restore_frame initial final ready sp_eq agree = rw sp_eq (
+    restore_all saved_regs initial final final.x ready agree refl refl
+    ∙ ap some (fun_ext λ (i : ℕ). grind_qf))
+
+-- Positive-page ADRP X16, LDR X16,[X16,#imm], BR X16. ADRP always uses
+-- 4 KiB pages even when the host maps 16 KiB pages.
+abbrev stub_fields : (ℕ → Option ℕ) → ℕ → Option (ℕ × ℕ)
+stub_fields image offset = do
+  page ← fetch_word image offset
+  load ← fetch_word image (offset + 4)
+  jump ← fetch_word image (offset + 8)
+  let high = page / 32 % 2 ^ 19
+  let low = page / 2 ^ 29 % 4
+  let pages = 4 * high + low
+  let index = load / 1024 % 4096
+  _ ←
+      only_if
+        (ltb 0 pages && ltb pages (2 ^ 20) && eqb page (0x90000010 + high * 32 + low * 2 ^ 29)) tt
+  only_if (eqb load (0xf9400210 + index * 1024) && eqb jump 0xd61f0200) (pages, 8 * index)
+
+abbrev pub stub_pointer : (ℕ → Option ℕ) → (offset : ℕ) → Option ℕ
+stub_pointer image offset = do
+  (pages, displacement) ← stub_fields image offset
+  some ((offset / 4096 + pages) * 4096 + displacement)
+
+abbrev pub run_stub : (ℕ → Option ℕ) → ℕ → State → Option State
+run_stub image base state = do
+  _ ← only_if (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 12) (2 ^ 64)) tt
+  (pages, displacement) ← stub_fields image (state.pc - base)
+  let page = write_register state 16 ((state.pc / 4096 + pages) * 4096)
+  let address = page.x 16 + displacement
+  _ ← only_if (leb (address + 8) (2 ^ 64)) tt
+  value ← read_number little_endian 8 (from_offset address page.memory)
+  let loaded = write_register page 16 value
+  only_if (ltb value (2 ^ 64) && eqb (value % 4) 0) (record loaded { pc = loaded.x 16 })
+
+-- BR does not set a new link register. The saved frame and all other registers survive.
+abbrev pub dispatched : State → ℕ → State
+dispatched called target = record called {
+  pc = target;
+  x = λ i. cond (eqb i 16) target (called.x i);
+}
+
+pub through_stub : (image : ℕ → Option ℕ) (base stub pointer target : ℕ) (called : State)
+    → base % 4096 ≡ 0
+    → called.pc ≡ base + stub
+    → stub % 4 ≡ 0
+    → base + stub + 12 ≤ 2 ^ 64
+    → base + pointer + 8 ≤ 2 ^ 64
+    → target < 2 ^ 64
+    → target % 4 ≡ 0
+    → stub_pointer image stub ≡ some pointer
+    → read_number little_endian 8 (from_offset (base + pointer) called.memory) ≡ some target
+    → run_stub image base called ≡ some (dispatched called target)
+through_stub image base stub pointer target called aligned at_stub boundary fits mapped valid
+      target_ok found read =
+    let (pair, decoded, result) = bind_found (stub_fields image stub) _ found in
+    let offset : (stub / 4096 + pair.0) * 4096 + pair.1 ≡ pointer = some-injective _ _ result in
+    let first : leb base called.pc && eqb (called.pc % 4) 0 && leb (called.pc + 12) (2 ^ 64)
+        ≡ true =
+      grind_qf only (aligned, at_stub, boundary, fits) in
+    let index : called.pc - base ≡ stub = omega only at_stub in
+    let address : (called.pc / 4096 + pair.0) * 4096 + pair.1 ≡ base + pointer =
+      omega only (aligned, at_stub, offset) in
+    let readable : leb (base + pointer + 8) (2 ^ 64) ≡ true = grind_qf only mapped in
+    let branch : ltb target (2 ^ 64) && eqb (target % 4) 0 ≡ true =
+      grind_qf only (valid, target_ok) in
+    rw (first, index, decoded, address, readable, read, branch)
+      (ap (λ x. some (record called { pc = target; x = x })) (fun_ext λ i. grind_qf))
+
+-- Valid destination registers in non-leaf code: caller-saved X0..X15 and
+-- callee-saved X19..X28 (leaving X16..X18, X29, X30 reserved).
+abbrev pub allowed_dest : ℕ → Bool
+allowed_dest dest = ltb dest 16 || leb 19 dest && ltb dest 29
+
+abbrev branch_link : (target : ℕ) → State → State
+branch_link target state = record state {
+  pc = target;
+  x = λ i. cond (eqb i 30) (state.pc + 4) (state.x i);
+}
+
+-- Forward BL target relative to the image base.
+abbrev pub decode_bl : ℕ → (pc_offset : ℕ) → Option ℕ
+decode_bl word pc_offset =
+    only_if (eqb (word / 2 ^ 25) (0x94000000 / 2 ^ 25)) (pc_offset + 4 * (word % 2 ^ 26))
+
+-- Precondition and reply guarantee for each external BL stub target.
+pub record ExternalCall (E : Type 0) : Type 1 where
+  pub Pre : (stub : ℕ) → (ℕ → ℕ) → Type 0
+  pub Post : (stub : ℕ) (w : ℕ → ℕ) → Pre stub w → State → List E → Type 0
+
+-- Non-leaf execution reusing Arm64.instruction_at and Frame.through_stub.
+-- Valid destination registers are X0..X15 and callee-saved X19..X28.
+pub data Runs (image : ℕ → Option ℕ) (base : ℕ) {E : Type 0} (ext : ExternalCall E)
+    (done : State → List E → Type 0) : List E → State → Type 0 where
+  finishes : (seen : List E) (state last : State)
+      → leave_frame image base state ≡ some last
+      → done last seen
+      → Runs image base ext done seen state
+  writes : (seen : List E) (state : State) (wide : Bool) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+      → allowed_dest dest ≡ true
+      → instruction_at image base state ≡ some (Instruction.write wide dest f)
+      → Runs image base ext done seen (execute state (Instruction.write wide dest f))
+      → Runs image base ext done seen state
+  adrs : (seen : List E) (state : State) (dest disp : ℕ)
+      → allowed_dest dest ≡ true
+      → instruction_at image base state ≡ some (Instruction.adr_write dest disp)
+      → Runs image base ext done seen (execute state (Instruction.adr_write dest disp))
+      → Runs image base ext done seen state
+  branches : (seen : List E) (state : State) (wide : Bool) (left right skip code : ℕ)
+      → instruction_at image base state ≡ some (compare wide left right)
+      → state.pc + 8 ≤ 2 ^ 64
+      → bind (traverse image (count_from (state.pc + 4 - base) 4)) jump ≡ some (skip, code)
+      → Runs image base ext done seen (branched wide state left right skip code)
+      → Runs image base ext done seen state
+  jumps_forward : (seen : List E) (state : State) (count : ℕ)
+      → state.pc + 4 * count < 2 ^ 64
+      → instruction_at image base state ≡ some (Instruction.jump_forward count)
+      → Runs image base ext done seen (execute state (Instruction.jump_forward count))
+      → Runs image base ext done seen state
+  jumps_back : (seen : List E) (state : State) (count : ℕ)
+      → base + 4 * count ≤ state.pc
+      → instruction_at image base state ≡ some (Instruction.backward count)
+      → Runs image base ext done seen (execute state (Instruction.backward count))
+      → Runs image base ext done seen state
+  bl_call : (seen : List E) (state : State) (stub pointer word : ℕ)
+      → base % 4096 ≡ 0
+      → stub % 4 ≡ 0
+      → base + stub + 12 ≤ 2 ^ 64
+      → base + pointer + 8 ≤ 2 ^ 64
+      → stub_pointer image stub ≡ some pointer
+      → fetch_word image (state.pc - base) ≡ some word
+      → decode_bl word (state.pc - base) ≡ some stub
+      → (pre : ext.Pre stub (regs state))
+      → ((target : ℕ)
+          → target < 2 ^ 64
+          → target % 4 ≡ 0
+          → read_number little_endian 8
+              (from_offset (base + pointer) (branch_link (base + stub) state).memory)
+            ≡ some target
+          → run_stub image base (branch_link (base + stub) state)
+            ≡ some (dispatched (branch_link (base + stub) state) target)
+          → (back : State) (events : List E)
+          → Reply (dispatched (branch_link (base + stub) state) target) back
+          → ext.Post stub (regs state) pre back events
+          → Runs image base ext done (seen ++ events) (record back { pc = state.pc + 4 }))
+      → Runs image base ext done seen state
+
+pub record FrameInv (initial state : State) : Type 0 where
+  pub sp_eq : state.sp ≡ initial.sp - 96
+  pub saved : Agree 96 (from_offset (initial.sp - 96) state.memory) (
+      from_offset
+        (initial.sp - 96)
+        (write_slots saved_regs (initial.sp - 96) initial.x initial.memory))
+
+pub entered_inv : (initial : State) → FrameInv initial (entered initial)
+entered_inv _ = record { sp_eq = refl; saved = λ _ _. refl }
+
+pub reply_inv : (initial state : State) (base stub target : ℕ) (back : State)
+    → FrameInv initial state
+    → Reply (dispatched (branch_link (base + stub) state) target) back
+    → FrameInv initial (record back { pc = state.pc + 4 })
+reply_inv initial state base stub target back inv reply = record {
+  sp_eq = reply.stack ∙ inv.sp_eq;
+  saved = λ i small. rw (sym inv.sp_eq) (reply.saved i small) ∙ inv.saved i small;
+}
+
+abbrev pub after_call_regs : (ℕ → ℕ) → State → ℕ → ℕ
+after_call_regs w back i = cond (eqb i 31) 0 (cond (leb 19 i && leb i 28) (w i) (back.x i % 2 ^ 64))
+
+pub reply_regs : (state : State) (base stub target : ℕ) (back : State)
+    → Reply (dispatched (branch_link (base + stub) state) target) back
+    → regs (record back { pc = state.pc + 4 }) ≡ after_call_regs (regs state) back
+reply_regs state base stub target back reply = fun_ext λ (i : ℕ).
+    elim (leb 19 i && leb i 28)
+        as (λ kept.
+          (leb 19 i && leb i 28) ≡ kept
+          → regs (record back { pc = state.pc + 4 }) i ≡ after_call_regs (regs state) back i) [
+            | true ↦ λ h.
+                let lo : 19 ≤ i = grind_qf only h in
+                let hi : i ≤ 28 = grind_qf only h in
+                let same : back.x i ≡ state.x i =
+                  reply.kept i lo (omega only hi) ∙ grind_qf only (lo, hi) in
+                grind_qf only (h, same)
+            | false ↦ λ h. grind_qf only h
+          ]
+      refl
+
+changed_view_any : (state : State) (wide : Bool) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+    → dest < 31
+    → regs (execute state (Instruction.write wide dest f))
+      ≡ changed wide (regs state) dest (f (view wide (regs state)))
+changed_view_any state false dest f small = fun_ext λ (i : ℕ). grind_qf only small
+changed_view_any state true dest f small = fun_ext λ (i : ℕ). grind_qf only small
+
+adr_view : (state : State) (dest disp base pc_off : ℕ)
+    → dest < 31
+    → state.pc ≡ base + pc_off
+    → base + pc_off + disp < 2 ^ 64
+    → regs (execute state (Instruction.adr_write dest disp))
+      ≡ changed true (regs state) dest (base + pc_off + disp)
+adr_view state dest disp base pc_off small pc fits =
+    fun_ext λ (i : ℕ). grind_qf only (small, pc, fits)
+
+pub data ArmStop : Type 0 where
+  arm_done : (ℕ → ℕ) → ArmStop
+  arm_bl : (stub next_pc : ℕ) → (ℕ → ℕ) → ArmStop
+
+mod _ (image : ℕ → Option ℕ) (base limit epilogue_off : ℕ) where
+  abbrev try_cond_write : ℕ → Option (Bool × ℕ × ((ℕ → ℕ) → ℕ))
+  try_cond_write at = do
+    _ ← only_if (not (eqb at epilogue_off)) tt
+    w2 ← fetch_word image at
+    _ ← elim (decode_bl w2 at) [ some _ ↦ none | none ↦ some tt ]
+    inst ← decode w2
+    elim inst [
+      | Instruction.write wide2 dest f ↦ only_if (allowed_dest dest) (wide2, dest, f)
+      | _ ↦ none
+    ]
+
+  abbrev step_inst :
+      (Unit {0} → ℕ → (ℕ → ℕ) → Option ArmStop)
+      → (pc_off : ℕ) → (ℕ → ℕ)
+      → Instruction
+      → Option ArmStop
+  step_inst go pc_off w (Instruction.write wide dest f) =
+      cond (allowed_dest dest) (go tt (pc_off + 4) (changed wide w dest (f (view wide w)))) none
+  step_inst go pc_off w (Instruction.adr_write dest disp) =
+      cond (allowed_dest dest && ltb (pc_off + disp) limit)
+        (go tt (pc_off + 4) (changed true w dest (base + pc_off + disp))) none
+  step_inst go pc_off w (compare wide left right) = do
+    _ ← only_if (leb (pc_off + 8) limit) tt
+    bytes ← traverse image (count_from (pc_off + 4) 4)
+    (skip, code) ← jump bytes
+    _ ← only_if (ltb (pc_off + 8 + 4 * skip) limit) tt
+    let taken = test wide code (view wide w left) (view wide w right)
+    elim (cond (eqb skip 1) (try_cond_write (pc_off + 8)) none) [
+      | some (wide2, dest, f) ↦
+          go tt (pc_off + 12) (cond_changed taken wide2 w dest (f (view wide2 w)))
+      | none ↦ cond taken (go tt (pc_off + 8 + 4 * skip) w) (go tt (pc_off + 8) w)
+    ]
+  step_inst go pc_off w (Instruction.jump_forward count) =
+      cond (ltb 0 count && ltb (pc_off + 4 * count) limit) (go tt (pc_off + 4 * count) w) none
+  step_inst go pc_off w (Instruction.backward count) =
+      cond (leb (4 * count) pc_off) (go tt (pc_off - 4 * count) w) none
+  step_inst _ _ _ Instruction.ret_x30 = none
+
+  abbrev step_word :
+      (Unit {0} → ℕ → (ℕ → ℕ) → Option ArmStop)
+      → (pc_off : ℕ) → (ℕ → ℕ)
+      → (word : ℕ) → Option ArmStop
+  step_word go pc_off w word = elim (decode_bl word pc_off) [
+    | some stub ↦ some (arm_bl stub (pc_off + 4) w)
+    | none ↦ bind (decode word) (step_inst go pc_off w)
+  ]
+
+  abbrev step_body :
+      (Unit {0} → ℕ → (ℕ → ℕ) → Option ArmStop) → (pc_off : ℕ) → (ℕ → ℕ) → Option ArmStop
+  step_body go pc_off w = bind (fetch_word image pc_off) (step_word go pc_off w)
+
+  abbrev step_segment :
+      (Unit {0} → ℕ → (ℕ → ℕ) → Option ArmStop) → (pc_off : ℕ) → (ℕ → ℕ) → Option ArmStop
+  step_segment go pc_off w =
+      cond (eqb (pc_off % 4) 0 && leb (pc_off + 4) limit)
+        (cond (eqb pc_off epilogue_off) (some (arm_done w)) (step_body go pc_off w)) none
+
+  abbrev pub eval_segment : (fuel pc_off : ℕ) → (ℕ → ℕ) → Option ArmStop
+  eval_segment zero _ _ = none
+  eval_segment (suc fuel) pc_off w = step_segment (λ _. eval_segment fuel) pc_off w
+
+  mod _ {E : Type 0} (ext : ExternalCall E) (done : State → List E → Type 0) (initial : State) where
+    abbrev pub SegmentPost : List E → ArmStop → Type 0
+    SegmentPost seen (arm_done w) =
+        (last : State)
+        → last.pc ≡ initial.x 30
+        → last.sp ≡ initial.sp
+        → ((i : ℕ) → 19 ≤ i → i ≤ 30 → last.x i ≡ initial.x i)
+        → last.x 0 % 2 ^ 64 ≡ w 0
+        → done last seen
+    SegmentPost seen (arm_bl stub next_pc w) =
+        (pointer : ℕ) × (stub % 4 ≡ 0)
+        × (base + stub + 12 ≤ 2 ^ 64)
+        × (base + pointer + 8 ≤ 2 ^ 64)
+        × (stub_pointer image stub ≡ some pointer)
+        × ((pre : ext.Pre stub w) × ((back : State) (events : List E)
+              → FrameInv initial (record back { pc = base + next_pc })
+              → regs (record back { pc = base + next_pc }) ≡ after_call_regs w back
+              → ext.Post stub w pre back events
+              → Runs image base ext done (seen ++ events) (record back { pc = base + next_pc })))
+
+    abbrev SoundSeg : (ℕ → (ℕ → ℕ) → Option ArmStop) → Type 0
+    SoundSeg run =
+        (seen : List E) (state : State) (pc_off : ℕ) (stop : ArmStop)
+        → FrameInv initial state
+        → state.pc ≡ base + pc_off
+        → run pc_off (regs state) ≡ some stop
+        → SegmentPost seen stop
+        → Runs image base ext done seen state
+
+    mod _ (page : base % 4096 ≡ 0) (bound : base + limit ≤ 2 ^ 64)
+        (epi_bound : epilogue_off + 28 ≤ limit) (epi_align : epilogue_off % 4 ≡ 0)
+        (epi_ok : check_epilogue image epilogue_off ≡ true) (ready : Ready initial) where
+      sound_epilogue : (seen : List E) (state : State) (stop : ArmStop)
+          → FrameInv initial state
+          → state.pc ≡ base + epilogue_off
+          → some (arm_done (regs state)) ≡ some stop
+          → SegmentPost seen stop
+          → Runs image base ext done seen state
+      sound_epilogue seen state stop inv pc_eq found post =
+          let same : arm_done (regs state) ≡ stop = some-injective _ _ found in
+          let cont = subst (SegmentPost seen) (sym same) post in
+          let ok : leb base state.pc && eqb (state.pc % 4) 0 ≡ true =
+            grind_qf only (page, pc_eq, epi_align) in
+          let off : state.pc - base ≡ epilogue_off = omega only pc_eq in
+          let xs : ℕ → ℕ = λ i. cond (leb 19 i && leb i 30) (initial.x i) (state.x i) in
+          let restored = restore_frame initial state ready inv.sp_eq inv.saved in
+          let ret_ok : eqb (xs 30 % 4) 0 && ltb (xs 30) (2 ^ 64) ≡ true =
+            grind_qf only (ready.returns, ready.callees 30 omega omega) in
+          let sp_back : state.sp + 96 ≡ initial.sp = omega only (inv.sp_eq, ready.room) in
+          let last = record state { pc = initial.x 30; sp = initial.sp; x = xs } in
+          let left : leave_frame image base state ≡ some last =
+            rw (ok, off, epi_ok, restored, ret_ok, sp_back) refl in
+          finishes seen state last left
+            (cont last refl refl (λ i lo hi. grind_qf only (lo, hi)) refl)
+
+      sound_cond_write : (go : ℕ → (ℕ → ℕ) → Option ArmStop)
+          → SoundSeg go
+          → (seen : List E) (state : State) (pc_off : ℕ) (stop : ArmStop) (wide : Bool)
+            (left right skip code : ℕ) (bs : List ℕ)
+          → FrameInv initial state
+          → state.pc ≡ base + pc_off
+          → instruction_at image base state ≡ some (compare wide left right)
+          → pc_off + 8 ≤ limit
+          → pc_off + 8 + 4 * skip < limit
+          → traverse image (count_from (pc_off + 4) 4) ≡ some bs
+          → jump bs ≡ some (skip, code)
+          → skip ≡ 1
+          → (w2 : ℕ) (wide2 : Bool) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+          → fetch_word image (pc_off + 8) ≡ some w2
+          → decode w2 ≡ some (Instruction.write wide2 dest f)
+          → allowed_dest dest ≡ true
+          → go (pc_off + 12) (
+              cond_changed
+                (test wide code (view wide (regs state) left) (view wide (regs state) right))
+                wide2
+                (regs state)
+                dest
+                (f (view wide2 (regs state))))
+            ≡ some stop
+          → SegmentPost seen stop
+          → Runs image base ext done seen state
+      sound_cond_write go ih seen state pc_off stop wide left right skip code bs inv pc_eq ia fit8
+            sk_lt read_bs jmp_ok sk1 w2 wide2 dest f hfw hdec had heq post =
+          let vl = view wide (regs state) left in
+          let vr = view wide (regs state) right in
+          let lt31 : dest < 31 = grind_qf only had in
+          let off4 : state.pc + 4 - base ≡ pc_off + 4 = omega only pc_eq in
+          let state_al : state.pc % 4 ≡ 0 = grind_qf only ia in
+          let middle = branched wide state left right 1 code in
+          let inv' : FrameInv initial middle = record { sp_eq = inv.sp_eq; saved = inv.saved } in
+          elim (test wide code vl vr)
+              as (λ t.
+                test wide code vl vr ≡ t
+                → go (pc_off + 12)
+                    (cond_changed t wide2 (regs state) dest (f (view wide2 (regs state))))
+                  ≡ some stop
+                → Runs image base ext done seen state) [
+                  | true ↦ λ ht hgo.
+                      let agrees : holds code middle.nzcv ≡ true =
+                        compared wide code vl vr grind_qf grind_qf ∙ ht in
+                      let pc_mid : middle.pc ≡ base + (pc_off + 12) =
+                        rw agrees (omega only pc_eq) in
+                      let hgo' =
+                        rw (cond_changed_true wide2 (regs state) dest (f (view wide2 (regs state))))
+                          at hgo in
+                      branches seen state wide left right 1 code ia
+                        (omega only (pc_eq, bound, fit8))
+                        (rw (off4, read_bs) (subst (λ s. jump bs ≡ some (s, code)) sk1 jmp_ok))
+                        (ih seen middle (pc_off + 12) stop inv' pc_mid hgo' post)
+                  | false ↦ λ hf hgo.
+                      let agrees : holds code middle.nzcv ≡ false =
+                        compared wide code vl vr grind_qf grind_qf ∙ hf in
+                      let pc_mid : middle.pc ≡ base + (pc_off + 8) = rw agrees (omega only pc_eq) in
+                      let (bs2, rb2, rw2) =
+                        bind_found (traverse image (count_from (pc_off + 8) 4)) read_word hfw in
+                      let m_off : middle.pc - base ≡ pc_off + 8 = omega only pc_mid in
+                      let r_at : traverse image (count_from (middle.pc - base) 4) ≡ some bs2 =
+                        subst (λ o. traverse image (count_from o 4) ≡ some bs2) (sym m_off) rb2 in
+                      let ia2 : instruction_at image base middle
+                          ≡ some (Instruction.write wide2 dest f) =
+                        at_pc image base middle {text = bs2} (omega only pc_mid)
+                          (omega only (pc_mid, pc_eq, state_al))
+                          (omega only (pc_mid, bound, sk1, sk_lt)) r_at (rw (rw2, hdec) refl) in
+                      let aw = execute middle (Instruction.write wide2 dest f) in
+                      let inv2 : FrameInv initial aw = record {
+                        sp_eq = inv.sp_eq;
+                        saved = inv.saved;
+                      } in
+                      let hgo' : go (pc_off + 12) (regs aw) ≡ some stop =
+                        rw (changed_view_any middle wide2 dest f lt31) hgo in
+                      branches seen state wide left right 1 code ia
+                        (omega only (pc_eq, bound, fit8))
+                        (rw (off4, read_bs) (subst (λ s. jump bs ≡ some (s, code)) sk1 jmp_ok))
+                        (writes seen middle wide2 dest f had ia2
+                          (ih seen aw (pc_off + 12) stop inv2 (omega only pc_mid) hgo' post))
+                ]
+            refl heq
+
+      sound_inst : (go : ℕ → (ℕ → ℕ) → Option ArmStop)
+          → SoundSeg go
+          → (seen : List E) (state : State) (pc_off : ℕ) (stop : ArmStop) (inst : Instruction)
+          → FrameInv initial state
+          → state.pc ≡ base + pc_off
+          → instruction_at image base state ≡ some inst
+          → step_inst (λ _. go) pc_off (regs state) inst ≡ some stop
+          → SegmentPost seen stop
+          → Runs image base ext done seen state
+      sound_inst go ih seen state pc_off stop (Instruction.write wide dest f) inv pc_eq ia h post =
+          let ok : allowed_dest dest ≡ true = grind_qf only h in
+          let lt31 : dest < 31 = grind_qf only ok in
+          let middle = execute state (Instruction.write wide dest f) in
+          let inv' : FrameInv initial middle = record { sp_eq = inv.sp_eq; saved = inv.saved } in
+          writes seen state wide dest f ok ia (
+            ih seen middle (pc_off + 4) stop inv' (omega only pc_eq)
+              (rw (changed_view_any state wide dest f lt31) (rw ok at h)) post)
+      sound_inst go ih seen state pc_off stop (Instruction.adr_write dest disp) inv pc_eq ia h
+            post =
+          let ok : allowed_dest dest && ltb (pc_off + disp) limit ≡ true = grind_qf only h in
+          let dok : allowed_dest dest ≡ true = grind_qf only ok in
+          let lt31 : dest < 31 = grind_qf only dok in
+          let dlt : pc_off + disp < limit = grind_qf only ok in
+          let middle = execute state (Instruction.adr_write dest disp) in
+          let inv' : FrameInv initial middle = record { sp_eq = inv.sp_eq; saved = inv.saved } in
+          adrs seen state dest disp dok ia (
+            ih seen middle (pc_off + 4) stop inv' (omega only pc_eq)
+              (rw (adr_view state dest disp base pc_off lt31 pc_eq (omega only (bound, dlt)))
+                (rw ok at h))
+              post)
+      sound_inst go ih seen state pc_off stop (compare wide left right) inv pc_eq ia h post =
+          let (_, fit8_eq, h1) = bind_found (only_if (leb (pc_off + 8) limit) tt) _ h in
+          let fit8 : pc_off + 8 ≤ limit = grind_qf only fit8_eq in
+          let (bs, read_bs, h2) = bind_found (traverse image (count_from (pc_off + 4) 4)) _ h1 in
+          let ((skip, code), jmp_ok, h3) = bind_found (jump bs) _ h2 in
+          let (_, sk_eq, h4) = bind_found (only_if (ltb (pc_off + 8 + 4 * skip) limit) tt) _ h3 in
+          let sk_lt : pc_off + 8 + 4 * skip < limit = grind_qf only sk_eq in
+          let vl = view wide (regs state) left in
+          let vr = view wide (regs state) right in
+          let taken = test wide code vl vr in
+          let off4 : state.pc + 4 - base ≡ pc_off + 4 = omega only pc_eq in
+          let fallthrough : cond taken (go (pc_off + 8 + 4 * skip) (regs state))
+                  (go (pc_off + 8) (regs state))
+                ≡ some stop
+              → Runs image base ext done seen state =
+            λ hf.
+              let dist = 4 * cond taken skip 0 in
+              let middle = branched wide state left right skip code in
+              let agrees : holds code middle.nzcv ≡ taken =
+                compared wide code vl vr grind_qf grind_qf in
+              let pc_mid : middle.pc ≡ base + (pc_off + 8 + dist) = rw agrees (omega only pc_eq) in
+              let go_eq : go (pc_off + 8 + dist) (regs middle) ≡ some stop =
+                elim taken
+                    as (λ b.
+                      cond b (go (pc_off + 8 + 4 * skip) (regs state))
+                          (go (pc_off + 8) (regs state))
+                        ≡ some stop
+                      → go (pc_off + 8 + 4 * cond b skip 0) (regs state) ≡ some stop) [
+                        | true ↦ λ e. e
+                        | false ↦ λ e. rw (native.Nat.add-zero (pc_off + 8)) e
+                      ]
+                  hf in
+              let inv' : FrameInv initial middle = record {
+                sp_eq = inv.sp_eq;
+                saved = inv.saved;
+              } in
+              branches seen state wide left right skip code ia (omega only (pc_eq, bound, fit8))
+                (rw (off4, read_bs) jmp_ok)
+                (ih seen middle (pc_off + 8 + dist) stop inv' pc_mid go_eq post) in
+          elim (eqb skip 1)
+              as (λ is1.
+                eqb skip 1 ≡ is1
+                → (elim (cond is1 (try_cond_write (pc_off + 8)) none) as (λ _. Option ArmStop) [
+                  | some (wide2, dest, f) ↦
+                      go (pc_off + 12)
+                        (cond_changed taken wide2 (regs state) dest (f (view wide2 (regs state))))
+                  | none ↦
+                      cond taken (go (pc_off + 8 + 4 * skip) (regs state))
+                        (go (pc_off + 8) (regs state))
+                ])
+                  ≡ some stop
+                → Runs image base ext done seen state) [
+                  | false ↦ λ _ hf. fallthrough hf
+                  | true ↦ λ h1_eq h5.
+                      let sk1 : skip ≡ 1 = grind_qf only h1_eq in
+                      elim (try_cond_write (pc_off + 8))
+                          as (λ tw.
+                            try_cond_write (pc_off + 8) ≡ tw
+                            → (elim tw as (λ _. Option ArmStop) [
+                              | some (wide2, dest, f) ↦ go (pc_off + 12) (
+                                  cond_changed taken wide2 (regs state) dest
+                                    (f (view wide2 (regs state))))
+                              | none ↦
+                                  cond taken (go (pc_off + 8 + 4 * skip) (regs state))
+                                    (go (pc_off + 8) (regs state))
+                            ])
+                              ≡ some stop
+                            → Runs image base ext done seen state) [
+                              | none ↦ λ _ hf. fallthrough hf
+                              | some (wide2, dest, f) ↦ λ htw hgo.
+                                  let (_, _, t1) =
+                                    bind_found (only_if (not (eqb (pc_off + 8) epilogue_off)) tt) _
+                                      htw in
+                                  let (w2, hfw, t2) =
+                                    bind_found (fetch_word image (pc_off + 8)) _ t1 in
+                                  let (_, _, t3) =
+                                    bind_found
+                                      (elim (decode_bl w2 (pc_off + 8)) [
+                                        | some _ ↦ none
+                                        | none ↦ some tt
+                                      ])
+                                      _ t2 in
+                                  let (inst2, hdec, t4) = bind_found (decode w2) _ t3 in
+                                  elim inst2
+                                      as (λ i2.
+                                        decode w2 ≡ some i2
+                                        → (elim i2 as (λ _. Option (Bool × ℕ × ((ℕ → ℕ) → ℕ))) [
+                                          | Instruction.write w' d' f' ↦
+                                              only_if (allowed_dest d') (w', d', f')
+                                          | _ ↦ none
+                                        ])
+                                          ≡ some (wide2, dest, f)
+                                        → Runs image base ext done seen state) [
+                                          | Instruction.write w' d' f' ↦ λ hd2 hok.
+                                              let had : allowed_dest d' ≡ true =
+                                                grind_qf only hok in
+                                              let same_t = some-injective _ _ (rw had at hok) in
+                                              let hgo' =
+                                                subst
+                                                  (λ p.
+                                                    go (pc_off + 12) (
+                                                      cond_changed taken p.0 (regs state) p.1
+                                                        (p.2 (view p.0 (regs state))))
+                                                    ≡ some stop)
+                                                  (sym same_t) hgo in
+                                              sound_cond_write go ih seen state pc_off stop wide
+                                                left right skip code bs inv pc_eq ia fit8 sk_lt
+                                                read_bs jmp_ok sk1 w2 w' d' f' hfw hd2 had hgo' post
+                                          | _ ↦ λ _ never. absurd (none-ne-some _ never)
+                                        ]
+                                    hdec t4
+                            ]
+                        refl h5
+                ]
+            refl h4
+      sound_inst go ih seen state pc_off stop (Instruction.jump_forward count) inv pc_eq ia h post =
+          let ok : ltb 0 count && ltb (pc_off + 4 * count) limit ≡ true = grind_qf only h in
+          let clt : pc_off + 4 * count < limit = grind_qf only ok in
+          let middle = execute state (Instruction.jump_forward count) in
+          let inv' : FrameInv initial middle = record { sp_eq = inv.sp_eq; saved = inv.saved } in
+          jumps_forward seen state count (omega only (pc_eq, bound, clt)) ia
+            (ih seen middle (pc_off + 4 * count) stop inv' (omega only pc_eq) (rw ok at h) post)
+      sound_inst go ih seen state pc_off stop (Instruction.backward count) inv pc_eq ia h post =
+          let ok : leb (4 * count) pc_off ≡ true = grind_qf only h in
+          let cle : 4 * count ≤ pc_off = grind_qf only ok in
+          let middle = execute state (Instruction.backward count) in
+          let inv' : FrameInv initial middle = record { sp_eq = inv.sp_eq; saved = inv.saved } in
+          jumps_back seen state count (omega only (pc_eq, cle)) ia (
+            ih seen middle (pc_off - 4 * count) stop inv' (omega only (pc_eq, cle)) (rw ok at h)
+              post)
+      sound_inst _ _ _ _ _ stop Instruction.ret_x30 _ _ _ never _ = absurd (none-ne-some stop never)
+
+      sound_step_seg :
+          (go : ℕ → (ℕ → ℕ) → Option ArmStop) → SoundSeg go → SoundSeg (step_segment λ _. go)
+      sound_step_seg go ih seen state pc_off stop inv pc_eq found post =
+          elim (eqb (pc_off % 4) 0 && leb (pc_off + 4) limit)
+              as (λ valid.
+                eqb (pc_off % 4) 0 && leb (pc_off + 4) limit ≡ valid
+                → cond valid
+                    (cond (eqb pc_off epilogue_off) (some (arm_done (regs state)))
+                      (step_body (λ _. go) pc_off (regs state)))
+                    none
+                  ≡ some stop
+                → Runs image base ext done seen state) [
+                  | false ↦ λ _ never. absurd (none-ne-some stop never)
+                  | true ↦ λ valid hit.
+                      let aligned : pc_off % 4 ≡ 0 = grind_qf only valid in
+                      let fits : pc_off + 4 ≤ limit = grind_qf only valid in
+                      let pc_sub : state.pc - base ≡ pc_off = omega only pc_eq in
+                      elim (eqb pc_off epilogue_off)
+                          as (λ at_epi.
+                            eqb pc_off epilogue_off ≡ at_epi
+                            → cond at_epi (some (arm_done (regs state)))
+                                (step_body (λ _. go) pc_off (regs state))
+                              ≡ some stop
+                            → Runs image base ext done seen state) [
+                              | true ↦ λ heq hit'.
+                                  let peq : pc_off ≡ epilogue_off = grind_qf only heq in
+                                  sound_epilogue seen state stop inv (rw (← peq) pc_eq) hit' post
+                              | false ↦ λ _ hit'.
+                                  let (word, fetched, after_fetch) =
+                                    bind_found (fetch_word image pc_off)
+                                      (step_word (λ _. go) pc_off (regs state)) hit' in
+                                  let (bytes, read_bytes, word_eq) =
+                                    bind_found (traverse image (count_from pc_off 4)) read_word
+                                      fetched in
+                                  elim (decode_bl word pc_off)
+                                      as (λ bl_opt.
+                                        decode_bl word pc_off ≡ bl_opt
+                                        → (elim bl_opt as (λ _. Option ArmStop) [
+                                          | some stub ↦ some (arm_bl stub (pc_off + 4) (regs state))
+                                          | none ↦
+                                              bind (decode word)
+                                                (step_inst (λ _. go) pc_off (regs state))
+                                        ])
+                                          ≡ some stop
+                                        → Runs image base ext done seen state) [
+                                          | some stub ↦ λ bl_dec hit''.
+                                              let same : arm_bl stub (pc_off + 4) (regs state)
+                                                  ≡ stop =
+                                                some-injective _ _ hit'' in
+                                              let (pointer, stub_al, stub_fit, ptr_fit, ptr_eq,
+                                                  (pre, resume)) =
+                                                subst (SegmentPost seen) (sym same) post in
+                                              let next_eq : state.pc + 4 ≡ base + (pc_off + 4) =
+                                                omega only pc_eq in
+                                              bl_call seen state stub pointer word page stub_al
+                                                stub_fit ptr_fit ptr_eq (rw pc_sub fetched)
+                                                (rw pc_sub bl_dec) pre
+                                                λ target _ _ _ _ back events reply post_ev.
+                                                  let inv' =
+                                                    reply_inv initial state base stub target back
+                                                      inv reply in
+                                                  let r_eq =
+                                                    reply_regs state base stub target back reply in
+                                                  subst
+                                                    (λ npc.
+                                                      Runs image base ext done (seen ++ events)
+                                                        (record back { pc = npc }))
+                                                    (sym next_eq)
+                                                    (resume back events (rw (← next_eq) inv')
+                                                      (rw (← next_eq) r_eq) post_ev)
+                                          | none ↦ λ _ hit''.
+                                              let (inst, inst_dec, after_dec) =
+                                                bind_found (decode word)
+                                                  (step_inst (λ _. go) pc_off (regs state)) hit'' in
+                                              let dec_bytes : decode_bytes bytes ≡ some inst =
+                                                rw (word_eq, inst_dec) refl in
+                                              let read_at : traverse image
+                                                    (count_from (state.pc - base) 4)
+                                                  ≡ some bytes =
+                                                subst
+                                                  (λ off.
+                                                    traverse image (count_from off 4) ≡ some bytes)
+                                                  (sym pc_sub) read_bytes in
+                                              let inst_at : instruction_at image base state
+                                                  ≡ some inst =
+                                                at_pc image base state {text = bytes}
+                                                  (omega only pc_eq)
+                                                  (omega only (page, pc_eq, aligned))
+                                                  (omega only (pc_eq, fits, bound)) read_at
+                                                  dec_bytes in
+                                              sound_inst go ih seen state pc_off stop inst inv pc_eq
+                                                inst_at after_dec post
+                                        ]
+                                    refl after_fetch
+                            ]
+                        refl hit
+                ]
+            refl found
+
+      sound_eval : (fuel : ℕ) → SoundSeg (eval_segment fuel)
+      sound_eval zero = λ _ _ _ _ _ _ never _. absurd (none-ne-some _ never)
+      sound_eval (suc fuel) = sound_step_seg (eval_segment fuel) (sound_eval fuel)
+
+      pub sound_segment : (fuel : ℕ) → SoundSeg (eval_segment fuel)
+      sound_segment = sound_eval

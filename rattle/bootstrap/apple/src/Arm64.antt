@@ -1,0 +1,1087 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A64 instruction encoding, decoding, and pure leaf execution.
+-- Text is immutable and executable, with an ordinary link register.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes, from_list, read_digits
+from RattleLanguage.Options use any, bind, find, only_if, traverse, without, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Value use byte, no_provenance
+from RattleMachineTests.Run use fuel_limit
+from RattleReference.Prelude.Lists use count_from
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-drop, length-take_of_le, take, take-append-drop
+from std.Bool use Bool, beq, cond, false, false≢true, not, true, xor, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub bits_of : Bool → ℕ
+bits_of wide = cond wide 64 32
+
+abbrev pub word_bytes : ℕ → List ℕ
+word_bytes n = [ n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 ]
+
+abbrev sf : Bool → ℕ
+sf wide = cond wide 0x80000000 0
+
+abbrev movz : Bool → (dest value : ℕ) → List ℕ
+movz wide dest value = word_bytes (sf wide + 0x52800000 + value * 32 + dest)
+
+-- MOVK replaces a single halfword. MOVZ cleared the unused ones.
+abbrev pub constant : Bool → (dest value : ℕ) → List ℕ
+constant wide dest value =
+    let put = λ (index : ℕ).
+      let part = value / 65536 ^ index % 65536 in
+      cond (eqb part 0) []
+        (word_bytes (sf wide + 0x72800000 + index * 2 ^ 21 + part * 32 + dest)) in
+    movz wide dest (value % 65536) ++ put 1 ++ cond wide (put 2 ++ put 3) []
+
+abbrev pub move : Bool → (dest src : ℕ) → List ℕ
+move wide dest src = word_bytes (sf wide + 0x2a0003e0 + src * 65536 + dest)
+
+abbrev pub mvn : Bool → (dest src : ℕ) → List ℕ
+mvn wide dest src = word_bytes (sf wide + 0x2a2003e0 + src * 65536 + dest)
+
+abbrev pub uxtb : (dest src : ℕ) → List ℕ
+uxtb dest src = word_bytes (0x53001c00 + src * 32 + dest)
+
+abbrev pub uxth : (dest src : ℕ) → List ℕ
+uxth dest src = word_bytes (0x53003c00 + src * 32 + dest)
+
+abbrev pub sxtb : Bool → (dest src : ℕ) → List ℕ
+sxtb wide dest src = word_bytes (cond wide 0x93401c00 0x13001c00 + src * 32 + dest)
+
+abbrev pub sxth : Bool → (dest src : ℕ) → List ℕ
+sxth wide dest src = word_bytes (cond wide 0x93403c00 0x13003c00 + src * 32 + dest)
+
+abbrev pub sxtw : (dest src : ℕ) → List ℕ
+sxtw dest src = word_bytes (0x93407c00 + src * 32 + dest)
+
+-- Destinations are distinct and outside the scratch pool. Once every
+-- destination is still a source, only cycles remain, so a scratch register
+-- is safe even if an earlier copy read it.
+abbrev pub parallel : Bool → List ℕ → List (ℕ × ℕ) → Option (List ℕ)
+parallel wide scratch copies =
+    let pending = without (λ pair. eqb pair.0 pair.1) copies in emit (length pending) pending
+  where
+    emit : ℕ → List (ℕ × ℕ) → Option (List ℕ)
+    emit _ [] = some []
+    emit zero _ = none
+    emit (suc fuel) ((dest, src) ∷ rest) =
+        let pending = (dest, src) ∷ rest in
+        let ready = λ (pair : ℕ × ℕ). not (any (λ other. eqb pair.0 other.1) pending) in
+        elim (find ready pending) [
+          | some (d, s) ↦ do
+            tail ← emit fuel (without (λ pair. eqb pair.0 d) pending)
+            some (move wide d s ++ tail)
+          | none ↦ elim scratch [
+            | [] ↦ none
+            | temp ∷ _ ↦ do
+              let redirect : ℕ × ℕ → ℕ × ℕ = λ pair. (pair.0, cond (eqb pair.1 dest) temp pair.1)
+              tail ← emit fuel (map redirect rest)
+              some (move wide temp dest ++ move wide dest src ++ tail)
+          ]
+        ]
+
+abbrev pub add_op : Bool → (dest left right : ℕ) → List ℕ
+add_op wide dest left right = word_bytes (sf wide + 0x0b000000 + right * 65536 + left * 32 + dest)
+
+abbrev pub sub_op : Bool → (dest left right : ℕ) → List ℕ
+sub_op wide dest left right = word_bytes (sf wide + 0x4b000000 + right * 65536 + left * 32 + dest)
+
+abbrev pub mul_op : Bool → (dest left right : ℕ) → List ℕ
+mul_op wide dest left right = word_bytes (sf wide + 0x1b007c00 + right * 65536 + left * 32 + dest)
+
+abbrev pub msub_op : Bool → (dest left right acc : ℕ) → List ℕ
+msub_op wide dest left right acc =
+    word_bytes (sf wide + 0x1b008000 + right * 65536 + acc * 1024 + left * 32 + dest)
+
+abbrev pub udiv_op : Bool → (dest left right : ℕ) → List ℕ
+udiv_op wide dest left right = word_bytes (sf wide + 0x1ac00800 + right * 65536 + left * 32 + dest)
+
+abbrev pub sdiv_op : Bool → (dest left right : ℕ) → List ℕ
+sdiv_op wide dest left right = word_bytes (sf wide + 0x1ac00c00 + right * 65536 + left * 32 + dest)
+
+abbrev pub lsl_op : Bool → (dest left right : ℕ) → List ℕ
+lsl_op wide dest left right = word_bytes (sf wide + 0x1ac02000 + right * 65536 + left * 32 + dest)
+
+abbrev pub lsr_op : Bool → (dest left right : ℕ) → List ℕ
+lsr_op wide dest left right = word_bytes (sf wide + 0x1ac02400 + right * 65536 + left * 32 + dest)
+
+abbrev pub asr_op : Bool → (dest left right : ℕ) → List ℕ
+asr_op wide dest left right = word_bytes (sf wide + 0x1ac02800 + right * 65536 + left * 32 + dest)
+
+abbrev pub ror_op : Bool → (dest left right : ℕ) → List ℕ
+ror_op wide dest left right = word_bytes (sf wide + 0x1ac02c00 + right * 65536 + left * 32 + dest)
+
+abbrev pub and_op : Bool → (dest left right : ℕ) → List ℕ
+and_op wide dest left right = word_bytes (sf wide + 0x0a000000 + right * 65536 + left * 32 + dest)
+
+abbrev pub orr_op : Bool → (dest left right : ℕ) → List ℕ
+orr_op wide dest left right = word_bytes (sf wide + 0x2a000000 + right * 65536 + left * 32 + dest)
+
+abbrev pub eor_op : Bool → (dest left right : ℕ) → List ℕ
+eor_op wide dest left right = word_bytes (sf wide + 0x4a000000 + right * 65536 + left * 32 + dest)
+
+-- PC-relative ADR Xd, #disp with 0 <= disp < 2^20.
+abbrev pub adr : (dest disp : ℕ) → Option (List ℕ)
+adr dest disp =
+    only_if (ltb dest 31 && ltb disp (2 ^ 20))
+      (word_bytes (0x10000000 + disp % 4 * 2 ^ 29 + disp / 4 * 32 + dest))
+
+-- Condition codes: 0 EQ, 1 NE, 2 CS/HS, 3 CC/LO, 8 HI, 9 LS, 10 GE, 11 LT, 12 GT, 13 LE.
+abbrev valid_cond : ℕ → Bool
+valid_cond code = ltb code 4 || leb 8 code && leb code 13
+
+-- The positive signed imm19 counts words from B.cond, including itself.
+abbrev pub branch : Bool → (code left right skip : ℕ) → Option (List ℕ)
+branch wide code left right skip = do
+  let distance = 1 + skip / 4
+  _ ←
+      only_if
+        (valid_cond code
+          && ltb left 32
+          && ltb right 32
+          && eqb (skip % 4) 0
+          && ltb distance (2 ^ 18))
+        tt
+  some (
+      word_bytes (sf wide + 0x6b00001f + right * 65536 + left * 32)
+      ++ word_bytes (0x54000000 + distance * 32 + code))
+
+-- Unconditional forward B skips `skip` bytes after the instruction.
+abbrev pub forward : (skip : ℕ) → Option (List ℕ)
+forward skip =
+    let distance = 1 + skip / 4 in
+    only_if (eqb (skip % 4) 0 && ltb distance (2 ^ 25)) (word_bytes (0x14000000 + distance))
+
+-- Unconditional backward B jumps `distance` bytes before the instruction.
+abbrev pub back : (distance : ℕ) → Option (List ℕ)
+back distance =
+    only_if (ltb 0 distance && eqb (distance % 4) 0 && leb distance (2 ^ 27))
+      (word_bytes (0x14000000 + (2 ^ 26 - distance / 4)))
+
+-- Forward BL jumps `distance` bytes from the BL instruction itself.
+abbrev pub bl : (distance : ℕ) → Option (List ℕ)
+bl distance =
+    only_if (ltb 0 distance && eqb (distance % 4) 0 && ltb distance (2 ^ 27))
+      (word_bytes (0x94000000 + distance / 4))
+
+abbrev pub ret : List ℕ
+ret = word_bytes 0xd65f03c0
+
+abbrev pub return_code : ℕ → List ℕ
+return_code status = movz false 0 status ++ ret
+
+pub record State : Type 0 where
+  pub pc : ℕ
+  pub x : ℕ → ℕ
+  pub sp : ℕ
+  pub nzcv : ℕ
+  pub vectors : ℕ → ℕ
+  pub memory : Bytes
+
+abbrev pub write_register : State → (dest value : ℕ) → State
+write_register state dest value = record state {
+  pc = state.pc + 4;
+  x = λ i. cond (eqb i dest) value (state.x i);
+}
+
+abbrev pub read_word : List ℕ → Option ℕ
+read_word text = read_digits 4 (from_list (map (λ n. byte n no_provenance) text))
+
+abbrev pub fetch_word : (ℕ → Option ℕ) → ℕ → Option ℕ
+fetch_word image offset = bind (traverse image (count_from offset 4)) read_word
+
+-- 64-bit register view (X31 reads as 0).
+abbrev pub regs : State → ℕ → ℕ
+regs state i = cond (eqb i 31) 0 (state.x i % 2 ^ 64)
+
+-- Width-restricted view of a 64-bit register file.
+abbrev pub view : Bool → (ℕ → ℕ) → ℕ → ℕ
+view wide w i = cond (eqb i 31) 0 (w i % 2 ^ bits_of wide)
+
+-- The only flag-setting form is CMP, always paired with the following B.cond.
+pub data Instruction : Type 0 where
+  write : (wide : Bool) (dest : ℕ) → ((ℕ → ℕ) → ℕ) → Instruction
+  adr_write : (dest disp : ℕ) → Instruction
+  compare : (wide : Bool) (left right : ℕ) → Instruction
+  jump_forward : (words : ℕ) → Instruction
+  backward : (words : ℕ) → Instruction
+  ret_x30 : Instruction
+
+-- The sign bit of imm19 and the reserved bit above the condition must be zero.
+abbrev pub jump : List ℕ → Option (ℕ × ℕ)
+jump bytes = do
+  word ← read_word bytes
+  let distance = word / 32 % 2 ^ 18
+  let code = word % 16
+  _ ← only_if (ltb 0 distance && eqb word (0x54000000 + distance * 32 + code)) tt
+  only_if (valid_cond code) (distance - 1, code)
+
+abbrev nzcv : (n z c v : Bool) → ℕ
+nzcv n z c v = cond n 0x80000000 0 + cond z 0x40000000 0 + cond c 0x20000000 0 + cond v 0x10000000 0
+
+abbrev pub holds : (code flags : ℕ) → Bool
+holds code flags =
+    let n = eqb (flags / 0x80000000 % 2) 1 in
+    let z = eqb (flags / 0x40000000 % 2) 1 in
+    let c = eqb (flags / 0x20000000 % 2) 1 in
+    let v = eqb (flags / 0x10000000 % 2) 1 in
+    let slt = xor n v in
+    cond (eqb code 0) z (
+      cond (eqb code 1) (not z) (
+        cond (eqb code 2) c (
+          cond (eqb code 3) (not c) (
+            cond (eqb code 8) (c && not z) (
+              cond (eqb code 9) (not c || z) (
+                cond (eqb code 10) (not slt) (
+                  cond (eqb code 11) slt
+                    (cond (eqb code 12) (not z && not slt) (eqb code 13 && (z || slt))))))))))
+
+-- Comparing operands directly keeps symbolic tests in MIR's form.
+-- Signed codes (10..13) compare biased values `(x + half) % size`.
+abbrev pub test : Bool → (code a b : ℕ) → Bool
+test wide code a b =
+    let size = 2 ^ bits_of wide in
+    let half = size / 2 in
+    let sa = (a + half) % size in
+    let sb = (b + half) % size in
+    cond (eqb code 0) (eqb a b) (
+      cond (eqb code 1) (not (eqb a b)) (
+        cond (eqb code 2) (leb b a) (
+          cond (eqb code 3) (ltb a b) (
+            cond (eqb code 8) (ltb b a) (
+              cond (eqb code 9) (leb a b) (
+                cond (eqb code 10) (leb sb sa) (
+                  cond (eqb code 11) (ltb sa sb)
+                    (cond (eqb code 12) (ltb sb sa) (eqb code 13 && leb sa sb)))))))))
+
+-- SUBS to the zero register.
+abbrev pub flags : Bool → (a b : ℕ) → ℕ
+flags wide a b =
+    let size = 2 ^ bits_of wide in
+    let negative = leb (size / 2) in
+    let sign = negative ((a + size - b) % size) in
+    let overflow = not (beq (negative a) (negative b)) && not (beq (negative a) sign) in
+    nzcv sign (eqb a b) (leb b a) overflow
+
+pub compared : (wide : Bool) (code a b : ℕ)
+    → a < 2 ^ bits_of wide
+    → b < 2 ^ bits_of wide
+    → holds code (flags wide a b) ≡ test wide code a b
+unfolding xor
+compared false code a b ha hb = grind_qf only (ha, hb)
+compared true code a b ha hb = grind_qf only (ha, hb)
+
+-- Signed division matching AArch64 SDIV: div by 0 gives 0, INT_MIN / -1 gives INT_MIN.
+abbrev signed_mag : (half x : ℕ) → Bool × ℕ
+signed_mag half x = cond (ltb x half) (false, x) (true, 2 * half - x)
+
+unfoldable pub sdiv_val : Bool → (a b : ℕ) → ℕ
+sdiv_val wide a b =
+    let half = 2 ^ (bits_of wide - 1) in
+    let size = 2 * half in
+    cond (eqb b 0) 0 (
+      cond (eqb a half && eqb b (size - 1)) half
+        let (na, ma) = signed_mag half a in
+          let (nb, mb) = signed_mag half b in
+          let q = ma / mb in cond (beq na nb) q ((size - q) % size))
+
+abbrev pub asrv_val : Bool → (a b : ℕ) → ℕ
+asrv_val wide a b =
+    let bits = bits_of wide in
+    let size = 2 ^ bits in
+    let k = b % bits in cond (ltb a (size / 2)) (a / 2 ^ k) (size - size / 2 ^ k + a / 2 ^ k)
+
+abbrev pub rorv_val : Bool → (a b : ℕ) → ℕ
+rorv_val wide a b =
+    let bits = bits_of wide in let k = b % bits in a / 2 ^ k + a % 2 ^ k * 2 ^ (bits - k)
+
+abbrev pub sxt_val : (src_bits dst_bits x : ℕ) → ℕ
+sxt_val src_bits dst_bits x =
+    let span = 2 ^ src_bits in
+    let v = x % span in cond (ltb v (span / 2)) v (v + (2 ^ dst_bits - span))
+
+abbrev pub operation : Bool → ℕ → Option (ℕ → ℕ → ℕ)
+operation wide bits =
+    let size = 2 ^ bits_of wide in
+    let shift = bits_of wide in
+    cond (eqb bits 0x0b000000) (some λ a b. a + b) (
+      cond (eqb bits 0x4b000000) (some λ a b. a + size - b) (
+        cond (eqb bits 0x1b007c00) (some λ a b. a * b) (
+          cond (eqb bits 0x1ac00800) (some λ a b. cond (eqb b 0) 0 (a / b)) (
+            cond (eqb bits 0x1ac00c00) (some (sdiv_val wide)) (
+              cond (eqb bits 0x1ac02000) (some λ a b. a * 2 ^ (b % shift)) (
+                cond (eqb bits 0x1ac02400) (some λ a b. a / 2 ^ (b % shift)) (
+                  cond (eqb bits 0x1ac02800) (some (asrv_val wide)) (
+                    cond (eqb bits 0x1ac02c00) (some (rorv_val wide)) (
+                      cond (eqb bits 0x0a000000) (some bit_and) (
+                        cond (eqb bits 0x2a000000) (some bit_or)
+                          (cond (eqb bits 0x4a000000) (some bit_xor) none)))))))))))
+
+abbrev pub decode_ext : ℕ → Option Instruction
+decode_ext word =
+    let dest = word % 32 in
+    let src = word / 32 % 32 in
+    let tag = word / 1024 in
+    cond (eqb tag (0x53001c00 / 1024)) (some (write false dest λ x. x src % 256)) (
+      cond (eqb tag (0x53003c00 / 1024)) (some (write false dest λ x. x src % 65536)) (
+        cond (eqb tag (0x13001c00 / 1024)) (some (write false dest λ x. sxt_val 8 32 (x src))) (
+          cond (eqb tag (0x93401c00 / 1024)) (some (write true dest λ x. sxt_val 8 64 (x src))) (
+            cond (eqb tag (0x13003c00 / 1024)) (some (write false dest λ x. sxt_val 16 32 (x src)))
+              (cond (eqb tag (0x93403c00 / 1024))
+                (some (write true dest λ x. sxt_val 16 64 (x src)))
+                (only_if (eqb tag (0x93407c00 / 1024))
+                  (write true dest λ x. sxt_val 32 64 (x src))))))))
+
+abbrev pub decode_data : Bool → ℕ → Option Instruction
+decode_data wide body =
+    let dest = body % 32 in
+    let left = body / 32 % 32 in
+    let right = body / 65536 % 32 in
+    let acc = body / 1024 % 32 in
+    let field = body / 32 % 65536 in
+    let scale = 2 ^ (16 * (body / 2 ^ 21 % 4)) in
+    let size = 2 ^ bits_of wide in
+    cond (eqb (body / 2 ^ 21) 0x294) (some (write wide dest λ _. field)) (
+      cond (eqb (body / 2 ^ 23) 0xe5 && ltb scale size)
+        (some (
+          write wide dest
+            λ x. let next = scale * 65536 in x dest / next * next + field * scale + x dest % scale))
+        (cond (eqb body (0x6b00001f + right * 65536 + left * 32)) (some (compare wide left right)) (
+          cond (eqb (bit_and body 0x7fe0ffe0) 0x2a2003e0)
+            (some (write wide dest λ x. size - 1 - x right))
+            (cond (eqb (bit_and body 0x7fe08000) 0x1b008000)
+              (some (write wide dest λ x. x acc + size - x left * x right % size))
+              (bind (operation wide (bit_and body 0x7fe0fc00))
+                λ f. some (write wide dest λ x. f (x left) (x right)))))))
+
+abbrev pub decode : ℕ → Option Instruction
+decode word = cond (eqb word 0xd65f03c0) (some ret_x30) (
+    cond (eqb (word / 2 ^ 25) 10) (some (jump_forward (word % 2 ^ 26))) (
+      cond (eqb (word / 2 ^ 25) 11) (some (backward (2 ^ 26 - word % 2 ^ 26))) (
+        cond (eqb (bit_and word 0x9f000000) 0x10000000)
+          (let disp = 4 * (word / 32 % 2 ^ 19) + word / 2 ^ 29 % 4 in
+            only_if (ltb disp (2 ^ 20)) (adr_write (word % 32) disp))
+          (elim (decode_ext word) [
+            | some inst ↦ some inst
+            | none ↦ decode_data (leb (2 ^ 31) word) (word % 2 ^ 31)
+          ]))))
+
+abbrev pub decode_bytes : List ℕ → Option Instruction
+decode_bytes text = bind (read_word text) decode
+
+abbrev fetch : (ℕ → Option ℕ) → ℕ → Option Instruction
+fetch image offset = bind (traverse image (count_from offset 4)) decode_bytes
+
+-- Mapped bytes can have unrelated data on both sides.
+pub split_read : (image : ℕ → Option ℕ) (offset : ℕ) (first rest : List ℕ)
+    → traverse image (count_from offset (length (first ++ rest))) ≡ some (first ++ rest)
+    → (traverse image (count_from offset (length first)) ≡ some first)
+      × (traverse image (count_from (offset + length first) (length rest)) ≡ some rest)
+split_read image offset [] rest found =
+    let same : offset + 0 ≡ offset = omega in (refl, rw same found)
+split_read image offset (a ∷ more) rest found =
+    let next = traverse image (count_from (offset + 1) (length (more ++ rest))) in
+    let (b, head, after) =
+      bind_found (image offset) (λ b. bind next λ tail. some (b ∷ tail)) found in
+    let (tail, read, same) = bind_found next (λ tail. some (b ∷ tail)) after in
+    let first_byte : image offset ≡ some a = cc only (head, same) in
+    let remaining : next ≡ some (more ++ rest) = cc only (read, same) in
+    let (prefix, suffix) = split_read image (offset + 1) more rest remaining in
+    let position : offset + length (a ∷ more) ≡ offset + 1 + length more = omega in
+    (rw (first_byte, prefix), rw position suffix)
+
+read_after : (image : ℕ → Option ℕ) (offset skip : ℕ) (text : List ℕ)
+    → skip ≤ length text
+    → traverse image (count_from offset (length text)) ≡ some text
+    → traverse image (count_from (offset + skip) (length (drop skip text))) ≡ some (drop skip text)
+read_after image offset skip text small read =
+    let both =
+      subst⁻¹ (λ bytes. traverse image (count_from offset (length bytes)) ≡ some bytes)
+        (take-append-drop skip text) read in
+    rw (length-take_of_le skip text small) at
+      (split_read image offset (take skip text) (drop skip text) both).1
+
+-- Track the current suffix without discarding the whole image a loop can revisit.
+pub record Part (whole : List ℕ) (position : ℕ) (suffix : List ℕ) : Type 0 where
+  pub aligned : position % 4 ≡ 0
+  pub fits : position + length suffix ≤ length whole
+  pub read : (image : ℕ → Option ℕ) (offset : ℕ)
+      → traverse image (count_from offset (length whole)) ≡ some whole
+      → traverse image (count_from (offset + position) (length suffix)) ≡ some suffix
+
+pub at_start : (text : List ℕ) → Part text 0 text
+at_start text = record {
+  aligned = refl;
+  fits = omega;
+  read = λ image offset read. rw (native.Nat.add-zero offset) read;
+}
+
+mod _ {whole : List ℕ} {position : ℕ} {suffix : List ℕ} (part : Part whole position suffix) where
+  pub later : (count : ℕ)
+      → count % 4 ≡ 0
+      → count ≤ length suffix
+      → Part whole (position + count) (drop count suffix)
+  later count aligned inside = record {
+    aligned = omega only (part.aligned, aligned);
+    fits = omega only (inside, part.fits, length-drop count suffix);
+    read = λ image offset read.
+        let same : offset + (position + count) ≡ offset + position + count = omega in
+        rw same
+          (read_after image (offset + position) count suffix inside (part.read image offset read));
+  }
+
+abbrev pub execute : State → Instruction → State
+execute state (write wide dest f) =
+    write_register state dest (f (view wide (regs state)) % 2 ^ bits_of wide)
+execute state (adr_write dest disp) = write_register state dest ((state.pc + disp) % 2 ^ 64)
+execute state (compare wide left right) = record state {
+  pc = state.pc + 4;
+  nzcv = flags wide (view wide (regs state) left) (view wide (regs state) right);
+}
+execute state (jump_forward count) = record state { pc = state.pc + 4 * count }
+execute state (backward count) = record state { pc = state.pc - 4 * count }
+execute state ret_x30 = record state { pc = state.x 30 }
+
+abbrev pub branched : Bool → State → (left right skip code : ℕ) → State
+branched wide state left right skip code =
+    let after = execute state (compare wide left right) in
+    record after { pc = after.pc + 4 + 4 * cond (holds code after.nzcv) skip 0 }
+
+abbrev pub instruction_at : (ℕ → Option ℕ) → (base : ℕ) → State → Option Instruction
+instruction_at image base state =
+    cond (leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64))
+      (fetch image (state.pc - base)) none
+
+-- Every step fetches from the same image using its current PC.
+-- Leaf instructions may write only registers 0..15.
+pub data Runs (image : ℕ → Option ℕ) (base : ℕ) : State → State → Type 0 where
+  returns : (state : State)
+      → instruction_at image base state ≡ some ret_x30
+      → Runs image base state (execute state ret_x30)
+  writes : (state : State) {last : State} (wide : Bool) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+      → dest < 16
+      → instruction_at image base state ≡ some (write wide dest f)
+      → Runs image base (execute state (write wide dest f)) last
+      → Runs image base state last
+  jumps_forward : (state : State) {last : State} (count : ℕ)
+      → state.pc + 4 * count < 2 ^ 64
+      → instruction_at image base state ≡ some (jump_forward count)
+      → Runs image base (execute state (jump_forward count)) last
+      → Runs image base state last
+  jumps_back : (state : State) {last : State} (count : ℕ)
+      → base + 4 * count ≤ state.pc
+      → instruction_at image base state ≡ some (backward count)
+      → Runs image base (execute state (backward count)) last
+      → Runs image base state last
+  branches : (state : State) {last : State} (wide : Bool) (left right skip code : ℕ)
+      → instruction_at image base state ≡ some (compare wide left right)
+      → state.pc + 8 ≤ 2 ^ 64
+      → bind (traverse image (count_from (state.pc + 4 - base) 4)) jump ≡ some (skip, code)
+      → Runs image base (branched wide state left right skip code) last
+      → Runs image base state last
+
+pub at_pc : (image : ℕ → Option ℕ) (base : ℕ) (state : State) {text : List ℕ} {op : Instruction}
+    → base ≤ state.pc
+    → state.pc % 4 ≡ 0
+    → state.pc + 4 ≤ 2 ^ 64
+    → traverse image (count_from (state.pc - base) 4) ≡ some text
+    → decode_bytes text ≡ some op
+    → instruction_at image base state ≡ some op
+at_pc image base state inside aligned fits read decodes =
+    let ok : leb base state.pc && eqb (state.pc % 4) 0 && leb (state.pc + 4) (2 ^ 64) ≡ true =
+      grind_qf only (inside, aligned, fits) in
+    rw (ok, read) decodes
+
+pub record FinishedAt (text : List ℕ) (start : ℕ) (initial : State) (result : ℕ) : Type 0 where
+  pub x : ℕ → ℕ
+  pub nzcv : ℕ
+  pub ran : (image : ℕ → Option ℕ) (base : ℕ)
+      → base ≤ start
+      → start % 4 ≡ 0
+      → start + length text ≤ 2 ^ 64
+      → traverse image (count_from (start - base) (length text)) ≡ some text
+      → Runs image base initial (record initial { pc = initial.x 30; x = x; nzcv = nzcv })
+  pub kept : (i : ℕ) → 16 ≤ i → x i ≡ initial.x i
+  pub returned : x 0 % 2 ^ 64 ≡ result
+
+abbrev pub Finished : List ℕ → State → ℕ → Type 0
+Finished text initial = FinishedAt text initial.pc initial
+
+-- A W write zeros the upper 32 bits of the X register.
+abbrev pub changed : Bool → (ℕ → ℕ) → (dest value : ℕ) → ℕ → ℕ
+changed wide w dest value i = cond (eqb i dest) (value % 2 ^ bits_of wide) (w i)
+
+abbrev pub cond_changed : Bool → Bool → (ℕ → ℕ) → (dest value : ℕ) → ℕ → ℕ
+cond_changed taken wide w dest value i =
+    cond (eqb i dest) (cond taken (w dest) (value % 2 ^ bits_of wide)) (w i)
+
+pub cond_changed_true :
+    (wide : Bool) (w : ℕ → ℕ) (dest value : ℕ) → cond_changed true wide w dest value ≡ w
+cond_changed_true _ w _ _ = fun_ext λ i. grind_qf
+
+pub cond_changed_false : (wide : Bool) (w : ℕ → ℕ) (dest value : ℕ)
+    → cond_changed false wide w dest value ≡ changed wide w dest value
+cond_changed_false _ _ _ _ = refl
+
+abbrev pub choose : Bool → Option (ℕ × ℕ) → (a b : ℕ) → List ℕ → (ℕ → List ℕ → Option ℕ) → Option ℕ
+choose _ none _ _ _ _ = none
+choose wide (some (skip, code)) a b rest next =
+    cond (leb (4 * skip + 4) (length rest))
+      (cond (test wide code a b) (next (4 * skip) (drop (4 * skip) rest)) (next 0 rest)) none
+
+abbrev try_cond_write : List ℕ → Option (Bool × ℕ × ((ℕ → ℕ) → ℕ) × List ℕ)
+try_cond_write (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail) = elim (decode_bytes [ i1, i2, i3, i4 ]) [
+  | some (write wide2 dest f) ↦ only_if (ltb dest 16 && leb 4 (length tail)) (wide2, dest, f, tail)
+  | _ ↦ none
+]
+try_cond_write _ = none
+
+mod _ (text : List ℕ) where
+  abbrev advance :
+      Option Instruction
+      → (at : ℕ) → List ℕ
+      → (ℕ → ℕ)
+      → (ℕ → List ℕ → (ℕ → ℕ) → Option ℕ)
+      → Option ℕ
+  advance (some (write wide dest f)) at rest w next =
+      cond (ltb dest 16) (next (at + 4) rest (changed wide w dest (f (view wide w)))) none
+  advance (some ret_x30) _ _ w _ = some (w 0)
+  advance (some (jump_forward count)) at rest w next =
+      let skip = 4 * count in
+      cond (ltb 0 count && leb skip (length rest)) (next (at + skip) (drop (skip - 4) rest) w) none
+  advance (some (backward count)) at _ w next =
+      let to = at - 4 * count in cond (leb (4 * count) at) (next to (drop to text) w) none
+  advance (some (compare wide left right)) at (a ∷ b ∷ c ∷ d ∷ rest) w next =
+      let vw = view wide w in
+      elim (jump [ a, b, c, d ]) [
+        | none ↦ none
+        | some (skip, code) ↦
+            let taken = test wide code (vw left) (vw right) in
+            elim (cond (eqb skip 1) (try_cond_write rest) none) [
+              | some (wide2, dest, f, tail) ↦
+                  next (at + 12) tail (cond_changed taken wide2 w dest (f (view wide2 w)))
+              | none ↦
+                  choose wide (some (skip, code)) (vw left) (vw right) rest
+                    λ n rem. next (at + 8 + n) rem w
+            ]
+      ]
+  advance _ _ _ _ _ = none
+
+  abbrev run : ℕ → ℕ → List ℕ → (ℕ → ℕ) → Option ℕ
+  run (suc fuel) at (a ∷ b ∷ c ∷ d ∷ rest) w =
+      advance (decode_bytes [ a, b, c, d ]) at rest w (run fuel)
+  run _ _ _ _ = none
+
+abbrev pub evaluate : List ℕ → (ℕ → ℕ) → Option ℕ
+evaluate text = run text fuel_limit 0 text
+
+-- MOV W0, W0 (0x2a0003e0) zeros bits 32..63 of X0 on entry so exhaustive u8/i8 checks hold for
+-- arbitrary upper bits in X0 under Apple's arm64 ABI.
+abbrev pub starts_mask_w0 : List ℕ → Bool
+starts_mask_w0 (a ∷ b ∷ c ∷ d ∷ _) = eqb a 0xe0 && eqb b 0x03 && eqb c 0x00 && eqb d 0x2a
+starts_mask_w0 _ = false
+
+pub evaluate_mask_w0 : (code : List ℕ) (w w' : ℕ → ℕ)
+    → starts_mask_w0 code ≡ true
+    → w 0 % 2 ^ 32 ≡ w' 0 % 2 ^ 32
+    → ((i : ℕ) → (i ≡ 0 → ⊥) → w i ≡ w' i)
+    → evaluate code w ≡ evaluate code w'
+evaluate_mask_w0 (a ∷ b ∷ c ∷ d ∷ rest) w w' ok h0 hrest =
+    let ha : a ≡ 0xe0 = grind_qf only ok in
+    let hb : b ≡ 0x03 = grind_qf only ok in
+    let hc : c ≡ 0x00 = grind_qf only ok in
+    let hd : d ≡ 0x2a = grind_qf only ok in
+    let regs_eq : changed false w 0 (bit_or (view false w 31) (view false w 0))
+        ≡ changed false w' 0 (bit_or (view false w' 31) (view false w' 0)) =
+      fun_ext λ i.
+        elim (eqb i 0)
+            as (λ z.
+              eqb i 0 ≡ z
+              → changed false w 0 (bit_or (view false w 31) (view false w 0)) i
+                ≡ changed false w' 0 (bit_or (view false w' 31) (view false w' 0)) i) [
+                  | true ↦ λ hz. rw hz (
+                      ap (λ x. x % 2 ^ 32)
+                        (native.Bits.zero-bit_or (w 0 % 2 ^ 32)
+                          ∙ h0
+                          ∙ sym (native.Bits.zero-bit_or (w' 0 % 2 ^ 32))))
+                  | false ↦
+                      λ hz. let ne : i ≡ 0 → ⊥ = λ e. grind_qf only (hz, e) in rw hz (hrest i ne)
+                ]
+          refl in
+    rw (ha, hb, hc, hd)
+      (elim fuel_limit
+        as (λ f.
+          run (0xe0 ∷ 0x03 ∷ 0x00 ∷ 0x2a ∷ rest) f 0 (0xe0 ∷ 0x03 ∷ 0x00 ∷ 0x2a ∷ rest) w
+          ≡ run (0xe0 ∷ 0x03 ∷ 0x00 ∷ 0x2a ∷ rest) f 0 (0xe0 ∷ 0x03 ∷ 0x00 ∷ 0x2a ∷ rest) w') [
+            | zero ↦ refl
+            | suc f ↦ ap (run (0xe0 ∷ 0x03 ∷ 0x00 ∷ 0x2a ∷ rest) f 4 rest) regs_eq
+          ])
+evaluate_mask_w0 _ _ _ never _ _ = absurd (false≢true never)
+
+pub changed_view : (state : State) (wide : Bool) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+    → dest < 16
+    → regs (execute state (write wide dest f))
+      ≡ changed wide (regs state) dest (f (view wide (regs state)))
+changed_view state false dest f small = fun_ext λ i. grind_qf only small
+changed_view state true dest f small = fun_ext λ i. grind_qf only small
+
+pub untouched : (state : State) (wide : Bool) (dest : ℕ) (f : (ℕ → ℕ) → ℕ)
+    → dest < 16
+    → (i : ℕ) → 16 ≤ i
+    → (execute state (write wide dest f)).x i ≡ state.x i
+untouched state wide dest f small i protected = grind_qf only (small, protected)
+
+pub selected : (taken : Bool) (skip : ℕ) (rest : List ℕ) (next : ℕ → List ℕ → Option ℕ)
+    → cond taken (next (4 * skip) (drop (4 * skip) rest)) (next 0 rest)
+      ≡ next (4 * cond taken skip 0) (drop (4 * cond taken skip 0) rest)
+selected true _ _ _ = refl
+selected false _ _ _ = refl
+
+mod _ (text : List ℕ) (origin : ℕ) where
+  pub fetch_here : {at a b c d : ℕ} {rest : List ℕ} {op : Instruction} (state : State)
+      → Part text at (a ∷ b ∷ c ∷ d ∷ rest)
+      → state.pc ≡ origin + at
+      → decode_bytes [ a, b, c, d ] ≡ some op
+      → (image : ℕ → Option ℕ) (base : ℕ) → base ≤ origin
+      → origin % 4 ≡ 0
+      → origin + length text ≤ 2 ^ 64
+      → traverse image (count_from (origin - base) (length text)) ≡ some text
+      → (instruction_at image base state ≡ some op)
+        × (traverse image (count_from (state.pc + 4 - base) (length rest)) ≡ some rest)
+  fetch_here {at} {a} {b} {c} {d} {rest} state part pc code image base inside aligned fits read =
+      let here : state.pc - base ≡ origin - base + at = omega only (inside, pc) in
+      let next : state.pc + 4 - base ≡ state.pc - base + 4 = omega only (inside, pc) in
+      let bytes =
+        split_read image (state.pc - base) [ a, b, c, d ] rest
+          (rw here (part.read image (origin - base) read)) in
+      (at_pc image base state (omega only (inside, pc)) (omega only (aligned, part.aligned, pc))
+          (omega only (fits, part.fits, pc)) bytes.0 code,
+        rw next bytes.1)
+
+  abbrev Sound : ℕ → Type 0
+  Sound fuel =
+      (at : ℕ) (remaining : List ℕ)
+      → Part text at remaining
+      → (initial : State) → initial.pc ≡ origin + at
+      → (result : ℕ) → run text fuel at remaining (regs initial) ≡ some result
+      → FinishedAt text origin initial result
+
+  sound_branch_fallthrough : (fuel at a b c d e f g h : ℕ) (rest : List ℕ)
+      → Part text at (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest)
+      → Sound fuel
+      → (wide : Bool) (left right skip code : ℕ)
+      → decode_bytes [ a, b, c, d ] ≡ some (compare wide left right)
+      → jump [ e, f, g, h ] ≡ some (skip, code)
+      → (initial : State) → initial.pc ≡ origin + at
+      → (result : ℕ)
+      → choose wide
+          (some (skip, code))
+          (view wide (regs initial) left)
+          (view wide (regs initial) right)
+          rest
+          (λ n rem. run text fuel (at + 8 + n) rem (regs initial))
+        ≡ some result
+      → FinishedAt text origin initial result
+  sound_branch_fallthrough fuel at a b c d e f g h rest part ih wide left right skip code
+        compare_code branch_code initial pc result found =
+      let vl = view wide (regs initial) left in
+      let vr = view wide (regs initial) right in
+      let bl : vl < 2 ^ bits_of wide = grind_qf in
+      let br : vr < 2 ^ bits_of wide = grind_qf in
+      let taken = test wide code vl vr in
+      let distance = 4 * cond taken skip 0 in
+      let middle = branched wide initial left right skip code in
+      let agrees : holds code middle.nzcv ≡ taken = compared wide code vl vr bl br in
+      let goes : middle.pc ≡ initial.pc + 4 + 4 + distance = rw agrees in
+      let bounded : 4 * skip + 4 ≤ length rest = grind_qf only found in
+      let ok : leb (4 * skip + 4) (length rest) ≡ true = grind_qf only bounded in
+      let within : distance ≤ length rest = grind_qf only bounded in
+      let moves =
+        selected taken skip rest λ n tail. run text fuel (at + 8 + n) tail (regs initial) in
+      let suffix = later (later part 8 refl omega) distance omega within in
+      let it =
+        ih (at + 8 + distance) (drop distance rest) suffix middle (omega only (pc, goes)) result
+          (rw (ok, moves) at found) in
+      record {
+        x = it.x;
+        nzcv = it.nzcv;
+        ran = λ image base inside aligned fits read.
+            let pair =
+              fetch_here initial part pc compare_code image base inside aligned fits read in
+            let second = split_read image (initial.pc + 4 - base) [ e, f, g, h ] rest pair.1 in
+            branches initial wide left right skip code pair.0 (omega only (fits, part.fits, pc))
+              (rw second.0 branch_code) (it.ran image base inside aligned fits read);
+        kept = it.kept;
+        returned = it.returned;
+      }
+
+  sound_branch_cond_write : (fuel at a b c d e f g h i1 i2 i3 i4 : ℕ) (tail : List ℕ)
+      → Part text at (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail)
+      → Sound fuel
+      → (wide : Bool) (left right code : ℕ)
+      → decode_bytes [ a, b, c, d ] ≡ some (compare wide left right)
+      → jump [ e, f, g, h ] ≡ some (1, code)
+      → (wide2 : Bool) (dest : ℕ) (fn : (ℕ → ℕ) → ℕ)
+      → decode_bytes [ i1, i2, i3, i4 ] ≡ some (write wide2 dest fn)
+      → dest < 16
+      → 4 ≤ length tail
+      → (initial : State) → initial.pc ≡ origin + at
+      → (result : ℕ)
+      → run text fuel (at + 12) tail (
+          cond_changed
+            (test wide code (view wide (regs initial) left) (view wide (regs initial) right))
+            wide2
+            (regs initial)
+            dest
+            (fn (view wide2 (regs initial))))
+        ≡ some result
+      → FinishedAt text origin initial result
+  sound_branch_cond_write fuel at a b c d e f g h i1 i2 i3 i4 tail part ih wide left right code
+        compare_code branch_code wide2 dest fn write_code small tail_ok initial pc result found =
+      let vl = view wide (regs initial) left in
+      let vr = view wide (regs initial) right in
+      let bl : vl < 2 ^ bits_of wide = grind_qf in
+      let br : vr < 2 ^ bits_of wide = grind_qf in
+      let middle = branched wide initial left right 1 code in
+      let part_w = later part 8 refl omega in
+      let part_t = later part 12 refl omega in
+      elim (test wide code vl vr)
+          as (λ taken.
+            test wide code vl vr ≡ taken
+            → run text fuel (at + 12) tail
+                (cond_changed taken wide2 (regs initial) dest (fn (view wide2 (regs initial))))
+              ≡ some result
+            → FinishedAt text origin initial result) [
+              | true ↦ λ h_t eq.
+                  let agrees : holds code middle.nzcv ≡ true =
+                    compared wide code vl vr bl br ∙ h_t in
+                  let goes : middle.pc ≡ origin + (at + 12) = rw agrees (omega only pc) in
+                  let eq' : run text fuel (at + 12) tail (regs middle) ≡ some result =
+                    rw
+                      (cond_changed_true wide2 (regs initial) dest (fn (view wide2 (regs initial))))
+                      at eq in
+                  let it = ih (at + 12) tail part_t middle goes result eq' in
+                  record {
+                    x = it.x;
+                    nzcv = it.nzcv;
+                    ran = λ image base inside aligned fits read.
+                        let pair =
+                          fetch_here initial part pc compare_code image base inside aligned fits
+                            read in
+                        let second =
+                          split_read image (initial.pc + 4 - base) [ e, f, g, h ]
+                            (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail) pair.1 in
+                        branches initial wide left right 1 code pair.0
+                          (omega only (fits, part.fits, pc)) (rw second.0 branch_code)
+                          (it.ran image base inside aligned fits read);
+                    kept = it.kept;
+                    returned = it.returned;
+                  }
+              | false ↦ λ h_f eq.
+                  let agrees : holds code middle.nzcv ≡ false =
+                    compared wide code vl vr bl br ∙ h_f in
+                  let mid_pc : middle.pc ≡ origin + (at + 8) = rw agrees (omega only pc) in
+                  let after_w = execute middle (write wide2 dest fn) in
+                  let eq' : run text fuel (at + 12) tail (regs after_w) ≡ some result =
+                    rw (changed_view middle wide2 dest fn small) eq in
+                  let it = ih (at + 12) tail part_t after_w (omega only mid_pc) result eq' in
+                  let same = untouched middle wide2 dest fn small in
+                  record {
+                    x = it.x;
+                    nzcv = it.nzcv;
+                    ran = λ image base inside aligned fits read.
+                        let pair =
+                          fetch_here initial part pc compare_code image base inside aligned fits
+                            read in
+                        let second =
+                          split_read image (initial.pc + 4 - base) [ e, f, g, h ]
+                            (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail) pair.1 in
+                        let w_pair =
+                          fetch_here middle part_w mid_pc write_code image base inside aligned fits
+                            read in
+                        branches initial wide left right 1 code pair.0
+                          (omega only (fits, part.fits, pc)) (rw second.0 branch_code)
+                          (writes middle wide2 dest fn small w_pair.0 (
+                            subst
+                              (λ r_pc.
+                                Runs image base after_w
+                                  (record initial { pc = r_pc; x = it.x; nzcv = it.nzcv }))
+                              (same 30 omega) (it.ran image base inside aligned fits read)));
+                    kept = λ i protected. it.kept i protected ∙ same i protected;
+                    returned = it.returned;
+                  }
+            ]
+        refl found
+
+  sound_branch : (fuel at a b c d e f g h : ℕ) (rest : List ℕ)
+      → Part text at (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ rest)
+      → Sound fuel
+      → (wide : Bool) (left right : ℕ)
+      → decode_bytes [ a, b, c, d ] ≡ some (compare wide left right)
+      → (target : Option (ℕ × ℕ)) → jump [ e, f, g, h ] ≡ target
+      → (initial : State) → initial.pc ≡ origin + at
+      → (result : ℕ)
+      → (elim target as (λ _. Option ℕ) [
+        | none ↦ none
+        | some (skip, code) ↦
+            let taken =
+              test wide code (view wide (regs initial) left) (view wide (regs initial) right) in
+            elim (cond (eqb skip 1) (try_cond_write rest) none) as (λ _. Option ℕ) [
+              | some (wide2, dest, fn, tail) ↦
+                  run text fuel
+                    (at + 12)
+                    tail
+                    (cond_changed taken wide2 (regs initial) dest (fn (view wide2 (regs initial))))
+              | none ↦
+                  choose wide
+                    (some (skip, code))
+                    (view wide (regs initial) left)
+                    (view wide (regs initial) right)
+                    rest
+                    λ n rem. run text fuel (at + 8 + n) rem (regs initial)
+            ]
+      ])
+        ≡ some result
+      → FinishedAt text origin initial result
+  sound_branch _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ none _ _ _ result never =
+      absurd (none-ne-some result never)
+  sound_branch fuel at a b c d e f g h rest part ih wide left right compare_code (some (skip, code))
+        branch_code initial pc result found =
+      elim (eqb skip 1)
+          as (λ is1.
+            eqb skip 1 ≡ is1
+            → (elim (cond is1 (try_cond_write rest) none) as (λ _. Option ℕ) [
+              | some (wide2, dest, fn, tail) ↦ run text fuel (at + 12) tail (
+                  cond_changed
+                    (test wide code (view wide (regs initial) left)
+                      (view wide (regs initial) right))
+                    wide2 (regs initial) dest (fn (view wide2 (regs initial))))
+              | none ↦
+                  choose wide (some (skip, code)) (view wide (regs initial) left)
+                    (view wide (regs initial) right) rest
+                    λ n rem. run text fuel (at + 8 + n) rem (regs initial)
+            ])
+              ≡ some result
+            → FinishedAt text origin initial result) [
+              | false ↦ λ _ eq.
+                  sound_branch_fallthrough fuel at a b c d e f g h rest part ih wide left right skip
+                    code compare_code branch_code initial pc result eq
+              | true ↦ λ h1 eq.
+                  let sk1 : skip ≡ 1 = grind_qf only h1 in
+                  elim rest
+                      as (λ r.
+                        Part text at (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ r)
+                        → (elim (try_cond_write r) as (λ _. Option ℕ) [
+                          | some (wide2, dest, fn, tail) ↦ run text fuel (at + 12) tail (
+                              cond_changed
+                                (test wide code (view wide (regs initial) left)
+                                  (view wide (regs initial) right))
+                                wide2 (regs initial) dest (fn (view wide2 (regs initial))))
+                          | none ↦
+                              choose wide (some (skip, code)) (view wide (regs initial) left)
+                                (view wide (regs initial) right) r
+                                λ n rem. run text fuel (at + 8 + n) rem (regs initial)
+                        ])
+                          ≡ some result
+                        → FinishedAt text origin initial result) [
+                          | i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail ↦ λ pr eq'.
+                              elim (decode_bytes [ i1, i2, i3, i4 ])
+                                  as (λ opt.
+                                    decode_bytes [ i1, i2, i3, i4 ] ≡ opt
+                                    → (elim (elim opt
+                                          as (λ _. Option (Bool × ℕ × ((ℕ → ℕ) → ℕ) × List ℕ)) [
+                                            | some (write wide2 dest fn) ↦
+                                                only_if (ltb dest 16 && leb 4 (length tail))
+                                                  (wide2, dest, fn, tail)
+                                            | _ ↦ none
+                                          ])
+                                        as (λ _. Option ℕ) [
+                                          | some (wide2, dest, fn, tail') ↦
+                                              run text fuel (at + 12) tail' (
+                                                cond_changed
+                                                  (test wide code (view wide (regs initial) left)
+                                                    (view wide (regs initial) right))
+                                                  wide2 (regs initial) dest
+                                                  (fn (view wide2 (regs initial))))
+                                          | none ↦
+                                              choose wide (some (skip, code))
+                                                (view wide (regs initial) left)
+                                                (view wide (regs initial) right)
+                                                (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail)
+                                                λ n rem.
+                                                  run text fuel (at + 8 + n) rem (regs initial)
+                                        ])
+                                      ≡ some result
+                                    → FinishedAt text origin initial result) [
+                                      | some (write wide2 dest fn) ↦ λ wc eq''.
+                                          elim (ltb dest 16 && leb 4 (length tail))
+                                              as (λ ok.
+                                                ltb dest 16 && leb 4 (length tail) ≡ ok
+                                                → (elim (only_if
+                                                      {A = Bool × ℕ × ((ℕ → ℕ) → ℕ) × List ℕ} ok
+                                                      (wide2, dest, fn, tail))
+                                                    as (λ _. Option ℕ) [
+                                                      | some (w', d', f', t') ↦
+                                                          run text fuel (at + 12) t' (
+                                                            cond_changed
+                                                            (test wide code
+                                                            (view wide (regs initial) left)
+                                                            (view wide (regs initial) right))
+                                                            w' (regs initial) d'
+                                                            (f' (view w' (regs initial))))
+                                                      | none ↦
+                                                          choose wide (some (skip, code))
+                                                            (view wide (regs initial) left)
+                                                            (view wide (regs initial) right)
+                                                            (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail)
+                                                            λ n rem.
+                                                            run text fuel (at + 8 + n) rem
+                                                            (regs initial)
+                                                    ])
+                                                  ≡ some result
+                                                → FinishedAt text origin initial result) [
+                                                  | true ↦ λ hok eq'''.
+                                                      sound_branch_cond_write fuel at a b c d e f g
+                                                        h i1 i2 i3 i4 tail pr ih wide left right
+                                                        code compare_code
+                                                        (subst
+                                                          (λ s.
+                                                            jump [ e, f, g, h ] ≡ some (s, code))
+                                                          sk1 branch_code)
+                                                        wide2 dest fn wc (grind_qf only hok)
+                                                        (grind_qf only hok) initial pc result eq'''
+                                                  | false ↦ λ _ eq'''.
+                                                      sound_branch_fallthrough fuel at a b c d e f g
+                                                        h (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail) pr ih wide left
+                                                        right skip code compare_code branch_code
+                                                        initial pc result eq'''
+                                                ]
+                                            refl eq''
+                                      | _ ↦ λ _ eq''.
+                                          sound_branch_fallthrough fuel at a b c d e f g h
+                                            (i1 ∷ i2 ∷ i3 ∷ i4 ∷ tail) pr ih wide left right skip
+                                            code compare_code branch_code initial pc result eq''
+                                    ]
+                                refl eq'
+                          | other ↦ λ pr eq'.
+                              sound_branch_fallthrough fuel at a b c d e f g h other pr ih wide left
+                                right skip code compare_code branch_code initial pc result eq'
+                        ]
+                    part eq
+            ]
+        refl found
+
+  sound_step : (fuel at a b c d : ℕ) (rest : List ℕ)
+      → Part text at (a ∷ b ∷ c ∷ d ∷ rest)
+      → Sound fuel
+      → (op : Option Instruction) → decode_bytes [ a, b, c, d ] ≡ op
+      → (initial : State) → initial.pc ≡ origin + at
+      → (result : ℕ) → advance text op at rest (regs initial) (run text fuel) ≡ some result
+      → FinishedAt text origin initial result
+  sound_step _ _ _ _ _ _ _ _ _ none _ _ _ result never = absurd (none-ne-some result never)
+  sound_step fuel at a b c d (e ∷ f ∷ g ∷ h ∷ rest) part ih (some (compare wide left right)) code
+        initial pc result found =
+      sound_branch fuel at a b c d e f g h rest part ih wide left right code _ refl initial pc
+        result found
+  sound_step _ _ _ _ _ _ _ _ _ (some (compare _ _ _)) _ _ _ result never =
+      absurd (none-ne-some result never)
+  sound_step _ _ _ _ _ _ _ _ _ (some (adr_write _ _)) _ _ _ result never =
+      absurd (none-ne-some result never)
+  sound_step fuel at a b c d rest part ih (some ret_x30) code initial pc result found = record {
+    x = initial.x;
+    nzcv = initial.nzcv;
+    ran = λ image base inside aligned fits read.
+        returns initial (fetch_here initial part pc code image base inside aligned fits read).0;
+    kept = λ _ _. refl;
+    returned = some-injective _ _ found;
+  }
+  sound_step fuel at a b c d rest part ih (some (jump_forward count)) code initial pc result found =
+      let skip = 4 * count in
+      let positive : 0 < count = grind_qf only found in
+      let within : skip ≤ length rest = grind_qf only found in
+      let ok : ltb 0 count && leb skip (length rest) ≡ true = grind_qf only (positive, within) in
+      let suffix = later part skip omega (omega only within) in
+      let drop_eq : drop skip (a ∷ b ∷ c ∷ d ∷ rest) ≡ drop (skip - 4) rest =
+        elim count as (λ n. 0 < n → drop (4 * n) (a ∷ b ∷ c ∷ d ∷ rest) ≡ drop (4 * n - 4) rest) [
+          | zero ↦ λ h. absurd (omega only h)
+          | suc k ↦ λ _.
+              let step : 4 * suc k ≡ suc (suc (suc (suc (4 * k)))) = omega in
+              let step2 : suc (suc (suc (suc (4 * k)))) - 4 ≡ 4 * k = omega in rw (step, step2) refl
+        ]
+          positive in
+      let middle = execute initial (jump_forward count) in
+      let it =
+        ih (at + skip) (drop (skip - 4) rest) (rw drop_eq at suffix) middle
+          (omega only (pc, within)) result (rw ok at found) in
+      record {
+        x = it.x;
+        nzcv = it.nzcv;
+        ran = λ image base inside aligned fits read.
+            jumps_forward initial count (omega only (fits, part.fits, pc, within))
+              (fetch_here initial part pc code image base inside aligned fits read).0
+              (it.ran image base inside aligned fits read);
+        kept = it.kept;
+        returned = it.returned;
+      }
+  sound_step fuel at a b c d rest part ih (some (backward count)) code initial pc result found =
+      let distance = 4 * count in
+      let within : distance ≤ at = grind_qf only found in
+      let target = at - distance in
+      let ok : leb distance at ≡ true = grind_qf only within in
+      let suffix =
+        subst (λ pos. Part text pos (drop target text)) (native.Nat.zero-add target)
+          (later (at_start text) target (omega only (part.aligned, within))
+            (omega only part.fits)) in
+      let middle = execute initial (backward count) in
+      let it =
+        ih target (drop target text) suffix middle (omega only (pc, within)) result
+          (rw ok at found) in
+      record {
+        x = it.x;
+        nzcv = it.nzcv;
+        ran = λ image base inside aligned fits read.
+            jumps_back initial count (omega only (inside, pc, within))
+              (fetch_here initial part pc code image base inside aligned fits read).0
+              (it.ran image base inside aligned fits read);
+        kept = it.kept;
+        returned = it.returned;
+      }
+  sound_step fuel at a b c d rest part ih (some (write wide dest f)) code initial pc result found =
+      let small : dest < 16 = grind_qf only found in
+      let ok : ltb dest 16 ≡ true = grind_qf only small in
+      let middle = execute initial (write wide dest f) in
+      let it =
+        ih (at + 4) rest (later part 4 refl omega) middle (omega only pc) result
+          (rw (changed_view initial wide dest f small) (rw ok at found)) in
+      let same = untouched initial wide dest f small in
+      record {
+        x = it.x;
+        nzcv = it.nzcv;
+        ran = λ image base inside aligned fits read.
+            writes initial wide dest f small
+              (fetch_here initial part pc code image base inside aligned fits read).0
+              (subst
+                (λ pc.
+                  Runs image base middle (record initial { pc = pc; x = it.x; nzcv = it.nzcv }))
+                (same 30 omega) (it.ran image base inside aligned fits read));
+        kept = λ i protected. it.kept i protected ∙ same i protected;
+        returned = it.returned;
+      }
+
+  sound_run : (fuel : ℕ) → Sound fuel
+  sound_run (suc fuel) at (a ∷ b ∷ c ∷ d ∷ rest) part =
+      sound_step fuel at a b c d rest part (sound_run fuel) _ refl
+  sound_run _ _ _ _ = λ _ _ result never. absurd (none-ne-some result never)
+
+pub sound : (text : List ℕ) (initial : State) (result : ℕ)
+    → evaluate text (regs initial) ≡ some result
+    → Finished text initial result
+sound text initial =
+    sound_run text initial.pc fuel_limit 0 text (at_start text) initial
+      (sym (native.Nat.add-zero initial.pc))

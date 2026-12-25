@@ -1,0 +1,1583 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Assignments in the arm64 bootstrap. The scalar proofs use the common 64-bit layout.
+-- The memory, registers and MIR continuation belong to this arm64 call throughout.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, holds_unit, holds_weaken
+from RattleArm64.Step use Registers
+from RattleDenotation.Context use Action, concrete, gives, has_type, usize_value
+from RattleDenotation.Denotation use
+    Flow, finish_with, normally, or_fault, run_action, run_rvalue, write
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals, update, with_bits
+from RattleDenotation.Intrinsics use as_struct, intrinsic_action
+from RattleDenotation.Tables use late_method
+from RattleFunction.Agreement use IsPublic, IsWellFormed, is_private
+from RattleFunction.Frames use frames_after
+from RattleFunction.Operations use HasFaulted, resumed
+from RattleFunction.Processor use Cpu, program_in
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Proofs.Frame use
+    Grows, InFrame, frame_after_writes, grows_reflexive, stays_encoded
+from RattleFunction.Simulation use assumes, by_step, faults
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format
+from RattleInstances.Thread use ThreadStep, chooses
+from RattleIntegers.Integer use modulo, pos, ℤ
+from RattleLanguage.Floats use some_nan
+from RattleLanguage.Layout use Layout
+from RattleLanguage.Layout.Scalars use float_layout, maybe_nan_layout, pattern_bytes
+from RattleLanguage.Operators use wide_values
+from RattleLanguage.Options use any, bind, traverse
+from RattleLanguage.Proofs.Options use All, bind_found, only_if_found
+from RattleLanguage.Syntax use
+    IntTy, Intrinsic, Local, Operand, Rvalue, Ty, WideOp, assign, constant, copy, local_types,
+    operand
+from RattleLanguage.Target use apple_arm64, unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, as_const, lookup
+from RattleLanguage.Value use
+    Provenance, Value, aggregate, bool, eqb_Format, float, int, maybe_nan, to_values, unit
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use Memory
+use RattleMini.Arithmetic
+from RattleMini.Frames use Home, first_home, result_depth, temporary_bytes
+from RattleMini.Numbers use Number, literal
+from RattleMini.Objects use Object, alignment, build, move, set, size
+use RattleMini.Operands
+from RattleMini.Operands use is_local, local, read_word, reader, source, type_of
+from RattleMini.Simple use evaluate, run_intrinsic, simple
+from RattleMini.Statements.Scalars use as_int, computed
+from RattleMini.Words use Command, Word, branch, skip
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, HasValue, IsDoneBy, IsFrame, IsLaidOut, IsOwed, Ready,
+    Scope, encoding_in, frame_after_command, frame_fits, frame_pointer, is_ordered, is_temporary,
+    is_unreachable, rights_in, stack_pointer, the_frame, the_start
+from RattleMiniArm64Proof.TargetBridge use
+    as_x86, concrete_as_x86, ctx_as_arm64_eq, ctx_as_x86, evaluate_as_x86, has_type_as_x86,
+    holds_as_x86, holds_to_x86, layout_of_as_x86, mini_evaluate_as_x86, read_as_x86, size_as_x86
+from RattleMiniProof.Activation.Assigning use object_of, without
+from RattleMiniProof.Activation.Changes use same_load
+from RattleMiniProof.Arithmetic use
+    AreOperands, GivesValue, literal_denotes, operand_gives, wide_gives
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, value as word_value
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Machine.Scene use Gives, Is, Scene, value_in
+from RattleMiniProof.Objects.Building use build_writes, move_writes
+from RattleMiniProof.Objects.Claims use Always, CanWrite, IsOf, SameOutside, Writes, with_bytes
+from RattleMiniProof.Objects.Layouts use alignment_found, has_size, size_found
+from RattleMiniProof.Objects.Scalars use HasPublicProvenance, number_of, scalar_has_size, set_writes
+from RattleMiniProof.Objects.Typing use aggregate_type, is_of_type, size_of_value
+from RattleMiniProof.Operands.Reading use
+    LocalStorage, Reads, among_found, read_operands, reads_without, word_from, write_operand
+from RattleMiniProof.Scalars use bits_of, scalar_size
+from RattleMiniProof.Simple.Computed use
+    computed_gives, int_type_found, next_found, one_found, operand_of
+from RattleMiniProof.Simple.Wholes use IsPair, IsWhole, is_int, passes, wide_is_whole
+from RattleTrees.Node use choose, fault, ret, ω
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- This covers all operand copies, including aggregates, and expressions lowered by computed.
+abbrev pub from_operands : Rvalue → Bool
+from_operands (operand _) = true
+from_operands (Rvalue.unary _ _ _) = true
+from_operands (Rvalue.binary _ _ _ _) = true
+from_operands (Rvalue.cast _ _ _) = true
+from_operands (Rvalue.truncating_cast _ _ _) = true
+from_operands (Rvalue.saturating_cast _ _ _) = true
+from_operands (Rvalue.bit_cast _ _ _) = true
+from_operands (Rvalue.intrinsic Intrinsic.offset _) = true
+from_operands (Rvalue.intrinsic Intrinsic.distance _) = true
+from_operands (Rvalue.intrinsic Intrinsic.addr _) = true
+from_operands (Rvalue.intrinsic Intrinsic.with_addr _) = true
+from_operands (Rvalue.intrinsic Intrinsic.funnel_shl _) = true
+from_operands (Rvalue.intrinsic Intrinsic.funnel_shr _) = true
+from_operands _ = false
+
+pub no_late_method :
+    (target : Local) (rv : Rvalue) → from_operands rv ≡ true → late_method (assign target rv) ≡ none
+no_late_method _ (Rvalue.function_pointer _) never = absurd (cc only never)
+no_late_method _ _ _ = refl
+
+abbrev pub is_scalar : Rvalue → Bool
+is_scalar (Rvalue.choose_bits _ _) = true
+is_scalar (Rvalue.size_of _) = true
+is_scalar (Rvalue.align_of _) = true
+is_scalar (Rvalue.const_value _) = true
+is_scalar (Rvalue.intrinsic (Intrinsic.wide _ _) _) = true
+is_scalar (Rvalue.intrinsic (Intrinsic.select _) _) = true
+is_scalar (Rvalue.intrinsic (Intrinsic.black_box _) _) = true
+is_scalar (Rvalue.intrinsic Intrinsic.prefetch _) = true
+is_scalar (Rvalue.intrinsic Intrinsic.spin_loop _) = true
+is_scalar _ = false
+
+has_number : (value : Value) → IsWhole value → (n : ℤ) × (number_of value ≡ some n)
+has_number (int _ n) _ = (n, refl)
+has_number (bool _) _ = (_, refl)
+has_number _ never = absurd never
+
+is_shared : (Public : Provenance → Type 0) (value : Value)
+    → IsWhole value
+    → HasPublicProvenance Public value
+is_shared _ (int _ _) _ = tt
+is_shared _ (bool _) _ = tt
+is_shared _ _ never = absurd never
+
+all_without :
+    (context : RattleDenotation.Context.Context) (locals : Locals) (target : Local)
+    (operands : List Operand)
+    → any (is_local target) operands ≡ false
+    → traverse (Mir.read context (without target locals)) operands
+      ≡ traverse (Mir.read context locals) operands
+all_without _ _ _ [] _ = refl
+all_without context locals target (first ∷ rest) apart =
+    rw (reads_without context locals target first (grind_qf only apart),
+      all_without context locals target rest (grind_qf only apart))
+
+mod _ (declarations : Declarations) (Stands : RattleFunction.Processor.Encoding) (format : Format)
+    (actual : ℕ → ℕ) where
+  as_float : (bits : ℕ) {value : Value} (holds : Holds declarations Stands value actual)
+      → maybe_nan_layout declarations.target format ≡ holds.layout
+      → cond (eqb_Format format format) (pattern_bytes declarations.target format bits) none
+        ≡ some holds.bytes
+      → Holds declarations Stands (float format bits) actual
+  as_float _ holds same encodes = record {
+    layout = float_layout declarations.target format;
+    nans = 0;
+    bytes = holds.bytes;
+    has_layout = refl;
+    encodes = encodes;
+    each = λ i inside. holds.each i (subst (λ (it : Layout). i < it.size) same inside);
+  }
+
+  number_as_float : (bits : ℕ)
+      → Holds declarations Stands (maybe_nan format (some bits)) actual
+      → Holds declarations Stands (float format bits) actual
+  number_as_float bits holds =
+      let same = some-injective _ holds.layout holds.has_layout in
+      let encodes =
+        ap (λ (it : Layout). it.encode holds.nans (maybe_nan format (some bits))) same
+        ∙ holds.encodes in
+      as_float bits holds same (by_tests _ (nan_bits format bits) _ encodes)
+    where
+      by_tests : {A : Type 0} (first second : Bool) (option : Option A) {a : A}
+          → cond first (cond second none option) none ≡ some a
+          → cond first option none ≡ some a
+      by_tests true false _ found = found
+      by_tests true true _ never = absurd (cc only never)
+      by_tests false _ _ never = never
+
+  nan_as_float : (holds : Holds declarations Stands (maybe_nan format none) actual)
+      → Holds declarations Stands (float format (some_nan format holds.nans)) actual
+  nan_as_float holds =
+      let same = some-injective _ holds.layout holds.has_layout in
+      as_float _ holds same
+        (ap (λ (it : Layout). it.encode holds.nans (maybe_nan format none)) same ∙ holds.encodes)
+
+mod _ (declarations : Declarations) (Stands : RattleFunction.Processor.Encoding) (scene : Scene)
+    (start room : ℕ) (value : Value) where
+  skips :
+      Holds declarations Stands value (bytes_from start scene.bytes)
+      → Writes declarations Stands scene skip start room value
+  unfolding RattleMiniProof.Machine.Meaning.CanRun RattleMiniProof.Machine.Meaning.after
+  skips holds = record {
+    changes = record { can_run = tt; only = λ _ _. refl; are_bytes = scene.are_bytes };
+    holds = holds;
+  }
+
+  branches : (test : Word) (first second : Command) (holds : Bool)
+      → Is scene test (modulo (pos (cond holds 1 0)) (2 ^ 64))
+      → Writes declarations Stands scene (cond holds first second) start room value
+      → Writes declarations Stands scene (branch test first second) start room value
+  unfolding RattleMiniProof.Machine.Meaning.CanRun RattleMiniProof.Machine.Meaning.after
+  branches test _ _ true it writes =
+      let is_not : eqb (value_in scene test) 0 ≡ false = grind_qf only it.has_value in
+      record {
+        changes = record {
+          can_run = (it.can_compute, λ _. writes.changes.can_run,
+              λ never. absurd (omega only (never, it.has_value)));
+          only = rw is_not writes.changes.only;
+          are_bytes = rw is_not writes.changes.are_bytes;
+        };
+        holds = rw is_not writes.holds;
+      }
+  branches test _ _ false it writes =
+      let is_zero : eqb (value_in scene test) 0 ≡ true = grind_qf only it.has_value in
+      record {
+        changes = record {
+          can_run =
+              (it.can_compute, λ never. absurd (never it.has_value), λ _. writes.changes.can_run);
+          only = rw is_zero writes.changes.only;
+          are_bytes = rw is_zero writes.changes.are_bytes;
+        };
+        holds = rw is_zero writes.holds;
+      }
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  pub on_arm64 : this.prepared.context.declarations.target ≡ apple_arm64
+  on_arm64 =
+      ap (λ (d : Declarations). d.target) this.prepared.same_declarations ∙ this.host.is_for_arm64
+
+  abbrev pub address : Home → ℕ
+  address home = frame_pointer this - home.depth
+
+  mod _ (index : Local) (home : Home) (found : this.prepared.plan.home index ≡ some home) where
+    pub home_size : size this.prepared.context.declarations home.type ≡ some home.size
+    home_size =
+        let (_, layout, _, _, has, same, _, _) =
+          this.prepared.is_planned.is_home index home found in
+        has_size this.prepared.context.declarations home.type layout has ∙ ap some same
+
+    pub bounds :
+        (stack_pointer this + temporary_bytes ≤ address home)
+        × (address home + padded home.size + first_home ≤ frame_pointer this)
+        × (address home + home.depth ≡ frame_pointer this)
+        × (frame_pointer this ≤ address home + this.prepared.plan.homes_end)
+    bounds =
+        let (_, _, _, _, _, _, lo, hi) = this.prepared.is_planned.is_home index home found in
+        omega only (lo, hi, (is_ordered this).has_plan, (is_ordered this).has_frame)
+
+  pub home_is_low : (index : Local) (home : Home)
+      → this.prepared.plan.home index ≡ some home
+      → address home + home.size < 2 ^ 47
+  home_is_low index home found = omega only (bounds index home found, (is_ordered this).is_low)
+
+  pub disjoint : (a b : Local) (first second : Home)
+      → ¬ (a ≡ b)
+      → this.prepared.plan.home a ≡ some first
+      → this.prepared.plan.home b ≡ some second
+      → (address first + padded first.size ≤ address second)
+        ⊎ (address second + padded second.size ≤ address first)
+  disjoint a b first second differs one two =
+      let order : (a < b) ⊎ (b < a) = omega only differs in
+      let here = bounds a first one in
+      let there = bounds b second two in
+      elim order [
+        | inl before ↦ inr (
+            omega only
+              (here, there, this.prepared.is_planned.are_apart a b first second before one two))
+        | inr past ↦ inl (
+            omega only
+              (here, there, this.prepared.is_planned.are_apart b a second first past two one))
+      ]
+
+  abbrev pub InHomes : ℕ → Type 0
+  InHomes a =
+      (frame_pointer this ≤ a + this.prepared.plan.homes_end) × (a < frame_pointer this + 16)
+
+  -- A callee can grow MIR memory. The saved frame and untouched locals
+  -- still describe the same values at the same addresses on return.
+  mod _ {prior scope : Scope this} {locals : Locals} {old new : Memory} {before after : ℕ → ℕ}
+      (frame : IsFrame this prior locals old before) (grows : Grows this.host.setting old new)
+      (in_frame : InFrame (the_start this) (Described this) scope.blocks new after) where
+    layout_kept :
+        ((a : ℕ)
+          → frame_pointer this ≤ a + result_depth
+          → a < frame_pointer this + 16
+          → after a ≡ before a)
+        → IsLaidOut this scope new after
+    layout_kept same =
+        let order = is_ordered this in
+        let saved : (start : ℕ)
+            → frame_pointer this ≤ start + result_depth
+            → start + 8 ≤ frame_pointer this + 16
+            → load 8 start after ≡ load 8 start before =
+          λ start lo hi.
+            same_load 8 start after before
+              λ a begin end. same a (omega only (lo, begin)) (omega only (hi, end)) in
+        let original = frame.is_laid_out in
+        record {
+          in_frame = in_frame;
+          saves_fp = saved _ (omega only) (omega only) ∙ original.saves_fp;
+          saves_lr = saved _ (omega only) (omega only) ∙ original.saves_lr;
+          has_image =
+              saved _ (omega only (order.has_plan, order.has_frame)) (omega only)
+              ∙ original.has_image;
+          has_result_address = saved _ (omega only) (omega only) ∙ original.has_result_address;
+        }
+
+    value_kept : (index : Local) (v : Value)
+        → locals index ≡ some v
+        → ((home : Home)
+            → this.prepared.plan.home index ≡ some home
+            → (a : ℕ) → address home ≤ a
+            → a < address home + home.size
+            → after a ≡ before a)
+        → HasValue this new after index v
+    value_kept index v found same =
+        let prior = frame.has_values index v found in
+        let (ty, _, listed, concrete, _, _, _, _) =
+          this.prepared.is_planned.is_home index prior.home prior.is_home in
+        let typed =
+          is_of_type this.prepared.context v prior.type prior.home.type
+            (rw (← some-injective _ _ (sym listed ∙ prior.has_type_listed)) concrete)
+            prior.is_typed in
+        let sized =
+          size_of_value this.prepared.context.declarations v prior.home.type prior.home.size typed
+            (home_size index prior.home prior.is_home) in
+        record {
+          type = prior.type;
+          home = prior.home;
+          has_type_listed = prior.has_type_listed;
+          is_home = prior.is_home;
+          is_typed = prior.is_typed;
+          holds =
+              holds_moves (bytes_from (address prior.home) after)
+                (holds_weaken (stays_encoded (Described this) grows) prior.holds)
+                λ i inside.
+                  same prior.home prior.is_home _ (omega only) (omega only (inside, sized));
+        }
+
+    -- A synchronization can update shared memory but preserves every private home.
+    pub refreshed : ((a : ℕ) → InHomes a → after a ≡ before a) → IsFrame this scope locals new after
+    refreshed same = record {
+      is_laid_out =
+          layout_kept λ a low high. same a (omega only (low, high, (is_ordered this).has_plan));
+      has_values = λ index v found.
+          value_kept index v found
+            λ home listed a lo hi. same a (omega only (lo, hi, bounds index home listed));
+    }
+
+    pub with_result : (target : Local) (home : Home) (v : Value)
+        → this.prepared.plan.home target ≡ some home
+        → HasValue this new after target v
+        → ((a : ℕ)
+            → InHomes a
+            → (a < address home) ⊎ (address home + padded home.size ≤ a)
+            → after a ≡ before a)
+        → IsFrame this scope (update locals target v) new after
+    with_result target home v listed current same =
+        let room = bounds target home listed in
+        let order = is_ordered this in
+        record {
+          is_laid_out =
+              layout_kept λ a lo hi.
+                same a (omega only (lo, hi, order.has_plan)) (inr (omega only (lo, room)));
+          has_values = λ index value set.
+              by_equality index target
+                (λ eq.
+                  let test : eqb index target ≡ true = grind_qf only eq in
+                  let is_value =
+                    some-injective _ _
+                      (sym (ap (λ b. cond b (some v) (locals index)) test) ∙ set) in
+                  rw (eq, ← is_value) current)
+                λ differs.
+                  let test : eqb index target ≡ false = grind_qf only differs in
+                  let found = sym (ap (λ b. cond b (some v) (locals index)) test) ∙ set in
+                  value_kept index value found λ other has a lo hi.
+                    same a (omega only (lo, hi, bounds index other has))
+                      (omega only (lo, hi, disjoint index target other home differs has listed));
+        }
+
+  -- Neither code path consults the system page size. Copying an operand does depend
+  -- on the size of the destination type, so use the layout proof for that case.
+  pub write_agrees : (a : Operand) (to : Object)
+      → Operands.write (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a to
+        ≡ Operands.write this.prepared.context this.prepared.plan this.host.places a to
+  unfolding Operands.write Operands.read local move
+  write_agrees (constant ty bits) to = rw (concrete_as_x86 this.prepared.context on_arm64 ty) refl
+  write_agrees (copy index) to =
+      ap
+        (λ n.
+          bind (local this.prepared.context this.prepared.plan this.host.places index)
+            λ from. bind n λ bytes. some (RattleMini.Words.copy bytes to.address from.address))
+        (size_as_x86 this.prepared.context.declarations on_arm64 to.type)
+
+  pub read_word_agrees : (a : Operand)
+      → read_word (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+        ≡ read_word this.prepared.context this.prepared.plan this.host.places a
+  unfolding read_word Operands.read local
+  read_word_agrees a =
+      subst
+        (λ c.
+          read_word (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+          ≡ read_word c this.prepared.plan this.host.places a)
+        (ctx_as_arm64_eq this.prepared.context on_arm64) refl
+
+  pub type_of_agrees : (a : Operand)
+      → type_of (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+        ≡ type_of this.prepared.context this.prepared.plan this.host.places a
+  unfolding type_of local
+  type_of_agrees a =
+      subst
+        (λ c.
+          type_of (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+          ≡ type_of c this.prepared.plan this.host.places a)
+        (ctx_as_arm64_eq this.prepared.context on_arm64) refl
+
+  pub source_agrees : (a : Operand)
+      → source (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+        ≡ source this.prepared.context this.prepared.plan this.host.places a
+  unfolding source local
+  source_agrees a =
+      subst
+        (λ c.
+          source (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+          ≡ source c this.prepared.plan this.host.places a)
+        (ctx_as_arm64_eq this.prepared.context on_arm64) refl
+
+  pub local_found : (index : Local) (it : Object)
+      → local (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places index ≡ some it
+      → (home : Home) × (this.prepared.plan.home index ≡ some home) × (it ≡ object_of home)
+  unfolding local
+  local_found index it found =
+      let (home, is_home, same) = bind_found (this.prepared.plan.home index) _ found in
+      (home, is_home, sym (some-injective _ _ same))
+
+  pub home_is_beside : (a : Operand) (target : Local) (home : Home)
+      → this.prepared.plan.home target ≡ some home
+      → RattleMiniProof.Operands.Reading.IsBeside this.prepared.plan
+          (the_frame this).pointer
+          a
+          (address home)
+          home.size
+  home_is_beside _ target home is_home index other _ is_other =
+      by_equality target index
+        (λ same. inl (
+          ap address
+            (some-injective _ _ (sym is_home ∙ ap this.prepared.plan.home same ∙ is_other))))
+        λ differs. inr (omega only (disjoint target index home other differs is_home is_other))
+
+  computed_agrees : (rv : Rvalue)
+      → computed
+          (ctx_as_x86 this.prepared.context)
+          (reader (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places)
+          rv
+        ≡ computed this.prepared.context
+            (reader this.prepared.context this.prepared.plan this.host.places)
+            rv
+  unfolding computed Operands.read Operands.type_of local
+  computed_agrees rv =
+      subst
+        (λ c.
+          computed (ctx_as_x86 this.prepared.context)
+            (reader (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places) rv
+          ≡ computed c (reader c this.prepared.plan this.host.places) rv)
+        (ctx_as_arm64_eq this.prepared.context on_arm64) refl
+
+  mod _ {scope : Scope this} {locals : Locals} {h : Heap} {cpu : Cpu Registers}
+      (ready : Ready this scope locals h.memory cpu)
+      (wf : IsWellFormed this.host.setting h.memory cpu.bytes) where
+    abbrev pub scene : Scene
+    scene = record {
+      frame = the_frame this;
+      fits = frame_fits this;
+      rights = rights_in this h;
+      bytes = cpu.bytes;
+      are_bytes = wf.has_bytes;
+    }
+
+    mod _ (index : Local) (home : Home) (found : this.prepared.plan.home index ≡ some home) where
+      pub home_is : Is scene (object_of home).address (address home)
+      unfolding CanCompute word_value
+      home_is = record { can_compute = omega only (bounds index home found); has_value = refl }
+
+      pub access_in : (later : Heap)
+          → ((a : ℕ)
+              → is_private this.host.setting later.memory a
+                ≡ is_private this.host.setting h.memory a)
+          → AllIn (rights_in this later).may_read (address home) home.size
+            × AllIn (rights_in this later).may_write (address home) home.size
+      access_in later private =
+          let position = bounds index home found in
+          let hidden : (a : ℕ)
+              → address home ≤ a
+              → a < address home + home.size
+              → is_private this.host.setting later.memory a ≡ true =
+            λ a lo hi.
+              private a
+              ∙ is_unreachable this {scope = scope} ready.frame.is_laid_out.in_frame wf a
+                  (inr (omega only (position, lo, hi))) in
+          (λ a lo hi. grind_qf only (position, lo, hidden a lo hi),
+            λ a lo hi. grind_qf only (position, lo, hi, hidden a lo hi))
+
+      abbrev pub access :
+          AllIn scene.rights.may_read (address home) home.size
+          × AllIn scene.rights.may_write (address home) home.size
+      access = access_in h λ _. refl
+
+    pub storage : (index : Local) (value : Value)
+        → locals index ≡ some value
+        → LocalStorage
+            (ctx_as_x86 this.prepared.context)
+            this.prepared.plan scene
+            (encoding_in this h.memory)
+            index value
+    storage index value is_set =
+        let old = ready.frame.has_values index value is_set in
+        let (ty, _, listed, concrete, _, _, _, _) =
+          this.prepared.is_planned.is_home index old.home old.is_home in
+        let same = some-injective _ _ (sym listed ∙ old.has_type_listed) in
+        record {
+          home = old.home;
+          is_home = old.is_home;
+          has_size =
+              size_as_x86 this.prepared.context.declarations on_arm64 old.home.type
+              ∙ home_size index old.home old.is_home;
+          is_of =
+              is_of_type (ctx_as_x86 this.prepared.context) value ty old.home.type
+                (concrete_as_x86 this.prepared.context on_arm64 ty ∙ concrete)
+                (has_type_as_x86 this.prepared.context on_arm64 value ty ∙ rw same old.is_typed);
+          is_at = home_is index old.home old.is_home;
+          can_read = (access index old.home old.is_home).0;
+          holds = holds_to_x86 on_arm64 old.holds;
+        }
+
+    pub reads :
+        Reads
+          (ctx_as_x86 this.prepared.context)
+          locals
+          (IsPublic (Described this) h.memory)
+          scene
+          (reader (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places)
+    reads =
+        read_operands (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
+          h.memory locals scene refl storage
+
+    pub source_found : (a : Operand) (it : Object) (value : Value)
+        → source (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a ≡ some it
+        → Mir.read (ctx_as_x86 this.prepared.context) locals a ≡ some value
+        → (index : Local) × (a ≡ copy index)
+          × (has : HasValue this h.memory cpu.bytes index value) × (it ≡ object_of has.home)
+    unfolding source
+    source_found (copy index) it value found is_set =
+        let has =
+          ready.frame.has_values index value
+            (read_as_x86 this.prepared.context on_arm64 locals (copy index) ∙ is_set) in
+        let (home, is_home, same) = local_found index it found in
+        (index, refl, has, same ∙ ap object_of (some-injective _ _ (sym is_home ∙ has.is_home)))
+    source_found (constant _ _) _ _ never _ = absurd (cc only never)
+
+    pub read_word_is : (a : Operand) (word : Word) (value : Value) (n : ℤ)
+        → read_word (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a
+          ≡ some word
+        → Mir.read (ctx_as_x86 this.prepared.context) locals a ≡ some value
+        → number_of value ≡ some n
+        → Is scene word (modulo n (2 ^ 64))
+          × RattleMiniProof.Objects.Scalars.IsUsable (IsPublic (Described this) h.memory) value
+    read_word_is = word_from {plan = this.prepared.plan} reads
+
+    pub write_writes :
+        (a : Operand) (to : Object) (command : Command) (addr room : ℕ) (value : Value)
+        → Operands.write (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places a to
+          ≡ some command
+        → Mir.read (ctx_as_x86 this.prepared.context) locals a ≡ some value
+        → IsOf (as_x86 this.prepared.context.declarations) value to.type
+        → size (as_x86 this.prepared.context.declarations) to.type ≡ some room
+        → Is scene to.address addr
+        → AllIn scene.rights.may_write addr room
+        → RattleMiniProof.Operands.Reading.IsBeside this.prepared.plan
+            (the_frame this).pointer
+            a addr room
+        → Writes
+            (as_x86 this.prepared.context.declarations)
+            (encoding_in this h.memory)
+            scene command addr room value
+    write_writes =
+        write_operand (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
+          h.memory locals scene refl storage
+
+    pub after_scratch : (bytes : ℕ → ℕ)
+        → ((a : ℕ)
+            → (a < stack_pointer this) ⊎ (frame_pointer this ≤ a + scope.top)
+            → bytes a ≡ cpu.bytes a)
+        → IsFrame this scope locals h.memory bytes
+    after_scratch bytes same =
+        let order = is_ordered this in
+        let old = ready.frame.is_laid_out in
+        let kept = frame_after_writes old.in_frame bytes λ a.
+          by_test (ltb a (stack_pointer this)) (λ below. inl (same a (inl (grind_qf only below))))
+            λ above.
+              by_test (ltb (a + scope.top) (frame_pointer this))
+                (λ low.
+                  inr
+                    (is_unreachable this {scope = scope} old.in_frame wf a
+                        (inl (grind_qf only (above, low, order.has_reserve))),
+                      inl (grind_qf only (low, order.has_return))))
+                λ high. inl (same a (inr (grind_qf only high))) in
+        record {
+          is_laid_out =
+              layout_kept {scope = scope} ready.frame grows_reflexive kept
+                λ a lo _. same a (inr (omega only (lo, scope.has_top, order.has_plan)));
+          has_values = λ index v found.
+              value_kept {scope = scope} ready.frame grows_reflexive kept index v found
+                λ home listed a lo _.
+                  same a (inr (omega only (lo, scope.has_top, bounds index home listed)));
+        }
+
+    mod _ (target : Local) (home : Home) (is_home : this.prepared.plan.home target ≡ some home)
+        (command : Command) (value : Value) where
+      abbrev pub WritesLocal : Type 0
+      WritesLocal =
+          IsOf (as_x86 this.prepared.context.declarations) value home.type
+          → Writes (as_x86 this.prepared.context.declarations) (encoding_in this h.memory) scene
+              command (address home) home.size value
+
+      pub set_local : (number : Number) (n : ℤ)
+          → set (object_of home) number ≡ some command
+          → number_of value ≡ some n
+          → HasPublicProvenance (IsPublic (Described this) h.memory) value
+          → Gives scene (scalar_size value) number (bits_of value)
+          → WritesLocal
+      set_local number n compiled numeric public gives is_of =
+          let d = as_x86 this.prepared.context.declarations in
+          let sized = some-injective _ _ (
+            sym (scalar_has_size d refl (Described this) h.memory value home.type n numeric is_of)
+            ∙ size_as_x86 this.prepared.context.declarations on_arm64 home.type
+            ∙ home_size target home is_home) in
+          subst
+            (λ count. Writes d (encoding_in this h.memory) scene command (address home) count value)
+            sized
+            (set_writes d refl (Described this) h.memory scene (object_of home) number command
+              (address home) value n compiled is_of numeric public (home_is target home is_home)
+              (subst⁻¹ (AllIn scene.rights.may_write (address home)) sized
+                (access target home is_home).1)
+              gives)
+
+      pub after_assignment : (bytes : ℕ → ℕ)
+          → HasValue this h.memory bytes target value
+          → ((a : ℕ)
+              → is_temporary this a ≡ false
+              → (a < address home) ⊎ (address home + home.size ≤ a)
+              → bytes a ≡ cpu.bytes a)
+          → IsFrame this scope (update locals target value) h.memory bytes
+      after_assignment bytes current same =
+          let room = bounds target home is_home in
+          let order = is_ordered this in
+          let old = ready.frame.is_laid_out in
+          let kept =
+            frame_after_command this {new = bytes} old wf (address home) home.size same
+              λ a begin end.
+                (is_unreachable this {scope = scope} old.in_frame wf a
+                    (inr (omega only (room, begin, end))),
+                  inl (omega only (room, order.has_return, end))) in
+          with_result ready.frame grows_reflexive kept target home value is_home current
+            λ a within apart.
+              same a (grind_qf only (within, order.has_frame, order.has_plan)) (omega only apart)
+
+      pub owed : (changed : Locals)
+          → write this.prepared.context (local_types this.prepared.f) locals target value
+            ≡ some changed
+          → WritesLocal
+          → IsOwed this scope command changed h cpu
+      owed changed written writes =
+          let (ty, listed, kept) =
+            bind_found (get_elem? (local_types this.prepared.f) target) _ written in
+          let (typed, change) =
+            only_if_found (has_type this.prepared.context value ty) (update locals target value)
+              kept in
+          let (own, _, also, concrete, _, _, _, _) =
+            this.prepared.is_planned.is_home target home is_home in
+          let is_of =
+            is_of_type this.prepared.context value ty home.type
+              (rw (← some-injective own ty (sym also ∙ listed)) concrete) typed in
+          let done =
+            writes
+              (rw (layout_of_as_x86 this.prepared.context.declarations on_arm64 home.type) is_of) in
+          let sized =
+            size_of_value this.prepared.context.declarations value home.type home.size is_of
+              (home_size target home is_home) in
+          record {
+            registers = ready.registers;
+            has_image = ready.frame.is_laid_out.has_image;
+            can_run = done.changes.can_run;
+            gives = λ bytes agree.
+                let has : HasValue this h.memory bytes target value = record {
+                  type = ty;
+                  home = home;
+                  has_type_listed = listed;
+                  is_home = is_home;
+                  is_typed = typed;
+                  holds =
+                      holds_moves (bytes_from (address home) bytes)
+                        (holds_as_x86 on_arm64 done.holds)
+                        λ i inside.
+                          agree _ (grind_qf only (inside, sized, bounds target home is_home));
+                } in
+                subst (λ it. IsFrame this scope it h.memory bytes) change
+                  (after_assignment bytes has
+                    λ a outside apart. agree a outside ∙ done.changes.only a apart);
+          }
+
+    mod _ (target : Local) (home : Home)
+        (is_home : this.prepared.plan.home target ≡ some home) where
+      abbrev pub InHome : (Scene → Type 0) → Type 0
+      InHome =
+          Always (as_x86 this.prepared.context.declarations) (encoding_in this h.memory) scene
+            (address home) home.size
+
+      pub is_there : InHome λ now. Is now (object_of home).address (address home)
+      unfolding CanCompute word_value
+      is_there _ _ _ = record {
+        can_compute = omega only (bounds target home is_home);
+        has_value = refl;
+      }
+
+      pub sees_others : (bytes : ℕ → ℕ) (are_bytes : (a : ℕ) → bytes a < 256)
+          → SameOutside (address home) home.size bytes cpu.bytes
+          → (index : Local) (value : Value) → without target locals index ≡ some value
+          → LocalStorage
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan
+              (with_bytes scene bytes are_bytes)
+              (encoding_in this h.memory)
+              index value
+      unfolding CanCompute word_value
+      sees_others bytes are_bytes same index value is_set =
+          let padded_ge : (n : ℕ) → n ≤ padded n = λ n. grind_qf only in
+          by_test (eqb index target)
+            (λ is_it. absurd (cc only (sym (ap (λ b. cond b none (locals index)) is_it) ∙ is_set)))
+            λ is_not.
+              let found = sym (ap (λ b. cond b none (locals index)) is_not) ∙ is_set in
+              let old = storage index value found in
+              let apart =
+                disjoint index target old.home home (grind_qf only is_not) old.is_home is_home in
+              let sized =
+                size_of_value (as_x86 this.prepared.context.declarations) value old.home.type
+                  old.home.size old.is_of old.has_size in
+              record {
+                home = old.home;
+                is_home = old.is_home;
+                has_size = old.has_size;
+                is_of = old.is_of;
+                is_at = record {
+                  can_compute = old.is_at.can_compute;
+                  has_value = old.is_at.has_value;
+                };
+                can_read = old.can_read;
+                holds = holds_moves (bytes_from (address old.home) bytes) old.holds λ i inside.
+                    same (address old.home + i) (
+                      omega only
+                        (apart, inside, sized, padded_ge old.home.size, padded_ge home.size));
+              }
+
+      pub can_write : (a : Operand) (value : Value)
+          → is_local target a ≡ false
+          → Mir.read (ctx_as_x86 this.prepared.context) locals a ≡ some value
+          → CanWrite
+              (as_x86 this.prepared.context.declarations)
+              (encoding_in this h.memory)
+              scene
+              (address home)
+              home.size
+              (Operands.write
+                (ctx_as_x86 this.prepared.context)
+                this.prepared.plan this.host.places a)
+              value
+      can_write a value is_other is_set bytes are_bytes same to addr room command found is_of
+            has_room is_at inside =
+          let c = ctx_as_x86 this.prepared.context in
+          write_operand c this.prepared.plan (Described this) h.memory (without target locals)
+            (with_bytes scene bytes are_bytes) refl (sees_others bytes are_bytes same) a to command
+            addr room value found (reads_without c locals target a is_other ∙ is_set) is_of has_room
+            is_at
+            (λ x lo hi.
+              (access target home is_home).1 x (omega only (lo, inside)) (omega only (hi, inside)))
+            λ index other is_copy is_there.
+              let differs : eqb index target ≡ false =
+                ap (is_local target) (sym is_copy) ∙ is_other in
+              inr (
+                omega only (inside,
+                  disjoint index target other home (grind_qf only differs) is_there is_home))
+
+      pub can_set : (it : Number) (value : Value)
+          → IsWhole value
+          → InHome (λ now. GivesValue now it value)
+          → CanWrite
+              (as_x86 this.prepared.context.declarations)
+              (encoding_in this h.memory)
+              scene
+              (address home)
+              home.size
+              (λ part. set part it)
+              value
+      can_set it value is_whole always bytes are_bytes same to addr room command code is_of has_room
+            is_at inside =
+          let d = as_x86 this.prepared.context.declarations in
+          let (n, is_number) = has_number value is_whole in
+          let sized : scalar_size value ≡ room = some-injective _ _ (
+            sym (scalar_has_size d refl (Described this) h.memory value to.type n is_number is_of)
+            ∙ has_room) in
+          rw (← sized) (
+            set_writes d refl (Described this) h.memory _ to it command addr value n code is_of
+              is_number (is_shared _ value is_whole) is_at
+              (λ x lo hi.
+                (access target home is_home).1 x (omega only (lo, inside))
+                  (omega only (hi, inside, sized)))
+              (always bytes are_bytes same))
+
+      pub copies : (a : Operand) (command : Command) (value : Value)
+          → Operands.write
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan this.host.places a
+              (object_of home)
+            ≡ some command
+          → Mir.read (ctx_as_x86 this.prepared.context) locals a ≡ some value
+          → WritesLocal target home is_home command value
+      copies a command value code has is_of =
+          write_writes a (object_of home) command (address home) home.size value code has is_of
+            (size_as_x86 this.prepared.context.declarations on_arm64 home.type
+              ∙ home_size target home is_home)
+            (home_is target home is_home) (access target home is_home).1
+            (home_is_beside a target home is_home)
+
+      pub sets_usize : (n : ℕ) (command : Command)
+          → set (object_of home) (literal n) ≡ some command
+          → WritesLocal target home is_home command
+              (usize_value (ctx_as_x86 this.prepared.context) n)
+      sets_usize n command code =
+          set_local target home is_home command _ (literal n) (pos n) code refl tt
+            (operand_gives (unsigned_word (as_x86 this.prepared.context.declarations).target)
+              (literal_denotes n)).0
+
+      are_operands :
+          (operands : List Operand) (numbers : List Number) (values : List Value) (now : Scene)
+          → Reads
+              (ctx_as_x86 this.prepared.context)
+              (without target locals)
+              (IsPublic (Described this) h.memory)
+              now
+              (reader (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places)
+          → traverse
+              (Operands.read (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places)
+              operands
+            ≡ some numbers
+          → traverse (Mir.read (ctx_as_x86 this.prepared.context) (without target locals)) operands
+            ≡ some values
+          → All IsWhole values
+          → AreOperands now numbers values
+      are_operands [] numbers values _ _ code has _ =
+          rw (← some-injective [] numbers code, ← some-injective [] values has) tt
+      are_operands (first ∷ rest) numbers values now rs code has wholes =
+          let c = ctx_as_x86 this.prepared.context in
+          let (it, has_it, more) =
+            bind_found (Operands.read c this.prepared.plan this.host.places first) _ code in
+          let (others, has_others, listed) =
+            bind_found (traverse (Operands.read c this.prepared.plan this.host.places) rest) _
+              more in
+          let (x, later, has_x, has_later, same) =
+            next_found c (without target locals) first rest has in
+          let each = subst⁻¹ (All IsWhole) same wholes in
+          rw (← some-injective (it ∷ others) numbers listed, ← same)
+            (operand_of _ now it x each.0 λ n. rs.number first it x n has_it has_x,
+              are_operands rest others later now rs has_others has_later each.1)
+
+      gives_both :
+          (ty : IntTy) (op : WideOp) (operands : List Operand) (numbers : List Number)
+          (results : Number × Number) (x : ℤ) (others : List Value) (v w : Value)
+          → any (is_local target) operands ≡ false
+          → traverse
+              (Operands.read (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places)
+              operands
+            ≡ some numbers
+          → traverse (Mir.read (ctx_as_x86 this.prepared.context) locals) operands
+            ≡ some (int ty x ∷ others)
+          → All IsWhole others
+          → wide_values op (int ty x ∷ others) ≡ some [ v, w ]
+          → Arithmetic.wide ty op numbers ≡ some results
+          → InHome λ now. GivesValue now results.0 v × GivesValue now results.1 w
+      gives_both ty op operands numbers results x others v w apart code has wholes computes works
+            bytes are_bytes same =
+          let c = ctx_as_x86 this.prepared.context in
+          let now = with_bytes scene bytes are_bytes in
+          let rs =
+            read_operands c this.prepared.plan (Described this) h.memory (without target locals) now
+              refl (sees_others bytes are_bytes same) in
+          let found = all_without c locals target operands apart ∙ has in
+          let (first, second, listed, is_first, is_second) =
+            wide_gives ty op numbers x others
+              (are_operands operands numbers _ now rs code found (tt, wholes)) computes works in
+          let is_v : first ≡ v = cc only listed in
+          let is_w : second ≡ w = cc only listed in (rw is_v at is_first, rw is_w at is_second)
+
+      builds_pair :
+          (results : Number × Number) (own : Concrete) (fields : List Value) (command : Command)
+          → IsPair fields
+          → ((v w : Value)
+              → fields ≡ [ v, w ]
+              → InHome λ now. GivesValue now results.0 v × GivesValue now results.1 w)
+          → build
+              (as_x86 this.prepared.context.declarations)
+              0
+              [ λ part. set part results.0, λ part. set part results.1 ]
+              (object_of home)
+            ≡ some command
+          → WritesLocal target home is_home command (aggregate own 0 (to_values fields))
+      builds_pair results own [ v, w ] command wholes always code is_of =
+          let d = as_x86 this.prepared.context.declarations in
+          let same = aggregate_type d own home.type 0 _ is_of in
+          let both = always v w refl in
+          rw same (
+            build_writes d refl (Described this) h.memory scene (object_of home) command
+              (address home) home.size
+              (size_as_x86 this.prepared.context.declarations on_arm64 home.type
+                ∙ home_size target home is_home)
+              is_there (omega only (home_is_low target home is_home)) (access target home is_home).1
+              0 _ [ v, w ] code (rw same at is_of)
+              (can_set results.0 v wholes.0 λ bytes are_bytes kept. (both bytes are_bytes kept).0,
+                (can_set results.1 w wholes.1 λ bytes are_bytes kept. (both bytes are_bytes kept).1,
+                tt)))
+      builds_pair _ _ [ _ ] _ never _ _ _ = absurd never
+      builds_pair _ _ [] _ never _ _ _ = absurd never
+      builds_pair _ _ (_ ∷ _ ∷ _ ∷ _) _ never _ _ _ = absurd never
+
+    mod _ (target : Local) (home : Home) (is_home : this.prepared.plan.home target ≡ some home)
+        (command : Command) (act : Action) where
+      abbrev Produces : Type 0
+      Produces = (value : Value) × (act ≡ ret value) × WritesLocal target home is_home command value
+
+      by_operand : (a : Operand)
+          → Operands.write this.prepared.context this.prepared.plan this.host.places a
+              (object_of home)
+            ≡ some command
+          → Mir.evaluate this.prepared.context locals (operand a) ≡ some act
+          → Produces
+      by_operand a code acts =
+          let (v, is_read, gave) =
+            bind_found (Mir.read this.prepared.context locals a) gives acts in
+          (v, sym (some-injective _ _ gave),
+            λ is_of.
+              write_operand (ctx_as_x86 this.prepared.context) this.prepared.plan (Described this)
+                h.memory locals scene refl storage a (object_of home) command (address home)
+                home.size v (write_agrees a (object_of home) ∙ code)
+                (read_as_x86 this.prepared.context on_arm64 locals a ∙ is_read) is_of
+                (size_as_x86 this.prepared.context.declarations on_arm64 home.type
+                  ∙ home_size target home is_home)
+                (home_is target home is_home) (access target home is_home).1
+                λ i other _ listed.
+                  by_equality target i
+                    (λ eq. inl (
+                      ap address (
+                        some-injective _ _ (sym is_home ∙ ap this.prepared.plan.home eq ∙ listed))))
+                    λ differs.
+                      inr (omega only (disjoint target i home other differs is_home listed)))
+
+      by_computing : (rv : Rvalue)
+          → bind
+              (computed this.prepared.context
+                (reader this.prepared.context this.prepared.plan this.host.places)
+                rv)
+              (set (object_of home))
+            ≡ some command
+          → Mir.evaluate this.prepared.context locals rv ≡ some act
+          → Produces
+      by_computing rv code acts =
+          let (result, computed_it, set_it) = bind_found _ (set (object_of home)) code in
+          let it =
+            computed_gives (ctx_as_x86 this.prepared.context) locals
+              (IsPublic (Described this) h.memory) scene _ rv result act refl reads
+              (computed_agrees rv ∙ computed_it)
+              (evaluate_as_x86 this.prepared.context on_arm64 locals rv ∙ acts) in
+          (it.value, it.is_value,
+            set_local target home is_home command it.value result it.n set_it it.is_number
+              it.is_public it.gives)
+
+      produces : (rv : Rvalue)
+          → from_operands rv ≡ true
+          → evaluate this.prepared.context this.prepared.plan this.host.places target
+              (object_of home)
+              rv
+            ≡ some command
+          → Mir.evaluate this.prepared.context locals rv ≡ some act
+          → Produces
+      unfolding evaluate run_intrinsic
+      produces (operand a) _ = by_operand a
+      produces (Rvalue.unary op ty a) _ = by_computing (Rvalue.unary op ty a)
+      produces (Rvalue.binary op ty a b) _ = by_computing (Rvalue.binary op ty a b)
+      produces (Rvalue.cast from to a) _ = by_computing (Rvalue.cast from to a)
+      produces (Rvalue.truncating_cast from to a) _ =
+          by_computing (Rvalue.truncating_cast from to a)
+      produces (Rvalue.saturating_cast from to a) _ =
+          by_computing (Rvalue.saturating_cast from to a)
+      produces (Rvalue.bit_cast from to a) _ = by_computing (Rvalue.bit_cast from to a)
+      produces (Rvalue.intrinsic Intrinsic.offset args) _ =
+          by_computing (Rvalue.intrinsic Intrinsic.offset args)
+      produces (Rvalue.intrinsic Intrinsic.distance args) _ =
+          by_computing (Rvalue.intrinsic Intrinsic.distance args)
+      produces (Rvalue.intrinsic Intrinsic.addr args) _ =
+          by_computing (Rvalue.intrinsic Intrinsic.addr args)
+      produces (Rvalue.intrinsic Intrinsic.with_addr args) _ =
+          by_computing (Rvalue.intrinsic Intrinsic.with_addr args)
+      produces (Rvalue.intrinsic Intrinsic.funnel_shl args) _ =
+          by_computing (Rvalue.intrinsic Intrinsic.funnel_shl args)
+      produces (Rvalue.intrinsic Intrinsic.funnel_shr args) _ =
+          by_computing (Rvalue.intrinsic Intrinsic.funnel_shr args)
+      produces _ never = absurd (cc only never)
+
+  single_action : (rv : Rvalue)
+      → from_operands rv ≡ true
+      → (act : Option Action)
+      → run_rvalue this.prepared.context.declarations.target rv act ≡ run_action act
+  single_action (Rvalue.intrinsic (Intrinsic.fetch _ _ _) _) never _ = absurd (cc only never)
+  single_action (Rvalue.intrinsic _ _) _ _ = refl
+  single_action _ _ _ = refl
+
+  mod _ (scope : Scope this) (goal : GoalArm64 this) (h : Heap) (pc : ℕ) (cpu : Cpu Registers) where
+    pub faulted : At this goal scope.frames (node fault) h pc cpu
+    faulted cur thread _ _ _ _ _ = faults (subst⁻¹ HasFaulted thread (rw (root-node fault) tt))
+
+    pub chooses_at : (nans : ℕ) (follow : ℕ → Computation)
+        → At this goal scope.frames (follow nans) h pc cpu
+        → At this goal scope.frames (node (choose ω follow)) h pc cpu
+    chooses_at nans follow cont cur thread mem frames touched current at =
+        let before : cur.thread ≡ at_node (choose ω follow) this.site.callers =
+          rw (root-node (choose ω follow)) at thread in
+        let after = resumed (follow nans) this.site.callers in
+        let step : ThreadStep (program_in this.host.setting) cur.thread after =
+          subst⁻¹ (λ it. ThreadStep (program_in this.host.setting) it after) before
+            (chooses ω follow this.site.callers nans) in
+        by_step step
+          (cont _ refl mem (ap (λ t. frames_after t cur.frames) before ∙ frames) touched current at)
+
+    pub picks : (test : Bool) (nans : ℕ) (next : ℕ → Computation)
+        → At this goal scope.frames (next (cond test nans 0)) h pc cpu
+        → At this goal scope.frames (cond test (node (choose ω pure)) (pure 0) >>= next) h pc cpu
+    picks false _ next cont = rw (pure-bind 0 next) cont
+    picks true nans next cont = λ cur thread mem frames touched current at.
+        let follow = λ (i : ℕ). pure i >>= next in
+        let before : cur.thread ≡ at_node (choose ω follow) this.site.callers =
+          rw (node-bind _ next, root-node (choose ω follow)) at thread in
+        let after = resumed (follow nans) this.site.callers in
+        let step : ThreadStep (program_in this.host.setting) cur.thread after =
+          subst⁻¹ (λ it. ThreadStep (program_in this.host.setting) it after) before
+            (chooses ω follow this.site.callers nans) in
+        by_step step (
+          cont _ (rw (pure-bind nans next)) mem
+            (ap (λ t. frames_after t cur.frames) before ∙ frames) touched current at)
+
+    mod _ (locals : Locals) (target : Local) (home : Home)
+        (found : this.prepared.plan.home target ≡ some home) (command : Command)
+        (rest : Flow → Computation) (ready : Ready this scope locals h.memory cpu)
+        (wf : IsWellFormed this.host.setting h.memory cpu.bytes)
+        (next : (changed : Locals)
+          → IsOwed this scope command changed h cpu
+          → At this goal scope.frames (rest (normally changed)) h pc cpu) where
+      pub finish : (value : Value)
+          → WritesLocal {h = h} ready wf target home found command value
+          → At this goal scope.frames
+              (finish_with this.prepared.context (local_types this.prepared.f) locals target value
+                >>= rest)
+              h pc cpu
+      finish value writes =
+          go (write this.prepared.context (local_types this.prepared.f) locals target value) refl
+        where
+          go : (outcome : Option Locals)
+              → write this.prepared.context (local_types this.prepared.f) locals target value
+                ≡ outcome
+              → At this goal scope.frames
+                  (or_fault (bind outcome λ ls. some (normally ls)) >>= rest)
+                  h pc cpu
+          go none _ = rw (fault-bind rest) faulted
+          go (some ls) written =
+              rw (pure-bind _ rest)
+                (next ls (owed {h = h} ready wf target home found command value ls written writes))
+
+      pub at_value : (r : Rvalue) (v : Value)
+          → Mir.evaluate (ctx_as_x86 this.prepared.context) locals r ≡ some (ret v)
+          → WritesLocal {h = h} ready wf target home found command v
+          → At this goal scope.frames
+              (run_action (Mir.evaluate this.prepared.context locals r) >>= λ x.
+                finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                >>= rest)
+              h pc cpu
+      at_value r v is_act writes =
+          let cont =
+            finish_with this.prepared.context (local_types this.prepared.f) locals target in
+          let eval_eq =
+            ap (λ t. t >>= λ x. cont x >>= rest)
+              (ap run_action
+                (sym (evaluate_as_x86 this.prepared.context on_arm64 locals r) ∙ is_act)) in
+          rw (eval_eq, pure-bind v λ x. cont x >>= rest) (finish v writes)
+
+      pub choose_bits_action : (format : Format) (a : Operand)
+          → evaluate
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan this.host.places target
+              (object_of home)
+              (Rvalue.choose_bits format a)
+            ≡ some command
+          → At this goal scope.frames
+              (run_action (Mir.evaluate this.prepared.context locals (Rvalue.choose_bits format a))
+                >>= λ x.
+                    finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                    >>= rest)
+              h pc cpu
+      unfolding evaluate
+      choose_bits_action format a ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let (from, has_from, moving) =
+            bind_found (source c this.prepared.plan this.host.places a) _ ev in
+          let cont =
+            finish_with this.prepared.context (local_types this.prepared.f) locals target in
+          let after = λ (x : Value). cont x >>= rest in
+          let eval_eq =
+            ap (λ t. t >>= after)
+              (ap run_action (
+                sym (
+                  evaluate_as_x86 this.prepared.context on_arm64 locals
+                    (Rvalue.choose_bits format a)))) in
+          let by_val : (v : Value)
+              → Mir.read c locals a ≡ some v
+              → At this goal scope.frames (run_action (with_bits v) >>= after) h pc cpu =
+            λ v is_read.
+              let moves : (own : Format) (num : Option ℕ)
+                  → v ≡ maybe_nan own num
+                  → (actual : ℕ → ℕ) × Holds c.declarations (encoding_in this h.memory)
+                      (maybe_nan own num) actual
+                    × ((bits : ℕ)
+                        → Holds c.declarations (encoding_in this h.memory) (float own bits) actual
+                        → WritesLocal {h = h} ready wf target home found command (float own bits)) =
+                λ own num eq.
+                  let (index, is_copy, has, is_obj) =
+                    source_found {h = h} ready wf a from (maybe_nan own num) has_from
+                      (is_read ∙ ap some eq) in
+                  let old = home_size index has.home has.is_home in
+                  let room = home_size target home found in
+                  (bytes_from (address has.home) cpu.bytes, holds_to_x86 on_arm64 has.holds,
+                    λ bits held is_of.
+                      let (ty, _, listed, concrete, _, _, _, _) =
+                        this.prepared.is_planned.is_home index has.home has.is_home in
+                      let same_ty = some-injective _ _ (sym listed ∙ has.has_type_listed) in
+                      let has_is_of : IsOf c.declarations (maybe_nan own num) has.home.type =
+                        rw
+                          (layout_of_as_x86 this.prepared.context.declarations on_arm64
+                            has.home.type)
+                          (is_of_type this.prepared.context (maybe_nan own num) has.type
+                            has.home.type (rw (← same_ty) concrete) has.is_typed) in
+                      let sized : home.size ≡ has.home.size =
+                        sym (
+                          size_of_value c.declarations (float own bits) home.type home.size is_of (
+                            size_as_x86 this.prepared.context.declarations on_arm64 home.type
+                            ∙ room))
+                        ∙ size_of_value c.declarations (maybe_nan own num) has.home.type
+                            has.home.size has_is_of
+                            (size_as_x86 this.prepared.context.declarations on_arm64 has.home.type
+                              ∙ old) in
+                      move_writes c.declarations (encoding_in this h.memory)
+                        (scene {h = h} ready wf) (object_of home) (object_of has.home) command
+                        (address home) (address has.home) home.size (float own bits)
+                        (rw is_obj at moving)
+                        (size_as_x86 this.prepared.context.declarations on_arm64 home.type ∙ room)
+                        is_of (home_is {h = h} ready wf target home found)
+                        (home_is {h = h} ready wf index has.home has.is_home)
+                        (access {h = h} ready wf target home found).1
+                        (subst⁻¹ (AllIn (scene {h = h} ready wf).rights.may_read (address has.home))
+                          sized (access {h = h} ready wf index has.home has.is_home).0)
+                        (omega only (sized,
+                          home_is_beside a target home found index has.home is_copy has.is_home))
+                        held) in
+              elim v
+                  as (λ x.
+                    v ≡ x
+                    → Mir.read c locals a ≡ some x
+                    → At this goal scope.frames (run_action (with_bits x) >>= after) h pc cpu) [
+                      | maybe_nan own (some bits) ↦ λ eq _.
+                          let (actual, holds, writes) = moves own (some bits) eq in
+                          rw (pure-bind (float own bits) after) (
+                            finish (float own bits) (
+                              writes bits (number_as_float c.declarations _ own actual bits holds)))
+                      | maybe_nan own none ↦ λ eq _.
+                          let (actual, holds, writes) = moves own none eq in
+                          rw (node-bind _ after) (
+                            chooses_at holds.nans
+                              (λ choice.
+                                or_fault (some (float own (some_nan own choice))) >>= after)
+                              (rw (pure-bind (float own (some_nan own holds.nans)) after) (
+                                finish (float own (some_nan own holds.nans))
+                                  (writes _ (nan_as_float c.declarations _ own actual holds)))))
+                      | _ ↦ λ _ _. rw (fault-bind after) faulted
+                    ]
+                refl is_read in
+          let opt = Mir.read_as c locals (Ty.maybe_nan format) a in
+          let run_it : (o : Option Value)
+              → opt ≡ o
+              → At this goal scope.frames (run_action (bind o with_bits) >>= after) h pc cpu =
+            elim [
+              | none ↦ λ _. rw (fault-bind after) faulted
+              | some v ↦ λ eq.
+                  let (x, has_x, kept) = bind_found (Mir.read c locals a) _ eq in
+                  by_val v (has_x ∙ ap some (only_if_found _ x kept).1)
+            ] in
+          rw eval_eq (run_it opt refl)
+
+      wide_action : (op : WideOp) (ty : Ty) (operands : List Operand)
+          → evaluate
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan this.host.places target
+              (object_of home)
+              (Rvalue.intrinsic (Intrinsic.wide op ty) operands)
+            ≡ some command
+          → At this goal scope.frames
+              (run_action (
+                  Mir.evaluate this.prepared.context locals
+                    (Rvalue.intrinsic (Intrinsic.wide op ty) operands))
+                >>= λ x.
+                    finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                    >>= rest)
+              h pc cpu
+      unfolding evaluate run_intrinsic computed
+      wide_action _ _ [] never = absurd (cc only never)
+      wide_action op ty (a ∷ more) ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let (apart, compiled_w) = among_found target (a ∷ more) _ ev in
+          let (own, is_own, later) =
+            bind_found (bind (type_of c this.prepared.plan this.host.places a) as_int) _
+              compiled_w in
+          let (numbers, has_numbers, last) =
+            bind_found (traverse (Operands.read c this.prepared.plan this.host.places) (a ∷ more)) _
+              later in
+          let (results, works, builds) = bind_found (Arithmetic.wide own op numbers) _ last in
+          let cont =
+            finish_with this.prepared.context (local_types this.prepared.f) locals target in
+          let after = λ (x : Value). cont x >>= rest in
+          let rv = Rvalue.intrinsic (Intrinsic.wide op ty) (a ∷ more) in
+          let eval_eq =
+            ap (λ t. t >>= after)
+              (ap run_action (sym (evaluate_as_x86 this.prepared.context on_arm64 locals rv))) in
+          let go : (o : Option Action)
+              → Mir.evaluate c locals rv ≡ o
+              → At this goal scope.frames (run_action o >>= after) h pc cpu =
+            elim [
+              | none ↦ λ _. rw (fault-bind after) faulted
+              | some act ↦ λ acts.
+                  let (values, has_values, acting) =
+                    bind_found (traverse (Mir.read c locals) (a ∷ more)) _ acts in
+                  let (pair, _, rest_w) =
+                    bind_found (bind (concrete c ty) (as_struct c)) _ acting in
+                  let (fields, computes, gave) = bind_found (wide_values op values) _ rest_w in
+                  let (x, others, has_x, _, same) = next_found c locals a more has_values in
+                  let (n, is_n) = is_int c.declarations own x (
+                    (reads {h = h} ready wf).type a _ x (int_type_found c locals _ is_own) has_x) in
+                  let listed : values ≡ int own n ∷ others =
+                    sym same ∙ ap (λ it. it ∷ others) is_n in
+                  let computed_here = ap (wide_values op) (sym listed) ∙ computes in
+                  let (wholes, is_pair) = wide_is_whole op own n others computed_here in
+                  rw (sym (some-injective _ _ gave), pure-bind _ after)
+                    (finish (aggregate pair 0 (to_values fields)) (
+                      builds_pair {h = h} ready wf target home found results pair fields command
+                        is_pair
+                        (λ v w are.
+                          gives_both {h = h} ready wf target home found own op (a ∷ more) numbers
+                            results n others v w apart has_numbers (has_values ∙ ap some listed)
+                            wholes (computed_here ∙ ap some are) works)
+                        builds))
+            ] in
+          rw eval_eq (go (Mir.evaluate c locals rv) refl)
+
+      select_action : (ty : Ty) (operands : List Operand)
+          → evaluate
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan this.host.places target
+              (object_of home)
+              (Rvalue.intrinsic (Intrinsic.select ty) operands)
+            ≡ some command
+          → At this goal scope.frames
+              (run_action (
+                  Mir.evaluate this.prepared.context locals
+                    (Rvalue.intrinsic (Intrinsic.select ty) operands))
+                >>= λ x.
+                    finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                    >>= rest)
+              h pc cpu
+      unfolding evaluate run_intrinsic computed
+      select_action ty [ test, a, b ] ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let places = this.host.places in
+          let (word, has_word, more) =
+            bind_found (read_word c this.prepared.plan places test) _ ev in
+          let (first, has_first, later) =
+            bind_found (Operands.write c this.prepared.plan places a (object_of home)) _ more in
+          let (second, has_second, same) =
+            bind_found (Operands.write c this.prepared.plan places b (object_of home)) _ later in
+          let cont =
+            finish_with this.prepared.context (local_types this.prepared.f) locals target in
+          let after = λ (x : Value). cont x >>= rest in
+          let rv = Rvalue.intrinsic (Intrinsic.select ty) [ test, a, b ] in
+          let eval_eq =
+            ap (λ t. t >>= after)
+              (ap run_action (sym (evaluate_as_x86 this.prepared.context on_arm64 locals rv))) in
+          let selects : (x y z : Value) (act : Action)
+              → intrinsic_action c (Intrinsic.select ty) [ x, y, z ] ≡ some act
+              → (flag : Bool) × (x ≡ bool flag) × (act ≡ ret (cond flag y z)) =
+            λ x y z act acts.
+              elim x
+                  as (λ u.
+                    intrinsic_action c (Intrinsic.select ty) [ u, y, z ] ≡ some act
+                    → (flag : Bool) × (u ≡ bool flag) × (act ≡ ret (cond flag y z))) [
+                      | bool flag ↦ λ a_eq. (flag, refl,
+                          sym (some-injective _ _ (passes _ (gives (cond flag y z)) a_eq).1))
+                      | _ ↦ λ never. absurd (cc only never)
+                    ]
+                acts in
+          let go : (o : Option Action)
+              → Mir.evaluate c locals rv ≡ o
+              → At this goal scope.frames (run_action o >>= after) h pc cpu =
+            elim [
+              | none ↦ λ _. rw (fault-bind after) faulted
+              | some act ↦ λ acts.
+                  let (values, has_values, acting) =
+                    bind_found (traverse (Mir.read c locals) [ test, a, b ]) _ acts in
+                  let (x, xs, has_x, has_xs, listed) =
+                    next_found c locals test [ a, b ] has_values in
+                  let (y, _, has_y, has_ys, also) = next_found c locals a [ b ] has_xs in
+                  let (z, has_z, ends) = one_found c locals b has_ys in
+                  let (flag, is_bool, is_action) =
+                    selects x y z act (rw (ends, also, listed) acting) in
+                  let either : (it : Bool)
+                      → WritesLocal {h = h} ready wf target home found (cond it first second)
+                          (cond it y z) =
+                    elim [
+                      | true ↦ copies {h = h} ready wf target home found a first y has_first has_y
+                      | false ↦
+                          copies {h = h} ready wf target home found b second z has_second has_z
+                    ] in
+                  rw (is_action, pure-bind (cond flag y z) after)
+                    (finish (cond flag y z) λ is_of. rw (← some-injective _ command same) (
+                      branches c.declarations _ (scene {h = h} ready wf) _ _ _ word first second
+                        flag
+                        (read_word_is {h = h} ready wf test word (bool flag) _ has_word
+                          (has_x ∙ ap some is_bool) refl).0
+                        (either flag is_of)))
+            ] in
+          rw eval_eq (go (Mir.evaluate c locals rv) refl)
+      select_action _ [] never = absurd (cc only never)
+      select_action _ [ _ ] never = absurd (cc only never)
+      select_action _ [ _, _ ] never = absurd (cc only never)
+      select_action _ (_ ∷ _ ∷ _ ∷ _ ∷ _) never = absurd (cc only never)
+
+      black_box_action : (ty : Ty) (operands : List Operand)
+          → evaluate
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan this.host.places target
+              (object_of home)
+              (Rvalue.intrinsic (Intrinsic.black_box ty) operands)
+            ≡ some command
+          → At this goal scope.frames
+              (run_action (
+                  Mir.evaluate this.prepared.context locals
+                    (Rvalue.intrinsic (Intrinsic.black_box ty) operands))
+                >>= λ x.
+                    finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                    >>= rest)
+              h pc cpu
+      unfolding evaluate run_intrinsic computed
+      black_box_action ty [ a ] ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let cont =
+            finish_with this.prepared.context (local_types this.prepared.f) locals target in
+          let after = λ (x : Value). cont x >>= rest in
+          let rv = Rvalue.intrinsic (Intrinsic.black_box ty) [ a ] in
+          let eval_eq =
+            ap (λ t. t >>= after)
+              (ap run_action (sym (evaluate_as_x86 this.prepared.context on_arm64 locals rv))) in
+          let go : (o : Option Action)
+              → Mir.evaluate c locals rv ≡ o
+              → At this goal scope.frames (run_action o >>= after) h pc cpu =
+            elim [
+              | none ↦ λ _. rw (fault-bind after) faulted
+              | some act ↦ λ acts.
+                  let (values, has_values, acting) =
+                    bind_found (traverse (Mir.read c locals) [ a ]) _ acts in
+                  let (x, has_x, listed) = one_found c locals a has_values in
+                  let is_act : act ≡ ret x = sym (
+                    some-injective _ _
+                      (passes (has_type c x ty) (gives x) (rw (← listed) at acting)).1) in
+                  rw (is_act, pure-bind x after)
+                    (finish x (copies {h = h} ready wf target home found a command x ev has_x))
+            ] in
+          rw eval_eq (go (Mir.evaluate c locals rv) refl)
+      black_box_action _ [] never = absurd (cc only never)
+      black_box_action _ (_ ∷ _ ∷ _) never = absurd (cc only never)
+
+      hint_action : (name : Intrinsic) (operands : List Operand)
+          → ((values : List Value) (act : Action)
+              → intrinsic_action (ctx_as_x86 this.prepared.context) name values ≡ some act
+              → act ≡ ret unit)
+          → some skip ≡ some command
+          → At this goal scope.frames
+              (run_action
+                  (Mir.evaluate this.prepared.context locals (Rvalue.intrinsic name operands))
+                >>= λ x.
+                    finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                    >>= rest)
+              h pc cpu
+      hint_action name operands gives_u ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let cont =
+            finish_with this.prepared.context (local_types this.prepared.f) locals target in
+          let after = λ (x : Value). cont x >>= rest in
+          let rv = Rvalue.intrinsic name operands in
+          let eval_eq =
+            ap (λ t. t >>= after)
+              (ap run_action (sym (evaluate_as_x86 this.prepared.context on_arm64 locals rv))) in
+          let go : (o : Option Action)
+              → Mir.evaluate c locals rv ≡ o
+              → At this goal scope.frames (run_action o >>= after) h pc cpu =
+            elim [
+              | none ↦ λ _. rw (fault-bind after) faulted
+              | some act ↦ λ acts.
+                  let (values, _, acting) =
+                    bind_found (traverse (Mir.read c locals) operands) _ (passes _ _ acts).1 in
+                  rw (gives_u values act acting, pure-bind unit after)
+                    (finish unit λ _. rw (← some-injective skip command ev) (
+                      skips c.declarations _ (scene {h = h} ready wf) _ _ unit
+                        (holds_unit c.declarations refl (Described this) h.memory _)))
+            ] in
+          rw eval_eq (go (Mir.evaluate c locals rv) refl)
+
+      scalar_action : (rv : Rvalue)
+          → is_scalar rv ≡ true
+          → evaluate
+              (ctx_as_x86 this.prepared.context)
+              this.prepared.plan this.host.places target
+              (object_of home)
+              rv
+            ≡ some command
+          → At this goal scope.frames
+              (run_rvalue this.prepared.context.declarations.target rv
+                  (Mir.evaluate this.prepared.context locals rv)
+                >>= λ x.
+                    finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                    >>= rest)
+              h pc cpu
+      unfolding evaluate run_intrinsic
+      scalar_action (Rvalue.choose_bits format a) _ ev = choose_bits_action format a ev
+      scalar_action (Rvalue.size_of ty) _ ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let (n, has_n, sets) = bind_found (bind (concrete c ty) (size c.declarations)) _ ev in
+          let (own, is_own, sized) = bind_found (concrete c ty) (size c.declarations) has_n in
+          let (_, has_layout, same) = size_found c.declarations own n sized in
+          at_value (Rvalue.size_of ty) (usize_value c n) (rw (is_own, has_layout, same) refl)
+            (sets_usize {h = h} ready wf target home found n command sets)
+      scalar_action (Rvalue.align_of ty) _ ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let (n, has_n, sets) =
+            bind_found (bind (concrete c ty) (alignment c.declarations)) _ ev in
+          let (own, is_own, sized) = bind_found (concrete c ty) (alignment c.declarations) has_n in
+          let (_, has_layout, same) = alignment_found c.declarations own n sized in
+          at_value (Rvalue.align_of ty) (usize_value c n) (rw (is_own, has_layout, same) refl)
+            (sets_usize {h = h} ready wf target home found n command sets)
+      scalar_action (Rvalue.const_value term) _ ev =
+          let c = ctx_as_x86 this.prepared.context in
+          let (n, has_n, sets) = bind_found (bind (lookup c.environment term) as_const) _ ev in
+          at_value (Rvalue.const_value term) (usize_value c n) (rw has_n refl)
+            (sets_usize {h = h} ready wf target home found n command sets)
+      scalar_action (Rvalue.intrinsic (Intrinsic.wide op ty) operands) _ ev =
+          wide_action op ty operands ev
+      scalar_action (Rvalue.intrinsic (Intrinsic.select ty) operands) _ ev =
+          select_action ty operands ev
+      scalar_action (Rvalue.intrinsic (Intrinsic.black_box ty) operands) _ ev =
+          black_box_action ty operands ev
+      scalar_action (Rvalue.intrinsic Intrinsic.prefetch operands) _ ev =
+          hint_action Intrinsic.prefetch operands
+            (elim [
+              | [ RattleLanguage.Value.ptr _ ] ↦ λ _ a. sym (some-injective _ _ a)
+              | [ _ ] ↦ λ _ never. absurd (cc only never)
+              | [] ↦ λ _ never. absurd (cc only never)
+              | RattleLanguage.Value.ptr _ ∷ _ ∷ _ ↦ λ _ never. absurd (cc only never)
+              | _ ∷ _ ∷ _ ↦ λ _ never. absurd (cc only never)
+            ])
+            ev
+      scalar_action (Rvalue.intrinsic Intrinsic.spin_loop operands) _ ev =
+          hint_action Intrinsic.spin_loop operands
+            (elim [
+              | [] ↦ λ _ a. sym (some-injective _ _ a)
+              | _ ∷ _ ↦ λ _ never. absurd (cc only never)
+            ])
+            ev
+      scalar_action _ never _ = absurd (cc only never)
+
+      by_action : (rv : Rvalue)
+          → from_operands rv ≡ true
+          → evaluate this.prepared.context this.prepared.plan this.host.places target
+              (object_of home)
+              rv
+            ≡ some command
+          → (act : Option Action) → Mir.evaluate this.prepared.context locals rv ≡ act
+          → At this goal scope.frames
+              (run_action act
+                >>= finish_with this.prepared.context (local_types this.prepared.f) locals target
+                >>= rest)
+              h pc cpu
+      by_action _ _ _ none _ =
+          rw
+            (fault-bind
+                (finish_with this.prepared.context (local_types this.prepared.f) locals target),
+              fault-bind rest)
+            faulted
+      by_action rv direct compiled (some act) evaluated =
+          let (v, gave, writes) =
+            produces {h = h} ready wf target home found command act rv direct compiled evaluated in
+          rw (gave,
+              pure-bind v
+                (finish_with this.prepared.context (local_types this.prepared.f) locals target))
+            (finish v writes)
+
+  pub selection : (target : Local) (rv : Rvalue) (command : Command)
+      → simple this.prepared.context this.prepared.plan this.host.places (assign target rv)
+        ≡ some command
+      → (home : Home) × (this.prepared.plan.home target ≡ some home)
+        × (evaluate this.prepared.context this.prepared.plan this.host.places target
+              (object_of home)
+              rv
+            ≡ some command)
+  unfolding simple local
+  selection target rv command compiled =
+      let (to, got, code) =
+        bind_found (local this.prepared.context this.prepared.plan this.host.places target) _
+          compiled in
+      let (home, found, same) = bind_found (this.prepared.plan.home target) _ got in
+      (home, found, rw (some-injective _ to same) code)
+
+  pub scalar_done : (scope : Scope this) (target : Local) (rv : Rvalue) (command : Command)
+      → is_scalar rv ≡ true
+      → simple this.prepared.context this.prepared.plan this.host.places (assign target rv)
+        ≡ some command
+      → IsDoneBy this scope (assign target rv) command
+  scalar_done scope target rv command ok compiled goal locals h pc cpu rest ready next cur thread
+        mem frames touched current at =
+      assumes λ valid.
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
+        let (home, found, code) = selection target rv command compiled in
+        let code_c : evaluate (ctx_as_x86 this.prepared.context) this.prepared.plan this.host.places
+              target (object_of home) rv
+            ≡ some command =
+          mini_evaluate_as_x86 this.prepared.context on_arm64 this.prepared.plan this.host.places
+            target (object_of home) rv
+          ∙ code in
+        let cont = finish_with this.prepared.context (local_types this.prepared.f) locals target in
+        let rval =
+          run_rvalue this.prepared.context.declarations.target rv
+            (Mir.evaluate this.prepared.context locals rv) in
+        scalar_action scope goal h pc cpu locals target home found command rest ready wf
+          (λ changed. next changed h cpu) rv ok code_c cur
+          (rw (bind_assoc rval cont rest) at thread) mem frames touched current at
+
+  pub assignment_done : (scope : Scope this) (target : Local) (rv : Rvalue) (command : Command)
+      → from_operands rv ≡ true
+      → simple this.prepared.context this.prepared.plan this.host.places (assign target rv)
+        ≡ some command
+      → IsDoneBy this scope (assign target rv) command
+  assignment_done scope target rv command direct compiled goal locals h pc cpu rest ready next cur
+        thread memory frames touched current at_pc =
+      assumes λ valid.
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes =
+          rw (memory, current) at valid.0 in
+        let (home, found, code) = selection target rv command compiled in
+        let action = Mir.evaluate this.prepared.context locals rv in
+        let run =
+          by_action scope goal h pc cpu locals target home found command rest ready wf
+            (λ changed. next changed h cpu) rv direct code action refl in
+        run cur (rw (single_action rv direct action) at thread) memory frames touched current at_pc

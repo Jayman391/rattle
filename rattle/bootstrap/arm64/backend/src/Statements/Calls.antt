@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Calls, prologue, epilogue, and stubs for AArch64 Darwin.
+-- `way = 1` calling convention:
+--   `x0..x5` hold the first 6 word arguments; extra words lie at `[entry_sp + 8 * (i - 6)]`.
+--   `x8` holds the indirect result address (AAPCS64 XR).
+--   `x0` holds the word return value.
+--   `x27` = stack limit, `x28` = thread pointer, `x29` = frame pointer (`entry_sp - 16`), `x30` = LR.
+--   `sp = x29 - plan.size - temporary_bytes` (16-byte aligned; zero red-zone access below `sp`).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.object.types use symbol-Runtime as Runtime
+from RattleArm64.Syntax use
+    add_sub_ext, add_sub_imm, add_sub_shift, adr, blr, br, branch_cond, branch_reg, load_store_pair,
+    pair_offset, ret
+from RattleArm64.Words use Condition, lsl, uxtx
+from RattleDenotation.Context use Context
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Operand
+from RattleLanguage.Types use Concrete
+from RattleMini.Frames use Home, Plan, image_depth, result_depth, spare_depth, temporary_bytes
+from RattleMini.Item use Item, Places, routine_item
+from RattleMini.Objects use object
+use RattleMini.Operands
+from RattleMini.Statements.Calls use
+    Passed, a_number, address_at, as_word, is_word, lay, or_invalid, receive_all, word_at
+from RattleMini.Words use Word, address_of, below, load
+from RattleMiniArm64.A64 use r_acc, r_fp, r_limit, r_sp, word_code
+from RattleMiniArm64.Code use
+    Code, alloc_temporaries, emit, free_temporaries, given, lea_below, load_below, mention, mov64,
+    mov64_fixed, mov_reg, mov_to_sp, nothing, scratch0, scratch1, size_of, store_above, store_below,
+    sub_imm, ◌++◌
+from RattleMiniArm64.Commands use command_code, in_registers
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+
+-- X9 survives argument setup, including large offsets that need X16 or X17.
+abbrev pub r_target : ℕ
+r_target = 9
+
+abbrev pub r_xr : ℕ
+r_xr = 8
+
+abbrev pub r_lr : ℕ
+r_lr = 30
+
+unfoldable pub put : (r : ℕ) → Passed → Code
+put r (word_at depth) = load_below Bits64 r_fp depth r
+put r (address_at depth) = lea_below r_fp depth r
+put r (a_number n) = mov64 r (n % 2 ^ 64)
+
+unfoldable pub keep_result : Home → Code
+keep_result home = elim home.size [
+  | zero ↦ nothing
+  | suc _ ↦ store_below Bits64 r_fp home.depth r_acc
+]
+
+-- Pass argument `index` (word in `x0..x5` or on stack at `[sp + temporary_bytes + 8*(index - 6)]`).
+unfoldable pub pass : (index : ℕ) → Passed → Code
+pass index it = elim (ltb index 6) [
+  | true ↦ put index it
+  | false ↦ put scratch1 it ++ store_above Bits64 r_sp (temporary_bytes + 8 * (index - 6)) scratch1
+]
+
+unfoldable pub pass_all : (index : ℕ) → List Passed → Code
+pass_all _ [] = nothing
+pass_all index (first ∷ rest) = pass index first ++ pass_all (suc index) rest
+
+-- Restore `sp = x29 + 16`, reload `(x29, x30)` from `[x29, #0]`, and `ret`.
+unfoldable pub leave : Code
+leave =
+    mov_to_sp r_fp
+    ++ emit (load_store_pair false true false 8 pair_offset 0 31 r_fp r_lr)
+    ++ emit (add_sub_imm 1 0 0 0 16 r_sp 31)
+    ++ emit (branch_reg ret r_lr)
+
+-- Compute `image_base` into `rd` from `adr rd, #0` positioned at file offset `here_off`.
+unfoldable pub image_base_at : (rd tmp here_off : ℕ) → Code
+image_base_at rd tmp here_off =
+    emit (adr false 0 rd)
+    ++ mov64_fixed tmp here_off
+    ++ emit (add_sub_shift true true false lsl tmp 0 rd rd)
+
+-- The frame isn't available yet. This jump works in either layout order and
+-- keeps the same width even when the handler lies outside direct branch range.
+abbrev pub overflow_delta : (start target : ℕ) → ℕ
+overflow_delta start target = start + 2 ^ 64 - target % 2 ^ 64
+
+abbrev pub overflow_jump : (start target : ℕ) → Code
+overflow_jump start target =
+    image_base_at scratch1 scratch0 (overflow_delta start target) ++ emit (branch_reg br scratch1)
+
+mod _ (places : Places) where
+  unfoldable pub go_to : Item → Code
+  go_to item = word_code places (address_of item) 0 ++ emit (branch_reg br r_acc)
+
+  unfoldable pub stub : (start : ℕ) → Code
+  stub start =
+      mention (routine_item Runtime.Overflow)
+      ++ or_invalid (
+          bind (places (routine_item Runtime.Overflow)) λ target. some (overflow_jump start target))
+
+  unfoldable pub call_code : Plan → (target : Word) → List Passed → (result : Home) → Code
+  call_code plan target passed result =
+      given (leb (plan.limit + 8 * (length passed - 6)) plan.size)
+        (in_registers places [ (r_target, target) ] 0)
+      ++ pass_all 0 passed
+      ++ lea_below r_fp result.depth r_xr
+      ++ free_temporaries temporary_bytes
+      ++ emit (branch_reg blr r_target)
+      ++ alloc_temporaries temporary_bytes
+
+-- ---- Entering
+
+unfoldable pub spill_registers : (count : ℕ) → Code
+spill_registers zero = nothing
+spill_registers (suc index) = spill_registers index ++ elim (ltb index 6) [
+  | true ↦ store_below Bits64 r_fp (spare_depth index) index
+  | false ↦ nothing
+]
+
+-- Before touching memory, reject unsigned wraparound and a stack below X27.
+unfoldable pub stack_guard : Places → Plan → (start : ℕ) → Code
+stack_guard places plan start =
+    let lower = sub_imm scratch0 r_sp (16 + plan.size + temporary_bytes) scratch1 in
+    lower
+    ++ emit (add_sub_ext true true true scratch0 uxtx 0 r_sp 31)
+    ++ emit (branch_cond 3 Condition.cc)
+    ++ emit (add_sub_shift true true true lsl r_limit 0 scratch0 31)
+    -- Skip the seven instructions of the overflow jump.
+    ++ emit (branch_cond 8 Condition.cs)
+    ++ stub places (start + size_of lower + 16)
+
+-- X16 holds the new stack pointer. The frame record goes just below the old one.
+unfoldable pub link_frame : Code
+link_frame =
+    emit (add_sub_imm 1 1 0 0 16 r_sp scratch1)
+    ++ mov_to_sp scratch0
+    ++ emit (load_store_pair false false false 8 pair_offset 0 scratch1 r_fp r_lr)
+    ++ mov_reg r_fp scratch1
+
+unfoldable pub open_frame : Places → Plan → (parameters start : ℕ) → Code
+open_frame places plan parameters start =
+    let adr_off = start + size_of (stack_guard places plan start) + size_of link_frame in
+    stack_guard places plan start
+    ++ link_frame
+    ++ image_base_at scratch1 scratch0 adr_off
+    ++ store_below Bits64 r_fp image_depth scratch1
+    ++ store_below Bits64 r_fp result_depth r_xr
+    ++ spill_registers parameters
+
+unfoldable pub prologue : Places → Plan → (parameters start : ℕ) → Code
+prologue places plan parameters start =
+    open_frame places plan parameters start
+    ++ or_invalid (bind (receive_all plan parameters) λ it. some (command_code places it))
+
+abbrev pub after_return : Concrete → Home → Code
+after_return result home = elim (is_word result) [ true ↦ keep_result home | false ↦ nothing ]
+
+mod _ (context : Context) (plan : Plan) (places : Places) where
+  unfoldable pub function_call :
+      (target : Word) → List Operand → (result : Home) (top : ℕ) → Option Code
+  function_call target arguments result top = bind (lay context plan places arguments top) λ laid.
+      some (
+        command_code places laid.command
+        ++ call_code places plan target laid.passed result
+        ++ after_return result.type result)
+
+  unfoldable pub routine_call : Runtime → List Passed → (result : Home) → Code
+  routine_call routine passed result =
+      call_code places plan (address_of (routine_item routine)) passed result ++ keep_result result
+
+  unfoldable pub return_code : (result : Concrete) → Operand → Option Code
+  return_code result a = elim (is_word result) [
+    | true ↦ bind (as_word context plan a) λ it. some (put r_acc it ++ leave)
+    | false ↦
+        bind
+          (Operands.write context plan places a (object (load Bits64 (below result_depth)) result))
+          λ writes. some (command_code places writes ++ leave)
+  ]

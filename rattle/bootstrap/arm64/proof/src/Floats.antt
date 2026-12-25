@@ -1,0 +1,1653 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Scalar IEEE-754 floating-point statements (`f32`/`f64` binary ops and rounding casts) on arm64.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, FloatOp
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use bit, float_operation, stored
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, type_of, type_size, word_bytes
+from Rattle.x64_refinement.specs.Internal.Frame use a_float
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    Represents, extend, holds_moves, holds_of_represents, represents_of_holds, scalar_of,
+    word_bytes-stored
+from RattleArm64.Decode use decode, encode
+from RattleArm64.Processor use arm64
+use RattleArm64.Simd as Sm
+from RattleArm64.Step use Registers, exec_instr, read_sp, write_vec, write_xzr
+from RattleArm64.Syntax use
+    FpBinOp, Instr, fadd, fdiv, fmul, fp_bin, fp_cmp, fp_cvt, fp_mov_gpr, fsub
+from RattleArm64.Words use Condition, Flags, cond_holds, trunc
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Denotation use
+    Flow, finish_with, normally, or_fault, run_action, run_statement, write
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals, cast_by, gives_in, read, read_as, update
+from RattleFunction.Agreement use IsPublic, IsWellFormed, is_private
+from RattleFunction.Processor use Cpu
+from RattleFunction.Proofs.Frame use frame_after_writes, grows_reflexive
+from RattleFunction.Simulation use State, assumes, plain_rights
+from RattleIeee.Bits use nan_bits, of_bits, to_bits, top
+use RattleIeee.Compare
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, Format, binary32, binary64, canonicalize, fin, inf, is_nan, nan
+from RattleLanguage.Floats use
+    FloatTy, as_float, as_float_type, common_type, float_result, is_pattern, some_nan
+from RattleLanguage.Operators use binary_mode, binary_value, float_binary, rounded_value
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Floats use nans_are_choices
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use
+    BinaryOp, Local, Mode, Operand, Rvalue, Ty, add, any_nan, assign, binary, div, eq, ge, gt, i128,
+    le, local_types, lt, mul, ne, rounding_cast, sub, u128
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Provenance, Value, bool, eqb_Format, float, int, maybe_nan, ptr
+from RattleMachine.Thread use Computation
+from RattleMini.Code use Code, nothing, size_of, ◌++◌
+from RattleMini.Frames use Home
+from RattleMini.Simple use simple
+from RattleMini.Statements.Calls use as_word, is_word
+from RattleMiniArm64.A64 use cset, r_acc, r_fp
+from RattleMiniArm64.Code use assemble, emit, store_below
+from RattleMiniArm64.Control use run_statement as compile_statement, simply
+from RattleMiniArm64.Statements.Calls use keep_result, put
+from RattleMiniArm64.Statements.Floats use
+    arithmetic, cmp_code, conversion, float_code, format_of, in_vec, instructions
+from RattleMiniArm64Proof.A64.Operators use cset_runs
+from RattleMiniArm64Proof.A64.State use
+    BytesWellFormed, WordsWellFormed, all_write_of_in, stored_is_bytes, wf_after_keep_gpr,
+    wf_after_set_gpr
+from RattleMiniArm64Proof.Host use mini_abi
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, HasRegisters, HasValue, IsFrame, IsLaidOut, Ready, Scope,
+    encoding_in, frame_pointer, has_registers_kept, is_ordered, is_unreachable
+from RattleMiniArm64Proof.Passing use put_aligned, put_runs, word_found
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, size_of_assemble_mod4, size_of_emit_mod4, size_of_join_mod4,
+    size_of_store_below_mod4, split_arm64, valid_code
+from RattleMiniArm64Proof.Resuming use Continuation
+from RattleMiniArm64Proof.Simple use bounds, chooses_at, faulted, home_size, on_arm64, with_result
+from RattleMiniArm64Proof.Step use Runs, emit_runs, same_meta_trans, store_below_runs
+from RattleMiniArm64Proof.Streams use KeptSaved
+from RattleMiniArm64Proof.TargetBridge use as_x86, holds_as_x86, size_as_x86
+from RattleMiniProof.Control.Floats.Theory use IsPattern, operation_fits, rounded_fits
+from RattleMiniProof.Control.Floats.Values use
+    IsFloatOperand, IsResult, eq-seen, float_operand, float_type, is_own_rounding, le-seen, lt-seen,
+    operation-seen, represents_result, seen
+from RattleMiniProof.Control.Passing use FitsWord, same_kind, word_is_small
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Placed use past, past-join, size_of-nothing
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌≢◌, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Classifier
+
+abbrev pub is_float_rvalue : Rvalue → Bool
+is_float_rvalue (binary _ _ _ _) = true
+is_float_rvalue (rounding_cast _ _ _ _) = true
+is_float_rvalue _ = false
+
+-- ## Format and comparison helpers
+
+top_eq_bits : (fmt : Format) → 2 * top fmt ≡ 2 ^ Sm.fp_bits fmt
+top_eq_bits binary32 = refl
+top_eq_bits binary64 = refl
+
+pattern_lt_pow : (fmt : Format) (word : ℕ) → IsPattern fmt word → word < 2 ^ Sm.fp_bits fmt
+pattern_lt_pow fmt word is_lt = subst (λ n. word < n) (top_eq_bits fmt) is_lt
+
+trunc_fp_id : (fmt : Format) (word : ℕ) → IsPattern fmt word → trunc (Sm.fp_bits fmt) word ≡ word
+trunc_fp_id binary32 _ is_lt = omega only (pattern_lt_pow binary32 _ is_lt)
+trunc_fp_id binary64 _ is_lt = omega only (pattern_lt_pow binary64 _ is_lt)
+
+trunc_vec_res :
+    (fmt : Format) (res : ℕ) → IsPattern fmt res → trunc (Sm.fp_bits fmt) (trunc 128 res) ≡ res
+trunc_vec_res binary32 res is_lt = omega only (pattern_lt_pow binary32 res is_lt)
+trunc_vec_res binary64 res is_lt = omega only (pattern_lt_pow binary64 res is_lt)
+
+extend_float_eq : (fmt : Format) (word : ℕ)
+    → word < 2 ^ 64
+    → extend (a_float fmt) word ≡ trunc (Sm.fp_bits fmt) word
+extend_float_eq binary32 _ _ = refl
+extend_float_eq binary64 _ is_lt = omega only is_lt
+
+read_gpr_float_eq : (fmt : Format) (regs : Registers)
+    → regs.x r_acc < 2 ^ 64
+    → trunc
+        (Sm.fp_bits fmt)
+        (cond (eqb (Sm.fp_bits fmt) 64) (trunc 64 (regs.x r_acc)) (trunc 32 (regs.x r_acc)))
+      ≡ trunc (Sm.fp_bits fmt) (regs.x r_acc)
+read_gpr_float_eq binary32 _ _ = omega
+read_gpr_float_eq binary64 _ is_lt = omega only is_lt
+
+float_by_type : (declarations : Declarations) (ty : Concrete) (value : Value) (fmt : Format)
+    → IsOf declarations value ty
+    → format_of ty ≡ some fmt
+    → scalar_of value ≡ some (a_float fmt)
+float_by_type _ (scalar (Ty.float binary32)) (float binary32 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.float binary64)) (float binary64 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.float binary32)) _ _ never _ = absurd (cc only never)
+float_by_type _ (scalar (Ty.float binary64)) _ _ never _ = absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary32)) (maybe_nan binary32 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.maybe_nan binary64)) (maybe_nan binary64 _) _ _ found =
+    rw (← some-injective _ _ found)
+float_by_type _ (scalar (Ty.maybe_nan binary32)) (maybe_nan binary64 none) _ never _ =
+    absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary64)) (maybe_nan binary32 none) _ never _ =
+    absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary32)) _ _ never _ = absurd (cc only never)
+float_by_type _ (scalar (Ty.maybe_nan binary64)) _ _ never _ = absurd (cc only never)
+float_by_type _ _ _ _ _ never = absurd (cc only never)
+
+fits_word : (Public : Provenance → Type 0) (word : ℕ) (value : Value)
+    → Represents Public word value
+    → FitsWord value
+fits_word _ _ (int u128 _) it = absurd it.2
+fits_word _ _ (int i128 _) it = absurd it.2
+fits_word _ _ (int _ _) _ = refl
+fits_word _ _ (bool _) _ = refl
+fits_word _ _ (float _ _) _ = refl
+fits_word _ _ (maybe_nan _ _) _ = refl
+fits_word _ _ (ptr _) _ = refl
+fits_word _ _ _ never = absurd never
+
+abbrev on_floats : BinaryOp → (a b : Value) → Option Value
+on_floats op a b = bind (as_float a) λ left.
+    bind (as_float b)
+      λ right. bind (common_type left.0 right.0) λ ty. float_binary op ty left.1 right.1
+
+are_floats : (fmt : Format) (op : BinaryOp) (a b : Value) (code : List Instr)
+    → instructions op fmt ≡ some code
+    → scalar_of a ≡ some (a_float fmt)
+    → binary_value op a b ≡ on_floats op a b
+are_floats _ (add _) (float _ _) _ _ _ _ = refl
+are_floats _ (sub _) (float _ _) _ _ _ _ = refl
+are_floats _ (mul _) (float _ _) _ _ _ _ = refl
+are_floats _ (div _) (float _ _) _ _ _ _ = refl
+are_floats _ eq (float _ _) _ _ _ _ = refl
+are_floats _ ne (float _ _) _ _ _ _ = refl
+are_floats _ gt (float _ _) _ _ _ _ = refl
+are_floats _ ge (float _ _) _ _ _ _ = refl
+are_floats _ lt (float _ _) _ _ _ _ = refl
+are_floats _ le (float _ _) _ _ _ _ = refl
+are_floats _ (add _) (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ (sub _) (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ (mul _) (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ (div _) (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ eq (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ ne (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ gt (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ ge (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ lt (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ le (maybe_nan _ _) _ _ _ _ = refl
+are_floats _ _ (int u128 _) _ _ _ never = absurd (cc only never)
+are_floats _ _ (int i128 _) _ _ _ never = absurd (cc only never)
+are_floats _ _ (float _ _) _ _ never _ = absurd (cc only never)
+are_floats _ _ (maybe_nan _ _) _ _ never _ = absurd (cc only never)
+are_floats _ _ _ _ _ _ never = absurd (cc only never)
+
+eq_of_eqb_Format : (a b : Format) → eqb_Format a b ≡ true → a ≡ b
+eq_of_eqb_Format binary32 binary32 _ = refl
+eq_of_eqb_Format binary64 binary64 _ = refl
+eq_of_eqb_Format binary32 binary64 never = absurd (cc only never)
+eq_of_eqb_Format binary64 binary32 never = absurd (cc only never)
+
+has_format : (fmt : Format) (b : Value) (it : FloatTy × Float)
+    → as_float b ≡ some it
+    → eqb_Format fmt it.0.format ≡ true
+    → scalar_of b ≡ some (a_float fmt)
+has_format fmt (float _ _) it found same =
+    ap (λ f. some (a_float f))
+      (sym (eq_of_eqb_Format _ _ (rw (← some-injective _ it found) at same)))
+has_format fmt (maybe_nan _ _) it found same =
+    ap (λ f. some (a_float f))
+      (sym (eq_of_eqb_Format _ _ (rw (← some-injective _ it found) at same)))
+has_format _ _ _ never _ = absurd (cc only never)
+
+same_format : (fmt : Format) → eqb_Format fmt fmt ≡ true
+same_format binary32 = refl
+same_format binary64 = refl
+
+rounding_ignores :
+    (fmt : Format) (forgets : Bool) (x : Float) → rounded fmt (seen forgets x) ≡ rounded fmt x
+rounding_ignores _ true (inf _) = refl
+rounding_ignores _ _ _ = refl
+
+abbrev forgets_nan : Concrete → Bool
+forgets_nan (scalar (Ty.maybe_nan _)) = true
+forgets_nan _ = false
+
+abbrev rounds_to : Mode → Concrete → Value → Option Value
+rounds_to mode to value = elim to [ scalar ty ↦ rounded_value mode ty value | _ ↦ none ]
+
+rounds_value : (mode : Mode) (ty : Ty) (value result : Value) (it : FloatTy × Float)
+    → as_float value ≡ some it
+    → rounded_value mode ty value ≡ some result
+    → bind (as_float_type ty) (λ own. float_result mode own (rounded own.format it.1)) ≡ some result
+rounds_value any_nan (Ty.maybe_nan _) _ _ _ _ never = absurd (cc only never)
+rounds_value mode ty (float _ _) result it found gives =
+    subst
+      (λ (x : FloatTy × Float).
+        bind (as_float_type ty) (λ own. float_result mode own (rounded own.format x.1))
+        ≡ some result)
+      (some-injective _ it found) gives
+rounds_value mode ty (maybe_nan _ _) result it found gives =
+    subst
+      (λ (x : FloatTy × Float).
+        bind (as_float_type ty) (λ own. float_result mode own (rounded own.format x.1))
+        ≡ some result)
+      (some-injective _ it found) gives
+rounds_value _ _ _ _ _ never _ = absurd (cc only never)
+
+rounds_float :
+    (mode : Mode) (to : Concrete) (new : Format) (value result : Value) (it : FloatTy × Float)
+    → format_of to ≡ some new
+    → as_float value ≡ some it
+    → rounds_to mode to value ≡ some result
+    → float_result mode (float_type new (forgets_nan to)) (rounded new it.1) ≡ some result
+rounds_float mode (scalar (Ty.float binary32)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float mode (scalar (Ty.float binary64)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float mode (scalar (Ty.maybe_nan binary32)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float mode (scalar (Ty.maybe_nan binary64)) _ value result it found is_float gives =
+    rw (← some-injective _ _ found) (rounds_value mode _ value result it is_float gives)
+rounds_float _ _ _ _ _ _ never _ _ = absurd (cc only never)
+
+has_no_bits : (b : Bool) (word : ℕ) → none ≡ only_if (not b) word → b ≡ true
+has_no_bits true _ _ = refl
+has_no_bits false _ never = absurd (cc only never)
+
+-- Linear comparison flag bridges (keep `m * up e * down d` out of `grind_qf`).
+
+below_eq_cases : (s t : Bool) (u v : ℕ)
+    → let f : Flags =
+        cond
+          (eqb u v && (beq s t || eqb u 0))
+          (record { n = false; z = true; c = true; v = false })
+          (cond
+            (Compare.below s u t v)
+            (record { n = true; z = false; c = false; v = false })
+            (record { n = false; z = false; c = true; v = false })) in
+      (cond_holds Condition.eq f ≡ Compare.level s u t v)
+      × (cond_holds Condition.ne f ≡ not (Compare.level s u t v))
+      × (cond_holds Condition.mi f ≡ Compare.below s u t v)
+      × (cond_holds Condition.ls f ≡ (Compare.below s u t v || Compare.level s u t v))
+      × (cond_holds Condition.gt f ≡ Compare.below t v s u)
+      × (cond_holds Condition.ge f ≡ (Compare.below t v s u || Compare.level t v s u))
+below_eq_cases true true u v =
+    (grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only)
+below_eq_cases true false u v =
+    (grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only)
+below_eq_cases false true u v =
+    (grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only)
+below_eq_cases false false u v =
+    (grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only, grind_qf only)
+
+fp_cmp_flags : (fmt : Format) (a b : ℕ)
+    → let x = Sm.fp_load fmt a in
+      let y = Sm.fp_load fmt b in
+      let f = Sm.fp_cmp fmt a b in
+      (cond_holds Condition.eq f ≡ Compare.eq x y)
+      × (cond_holds Condition.ne f ≡ Compare.ne x y)
+      × (cond_holds Condition.mi f ≡ Compare.lt x y)
+      × (cond_holds Condition.ls f ≡ Compare.le x y)
+      × (cond_holds Condition.gt f ≡ Compare.lt y x)
+      × (cond_holds Condition.ge f ≡ Compare.le y x)
+fp_cmp_flags fmt a b = by_float (Sm.fp_load fmt a) (Sm.fp_load fmt b)
+  where
+    by_float : (x y : Float)
+        → let f =
+            cond
+              (RattleIeee.Float.is_nan x || RattleIeee.Float.is_nan y)
+              (record { n = false; z = false; c = true; v = true })
+              (cond
+                (Compare.eq x y)
+                (record { n = false; z = true; c = true; v = false })
+                (cond
+                  (Compare.lt x y)
+                  (record { n = true; z = false; c = false; v = false })
+                  (record { n = false; z = false; c = true; v = false }))) in
+          (cond_holds Condition.eq f ≡ Compare.eq x y)
+          × (cond_holds Condition.ne f ≡ Compare.ne x y)
+          × (cond_holds Condition.mi f ≡ Compare.lt x y)
+          × (cond_holds Condition.ls f ≡ Compare.le x y)
+          × (cond_holds Condition.gt f ≡ Compare.lt y x)
+          × (cond_holds Condition.ge f ≡ Compare.le y x)
+    by_float (nan _ _ _) (nan _ _ _) = (refl, refl, refl, refl, refl, refl)
+    by_float (nan _ _ _) (inf _) = (refl, refl, refl, refl, refl, refl)
+    by_float (nan _ _ _) (fin _ _ _) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf _) (nan _ _ _) = (refl, refl, refl, refl, refl, refl)
+    by_float (fin _ _ _) (nan _ _ _) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf true) (inf true) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf true) (inf false) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf false) (inf true) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf false) (inf false) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf true) (fin _ _ _) = (refl, refl, refl, refl, refl, refl)
+    by_float (inf false) (fin _ _ _) = (refl, refl, refl, refl, refl, refl)
+    by_float (fin _ _ _) (inf true) = (refl, refl, refl, refl, refl, refl)
+    by_float (fin _ _ _) (inf false) = (refl, refl, refl, refl, refl, refl)
+    by_float (fin s m e) (fin t n d) =
+        below_eq_cases s t (m * RattleIeee.Float.up e * RattleIeee.Float.down d)
+          (n * RattleIeee.Float.up d * RattleIeee.Float.down e)
+
+-- ## Concrete round-trip decode lemmas (kernel-evaluated constants, zero `grind_qf`)
+
+rt_fp_mov_in_case : (fmt : Format) (v w : ℕ)
+    → (v ≡ 0) ⊎ (v ≡ 1)
+    → encode (fp_mov_gpr fmt false r_acc v) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (fp_mov_gpr fmt false r_acc v))
+rt_fp_mov_in_case binary32 v w (inl e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_mov_in_case binary32 v w (inr e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_mov_in_case binary64 v w (inl e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_mov_in_case binary64 v w (inr e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+
+rt_fp_mov_out_case : (fmt : Format) (v w : ℕ)
+    → (v ≡ 0) ⊎ (v ≡ 1)
+    → encode (fp_mov_gpr fmt true v r_acc) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (fp_mov_gpr fmt true v r_acc))
+rt_fp_mov_out_case binary32 v w (inl e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_mov_out_case binary32 v w (inr e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_mov_out_case binary64 v w (inl e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_mov_out_case binary64 v w (inr e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+
+rt_fp_bin_case : (fmt : Format) (op : FpBinOp) (w : ℕ)
+    → (op ≡ fadd) ⊎ (op ≡ fsub) ⊎ (op ≡ fmul) ⊎ (op ≡ fdiv)
+    → encode (fp_bin fmt op 1 0 0) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (fp_bin fmt op 1 0 0))
+rt_fp_bin_case binary32 op w (inl e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary32 op w (inr (inl e)) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary32 op w (inr (inr (inl e))) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary32 op w (inr (inr (inr e))) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary64 op w (inl e) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary64 op w (inr (inl e)) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary64 op w (inr (inr (inl e))) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+rt_fp_bin_case binary64 op w (inr (inr (inr e))) enc =
+    let enc' = rw e at enc in rw (e, ← some-injective _ w enc') (omega, refl)
+
+rt_fp_cmp_case : (fmt : Format) (w : ℕ)
+    → encode (fp_cmp fmt false 1 0) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (fp_cmp fmt false 1 0))
+rt_fp_cmp_case binary32 w enc = rw (← some-injective _ w enc) (omega, refl)
+rt_fp_cmp_case binary64 w enc = rw (← some-injective _ w enc) (omega, refl)
+
+rt_fp_cvt_case : (src dst : Format) (w : ℕ)
+    → encode (fp_cvt src dst 0 1) ≡ some w
+    → (w < 2 ^ 32) × (decode w ≡ some (fp_cvt src dst 0 1))
+rt_fp_cvt_case binary32 binary64 w enc = rw (← some-injective _ w enc) (omega, refl)
+rt_fp_cvt_case binary64 binary32 w enc = rw (← some-injective _ w enc) (omega, refl)
+rt_fp_cvt_case binary32 binary32 _ never = absurd (cc only never)
+rt_fp_cvt_case binary64 binary64 _ never = absurd (cc only never)
+
+-- ## Result writing (shared with Atomics)
+
+pub size_of_keep_result_mod4 : (home : Home) → size_of (keep_result home) % 4 ≡ 0
+unfolding keep_result
+size_of_keep_result_mod4 (record { size = zero; .. }) = omega only size_of-nothing
+size_of_keep_result_mod4 (record { size = suc _; depth = depth; .. }) =
+    size_of_store_below_mod4 Bits64 r_fp depth r_acc
+
+mod _ {image_base : ℕ} (this : Activation image_base) where
+  abbrev machine : RattleFunction.Processor.Processor
+  machine = arm64 (mini_abi image_base this.host.places)
+
+  abbrev pointer : ℕ
+  pointer = frame_pointer this
+
+  regs_after_vec : {cpu : Cpu Registers} (v val next_pc : ℕ)
+      → (v ≡ 0) ⊎ (v ≡ 1)
+      → HasRegisters this cpu
+      → HasRegisters this
+          (record cpu { registers = record (write_vec v val cpu.registers) { pc = next_pc } })
+  regs_after_vec {cpu = cpu} v val _ is_v regs = record {
+    words = regs.words;
+    sp = regs.sp;
+    fp = regs.fp;
+    saved_gpr = regs.saved_gpr;
+    saved_simd = λ i lo hi.
+        let ne : eqb i v ≡ false = elim is_v [
+          | inl e ↦ rw e (grind_qf only lo)
+          | inr e ↦ rw e (grind_qf only lo)
+        ] in
+        ap (λ b. cond b (trunc 128 val) (cpu.registers.v i) % 2 ^ 64) ne ∙ regs.saved_simd i lo hi;
+    tpidrro = regs.tpidrro;
+  }
+
+  regs_after_acc : {cpu : Cpu Registers} (is_64 : Bool) (val next_pc : ℕ)
+      → HasRegisters this cpu
+      → HasRegisters this (record cpu {
+        registers = record (write_xzr is_64 r_acc val cpu.registers) { pc = next_pc };
+      })
+  regs_after_acc {cpu = cpu} is_64 val _ regs = record {
+    words =
+        wf_after_set_gpr {r = r_acc} {val = trunc (cond is_64 64 32) val} {s = cpu.registers}
+          {t = write_xzr is_64 r_acc val cpu.registers}
+          (elim is_64 as (λ b. trunc (cond b 64 32) val < 2 ^ 64) [ true ↦ omega | false ↦ omega ])
+          regs.words refl (λ i ne _. grind_qf only ne) (λ h. h) refl;
+    sp = regs.sp;
+    fp = regs.fp;
+    saved_gpr = λ i lo hi. grind_qf only lo ∙ regs.saved_gpr i lo hi;
+    saved_simd = regs.saved_simd;
+    tpidrro = regs.tpidrro;
+  }
+
+  pub keep_result_runs :
+      {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {h : Heap} {pc : ℕ}
+      {cpu : Cpu Registers} (target : Local) (home : Home) (value : Value)
+      (rest : Flow → Computation)
+      → this.prepared.plan.home target ≡ some home
+      → AtArm64 this.host.setting.image (keep_result home) pc
+      → Ready this scope locals h.memory cpu
+      → Holds this.prepared.context.declarations
+          (encoding_in this h.memory)
+          value
+          (word_bytes (cpu.registers.x r_acc))
+      → FitsWord value
+      → Continuation this scope (past (keep_result home) pc) rest goal
+      → At this goal scope.frames
+          (finish_with this.prepared.context (local_types this.prepared.f) locals target value
+            >>= rest)
+          h pc cpu
+  unfolding keep_result
+  keep_result_runs {scope} {goal} {locals} {h} {pc} {cpu} target home value rest is_home code ready
+        holds fits next =
+      go (write this.prepared.context (local_types this.prepared.f) locals target value) refl
+    where
+      go : (outcome : Option Locals)
+          → write this.prepared.context (local_types this.prepared.f) locals target value ≡ outcome
+          → At this goal scope.frames
+              (or_fault (bind outcome λ ls. some (normally ls)) >>= rest)
+              h pc cpu
+      go none _ = rw (fault-bind rest) (faulted this scope goal h pc cpu)
+      go (some changed) written =
+          let (ty, listed, kept) =
+            bind_found (get_elem? (local_types this.prepared.f) target) _ written in
+          let (typed, is_changed) =
+            only_if_found (has_type this.prepared.context value ty) _ kept in
+          let (own, _, also, concrete, _, _, _, _) =
+            this.prepared.is_planned.is_home target home is_home in
+          let d = this.prepared.context.declarations in
+          let is_of =
+            is_of_type this.prepared.context value ty home.type
+              (rw (← some-injective own ty (sym also ∙ listed)) concrete) typed in
+          let sized =
+            size_of_value d value home.type home.size is_of (home_size this target home is_home) in
+          let direct : is_word home.type ≡ true = sym (same_kind d value home.type is_of) ∙ fits in
+          rw (pure-bind (normally changed) rest, ← is_changed)
+            (by_size home.size refl ty listed typed is_of sized direct code next)
+        where
+          by_size : (count : ℕ)
+              → home.size ≡ count
+              → (ty : Ty) → get_elem? (local_types this.prepared.f) target ≡ some ty
+              → has_type this.prepared.context value ty ≡ true
+              → IsOf this.prepared.context.declarations value home.type
+              → type_size this.prepared.context.declarations (type_of value) ≡ home.size
+              → is_word home.type ≡ true
+              → let own_code : Code = elim count [
+                | zero ↦ nothing
+                | suc _ ↦ store_below Bits64 r_fp home.depth r_acc
+              ] in
+                AtArm64 this.host.setting.image own_code pc
+                → Continuation this scope (past own_code pc) rest goal
+                → At this goal scope.frames (rest (normally (update locals target value))) h pc cpu
+          by_size zero empty ty listed typed _ sized _ own_code cont =
+              let aligned : past nothing pc % 4 ≡ 0 =
+                omega only (own_code.aligned, size_of-nothing) in
+              let place = pointer - home.depth in
+              let has : HasValue this h.memory cpu.bytes target value = record {
+                type = ty;
+                home = home;
+                has_type_listed = listed;
+                is_home = is_home;
+                is_typed = typed;
+                holds =
+                    holds_moves (bytes_from place cpu.bytes) holds
+                      λ _ inside. absurd (omega only (sized, empty, inside));
+              } in
+              let frame =
+                with_result this ready.frame grows_reflexive ready.frame.is_laid_out.in_frame target
+                  home value is_home has λ _ _ _. refl in
+              let same : past nothing pc ≡ pc = omega only size_of-nothing in
+              subst
+                (λ a.
+                  At this goal scope.frames (rest (normally (update locals target value))) h a cpu)
+                same (cont aligned _ h cpu (record { registers = ready.registers; frame = frame }))
+          by_size (suc _) room ty listed typed _ sized direct own_code cont =
+              λ later thread mem frames touched current at. assumes λ valid.
+                let place = pointer - home.depth in
+                let order = is_ordered this in
+                let facts = bounds this target home is_home in
+                let valid_now =
+                  subst (λ m. IsWellFormed this.host.setting m later.cpu.bytes) mem valid.0 in
+                let hidden : (a : ℕ)
+                    → place ≤ a
+                    → a < place + 8
+                    → is_private this.host.setting h.memory a ≡ true =
+                  λ a lo hi.
+                    is_unreachable this {scope = scope} ready.frame.is_laid_out.in_frame valid_now a
+                      (inr (omega only (facts, lo, hi, room))) in
+                let can =
+                  all_write_of_in {abi = mini_abi image_base this.host.places}
+                    {setting = this.host.setting} {now = later} place 8
+                    λ a lo hi. grind_qf only (mem, hidden a lo hi) in
+                let actual : trunc 64
+                      (read_sp later.cpu.registers r_fp + (2 ^ 64 - home.depth % 2 ^ 64))
+                    ≡ place =
+                  rw current (omega only (ready.registers.fp, facts, order.is_low)) in
+                store_below_runs Bits64 r_fp home.depth r_acc pc later omega omega omega omega
+                  (rw actual can) own_code (rw current at)
+                  λ final meta new_pc (writes, sp, x, tmp, base).
+                    let result = cpu.registers.x r_acc in
+                    let same : final.cpu.bytes ≡ stored 8 place result cpu.bytes =
+                      writes
+                      ∙ rw (actual, current)
+                          (ap (λ w. stored 8 place w cpu.bytes)
+                            (omega only (ready.registers.words.0 r_acc omega))) in
+                    let apart : (a : ℕ)
+                        → (a < place) ⊎ (place + 8 ≤ a)
+                        → final.cpu.bytes a ≡ cpu.bytes a =
+                      λ a outside.
+                        ap (λ f. f a) same
+                        ∙ (stored_writes 8 place result cpu.bytes).keeps a outside in
+                    let updated =
+                      frame_after_writes ready.frame.is_laid_out.in_frame final.cpu.bytes λ a.
+                        let cases : ((a < place) ⊎ (place + 8 ≤ a))
+                            ⊎ ((place ≤ a) × (a < place + 8)) =
+                          omega only in
+                        elim cases [
+                          | inl outside ↦ inl (apart a outside)
+                          | inr inside ↦ inr (hidden a inside.0 inside.1,
+                              inl (omega only (inside, facts, room, order.has_return)))
+                        ] in
+                    let d = this.prepared.context.declarations in
+                    let small = word_is_small (as_x86 d) refl home.type home.size direct (
+                      size_as_x86 d (on_arm64 this) home.type
+                      ∙ home_size this target home is_home) in
+                    let stored_value =
+                      holds_moves (bytes_from place final.cpu.bytes) holds λ i inside.
+                        ap (λ f. f (place + i)) same
+                        ∙ word_bytes-stored 8 place result i cpu.bytes
+                            (omega only (inside, sized, small)) in
+                    let has : HasValue this h.memory final.cpu.bytes target value = record {
+                      type = ty;
+                      home = home;
+                      has_type_listed = listed;
+                      is_home = is_home;
+                      is_typed = typed;
+                      holds = stored_value;
+                    } in
+                    let frame =
+                      with_result this ready.frame grows_reflexive updated target home value is_home
+                        has λ a _ outside. apart a (omega only (outside, room)) in
+                    let words =
+                      subst⁻¹ (λ (s : Cpu Registers). WordsWellFormed s.registers) current
+                        ready.registers.words in
+                    let aligned : past (store_below Bits64 r_fp home.depth r_acc) pc % 4 ≡ 0 =
+                      omega only
+                        (own_code.aligned, size_of_store_below_mod4 Bits64 r_fp home.depth r_acc) in
+                    cont aligned _ h final.cpu
+                      (record {
+                        registers = has_registers_kept this ready.registers (
+                            subst (λ s. KeptSaved s final.cpu) current
+                              (record {
+                                words =
+                                    wf_after_keep_gpr {s = later.cpu.registers}
+                                      {t = final.cpu.registers} words x tmp sp;
+                                cpu_bytes =
+                                    subst⁻¹ BytesWellFormed writes
+                                      (stored_is_bytes _ _ _ _ valid.0.has_bytes);
+                                gpr = λ i saved. x i (grind_qf only saved);
+                                state = (sp, base.v, base.tpidrro, base.fpcr, base.fpsr);
+                              }));
+                        frame = frame;
+                      })
+                      final (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
+                      (meta.touched ∙ touched) refl new_pc
+
+  mod _ {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {h : Heap} (target : Local)
+      (home : Home) (rest : Flow → Computation)
+      (is_home : this.prepared.plan.home target ≡ some home) where
+    abbrev assigning : Value → Computation
+    assigning value =
+        finish_with this.prepared.context (local_types this.prepared.f) locals target value >>= rest
+
+    gives_result : {pc : ℕ} {cpu : Cpu Registers} (mode : Mode) (value : Value)
+        → AtArm64 this.host.setting.image (keep_result home) pc
+        → Ready this scope locals h.memory cpu
+        → Represents (IsPublic (Described this) h.memory) (cpu.registers.x r_acc) value
+        → Continuation this scope (past (keep_result home) pc) rest goal
+        → At this goal scope.frames (run_action (gives_in mode value) >>= assigning) h pc cpu
+    gives_result any_nan (maybe_nan fmt (some bits)) code ready (is_small, is_bits) cont =
+        let same = (only_if_found (not (nan_bits fmt _)) _ (sym is_bits)).1 in
+        rw (pure-bind (float fmt bits) assigning) (
+          keep_result_runs target home (float fmt bits) rest is_home code ready
+            (holds_as_x86 (on_arm64 this) (
+              holds_of_represents (as_x86 this.prepared.context.declarations) refl (Described this)
+                h.memory _ (float fmt bits)
+                (subst (λ n. is_pattern fmt n ≡ true) same is_small, same)))
+            refl cont)
+    gives_result {pc} {cpu} any_nan (maybe_nan fmt none) code ready (is_small, is_none) cont =
+        let word = cpu.registers.x r_acc in
+        let same = nans_are_choices fmt word is_small (has_no_bits _ word is_none) in
+        rw (node-bind _ assigning) (
+          chooses_at this scope goal h pc cpu word
+            (λ choice. or_fault (some (float fmt (some_nan fmt choice))) >>= assigning)
+            (rw (pure-bind (float fmt (some_nan fmt word)) assigning) (
+              keep_result_runs target home (float fmt (some_nan fmt word)) rest is_home code ready
+                (holds_as_x86 (on_arm64 this) (
+                  holds_of_represents (as_x86 this.prepared.context.declarations) refl
+                    (Described this) h.memory word (float fmt (some_nan fmt word))
+                    (subst⁻¹ (λ n. is_pattern fmt n ≡ true) same is_small, sym same)))
+                refl cont)))
+    gives_result any_nan _ _ _ _ _ = rw (fault-bind assigning) (faulted this scope goal h _ _)
+    gives_result _ value code ready represents cont = rw (pure-bind value assigning) (
+        keep_result_runs target home value rest is_home code ready
+          (holds_as_x86 (on_arm64 this) (
+            holds_of_represents (as_x86 this.prepared.context.declarations) refl (Described this)
+              h.memory _ value represents))
+          (fits_word _ _ value represents) cont)
+
+  -- ## Loading an operand into `v0` or `v1`
+
+  in_vec_runs :
+      {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {h : Heap} {pc : ℕ} (v : ℕ)
+      (fmt : Format) (a : Operand) (code : Code) (value : Value) (cur : State machine)
+      → (v ≡ 0) ⊎ (v ≡ 1)
+      → in_vec this.prepared.context this.prepared.plan v fmt a ≡ some code
+      → read this.prepared.context locals a ≡ some value
+      → scalar_of value ≡ some (a_float fmt)
+      → Ready this scope locals h.memory cur.cpu
+      → cur.memory ≡ h.memory
+      → AtArm64 this.host.setting.image code pc
+      → Runs {setting = this.host.setting} {Goal = goal} code pc cur λ cpu.
+        (forgets : Bool) × IsFloatOperand
+          (trunc (Sm.fp_bits fmt) (cpu.registers.v v))
+          value fmt forgets
+        × HasRegisters this cpu
+        × (cpu.bytes ≡ cur.cpu.bytes)
+        × ((j : ℕ) → j ≢ v → cpu.registers.v j ≡ cur.cpu.registers.v j)
+  unfolding in_vec
+  in_vec_runs {scope} {goal} {locals} {h} {pc} v fmt a code value cur is_v is_code reads is_float
+        ready mem placed at_pc next =
+      assumes λ valid.
+        let (it, is_word, same) =
+          bind_found (as_word this.prepared.context this.prepared.plan a) _ is_code in
+        let is_it = some-injective _ code same in
+        let whole = subst⁻¹ (λ own. AtArm64 this.host.setting.image own pc) is_it placed in
+        let (p_put, p_mov) =
+          split_arm64 (put r_acc it) (emit (fp_mov_gpr fmt false r_acc v)) (put_aligned r_acc it)
+            whole in
+        let wf_h : IsWellFormed this.host.setting h.memory cur.cpu.bytes = rw mem at valid.0 in
+        let (inside, holds, _) = word_found this {h = h} a it value reads is_word ready wf_h in
+        put_runs this {goal = goal} {scope = scope} {old = cur.cpu.bytes} r_acc it pc cur omega
+          inside (subst⁻¹ (λ m. IsLaidOut this scope m cur.cpu.bytes) mem ready.frame.is_laid_out)
+          ready.registers p_put at_pc
+          λ st1 m1 pc1 in_reg.
+            let w_val = st1.cpu.registers.x r_acc in
+            let w_lt : w_val < 2 ^ 64 = in_reg.kept.words.0 r_acc omega in
+            let rep =
+              represents_of_holds (as_x86 this.prepared.context.declarations) refl (Described this)
+                h.memory w_val value (a_float fmt) is_float w_lt
+                (subst
+                  (λ w.
+                    Holds (as_x86 this.prepared.context.declarations) (encoding_in this h.memory)
+                      value (word_bytes w))
+                  (sym in_reg.has) holds) in
+            let (forgets, operand) =
+              float_operand (IsPublic (Described this) h.memory) (extend (a_float fmt) w_val) value
+                fmt rep is_float in
+            let operand_t : IsFloatOperand (trunc (Sm.fp_bits fmt) w_val) value fmt forgets =
+              subst (λ x. IsFloatOperand x value fmt forgets) (extend_float_eq fmt w_val w_lt)
+                operand in
+            let instr = fp_mov_gpr fmt false r_acc v in
+            let is_64 = eqb (Sm.fp_bits fmt) 64 in
+            let moved_val = cond is_64 (trunc 64 w_val) (trunc 32 w_val) in
+            let c2 : Cpu Registers = record st1.cpu {
+              registers = record (write_vec v moved_val st1.cpu.registers) {
+                pc = past (put r_acc it) pc + 4;
+              };
+            } in
+            let ok : exec_instr (plain_rights machine this.host.setting st1) instr st1.cpu
+                ≡ some c2 =
+              grind_qf only (pc1, ends_low_arm64 p_mov) in
+            emit_runs instr _ st1 c2 p_mov (λ w enc. rt_fp_mov_in_case fmt v w is_v enc) (λ _ f. f)
+              ok refl pc1
+              λ st2 m2 pc2 eq2.
+                let end_eq : past code pc ≡ past (emit instr) (past (put r_acc it) pc) =
+                  ap (λ own. past own pc) (sym is_it) ∙ past-join (put r_acc it) (emit instr) pc in
+                let v_eq : trunc (Sm.fp_bits fmt) (st2.cpu.registers.v v)
+                    ≡ trunc (Sm.fp_bits fmt) w_val =
+                  ap (λ (cp : Cpu Registers). trunc (Sm.fp_bits fmt) (cp.registers.v v)) eq2
+                  ∙ grind_qf only (is_v, read_gpr_float_eq fmt st1.cpu.registers w_lt) in
+                let regs1 = has_registers_kept this ready.registers in_reg.kept in
+                next st2 (same_meta_trans m1 m2)
+                  (subst (λ x. st2.cpu.registers.pc ≡ x) (sym end_eq) pc2) (forgets,
+                    subst⁻¹ (λ x. IsFloatOperand x value fmt forgets) v_eq operand_t,
+                    subst (λ cp. HasRegisters this cp) (sym eq2)
+                      (regs_after_vec v moved_val (past (put r_acc it) pc + 4) is_v regs1),
+                    ap (λ (cp : Cpu Registers). cp.bytes) eq2 ∙ in_reg.bytes,
+                    λ j ne.
+                      ap (λ (cp : Cpu Registers). cp.registers.v j) eq2
+                      ∙ grind_qf only (ne, in_reg.kept.state.1))
+
+  -- ## Arithmetic, comparison, and conversion code blocks
+
+  fp_mov_out_runs : {goal : GoalArm64 this} {from : ℕ} (fmt : Format) (v : ℕ) (cur : State machine)
+      → (v ≡ 0) ⊎ (v ≡ 1)
+      → HasRegisters this cur.cpu
+      → AtArm64 this.host.setting.image (emit (fp_mov_gpr fmt true v r_acc)) from
+      → Runs {setting = this.host.setting} {Goal = goal}
+          (emit (fp_mov_gpr fmt true v r_acc))
+          from cur
+          λ cpu.
+            (cpu.registers.x r_acc ≡ trunc (Sm.fp_bits fmt) (cur.cpu.registers.v v))
+            × HasRegisters this cpu
+            × (cpu.bytes ≡ cur.cpu.bytes)
+  fp_mov_out_runs {from = from} fmt v cur is_v regs placed at_pc next =
+      let instr = fp_mov_gpr fmt true v r_acc in
+      let is_64 = eqb (Sm.fp_bits fmt) 64 in
+      let val = trunc (Sm.fp_bits fmt) (cur.cpu.registers.v v) in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_xzr is_64 r_acc val cur.cpu.registers) { pc = from + 4 };
+      } in
+      let ok : exec_instr (plain_rights machine this.host.setting cur) instr cur.cpu ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 placed) in
+      emit_runs instr from cur c1 placed (λ w enc. rt_fp_mov_out_case fmt v w is_v enc) (λ _ f. f)
+        ok refl at_pc
+        λ st1 m1 pc1 eq1.
+          next st1 m1 pc1
+            (ap (λ (cp : Cpu Registers). cp.registers.x r_acc) eq1
+                ∙ grind_qf only (trunc_id_of_fmt fmt val),
+              subst (λ cp. HasRegisters this cp) (sym eq1)
+                (regs_after_acc is_64 val (from + 4) regs),
+              ap (λ (cp : Cpu Registers). cp.bytes) eq1)
+    where
+      trunc_id_of_fmt : (f : Format) (x : ℕ)
+          → trunc (cond (eqb (Sm.fp_bits f) 64) 64 32) (trunc (Sm.fp_bits f) x)
+            ≡ trunc (Sm.fp_bits f) x
+      trunc_id_of_fmt binary32 _ = omega
+      trunc_id_of_fmt binary64 _ = omega
+
+  fp_bin_runs :
+      {goal : GoalArm64 this} {from : ℕ} (fmt : Format) (op : FpBinOp) (cur : State machine)
+      → (op ≡ fadd) ⊎ (op ≡ fsub) ⊎ (op ≡ fmul) ⊎ (op ≡ fdiv)
+      → HasRegisters this cur.cpu
+      → AtArm64 this.host.setting.image (assemble (arithmetic op fmt)) from
+      → Runs {setting = this.host.setting} {Goal = goal}
+          (assemble (arithmetic op fmt))
+          from cur
+          λ cpu.
+            (let fop = elim op as (λ _. FloatOp) [
+              | fadd ↦ FloatOp.Add
+              | fsub ↦ FloatOp.Sub
+              | fmul ↦ FloatOp.Mul
+              | fdiv ↦ FloatOp.Div
+              | _ ↦ FloatOp.Add
+            ] in
+              IsResult fmt (cpu.registers.x r_acc) (
+                float_operation fop fmt
+                  (Sm.fp_load fmt (cur.cpu.registers.v 0))
+                  (Sm.fp_load fmt (cur.cpu.registers.v 1))))
+            × HasRegisters this cpu
+            × (cpu.bytes ≡ cur.cpu.bytes)
+  fp_bin_runs {from = from} fmt op cur is_op regs placed at_pc next =
+      let (p0, p1) =
+        split_arm64 (emit (fp_bin fmt op 1 0 0)) (emit (fp_mov_gpr fmt true 0 r_acc) ++ nothing)
+          (size_of_emit_mod4 _) placed in
+      let (pm, _) =
+        split_arm64 (emit (fp_mov_gpr fmt true 0 r_acc)) nothing (size_of_emit_mod4 _) p1 in
+      let res = elim op as (λ _. ℕ) [
+        | fadd ↦ Sm.fp_add fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)
+        | fsub ↦ Sm.fp_sub fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)
+        | fmul ↦ Sm.fp_mul fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)
+        | fdiv ↦ Sm.fp_div fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)
+        | _ ↦ Sm.fp_add fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)
+      ] in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_vec 0 res cur.cpu.registers) { pc = from + 4 };
+      } in
+      let ok : exec_instr (plain_rights machine this.host.setting cur) (fp_bin fmt op 1 0 0) cur.cpu
+          ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 p0, is_op) in
+      emit_runs (fp_bin fmt op 1 0 0) from cur c1 p0 (λ w enc. rt_fp_bin_case fmt op w is_op enc)
+        (λ _ f. f) ok refl at_pc
+        λ st1 m1 pc1 eq1.
+          let regs1 : HasRegisters this st1.cpu =
+            subst (λ cp. HasRegisters this cp) (sym eq1)
+              (regs_after_vec 0 res (from + 4) (inl refl) regs) in
+          fp_mov_out_runs fmt 0 st1 (inl refl) regs1 pm pc1 λ st2 m2 pc2 (acc, regs2, bytes2).
+            let end_eq : past (assemble (arithmetic op fmt)) from
+                ≡ past (emit (fp_mov_gpr fmt true 0 r_acc))
+                    (past (emit (fp_bin fmt op 1 0 0)) from) =
+              past-join _ _ from ∙ past-join _ nothing _ ∙ omega only size_of-nothing in
+            let fop = elim op as (λ _. FloatOp) [
+              | fadd ↦ FloatOp.Add
+              | fsub ↦ FloatOp.Sub
+              | fmul ↦ FloatOp.Mul
+              | fdiv ↦ FloatOp.Div
+              | _ ↦ FloatOp.Add
+            ] in
+            let target =
+              float_operation fop fmt (Sm.fp_load fmt (cur.cpu.registers.v 0))
+                (Sm.fp_load fmt (cur.cpu.registers.v 1)) in
+            let fits =
+              operation_fits fop fmt (Sm.fp_load fmt (cur.cpu.registers.v 0))
+                (Sm.fp_load fmt (cur.cpu.registers.v 1)) in
+            let res_eq : res ≡ to_bits fmt target =
+              let a = Sm.fp_load fmt (cur.cpu.registers.v 0) in
+              let b = Sm.fp_load fmt (cur.cpu.registers.v 1) in
+              elim is_op [
+                | inl e ↦ rw e (trunc_fp_id fmt _ (operation_fits FloatOp.Add fmt a b).is_small)
+                | inr (inl e) ↦
+                    rw e (trunc_fp_id fmt _ (operation_fits FloatOp.Sub fmt a b).is_small)
+                | inr (inr (inl e)) ↦
+                    rw e (trunc_fp_id fmt _ (operation_fits FloatOp.Mul fmt a b).is_small)
+                | inr (inr (inr e)) ↦
+                    rw e (trunc_fp_id fmt _ (operation_fits FloatOp.Div fmt a b).is_small)
+              ] in
+            let acc_eq : st2.cpu.registers.x r_acc ≡ to_bits fmt target =
+              acc
+              ∙ ap (λ (cp : Cpu Registers). trunc (Sm.fp_bits fmt) (cp.registers.v 0)) eq1
+              ∙ trunc_vec_res fmt res (subst (IsPattern fmt) (sym res_eq) fits.is_small)
+              ∙ res_eq in
+            next st2 (same_meta_trans m1 m2)
+              (subst (λ x. st2.cpu.registers.pc ≡ x) (sym end_eq) pc2)
+              (record {
+                is_small = subst⁻¹ (IsPattern fmt) acc_eq fits.is_small;
+                is =
+                    ap (λ w. canonicalize (of_bits fmt w)) acc_eq ∙ ap canonicalize fits.reads_back;
+              },
+                regs2, bytes2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1)
+
+  cmp_runs : {goal : GoalArm64 this} {from : ℕ} (fmt : Format) (c : Condition) (cur : State machine)
+      → c ≢ Condition.al
+      → c ≢ Condition.nv
+      → HasRegisters this cur.cpu
+      → BytesWellFormed cur.cpu.bytes
+      → AtArm64 this.host.setting.image (assemble (cmp_code c fmt 0 1)) from
+      → Runs {setting = this.host.setting} {Goal = goal}
+          (assemble (cmp_code c fmt 0 1))
+          from cur
+          λ cpu.
+            (cpu.registers.x r_acc
+              ≡ bit (cond_holds c (Sm.fp_cmp fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1))))
+            × HasRegisters this cpu
+            × (cpu.bytes ≡ cur.cpu.bytes)
+  cmp_runs {from = from} fmt c cur not_al not_nv regs bf placed at_pc next =
+      let (p0, p1) =
+        split_arm64 (emit (fp_cmp fmt false 1 0)) (emit (cset r_acc c) ++ nothing)
+          (size_of_emit_mod4 _) placed in
+      let (pcset, _) = split_arm64 (emit (cset r_acc c)) nothing (size_of_emit_mod4 _) p1 in
+      let fl = Sm.fp_cmp fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1) in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record cur.cpu.registers { pc = from + 4; nzcv = fl };
+      } in
+      let ok : exec_instr (plain_rights machine this.host.setting cur) (fp_cmp fmt false 1 0)
+            cur.cpu
+          ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 p0) in
+      emit_runs (fp_cmp fmt false 1 0) from cur c1 p0 (rt_fp_cmp_case fmt) (λ _ f. f) ok refl at_pc
+        λ st1 m1 pc1 eq1.
+          let wf1 = subst (λ cp. WordsWellFormed cp.registers) (sym eq1) regs.words in
+          let bf1 = subst (λ cp. BytesWellFormed cp.bytes) (sym eq1) bf in
+          cset_runs c r_acc _ st1 omega not_al not_nv wf1 bf1 pcset pc1 λ st2 m2 pc2 pg.
+            let end_eq : past (assemble (cmp_code c fmt 0 1)) from
+                ≡ past (emit (cset r_acc c)) (past (emit (fp_cmp fmt false 1 0)) from) =
+              past-join _ _ from ∙ past-join _ nothing _ ∙ omega only size_of-nothing in
+            next st2 (same_meta_trans m1 m2)
+              (subst (λ x. st2.cpu.registers.pc ≡ x) (sym end_eq) pc2)
+              (pg.target ∙ ap (λ (cp : Cpu Registers). bit (cond_holds c cp.registers.nzcv)) eq1,
+                record {
+                  words = pg.words;
+                  sp = pg.state.0 ∙ ap (λ (cp : Cpu Registers). cp.registers.sp) eq1 ∙ regs.sp;
+                  fp =
+                      pg.other r_fp omega omega omega
+                      ∙ ap (λ (cp : Cpu Registers). cp.registers.x r_fp) eq1
+                      ∙ regs.fp;
+                  saved_gpr = λ i lo hi.
+                      pg.other i (omega only lo) (omega only lo) (omega only lo)
+                      ∙ ap (λ (cp : Cpu Registers). cp.registers.x i) eq1
+                      ∙ regs.saved_gpr i lo hi;
+                  saved_simd = λ i lo hi.
+                      ap (λ f. f i % 2 ^ 64) pg.state.1
+                      ∙ ap (λ (cp : Cpu Registers). cp.registers.v i % 2 ^ 64) eq1
+                      ∙ regs.saved_simd i lo hi;
+                  tpidrro =
+                      pg.state.2
+                      ∙ ap (λ (cp : Cpu Registers). cp.registers.tpidrro) eq1
+                      ∙ regs.tpidrro;
+                },
+                pg.bytes ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1)
+
+  cvt_runs : {goal : GoalArm64 this} {from : ℕ} (old new : Format) (cur : State machine)
+      → IsPattern old (trunc (Sm.fp_bits old) (cur.cpu.registers.v 0))
+      → HasRegisters this cur.cpu
+      → AtArm64 this.host.setting.image (assemble (conversion old new)) from
+      → Runs {setting = this.host.setting} {Goal = goal}
+          (assemble (conversion old new))
+          from cur
+          λ cpu.
+            IsResult new
+              (cpu.registers.x r_acc)
+              (rounded new (Sm.fp_load old (cur.cpu.registers.v 0)))
+            × HasRegisters this cpu
+            × (cpu.bytes ≡ cur.cpu.bytes)
+  cvt_runs {from = from} binary32 binary64 cur _ regs placed at_pc next =
+      let (p0, p1) =
+        split_arm64 (emit (fp_cvt binary32 binary64 0 1))
+          (emit (fp_mov_gpr binary64 true 1 r_acc) ++ nothing) (size_of_emit_mod4 _) placed in
+      let (pm, _) =
+        split_arm64 (emit (fp_mov_gpr binary64 true 1 r_acc)) nothing (size_of_emit_mod4 _) p1 in
+      let res = Sm.fp_cvt binary32 binary64 (cur.cpu.registers.v 0) in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_vec 1 res cur.cpu.registers) { pc = from + 4 };
+      } in
+      let ok : exec_instr (plain_rights machine this.host.setting cur)
+            (fp_cvt binary32 binary64 0 1) cur.cpu
+          ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 p0) in
+      emit_runs (fp_cvt binary32 binary64 0 1) from cur c1 p0 (rt_fp_cvt_case binary32 binary64)
+        (λ _ f. f) ok refl at_pc
+        λ st1 m1 pc1 eq1.
+          let regs1 =
+            subst (λ cp. HasRegisters this cp) (sym eq1)
+              (regs_after_vec 1 res (from + 4) (inr refl) regs) in
+          fp_mov_out_runs binary64 1 st1 (inr refl) regs1 pm pc1 λ st2 m2 pc2 (acc, regs2, bytes2).
+            let end_eq : past (assemble (conversion binary32 binary64)) from
+                ≡ past (emit (fp_mov_gpr binary64 true 1 r_acc))
+                    (past (emit (fp_cvt binary32 binary64 0 1)) from) =
+              past-join _ _ from ∙ past-join _ nothing _ ∙ omega only size_of-nothing in
+            let target = rounded binary64 (Sm.fp_load binary32 (cur.cpu.registers.v 0)) in
+            let fits = rounded_fits binary64 (Sm.fp_load binary32 (cur.cpu.registers.v 0)) in
+            let res_eq : res ≡ to_bits binary64 target = trunc_fp_id binary64 _ fits.is_small in
+            let acc_eq : st2.cpu.registers.x r_acc ≡ to_bits binary64 target =
+              acc
+              ∙ ap (λ (cp : Cpu Registers). trunc 64 (cp.registers.v 1)) eq1
+              ∙ trunc_vec_res binary64 res (subst (IsPattern binary64) (sym res_eq) fits.is_small)
+              ∙ res_eq in
+            next st2 (same_meta_trans m1 m2)
+              (subst (λ x. st2.cpu.registers.pc ≡ x) (sym end_eq) pc2)
+              (record {
+                is_small = subst⁻¹ (IsPattern binary64) acc_eq fits.is_small;
+                is =
+                    ap (λ w. canonicalize (of_bits binary64 w)) acc_eq
+                    ∙ ap canonicalize fits.reads_back;
+              },
+                regs2, bytes2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1)
+  cvt_runs {from = from} binary64 binary32 cur _ regs placed at_pc next =
+      let (p0, p1) =
+        split_arm64 (emit (fp_cvt binary64 binary32 0 1))
+          (emit (fp_mov_gpr binary32 true 1 r_acc) ++ nothing) (size_of_emit_mod4 _) placed in
+      let (pm, _) =
+        split_arm64 (emit (fp_mov_gpr binary32 true 1 r_acc)) nothing (size_of_emit_mod4 _) p1 in
+      let res = Sm.fp_cvt binary64 binary32 (cur.cpu.registers.v 0) in
+      let c1 : Cpu Registers = record cur.cpu {
+        registers = record (write_vec 1 res cur.cpu.registers) { pc = from + 4 };
+      } in
+      let ok : exec_instr (plain_rights machine this.host.setting cur)
+            (fp_cvt binary64 binary32 0 1) cur.cpu
+          ≡ some c1 =
+        grind_qf only (at_pc, ends_low_arm64 p0) in
+      emit_runs (fp_cvt binary64 binary32 0 1) from cur c1 p0 (rt_fp_cvt_case binary64 binary32)
+        (λ _ f. f) ok refl at_pc
+        λ st1 m1 pc1 eq1.
+          let regs1 =
+            subst (λ cp. HasRegisters this cp) (sym eq1)
+              (regs_after_vec 1 res (from + 4) (inr refl) regs) in
+          fp_mov_out_runs binary32 1 st1 (inr refl) regs1 pm pc1 λ st2 m2 pc2 (acc, regs2, bytes2).
+            let end_eq : past (assemble (conversion binary64 binary32)) from
+                ≡ past (emit (fp_mov_gpr binary32 true 1 r_acc))
+                    (past (emit (fp_cvt binary64 binary32 0 1)) from) =
+              past-join _ _ from ∙ past-join _ nothing _ ∙ omega only size_of-nothing in
+            let target = rounded binary32 (Sm.fp_load binary64 (cur.cpu.registers.v 0)) in
+            let fits = rounded_fits binary32 (Sm.fp_load binary64 (cur.cpu.registers.v 0)) in
+            let res_eq : res ≡ to_bits binary32 target = trunc_fp_id binary32 _ fits.is_small in
+            let acc_eq : st2.cpu.registers.x r_acc ≡ to_bits binary32 target =
+              acc
+              ∙ ap (λ (cp : Cpu Registers). trunc 32 (cp.registers.v 1)) eq1
+              ∙ trunc_vec_res binary32 res (subst (IsPattern binary32) (sym res_eq) fits.is_small)
+              ∙ res_eq in
+            next st2 (same_meta_trans m1 m2)
+              (subst (λ x. st2.cpu.registers.pc ≡ x) (sym end_eq) pc2)
+              (record {
+                is_small = subst⁻¹ (IsPattern binary32) acc_eq fits.is_small;
+                is =
+                    ap (λ w. canonicalize (of_bits binary32 w)) acc_eq
+                    ∙ ap canonicalize fits.reads_back;
+              },
+                regs2, bytes2 ∙ ap (λ (cp : Cpu Registers). cp.bytes) eq1)
+  cvt_runs {from = from} binary32 binary32 cur is_small regs placed at_pc next =
+      let (pm, _) =
+        split_arm64 (emit (fp_mov_gpr binary32 true 0 r_acc)) nothing (size_of_emit_mod4 _)
+          placed in
+      fp_mov_out_runs binary32 0 cur (inl refl) regs pm at_pc λ st1 m1 pc1 (acc, regs1, bytes1).
+        let end_eq : past (assemble (conversion binary32 binary32)) from
+            ≡ past (emit (fp_mov_gpr binary32 true 0 r_acc)) from =
+          past-join (emit (fp_mov_gpr binary32 true 0 r_acc)) nothing from
+          ∙ omega only size_of-nothing in
+        next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+          (subst⁻¹
+              (λ w.
+                IsResult binary32 w
+                  (rounded binary32 (Sm.fp_load binary32 (cur.cpu.registers.v 0))))
+              acc (is_own_rounding binary32 _ is_small),
+            regs1, bytes1)
+  cvt_runs {from = from} binary64 binary64 cur is_small regs placed at_pc next =
+      let (pm, _) =
+        split_arm64 (emit (fp_mov_gpr binary64 true 0 r_acc)) nothing (size_of_emit_mod4 _)
+          placed in
+      fp_mov_out_runs binary64 0 cur (inl refl) regs pm at_pc λ st1 m1 pc1 (acc, regs1, bytes1).
+        let end_eq : past (assemble (conversion binary64 binary64)) from
+            ≡ past (emit (fp_mov_gpr binary64 true 0 r_acc)) from =
+          past-join (emit (fp_mov_gpr binary64 true 0 r_acc)) nothing from
+          ∙ omega only size_of-nothing in
+        next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+          (subst⁻¹
+              (λ w.
+                IsResult binary64 w
+                  (rounded binary64 (Sm.fp_load binary64 (cur.cpu.registers.v 0))))
+              acc (is_own_rounding binary64 _ is_small),
+            regs1, bytes1)
+
+  -- ## Statement-level float execution
+
+  operator_runs :
+      {goal : GoalArm64 this} {from : ℕ} (fmt : Format) (op : BinaryOp) (listed : List Instr)
+      (forgets a b : Bool) (result : Value) (cur : State machine)
+      → instructions op fmt ≡ some listed
+      → float_binary op
+          (float_type fmt forgets)
+          (seen a (Sm.fp_load fmt (cur.cpu.registers.v 0)))
+          (seen b (Sm.fp_load fmt (cur.cpu.registers.v 1)))
+        ≡ some result
+      → HasRegisters this cur.cpu
+      → BytesWellFormed cur.cpu.bytes
+      → AtArm64 this.host.setting.image (assemble listed) from
+      → Runs {setting = this.host.setting} {Goal = goal} (assemble listed) from cur λ cpu.
+        Represents (IsPublic (Described this) cur.memory) (cpu.registers.x r_acc) result
+        × HasRegisters this cpu
+        × (cpu.bytes ≡ cur.cpu.bytes)
+  operator_runs fmt (add mode) listed forgets a b result cur is_listed gives regs _ placed at_pc
+        next =
+      let same = some-injective _ listed is_listed in
+      fp_bin_runs fmt fadd cur (inl refl) regs
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (has, regs1, bytes1).
+          let end_eq : past (assemble listed) _ ≡ past (assemble (arithmetic fadd fmt)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (represents_result (IsPublic (Described this) cur.memory) fmt _ _ mode forgets result
+                has
+                (ap (float_result mode (float_type fmt forgets))
+                    (sym (operation-seen FloatOp.Add fmt a b _ _))
+                  ∙ gives),
+              regs1, bytes1)
+  operator_runs fmt (sub mode) listed forgets a b result cur is_listed gives regs _ placed at_pc
+        next =
+      let same = some-injective _ listed is_listed in
+      fp_bin_runs fmt fsub cur (inr (inl refl)) regs
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (has, regs1, bytes1).
+          let end_eq : past (assemble listed) _ ≡ past (assemble (arithmetic fsub fmt)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (represents_result (IsPublic (Described this) cur.memory) fmt _ _ mode forgets result
+                has
+                (ap (float_result mode (float_type fmt forgets))
+                    (sym (operation-seen FloatOp.Sub fmt a b _ _))
+                  ∙ gives),
+              regs1, bytes1)
+  operator_runs fmt (mul mode) listed forgets a b result cur is_listed gives regs _ placed at_pc
+        next =
+      let same = some-injective _ listed is_listed in
+      fp_bin_runs fmt fmul cur (inr (inr (inl refl))) regs
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (has, regs1, bytes1).
+          let end_eq : past (assemble listed) _ ≡ past (assemble (arithmetic fmul fmt)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (represents_result (IsPublic (Described this) cur.memory) fmt _ _ mode forgets result
+                has
+                (ap (float_result mode (float_type fmt forgets))
+                    (sym (operation-seen FloatOp.Mul fmt a b _ _))
+                  ∙ gives),
+              regs1, bytes1)
+  operator_runs fmt (div mode) listed forgets a b result cur is_listed gives regs _ placed at_pc
+        next =
+      let same = some-injective _ listed is_listed in
+      fp_bin_runs fmt fdiv cur (inr (inr (inr refl))) regs
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (has, regs1, bytes1).
+          let end_eq : past (assemble listed) _ ≡ past (assemble (arithmetic fdiv fmt)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (represents_result (IsPublic (Described this) cur.memory) fmt _ _ mode forgets result
+                has
+                (ap (float_result mode (float_type fmt forgets))
+                    (sym (operation-seen FloatOp.Div fmt a b _ _))
+                  ∙ gives),
+              regs1, bytes1)
+  operator_runs fmt eq listed _ a b result cur is_listed gives regs bf placed at_pc next =
+      let same = some-injective _ listed is_listed in
+      cmp_runs fmt Condition.eq cur (λ e. cc only e) (λ e. cc only e) regs bf
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (acc, regs1, bytes1).
+          let end_eq : past (assemble listed) _
+              ≡ past (assemble (cmp_code Condition.eq fmt 0 1)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          let cmp_eq =
+            (fp_cmp_flags fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)).0
+            ∙ sym (eq-seen a b _ _) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (subst (Represents (IsPublic (Described this) cur.memory) (st1.cpu.registers.x r_acc))
+                (some-injective _ result gives) (acc ∙ ap bit cmp_eq),
+              regs1, bytes1)
+  operator_runs fmt ne listed _ a b result cur is_listed gives regs bf placed at_pc next =
+      let same = some-injective _ listed is_listed in
+      cmp_runs fmt Condition.ne cur (λ e. cc only e) (λ e. cc only e) regs bf
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (acc, regs1, bytes1).
+          let end_eq : past (assemble listed) _
+              ≡ past (assemble (cmp_code Condition.ne fmt 0 1)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          let cmp_eq =
+            (fp_cmp_flags fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)).1
+            ∙ ap not (sym (eq-seen a b _ _)) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (subst (Represents (IsPublic (Described this) cur.memory) (st1.cpu.registers.x r_acc))
+                (some-injective _ result gives) (acc ∙ ap bit cmp_eq),
+              regs1, bytes1)
+  operator_runs fmt gt listed _ a b result cur is_listed gives regs bf placed at_pc next =
+      let same = some-injective _ listed is_listed in
+      cmp_runs fmt Condition.gt cur (λ e. cc only e) (λ e. cc only e) regs bf
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (acc, regs1, bytes1).
+          let end_eq : past (assemble listed) _
+              ≡ past (assemble (cmp_code Condition.gt fmt 0 1)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          let cmp_eq =
+            (fp_cmp_flags fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)).4
+            ∙ sym (lt-seen b a _ _) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (subst (Represents (IsPublic (Described this) cur.memory) (st1.cpu.registers.x r_acc))
+                (some-injective _ result gives) (acc ∙ ap bit cmp_eq),
+              regs1, bytes1)
+  operator_runs fmt ge listed _ a b result cur is_listed gives regs bf placed at_pc next =
+      let same = some-injective _ listed is_listed in
+      cmp_runs fmt Condition.ge cur (λ e. cc only e) (λ e. cc only e) regs bf
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (acc, regs1, bytes1).
+          let end_eq : past (assemble listed) _
+              ≡ past (assemble (cmp_code Condition.ge fmt 0 1)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          let cmp_eq =
+            (fp_cmp_flags fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)).5
+            ∙ sym (le-seen b a _ _) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (subst (Represents (IsPublic (Described this) cur.memory) (st1.cpu.registers.x r_acc))
+                (some-injective _ result gives) (acc ∙ ap bit cmp_eq),
+              regs1, bytes1)
+  operator_runs fmt lt listed _ a b result cur is_listed gives regs bf placed at_pc next =
+      let same = some-injective _ listed is_listed in
+      cmp_runs fmt Condition.mi cur (λ e. cc only e) (λ e. cc only e) regs bf
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (acc, regs1, bytes1).
+          let end_eq : past (assemble listed) _
+              ≡ past (assemble (cmp_code Condition.mi fmt 0 1)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          let cmp_eq =
+            (fp_cmp_flags fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)).2
+            ∙ sym (lt-seen a b _ _) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (subst (Represents (IsPublic (Described this) cur.memory) (st1.cpu.registers.x r_acc))
+                (some-injective _ result gives) (acc ∙ ap bit cmp_eq),
+              regs1, bytes1)
+  operator_runs fmt le listed _ a b result cur is_listed gives regs bf placed at_pc next =
+      let same = some-injective _ listed is_listed in
+      cmp_runs fmt Condition.ls cur (λ e. cc only e) (λ e. cc only e) regs bf
+        (subst (λ cs. AtArm64 _ (assemble cs) _) (sym same) placed) at_pc
+        λ st1 m1 pc1 (acc, regs1, bytes1).
+          let end_eq : past (assemble listed) _
+              ≡ past (assemble (cmp_code Condition.ls fmt 0 1)) _ =
+            ap (λ cs. past (assemble cs) _) (sym same) in
+          let cmp_eq =
+            (fp_cmp_flags fmt (cur.cpu.registers.v 0) (cur.cpu.registers.v 1)).3
+            ∙ sym (le-seen a b _ _) in
+          next st1 m1 (subst (λ x. st1.cpu.registers.pc ≡ x) (sym end_eq) pc1)
+            (subst (Represents (IsPublic (Described this) cur.memory) (st1.cpu.registers.x r_acc))
+                (some-injective _ result gives) (acc ∙ ap bit cmp_eq),
+              regs1, bytes1)
+  operator_runs _ _ _ _ _ _ _ _ never _ _ _ _ _ _ = absurd (cc only never)
+
+  in_vec_aligned : (v : ℕ) (fmt : Format) (a : Operand) (code : Code)
+      → in_vec this.prepared.context this.prepared.plan v fmt a ≡ some code
+      → size_of code % 4 ≡ 0
+  unfolding in_vec
+  in_vec_aligned v fmt a code found =
+      let (it, _, same) = bind_found (as_word this.prepared.context this.prepared.plan a) _ found in
+      rw (sym (some-injective _ code same)) (
+        size_of_join_mod4 (put r_acc it) (emit (fp_mov_gpr fmt false r_acc v))
+          (put_aligned r_acc it) (size_of_emit_mod4 _))
+
+  typed : (locals : Locals) (ty : Ty) (a : Operand) (value : Value) (fmt : Format)
+      → read_as this.prepared.context locals ty a ≡ some value
+      → bind (concrete this.prepared.context ty) format_of ≡ some fmt
+      → (read this.prepared.context locals a ≡ some value) × scalar_of value ≡ some (a_float fmt)
+  typed locals ty a value fmt reads has_fmt =
+      let (found, is_read, is_typed) = bind_found (read this.prepared.context locals a) _ reads in
+      let (has, same) = only_if_found (has_type this.prepared.context found ty) found is_typed in
+      let (own, is_own, is_f) = bind_found (concrete this.prepared.context ty) format_of has_fmt in
+      (is_read ∙ ap some same,
+        subst (λ v. scalar_of v ≡ some (a_float fmt)) same
+          (float_by_type this.prepared.context.declarations own found fmt
+            (is_of_type this.prepared.context found ty own is_own has) is_f))
+
+  binary_runs :
+      {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {h : Heap} {pc : ℕ}
+      {cpu : Cpu Registers} (target : Local) (home : Home) (rest : Flow → Computation)
+      (op : BinaryOp) (ty : Ty) (a b : Operand) (fmt : Format) (listed : List Instr)
+      (first second : Code)
+      → this.prepared.plan.home target ≡ some home
+      → bind (concrete this.prepared.context ty) format_of ≡ some fmt
+      → instructions op fmt ≡ some listed
+      → in_vec this.prepared.context this.prepared.plan 0 fmt a ≡ some first
+      → in_vec this.prepared.context this.prepared.plan 1 fmt b ≡ some second
+      → AtArm64 this.host.setting.image (first ++ second ++ assemble listed ++ keep_result home) pc
+      → Ready this scope locals h.memory cpu
+      → Continuation this scope
+          (past (first ++ second ++ assemble listed ++ keep_result home) pc)
+          rest goal
+      → At this goal scope.frames
+          (run_action (Mir.evaluate this.prepared.context locals (binary op ty a b)) >>= λ x.
+            finish_with this.prepared.context (local_types this.prepared.f) locals target x
+            >>= rest)
+          h pc cpu
+  binary_runs {scope} {goal} {locals} {h} {pc} {cpu} target home rest op ty a b fmt listed first
+        second is_home has_fmt is_listed is_first is_second placed ready next cur thread mem frames
+        touched current at_pc =
+      assumes λ valid.
+        let after : Value → Computation = λ x.
+          finish_with this.prepared.context (local_types this.prepared.f) locals target x
+          >>= rest in
+        let by_a : (o : Option Value)
+            → read_as this.prepared.context locals ty a ≡ o
+            → At this goal scope.frames
+                (run_action (
+                    bind o λ x.
+                      bind (read this.prepared.context locals b)
+                        λ b_val. bind (binary_value op x b_val) (gives_in (binary_mode op)))
+                  >>= after)
+                h pc cpu =
+          λ o is_a.
+            elim o
+                as (λ k.
+                  read_as this.prepared.context locals ty a ≡ k
+                  → At this goal scope.frames
+                      (run_action (
+                          bind k λ x.
+                            bind (read this.prepared.context locals b)
+                              λ b_val. bind (binary_value op x b_val) (gives_in (binary_mode op)))
+                        >>= after)
+                      h pc cpu) [
+                        | none ↦ λ _. rw (fault-bind after) (faulted this scope goal h pc cpu)
+                        | some x ↦ λ is_x.
+                            let (reads_a, is_float_a) = typed locals ty a x fmt is_x has_fmt in
+                            let by_y : (oy : Option Value)
+                                → read this.prepared.context locals b ≡ oy
+                                → At this goal scope.frames
+                                    (run_action (
+                                        bind oy λ b_val.
+                                          bind (binary_value op x b_val)
+                                            (gives_in (binary_mode op)))
+                                      >>= after)
+                                    h pc cpu =
+                              λ oy is_b.
+                                elim oy
+                                    as (λ ky.
+                                      read this.prepared.context locals b ≡ ky
+                                      → At this goal scope.frames
+                                          (run_action (
+                                              bind ky λ b_val.
+                                                bind (binary_value op x b_val)
+                                                  (gives_in (binary_mode op)))
+                                            >>= after)
+                                          h pc cpu) [
+                                            | none ↦ λ _.
+                                                rw (fault-bind after)
+                                                  (faulted this scope goal h pc cpu)
+                                            | some y ↦ λ is_y.
+                                                let by_res : (ores : Option Value)
+                                                    → binary_value op x y ≡ ores
+                                                    → At this goal scope.frames
+                                                        (run_action
+                                                            (bind ores (gives_in (binary_mode op)))
+                                                          >>= after)
+                                                        h pc cpu =
+                                                  λ ores gives.
+                                                    elim ores
+                                                        as (λ kr.
+                                                          binary_value op x y ≡ kr
+                                                          → At this goal scope.frames
+                                                            (run_action
+                                                            (bind kr (gives_in (binary_mode op)))
+                                                            >>= after)
+                                                            h pc cpu) [
+                                                              | none ↦ λ _.
+                                                                rw (fault-bind after)
+                                                                (faulted this scope goal h pc cpu)
+                                                              | some result ↦
+                                                                λ is_res cur' thread' mem' frames'
+                                                                touched' current' at_pc'.
+                                                                assumes λ valid'.
+                                                                let applies =
+                                                                sym (
+                                                                are_floats fmt op x y listed
+                                                                is_listed is_float_a)
+                                                                ∙ is_res in
+                                                                let (p_first, p_rest1) =
+                                                                split_arm64 first
+                                                                (second
+                                                                ++ assemble listed
+                                                                ++ keep_result home)
+                                                                (in_vec_aligned 0 fmt a first
+                                                                is_first)
+                                                                placed in
+                                                                let (p_second, p_rest2) =
+                                                                split_arm64 second
+                                                                (assemble listed
+                                                                ++ keep_result home)
+                                                                (in_vec_aligned 1 fmt b second
+                                                                is_second)
+                                                                p_rest1 in
+                                                                let (p_op, p_keep) =
+                                                                split_arm64 (assemble listed)
+                                                                (keep_result home)
+                                                                (size_of_assemble_mod4 listed)
+                                                                p_rest2 in
+                                                                in_vec_runs {h = h} 0 fmt a first x
+                                                                cur' (inl refl) is_first reads_a
+                                                                is_float_a
+                                                                (subst⁻¹
+                                                                (λ cp.
+                                                                Ready this scope locals h.memory cp)
+                                                                current' ready)
+                                                                mem' p_first
+                                                                (ap (λ cp. cp.registers.pc) current'
+                                                                ∙ at_pc')
+                                                                λ st1 m1 pc1
+                                                                (c, left, regs1, bytes1, _).
+                                                                let on_right =
+                                                                rw left.reads_as at applies in
+                                                                let (right, is_right, in_common) =
+                                                                bind_found (as_float y) _
+                                                                on_right in
+                                                                let (_, is_common, _) =
+                                                                bind_found _ _ in_common in
+                                                                let is_float_b =
+                                                                has_format fmt y right is_right
+                                                                (only_if_found _ _ is_common).0 in
+                                                                let ready1 : Ready this scope locals
+                                                                h.memory st1.cpu =
+                                                                record {
+                                                                registers = regs1;
+                                                                frame =
+                                                                subst⁻¹
+                                                                (IsFrame this scope locals h.memory)
+                                                                (bytes1
+                                                                ∙ ap (λ cp. cp.bytes) current')
+                                                                ready.frame;
+                                                                } in
+                                                                in_vec_runs {h = h} 1 fmt b second y
+                                                                st1 (inr refl) is_second is_y
+                                                                is_float_b ready1 (m1.memory ∙ mem')
+                                                                p_second pc1
+                                                                λ st2 m2 pc2
+                                                                (d, other, regs2, bytes2, kept_v).
+                                                                let kept0 : trunc (Sm.fp_bits fmt)
+                                                                (st2.cpu.registers.v 0)
+                                                                ≡ trunc (Sm.fp_bits fmt)
+                                                                (st1.cpu.registers.v 0) =
+                                                                ap (trunc (Sm.fp_bits fmt))
+                                                                (kept_v 0 λ e. cc only e) in
+                                                                let bf2 =
+                                                                subst BytesWellFormed
+                                                                (sym (bytes2 ∙ bytes1))
+                                                                valid'.0.has_bytes in
+                                                                operator_runs fmt op listed (c || d)
+                                                                c d result st2 is_listed
+                                                                (rw (← kept0, other.reads_as,
+                                                                same_format fmt)
+                                                                at on_right)
+                                                                regs2 bf2 p_op pc2
+                                                                λ st3 m3 pc3 (rep, regs3, bytes3).
+                                                                let end_eq =
+                                                                past-join first _ pc
+                                                                ∙ past-join second _ _
+                                                                ∙ past-join (assemble listed)
+                                                                (keep_result home) _ in
+                                                                let ready3 : Ready this scope locals
+                                                                h.memory st3.cpu =
+                                                                record {
+                                                                registers = regs3;
+                                                                frame =
+                                                                subst⁻¹
+                                                                (IsFrame this scope locals h.memory)
+                                                                (bytes3
+                                                                ∙ bytes2
+                                                                ∙ bytes1
+                                                                ∙ ap (λ cp. cp.bytes) current')
+                                                                ready.frame;
+                                                                } in
+                                                                gives_result target home rest
+                                                                is_home (binary_mode op) result
+                                                                p_keep ready3
+                                                                (subst
+                                                                (λ m.
+                                                                Represents
+                                                                (IsPublic (Described this) m) _
+                                                                result)
+                                                                (m2.memory ∙ m1.memory ∙ mem') rep)
+                                                                (subst
+                                                                (λ to.
+                                                                Continuation this scope to rest
+                                                                goal)
+                                                                end_eq next)
+                                                                st3
+                                                                (m3.thread ∙ m2.thread ∙ m1.thread
+                                                                ∙ thread')
+                                                                (m3.memory ∙ m2.memory ∙ m1.memory
+                                                                ∙ mem')
+                                                                (m3.frames ∙ m2.frames ∙ m1.frames
+                                                                ∙ frames')
+                                                                (m3.touched ∙ m2.touched
+                                                                ∙ m1.touched ∙ touched')
+                                                                refl pc3
+                                                            ]
+                                                      gives in
+                                                by_res (binary_value op x y) refl
+                                          ]
+                                  is_b in
+                            by_y (read this.prepared.context locals b) refl
+                      ]
+              is_a in
+        by_a (read_as this.prepared.context locals ty a) refl cur thread mem frames touched current
+          at_pc
+
+  cast_runs :
+      {scope : Scope this} {goal : GoalArm64 this} {locals : Locals} {h : Heap} {pc : ℕ}
+      {cpu : Cpu Registers} (target : Local) (home : Home) (rest : Flow → Computation) (mode : Mode)
+      (old new : Ty) (a : Operand) (p q : Format) (listed : List Instr) (first : Code)
+      → this.prepared.plan.home target ≡ some home
+      → bind (concrete this.prepared.context old) format_of ≡ some p
+      → bind (concrete this.prepared.context new) format_of ≡ some q
+      → conversion p q ≡ listed
+      → in_vec this.prepared.context this.prepared.plan 0 p a ≡ some first
+      → AtArm64 this.host.setting.image (first ++ assemble listed ++ keep_result home) pc
+      → Ready this scope locals h.memory cpu
+      → Continuation this scope (past (first ++ assemble listed ++ keep_result home) pc) rest goal
+      → At this goal scope.frames
+          (run_action (Mir.evaluate this.prepared.context locals (rounding_cast mode old new a))
+            >>= λ x.
+                finish_with this.prepared.context (local_types this.prepared.f) locals target x
+                >>= rest)
+          h pc cpu
+  cast_runs {scope} {goal} {locals} {h} {pc} {cpu} target home rest mode old new a p q listed first
+        is_home has_old has_new is_listed is_first placed ready next cur thread mem frames touched
+        current at_pc =
+      let after : Value → Computation = λ x.
+        finish_with this.prepared.context (local_types this.prepared.f) locals target x >>= rest in
+      let by_cast : (o : Option Value)
+          → cast_by this.prepared.context locals (rounded_value mode) old new a ≡ o
+          → At this goal scope.frames (run_action (bind o (gives_in mode)) >>= after) h pc cpu =
+        λ o gives.
+          elim o
+              as (λ k.
+                cast_by this.prepared.context locals (rounded_value mode) old new a ≡ k
+                → At this goal scope.frames (run_action (bind k (gives_in mode)) >>= after) h pc
+                    cpu) [
+                      | none ↦ λ _. rw (fault-bind after) (faulted this scope goal h pc cpu)
+                      | some result ↦ λ is_res cur' thread' mem' frames' touched' current' at_pc'.
+                          let (x, has_x, casts) =
+                            bind_found (read_as this.prepared.context locals old a) _ is_res in
+                          let (reads_a, is_float_a) = typed locals old a x p has_x has_old in
+                          let (own, is_own, is_q) =
+                            bind_found (concrete this.prepared.context new) format_of has_new in
+                          let (p_first, p_rest) =
+                            split_arm64 first (assemble listed ++ keep_result home)
+                              (in_vec_aligned 0 p a first is_first) placed in
+                          let (p_cvt, p_keep) =
+                            split_arm64 (assemble listed) (keep_result home)
+                              (size_of_assemble_mod4 listed) p_rest in
+                          in_vec_runs {h = h} 0 p a first x cur' (inl refl) is_first reads_a
+                            is_float_a
+                            (subst⁻¹ (λ cp. Ready this scope locals h.memory cp) current' ready)
+                            mem' p_first (ap (λ cp. cp.registers.pc) current' ∙ at_pc')
+                            λ st1 m1 pc1 (c, left, regs1, bytes1, _).
+                              let rounds =
+                                rounds_float mode own q x result _ is_q left.reads_as
+                                  (rw is_own at casts) in
+                              cvt_runs p q st1 left.is_small regs1 (rw is_listed p_cvt) pc1
+                                λ st2 m2 pc2 (has, regs2, bytes2).
+                                  let rep =
+                                    represents_result (IsPublic (Described this) h.memory) q _ _
+                                      mode (forgets_nan own) result has
+                                      (rw (rounding_ignores q c _) at rounds) in
+                                  let end_eq =
+                                    past-join first _ pc
+                                    ∙ past-join (assemble listed) (keep_result home) _ in
+                                  let ready2 : Ready this scope locals h.memory st2.cpu = record {
+                                    registers = regs2;
+                                    frame =
+                                        subst⁻¹ (IsFrame this scope locals h.memory)
+                                          (bytes2 ∙ bytes1 ∙ ap (λ cp. cp.bytes) current')
+                                          ready.frame;
+                                  } in
+                                  gives_result target home rest is_home mode result p_keep ready2
+                                    rep
+                                    (subst (λ to. Continuation this scope to rest goal) end_eq next)
+                                    st2 (m2.thread ∙ m1.thread ∙ thread')
+                                    (m2.memory ∙ m1.memory ∙ mem') (m2.frames ∙ m1.frames ∙ frames')
+                                    (m2.touched ∙ m1.touched ∙ touched') refl
+                                    (subst
+                                      (λ cs.
+                                        st2.cpu.registers.pc ≡ past (assemble cs) (past first pc))
+                                      is_listed pc2)
+                    ]
+            gives in
+      by_cast (cast_by this.prepared.context locals (rounded_value mode) old new a) refl cur thread
+        mem frames touched current at_pc
+
+  pub float_runs :
+      (scope : Scope this) (target : Local) (rv : Rvalue) (exits : List ℕ) (position : ℕ)
+      (rest : Flow → Computation) (goal : GoalArm64 this) (locals : Locals) (pc : ℕ) (h : Heap)
+      (cpu : Cpu Registers)
+      → is_float_rvalue rv ≡ true
+      → let statement = assign target rv in
+        let code =
+          compile_statement this.host.places this.prepared.context this.prepared.plan
+            this.prepared.result statement scope.top exits position in
+        simple this.prepared.context this.prepared.plan this.host.places statement ≡ none
+        → AtArm64 this.host.setting.image code pc
+        → Ready this scope locals h.memory cpu
+        → Continuation this scope (past code pc) rest goal
+        → At this goal scope.frames
+            (run_statement this.prepared.context (local_types this.prepared.f) statement locals
+              >>= rest)
+            h pc cpu
+  unfolding compile_statement simply float_code
+  float_runs scope target (binary op ty a b) _ _ rest goal locals pc h cpu _ missing placed ready
+        next =
+      let home_opt = this.prepared.plan.home target in
+      let emit_f =
+        λ (to : Home). float_code this.prepared.context this.prepared.plan (binary op ty a b) to in
+      let (code, chosen, code_at) = valid_code (bind home_opt emit_f) (rw missing at placed) in
+      let (home, is_home, compiled) = bind_found home_opt emit_f chosen in
+      let (fmt, has_fmt, step1) =
+        bind_found (bind (concrete this.prepared.context ty) format_of) _ compiled in
+      let (fmt_ops, is_listed, step2) = bind_found (instructions op fmt) _ step1 in
+      let (first, is_first, step3) =
+        bind_found (in_vec this.prepared.context this.prepared.plan 0 fmt a) _ step2 in
+      let (second, is_second, same) =
+        bind_found (in_vec this.prepared.context this.prepared.plan 1 fmt b) _ step3 in
+      let same_code = some-injective _ code same in
+      rw
+        (bind_assoc (run_action (Mir.evaluate this.prepared.context locals (binary op ty a b)))
+          (finish_with this.prepared.context (local_types this.prepared.f) locals target) rest)
+        (binary_runs target home rest op ty a b fmt fmt_ops first second is_home has_fmt is_listed
+          is_first is_second (subst⁻¹ (λ c. AtArm64 this.host.setting.image c pc) same_code code_at)
+          ready
+          (subst⁻¹ (λ c. Continuation this scope (past c pc) rest goal) same_code
+            (rw (missing, chosen) at next)))
+  float_runs scope target (rounding_cast mode old new a) _ _ rest goal locals pc h cpu _ missing
+        placed ready next =
+      let home_opt = this.prepared.plan.home target in
+      let emit_f = λ (to : Home).
+        float_code this.prepared.context this.prepared.plan (rounding_cast mode old new a) to in
+      let (code, chosen, code_at) = valid_code (bind home_opt emit_f) (rw missing at placed) in
+      let (home, is_home, compiled) = bind_found home_opt emit_f chosen in
+      let (p, has_old, more) =
+        bind_found (bind (concrete this.prepared.context old) format_of) _ compiled in
+      let (q, has_new, later) =
+        bind_found (bind (concrete this.prepared.context new) format_of) _ more in
+      let (first, is_first, same) =
+        bind_found (in_vec this.prepared.context this.prepared.plan 0 p a) _ later in
+      let same_code = some-injective _ code same in
+      rw
+        (bind_assoc
+          (run_action (Mir.evaluate this.prepared.context locals (rounding_cast mode old new a)))
+          (finish_with this.prepared.context (local_types this.prepared.f) locals target) rest)
+        (cast_runs target home rest mode old new a p q (conversion p q) first is_home has_old
+          has_new refl is_first
+          (subst⁻¹ (λ c. AtArm64 this.host.setting.image c pc) same_code code_at) ready
+          (subst⁻¹ (λ c. Continuation this scope (past c pc) rest goal) same_code
+            (rw (missing, chosen) at next)))
+  float_runs _ _ _ _ _ _ _ _ _ _ _ never _ _ _ _ = absurd (cc only never)

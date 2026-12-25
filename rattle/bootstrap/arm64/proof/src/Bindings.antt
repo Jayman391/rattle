@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Read a bound libSystem address from the loaded Mach-O image.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleArm64.Memory use seen_by
+from RattleArm64.Step use Registers, advance, write_xzr
+from RattleArm64.Syntax use a8, add_sub_shift, blr, branch_reg, load_store, load_u, unsigned_off
+from RattleArm64.Words use lsl, read_congr, read_le, read_write_le_same, write_le
+from RattleDarwinProcess.Dyld use
+    LibSysSym, TrampolineTable, bind_got_slots, is_valid_libsys_sym, load_segments,
+    lookup_libsys_name, outside_bindings, prot_ro, slid_range
+from RattleDarwinProcess.MachO use Destination, GotSlot, MachOFile, libsystem_ordinal
+from RattleDarwinProcess.Process use
+    DarwinLaunch, DarwinProcess, Reachable, image_of_process, init_process, is_valid_launch, stays,
+    with_inputs
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use all
+from RattleMini.Code use Code, size_of, ◌++◌
+from RattleMiniArm64.Code use emit, mov64_fixed
+from RattleMiniArm64.Directory use Sizes, text_end
+from RattleMiniArm64.MachO use bound_imports, got_slot_offset, got_slots_of, import_names
+from RattleMiniArm64.Runtime use load_slot
+from RattleMiniArm64Proof.A64 use size_of_mov64_fixed_mod4
+from RattleMiniArm64Proof.Decode use rt_add_sub_shift64
+from RattleMiniArm64Proof.Placed use
+    AtArm64, ends_low_arm64, moved_arm64, size_of_mov64_fixed, split_arm64
+from RattleMiniArm64Proof.RelocationLoop use resume
+from RattleMiniArm64Proof.Startup use Active, constant, single
+from native.Bool use all_below_of_forall, leb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl
+from std.Option use some, some-injective
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+slots_after : (start min idx : ℕ) (used : List Bool) (names : List String)
+    → min ≤ start + 8 * idx
+    → all (λ (slot : GotSlot). leb min slot.vmaddr) (got_slots_of start idx used names) ≡ true
+slots_after _ _ _ [] _ _ = refl
+slots_after _ _ _ (_ ∷ _) [] _ = refl
+slots_after start min idx (false ∷ rest) (_ ∷ names) low =
+    slots_after start min (suc idx) rest names (omega only low)
+slots_after start min idx (true ∷ rest) (_ ∷ names) low =
+    rw (slots_after start min (suc idx) rest names (omega only low)) (grind_qf only low)
+
+mod _ (table : TrampolineTable) (slide start : ℕ) (name : String) (symbol : LibSysSym)
+    (found : lookup_libsys_name name ≡ some symbol)
+    (valid : is_valid_libsys_sym symbol ≡ true) where
+  bound : (i idx : ℕ) (used : List Bool) (names : List String) (ram : ℕ → ℕ)
+      → get_elem? used i ≡ some true
+      → get_elem? names i ≡ some name
+      → read_le 8
+          (bind_got_slots table slide (got_slots_of start idx used names) ram)
+          (slide + start + 8 * (idx + i))
+        ≡ table.addr_of symbol
+  bound _ _ [] _ _ never _ = absurd (cc only never)
+  bound _ _ _ [] _ _ never = absurd (cc only never)
+  bound zero _ (false ∷ _) _ _ never _ = absurd (cc only never)
+  bound zero idx (true ∷ rest) (first ∷ names) ram _ selected =
+      let target = table.addr_of symbol in
+      let addr = slide + start + 8 * (idx + 0) in
+      let others = got_slots_of start (suc idx) rest names in
+      let written = write_le 8 target addr ram in
+      let min = start + 8 * (suc idx) in
+      let later = bind_got_slots table slide others written in
+      let kept : (j : ℕ) → j < 8 → later (addr + j) ≡ written (addr + j) = λ j inside.
+        outside_bindings table slide (λ slot. leb min slot.vmaddr) others written (addr + j)
+          (slots_after start min (suc idx) rest names (omega only))
+          λ _ after. inl (grind_qf only (inside, after)) in
+      let preserved = read_congr 8 addr later written kept in
+      let same : slide + (start + 8 * idx) ≡ addr = omega only in
+      let small : target < 2 ^ 47 =
+        grind_qf only (table.in_island symbol valid, table.aligned_island) in
+      rw (some-injective _ _ selected, found, same)
+        (preserved ∙ read_write_le_same 8 target addr ram ∙ (omega only small))
+  bound (suc i) idx (false ∷ rest) (_ ∷ names) ram used has =
+      let same : idx + suc i ≡ suc idx + i = omega only in
+      rw same (bound i (suc idx) rest names ram used has)
+  bound (suc i) idx (true ∷ rest) (first ∷ names) ram used has =
+      let same : idx + suc i ≡ suc idx + i = omega only in
+      let slot : GotSlot = record {
+        vmaddr = start + 8 * idx;
+        symbol = first;
+        dylib_ordinal = libsystem_ordinal;
+      } in
+      rw same (bound i (suc idx) rest names (bind_got_slots table slide [ slot ] ram) used has)
+
+pub loaded_binding : (dest : Destination) (f : MachOFile) (l : DarwinLaunch)
+    → is_valid_launch dest f l ≡ true
+    → (used : List Bool) (names : List String)
+    → f.got ≡ got_slots_of f.data_const.vmaddr 0 used names
+    → (i : ℕ) (name : String) (symbol : LibSysSym) → 8 * (i + 1) ≤ f.data_const.vmsize
+    → get_elem? used i ≡ some true
+    → get_elem? names i ≡ some name
+    → lookup_libsys_name name ≡ some symbol
+    → is_valid_libsys_sym symbol ≡ true
+    → let p = init_process f l in
+      let start = l.slide + f.data_const.vmaddr + 8 * i in
+      (read_le 8 p.mem.ram start ≡ l.table.addr_of symbol)
+      × ((j : ℕ) → j < 8 → p.perms (start + j) ≡ prot_ro)
+unfolding with_inputs
+loaded_binding dest f l valid used names slots i name symbol fits enabled named found ok =
+    let p = init_process f l in
+    let start = l.slide + f.data_const.vmaddr + 8 * i in
+    let keep : (j : ℕ)
+        → j < 8
+        → (p.mem.ram (start + j) ≡ p.loaded.ram (start + j)) × (p.perms (start + j) ≡ prot_ro) =
+      λ j inside.
+        let part : in_range (slid_range l.slide f.data_const) (start + j) ≡ true =
+          grind_qf only (fits, inside) in
+        grind_qf only (valid, part) in
+    let same : read_le 8 p.mem.ram start ≡ read_le 8 p.loaded.ram start =
+      read_congr 8 start p.mem.ram p.loaded.ram λ j inside. (keep j inside).0 in
+    let points =
+      bound l.table l.slide f.data_const.vmaddr name symbol found ok i 0 used names
+        (load_segments f l.slide) enabled named in
+    let offset : 0 + i ≡ i = omega only in
+    (same ∙ (rw (← slots, offset) at points), λ j inside. (keep j inside).1)
+
+-- X22 holds the image base both at startup and on return from main.
+abbrev pub via : Sizes → ℕ → Code
+via sizes i = load_slot sizes 22 i ++ emit (branch_reg blr 16)
+
+pub aligned : (sizes : Sizes) (i : ℕ) → size_of (via sizes i) % 4 ≡ 0
+unfolding emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+aligned sizes i = omega only (size_of_mov64_fixed_mod4 17 (got_slot_offset sizes i))
+
+mod _ (f : MachOFile) (l : DarwinLaunch) where
+  abbrev initial : DarwinProcess
+  initial = init_process f l
+
+  abbrev pub visible : DarwinProcess → ℕ → Type 0
+  visible p idx =
+      let cell = l.slide + f.data_const.vmaddr + 8 * idx in
+      (i : ℕ)
+      → i < 8
+      → (p.mem.ram (cell + i) ≡ initial.mem.ram (cell + i))
+        × (p.perms (cell + i) ≡ initial.perms (cell + i))
+
+  pub dispatch : (dest : Destination) (sizes : Sizes) (calls : ℕ → Bool)
+      → is_valid_launch dest f l ≡ true
+      → f.text.vmsize ≡ f.text.filesize
+      → f.data_const.vmaddr ≡ f.text.vmaddr + text_end sizes
+      → f.got ≡ got_slots_of f.data_const.vmaddr 0 (bound_imports calls) import_names
+      → (p : DarwinProcess) → Active initial p
+      → p.mem.pending_stores 0 ≡ []
+      → (idx : ℕ) (name : String) (symbol : LibSysSym) → 8 * (idx + 1) ≤ f.data_const.vmsize
+      → get_elem? (bound_imports calls) idx ≡ some true
+      → get_elem? import_names idx ≡ some name
+      → lookup_libsys_name name ≡ some symbol
+      → is_valid_libsys_sym symbol ≡ true
+      → visible p idx
+      → (pc : ℕ) (r : Registers) → AtArm64 (image_of_process initial) (via sizes idx) pc
+      → r.pc ≡ pc
+      → r.x 22 ≡ l.slide + f.text.vmaddr
+      → (s : Registers) × (size_of (via sizes idx) ≡ 28)
+        × (s.pc ≡ l.table.addr_of symbol)
+        × (s.x 30 ≡ pc + 28)
+        × (s.sp ≡ r.sp)
+        × (s.x 0 ≡ r.x 0)
+        × (s.x 22 ≡ r.x 22)
+        × (s.x 23 ≡ r.x 23)
+        × (s.x 24 ≡ r.x 24)
+        × ((i : ℕ) → r.x i < 2 ^ 64 → s.x i < 2 ^ 64)
+        × Reachable (resume p r) (resume p s)
+  unfolding emit RattleMini.Code.◌++◌ RattleMini.Code.parts_of RattleMini.Code.before
+  dispatch dest sizes calls valid backed dc slots p active drained idx name symbol fits enabled
+        named found ok same pc r placed here base_reg =
+      let bound =
+        loaded_binding dest f l valid (bound_imports calls) import_names slots idx name symbol fits
+          enabled named found ok in
+      let cell = l.slide + f.data_const.vmaddr + 8 * idx in
+      let target = l.table.addr_of symbol in
+      let synced : seen_by p.mem 0 ≡ p.mem.ram = rw drained in
+      let got : read_le 8 (seen_by p.mem 0) cell ≡ target =
+        rw synced
+          (read_congr 8 cell p.mem.ram initial.mem.ram (λ i inside. (same i inside).0) ∙ bound.0) in
+      let may =
+        all_below_of_forall 8 (λ i. (p.perms (cell + i)).readable)
+          λ i inside. rw ((same i inside).1, bound.1 i inside) in
+      let low : (cell + 8 < 2 ^ 47) × (target < 2 ^ 47) =
+        grind_qf only (valid, fits, l.table.in_island symbol ok, l.table.aligned_island) in
+      let offset = got_slot_offset sizes idx in
+      let add = add_sub_shift true false false lsl 17 0 22 16 in
+      let load = load_store a8 load_u (unsigned_off 0) 16 16 in
+      let call = branch_reg blr 16 in
+      let multiple = size_of_mov64_fixed_mod4 17 offset in
+      let (lookup, call_at) =
+        split_arm64 (load_slot sizes 22 idx) (emit call) (omega only multiple) placed in
+      let (mov, tail) =
+        split_arm64 (mov64_fixed 17 offset) (emit add ++ emit load) multiple lookup in
+      let (add_at, load_at) = split_arm64 (emit add) (emit load) refl tail in
+      let used = size_of_mov64_fixed 17 offset mov.placed.is_valid in
+      let room : pc + 28 < 2 ^ 47 = omega only (used, ends_low_arm64 call_at) in
+      let r1 = record (write_xzr true 17 (offset % 2 ^ 64) r) { pc = pc + 16 } in
+      let r2 = advance (write_xzr true 16 cell r1) in
+      let r3 = advance (write_xzr true 16 target r2) in
+      let out = record (write_xzr true 30 (pc + 28) r3) { pc = target } in
+      let goal = resume p out in
+      let run = single dest f l valid backed p active goal in
+      (out, omega only used, refl, grind_qf only room, refl, refl, refl, refl, refl,
+        λ i small. grind_qf only small,
+        constant dest f l valid backed p active goal 17 offset pc r omega mov here (
+          run add (pc + 16) r1 r2 (moved_arm64 (omega only used) add_at)
+            (rt_add_sub_shift64 false false 17 22 16) refl (grind_qf only (low, base_reg, dc)) refl
+            (run load (pc + 20) r2 r3 (moved_arm64 (omega only used) load_at)
+              (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only room)
+              (grind_qf only (low, got, may)) refl
+              (run call (pc + 24) r3 out (moved_arm64 (omega only used) call_at)
+                (λ w enc. rw (← some-injective _ w enc) (omega, refl)) (omega only room)
+                (grind_qf only (low, room)) refl stays))))

@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Darwin arm64 runtime routines routed exclusively through `/usr/lib/libSystem.B.dylib` GOT slots.
+-- Zero `svc` instructions anywhere in the runtime.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String, ◌++◌ as str_append
+from Rattle.assembler.specs.Instructions use Bits64, Bits8
+from Rattle.base.specs.Item use item_id
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use
+    MapPages, Overflow, Panic, PointersEnd, PointersStart, RemapPages, Spawn, Start, UnmapPages,
+    Wait, Wake, contents-Contents as Kinds, symbol-Symbol as Symbol
+from Rattle.runtime.specs.Inputs use bounds_symbol
+from RattleArm64.Syntax use
+    add_sub_imm, add_sub_shift, bitfield, blr, br, branch_cond, branch_reg, brk, cond_select, csel,
+    load_store, load_store_pair, load_u, mov_wide, movz, pair_offset, ret, sbfm, trap, ubfm, udf,
+    unsigned_off
+from RattleArm64.Words use Condition, eq, lsl, ne
+from RattleDarwin.Rows use DarwinRow, ResultKind, darwin_rows, pointer_r, wide_r
+from RattleLanguage.Options use bind, only_if, ◌>>=◌
+from RattleLemmas.Text use codes
+from RattleMini.Control use routine_named
+from RattleMini.Item use Places, routine_item, static_item
+from RattleMini.Linker.Slots use named
+from RattleMini.Program use as_contents
+from RattleMiniArm64.Code use
+    Code, add_imm, emit, invalid, is_valid, jump, jump_back, jump_if, jump_if_size, jump_size,
+    load_at, mov64, mov64_fixed, mov_reg, nothing, scratch0, scratch1, size_of, store_at, sub_imm,
+    ◌++◌
+from RattleMiniArm64.Directory use Sizes, marker_offset
+from RattleMiniArm64.MachO use got_slot_index, got_slot_offset, same_str
+from RattleMiniArm64.Statements.Calls use image_base_at
+from native.List use length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+-- Minimum space below X27 for runtime calls.
+abbrev pub reserve : ℕ
+reserve = 4112
+
+abbrev pub table_space : ℕ
+table_space = 16384
+
+-- `OS_CLOCK_MACH_ABSOLUTE_TIME` of `<os/clock.h>`.
+abbrev pub os_clock_mach_absolute_time : ℕ
+os_clock_mach_absolute_time = 32
+
+abbrev pub as_def : Symbol → Code → Option Definition
+as_def symbol code = only_if (is_valid code) (named symbol (as_contents code))
+
+-- Load a bound libSystem address in X16, leaving argument registers untouched.
+abbrev pub load_slot : Sizes → (base idx : ℕ) → Code
+load_slot sizes base idx =
+    mov64_fixed scratch1 (got_slot_offset sizes idx)
+    ++ emit (add_sub_shift true false false lsl scratch1 0 base scratch0)
+    ++ emit (load_store RattleArm64.Syntax.a8 load_u (unsigned_off 0) scratch0 scratch0)
+
+unfoldable pub load_got_at : Sizes → (here_off : ℕ) → String → Code
+load_got_at sizes here_off name = elim (got_slot_index name) [
+  | none ↦ invalid
+  | some idx ↦ image_base_at scratch0 scratch1 here_off ++ load_slot sizes scratch0 idx
+]
+
+unfoldable pub call_got_x22 : Sizes → String → Code
+call_got_x22 sizes name = elim (got_slot_index name) [
+  | none ↦ invalid
+  | some idx ↦ load_slot sizes 22 idx ++ emit (branch_reg blr scratch0)
+]
+
+abbrev pub push_fp_lr : Code
+push_fp_lr =
+    emit (add_sub_imm 1 1 0 0 16 31 31)
+    ++ emit (load_store_pair false false false 8 pair_offset 0 31 29 30)
+
+abbrev pub pop_fp_lr_ret : Code
+pop_fp_lr_ret =
+    emit (load_store_pair false true false 8 pair_offset 0 31 29 30)
+    ++ emit (add_sub_imm 1 0 0 0 16 31 31)
+    ++ emit (branch_reg ret 30)
+
+-- X22 holds the image base. X23 advances from PointersStart to X24.
+abbrev pub relocation_loop : Code
+relocation_loop =
+    let reloc_body =
+      load_at Bits64 false 23 0 scratch0
+      ++ load_at Bits64 false 23 16 scratch1
+      ++ emit (add_sub_shift true false false lsl 22 0 scratch0 scratch0)
+      ++ emit (add_sub_shift true false false lsl 22 0 scratch1 scratch1)
+      ++ store_at Bits64 scratch0 0 scratch1
+      ++ emit (add_sub_imm 1 0 0 0 24 23 23) in
+    let reloc_test = emit (add_sub_shift true true true lsl 24 0 23 31) in
+    reloc_test
+    ++ jump_if Condition.cs (size_of reloc_body + jump_size)
+    ++ reloc_body
+    ++ jump_back (size_of reloc_test + jump_if_size + size_of reloc_body + jump_size)
+
+abbrev pub before_relocation : Sizes → (here_off : ℕ) → Code
+before_relocation sizes here_off =
+    let save_args = mov_reg 19 0 ++ mov_reg 20 1 ++ mov_reg 21 2 in
+    let base_seq = image_base_at 22 scratch1 (here_off + size_of save_args) in
+    let ptr_start = marker_offset sizes PointersStart in
+    let ptr_end = marker_offset sizes PointersEnd in
+    save_args
+    ++ base_seq
+    ++ mov64_fixed 23 ptr_start
+    ++ emit (add_sub_shift true false false lsl 22 0 23 23)
+    ++ mov64_fixed 24 ptr_end
+    ++ emit (add_sub_shift true false false lsl 22 0 24 24)
+
+-- X20 and X21 point to adjacent null-terminated vectors. Keep the last
+-- string pointer in X25 so only that string needs a byte scan.
+abbrev pub input_bounds : Code
+input_bounds =
+    let test = λ (reg : ℕ). emit (add_sub_imm 1 1 1 0 0 reg 31) in
+    let repeat = λ (body : Code).
+      body ++ jump_if eq jump_size ++ jump_back (size_of body + jump_if_size + jump_size) in
+    let last_arg = sub_imm 25 21 16 scratch0 ++ load_at Bits64 false 25 0 25 in
+    let scan_env = repeat (
+      load_at Bits64 false 24 0 scratch0
+      ++ add_imm 24 24 8 scratch1
+      ++ test scratch0
+      ++ emit (cond_select true csel 25 ne scratch0 25)) in
+    let scan_string =
+      repeat (load_at Bits8 false 25 0 scratch0 ++ add_imm 25 25 1 scratch1 ++ test scratch0) in
+    emit (add_sub_shift true false false lsl 22 0 23 23)
+    ++ store_at Bits64 23 24 20
+    ++ store_at Bits64 23 32 21
+    ++ emit (mov_wide true movz 0 0 25)
+    ++ test 19
+    ++ jump_if eq (size_of last_arg)
+    ++ last_arg
+    ++ mov_reg 24 21
+    ++ scan_env
+    ++ store_at Bits64 23 40 24
+    -- Without strings, all three string bounds point just past the two vectors.
+    ++ test 25
+    ++ emit (cond_select true csel 24 ne 25 25)
+    ++ jump_if eq (size_of scan_string)
+    ++ scan_string
+    ++ store_at Bits64 23 16 25
+    ++ load_at Bits64 false 21 0 scratch0
+    ++ test scratch0
+    ++ emit (cond_select true csel 25 ne scratch0 scratch0)
+    ++ store_at Bits64 23 8 scratch0
+    ++ load_at Bits64 false 20 0 scratch1
+    ++ test scratch1
+    ++ emit (cond_select true csel scratch0 ne scratch1 scratch1)
+    ++ store_at Bits64 23 0 scratch1
+
+abbrev pub return_from_main : Sizes → Code
+return_from_main sizes =
+    emit (bitfield true ubfm 0 7 0 0) ++ call_got_x22 sizes "__exit" ++ emit (trap udf 0)
+
+abbrev pub check_limit : (stack_size : ℕ) → Code
+check_limit stack_size =
+    emit (add_sub_shift true true false lsl 0 0 24 24)
+    ++ add_imm 24 24 reserve scratch0
+    ++ sub_imm 27 31 stack_size scratch0
+    ++ emit (add_sub_shift true true true lsl 24 0 27 31)
+    ++ emit (branch_cond 2 Condition.cs)
+    ++ emit (trap brk 1)
+
+-- X23 holds pthread_self() across the first query. X24 holds the high
+-- address across the second. Check the low address before using X27.
+abbrev pub stack_probe : Sizes → (stack_size : ℕ) → Code
+stack_probe sizes stack_size =
+    call_got_x22 sizes "_pthread_self"
+    ++ mov_reg 23 0
+    ++ call_got_x22 sizes "_pthread_get_stackaddr_np"
+    ++ mov_reg 24 0
+    ++ mov_reg 0 23
+    ++ call_got_x22 sizes "_pthread_get_stacksize_np"
+    ++ check_limit stack_size
+
+abbrev pub enter_main : Sizes → (main_off : ℕ) → Code
+enter_main sizes main_off =
+    -- Main-thread local addresses already include the image base.
+    emit (mov_wide true movz 0 0 28)
+    ++ mov64_fixed scratch0 main_off
+    ++ emit (add_sub_shift true false false lsl 22 0 scratch0 scratch0)
+    ++ emit (branch_reg blr scratch0)
+    ++ return_from_main sizes
+
+abbrev pub after_relocation : Sizes → (main_off bounds_off stack_size : ℕ) → Code
+after_relocation sizes main_off bounds_off stack_size =
+    mov64_fixed 23 bounds_off
+    ++ input_bounds
+    ++ stack_probe sizes stack_size
+    ++ enter_main sizes main_off
+
+-- ---- Entry point (`_start`)
+-- Called by `dyld` with `x0=argc, x1=argv, x2=envp`, `sp` 16-byte aligned.
+unfoldable pub start_code : Sizes → (here_off main_off bounds_off stack_size : ℕ) → Code
+start_code sizes here_off main_off bounds_off stack_size =
+    before_relocation sizes here_off
+    ++ relocation_loop
+    ++ after_relocation sizes main_off bounds_off stack_size
+
+-- ---- Runtime allocator / sync routines
+
+-- `MapPages(size)` -> `_mmap(0, max(1, size), PROT_READ|PROT_WRITE=3, MAP_PRIVATE|MAP_ANON=0x1002, -1, 0)`
+unfoldable pub map_pages_code : Sizes → (here_off : ℕ) → Code
+map_pages_code sizes here_off =
+    let head =
+      push_fp_lr
+      ++ emit (add_sub_imm 1 1 1 0 0 0 31)
+      ++ emit (branch_cond 2 ne)
+      ++ emit (mov_wide true movz 0 1 0)
+      ++ mov_reg 1 0
+      ++ emit (mov_wide true movz 0 0 0)
+      ++ emit (mov_wide true movz 0 3 2)
+      ++ emit (mov_wide true movz 0 0x1002 3)
+      ++ mov64 4 (2 ^ 64 - 1)
+      ++ emit (mov_wide true movz 0 0 5) in
+    head
+    ++ load_got_at sizes (here_off + size_of head) "_mmap"
+    ++ emit (branch_reg blr scratch0)
+    -- Convert MAP_FAILED (-1) to NULL (0).
+    ++ emit (add_sub_imm 1 0 1 0 1 0 31)
+    ++ emit (branch_cond 2 ne)
+    ++ emit (mov_wide true movz 0 0 0)
+    ++ pop_fp_lr_ret
+
+-- `UnmapPages(addr, size)` -> if size != 0 call `_munmap(addr, size)`, return 0.
+unfoldable pub unmap_pages_code : Sizes → (here_off : ℕ) → Code
+unmap_pages_code sizes here_off =
+    let head = push_fp_lr ++ emit (add_sub_imm 1 1 1 0 0 1 31) in
+    let body =
+      load_got_at sizes (here_off + size_of head + jump_if_size) "_munmap"
+      ++ emit (branch_reg blr scratch0) in
+    head ++ jump_if eq (size_of body) ++ body ++ emit (mov_wide true movz 0 0 0) ++ pop_fp_lr_ret
+
+unfoldable pub remap_pages_code : Code
+remap_pages_code = emit (mov_wide true movz 0 0 0) ++ emit (branch_reg ret 30)
+
+-- `Wait(addr, expected, has_timeout, ns)`: a 32-bit compare-and-wait, as Linux's futex. A timeout of
+-- 0 fails at once with EINVAL, which makes it a poll. Every outcome returns 0, as a spurious wake may.
+unfoldable pub wait_code : Sizes → (here_off : ℕ) → Code
+wait_code sizes here_off =
+    let head =
+      push_fp_lr
+      ++ mov_reg 5 3
+      ++ emit (bitfield false ubfm 0 7 2 6)
+      ++ emit (bitfield true ubfm 0 31 1 1)
+      ++ emit (mov_wide true movz 0 4 2)
+      ++ emit (mov_wide true movz 0 0 3)
+      ++ emit (mov_wide true movz 0 os_clock_mach_absolute_time 4)
+      ++ emit (add_sub_imm 1 1 1 0 0 6 31) in
+    let timed_off = here_off + size_of head + jump_if_size in
+    let timed =
+      load_got_at sizes timed_off "_os_sync_wait_on_address_with_timeout"
+      ++ emit (branch_reg blr scratch0) in
+    let untimed =
+      load_got_at sizes (timed_off + size_of timed + jump_size) "_os_sync_wait_on_address"
+      ++ emit (branch_reg blr scratch0) in
+    head
+    ++ jump_if eq (size_of timed + jump_size)
+    ++ timed
+    ++ jump (size_of untimed)
+    ++ untimed
+    ++ emit (mov_wide true movz 0 0 0)
+    ++ pop_fp_lr_ret
+
+-- `Wake(addr, count)`: wakes one waiter if `count` is 1 and every waiter otherwise. Waking more
+-- than asked is a spurious wake, which MIR allows.
+unfoldable pub wake_code : Sizes → (here_off : ℕ) → Code
+wake_code sizes here_off =
+    let head =
+      push_fp_lr
+      ++ emit (add_sub_imm 1 1 1 0 1 1 31)
+      ++ emit (mov_wide true movz 0 4 1)
+      ++ emit (mov_wide true movz 0 0 2) in
+    let one_off = here_off + size_of head + jump_if_size in
+    let one =
+      load_got_at sizes one_off "_os_sync_wake_by_address_any" ++ emit (branch_reg blr scratch0) in
+    let every =
+      load_got_at sizes (one_off + size_of one + jump_size) "_os_sync_wake_by_address_all"
+      ++ emit (branch_reg blr scratch0) in
+    head
+    ++ jump_if ne (size_of one + jump_size)
+    ++ one
+    ++ jump (size_of every)
+    ++ every
+    ++ emit (mov_wide true movz 0 0 0)
+    ++ pop_fp_lr_ret
+
+-- Refuses every spawn by returning 0, which MIR allows as a refusal. There are no threads yet.
+unfoldable pub spawn_code : Code
+spawn_code = emit (mov_wide true movz 0 0 0) ++ emit (branch_reg ret 30)
+
+-- ---- POSIX `SystemCall` wrapper (bridges `-1` + `*___error()` to `-errno`)
+
+unfoldable pub exit_syscall_code : Sizes → (here_off : ℕ) → Code
+exit_syscall_code sizes here_off =
+    let head = emit (bitfield true ubfm 0 7 0 0) in
+    head ++ load_got_at sizes (here_off + size_of head) "__exit" ++ emit (branch_reg br scratch0)
+
+unfoldable pub report_code : Sizes → (here_off : ℕ) → Code
+report_code sizes here_off =
+    let head = push_fp_lr ++ mov_reg 2 1 ++ mov_reg 1 0 ++ emit (mov_wide true movz 0 2 0) in
+    head
+    ++ load_got_at sizes (here_off + size_of head) "_write"
+    ++ emit (branch_reg blr scratch0)
+    ++ emit (mov_wide true movz 0 0 0)
+    ++ pop_fp_lr_ret
+
+-- Sets the flags to `ne` exactly when the call succeeded. A C `int` is first sign-extended, since
+-- the callee leaves the upper half of `x0` undefined.
+abbrev pub test_success : ResultKind → Code
+test_success pointer_r = emit (add_sub_imm 1 1 1 0 0 0 31)
+test_success wide_r = emit (add_sub_imm 1 0 1 0 1 0 31)
+test_success _ = emit (bitfield true sbfm 0 31 0 0) ++ emit (add_sub_imm 1 0 1 0 1 0 31)
+
+-- Calls `_name` and turns a failure into `-errno`. A variadic last argument is also copied to
+-- `[sp]`, where Apple arm64 reads it.
+unfoldable pub posix_syscall_code : Sizes → (here_off : ℕ) → DarwinRow → Code
+posix_syscall_code sizes here_off row =
+    let head =
+      push_fp_lr
+      ++ cond row.last_is_variadic
+          (sub_imm 31 31 16 scratch0 ++ store_at Bits64 31 0 (length row.params - 1)) nothing in
+    let call_sym =
+      load_got_at sizes (here_off + size_of head) (str_append "_" row.name)
+      ++ emit (branch_reg blr scratch0)
+      ++ cond row.last_is_variadic (add_imm 31 31 16 scratch0) nothing in
+    let check_err = test_success row.result in
+    let err_off = here_off + size_of head + size_of call_sym + size_of check_err + jump_if_size in
+    let handle_err =
+      load_got_at sizes err_off "___error"
+      ++ emit (branch_reg blr scratch0)
+      ++ emit (load_store RattleArm64.Syntax.a4 load_u (unsigned_off 0) 0 0)
+      ++ emit (add_sub_shift true true false lsl 0 0 31 0) in
+    head ++ call_sym ++ check_err ++ jump_if ne (size_of handle_err) ++ handle_err ++ pop_fp_lr_ret
+
+abbrev pub row_code : Sizes → DarwinRow → (offset : ℕ) → Code
+row_code sizes row off =
+    cond (same_str row.name "_exit" || same_str row.name "exit_group") (exit_syscall_code sizes off)
+      (cond (same_str row.name "report") (report_code sizes off) (
+        cond (same_str row.name "getdirentries64")
+          (mov64 0 (2 ^ 64 - 78) ++ emit (branch_reg ret 30)) (posix_syscall_code sizes off row)))
+
+unfoldable pub row_definition : Sizes → Places → DarwinRow → Option Definition
+row_definition sizes places row =
+    let name = routine_named row.name in
+    bind (places (routine_item name))
+      λ offset. as_def (Symbol.Runtime name) (row_code sizes row offset)
+
+unfoldable pub calls_among :
+    Sizes → Places → (wanted : ℕ → Bool) → List DarwinRow → Option (List Definition)
+calls_among _ _ _ [] = some []
+calls_among sizes places wanted (r ∷ rest) = bind (calls_among sizes places wanted rest) λ later.
+    elim (wanted (item_id [ codes r.name ])) [
+      | false ↦ some later
+      | true ↦ bind (row_definition sizes places r) λ d. some (d ∷ later)
+    ]
+
+unfoldable pub runtime_definitions :
+    Sizes → Places → (wanted : ℕ → Bool) (main_off stack_size : ℕ) → Option (List Definition)
+runtime_definitions sizes places wanted main_off stack_size = do
+  start_off ← places (routine_item Start)
+  map_off ← places (routine_item MapPages)
+  unmap_off ← places (routine_item UnmapPages)
+  wait_off ← places (routine_item Wait)
+  wake_off ← places (routine_item Wake)
+  bounds_off ← places (static_item 2001)
+  d_start ←
+      as_def (Symbol.Runtime Start) (start_code sizes start_off main_off bounds_off stack_size)
+  d_panic ← as_def (Symbol.Runtime Panic) (emit (trap udf 0))
+  d_overflow ← as_def (Symbol.Runtime Overflow) (emit (trap brk 1))
+  d_map ← as_def (Symbol.Runtime MapPages) (map_pages_code sizes map_off)
+  d_unmap ← as_def (Symbol.Runtime UnmapPages) (unmap_pages_code sizes unmap_off)
+  d_remap ← as_def (Symbol.Runtime RemapPages) remap_pages_code
+  d_spawn ← as_def (Symbol.Runtime Spawn) spawn_code
+  d_wait ← as_def (Symbol.Runtime Wait) (wait_code sizes wait_off)
+  d_wake ← as_def (Symbol.Runtime Wake) (wake_code sizes wake_off)
+  calls ← calls_among sizes places wanted darwin_rows
+  let bounds = named bounds_symbol (Kinds.Zeroed 48 8)
+  some (
+      bounds ∷ d_start ∷ d_panic ∷ d_overflow ∷ d_map ∷ d_unmap ∷ d_remap ∷ d_spawn ∷ d_wait
+      ∷ d_wake ∷ calls)

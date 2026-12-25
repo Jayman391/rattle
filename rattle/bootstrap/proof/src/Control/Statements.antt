@@ -25,7 +25,7 @@ from RattleLanguage.Syntax use
     AbortKind, Arms, Body, FunctionRef, Intrinsic, Local, Operand, Rvalue, Statement, Ty, abort,
     arm, assign, block, call, exit, intrinsic, label, local_types, loop, otherwise, return, skip,
     switch, unreachable, user_abort, with_storage, with_witness, ◌⨾◌
-from RattleLanguage.Value use Value, bool
+from RattleLanguage.Value use bool
 from RattleMachine.Thread use Computation
 from RattleMini.Code use Code, given, invalid, jump, jump_size, size_of, ◌++◌
 from RattleMini.Commands use command_code, jump_over
@@ -57,7 +57,7 @@ from RattleMiniProof.Control.Position use
 from RattleMiniProof.Control.Routines use IsRoutine, routine_runs
 from RattleMiniProof.Control.Running use run_go_to, run_owed, run_test
 from RattleMiniProof.Control.Storage use storage_begins
-from RattleMiniProof.Control.Tests use HasBits, bits_found, tests_keys
+from RattleMiniProof.Control.Tests use HasBits, bits_found, is_bool, tests_keys
 from RattleMiniProof.Host use runner_of
 from RattleMiniProof.Invariant use
     Activation, AgreeOutside, At, Heap, Ready, Scope, rights_in, the_frame
@@ -66,7 +66,7 @@ from RattleMiniProof.Machine.Placed use
     first_of, given_code, not_invalid, past, rest_of, size_of-join, size_of-nothing, was_given
 from RattleMiniProof.Machine.Words use same_value
 from RattleMiniProof.Machine.X64.Steps use step_jump
-from RattleMiniProof.Operands.Reading use read_word_is
+from RattleMiniProof.Operands.Reading use read_word_is, reads
 from RattleMiniProof.Simple use simple_is_done
 from RattleTrees.Node use op, ◌⊕◌
 from RattleTrees.Proofs.Tree use again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind
@@ -76,7 +76,7 @@ from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, some, some-injective
+from std.Option use Option, none, some
 from std.Path use ap, fun_ext, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
 
 mod _ {linked : Linked} (this : Activation linked) where
@@ -94,13 +94,13 @@ mod _ {linked : Linked} (this : Activation linked) where
           home top
         ≡ some code
       → IsRoutine name ⊎ IsAtomic name
-  which_intrinsic Intrinsic.map_pages _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.unmap_pages _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.remap_pages _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.spawn _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.wait _ _ _ _ _ = inl tt
-  which_intrinsic Intrinsic.wake _ _ _ _ _ = inl tt
-  which_intrinsic (Intrinsic.system_call _) _ _ _ _ _ = inl tt
+  which_intrinsic Intrinsic.map_pages _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.unmap_pages _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.remap_pages _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.spawn _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.wait _ _ _ _ _ = inl refl
+  which_intrinsic Intrinsic.wake _ _ _ _ _ = inl refl
+  which_intrinsic (Intrinsic.system_call _) _ _ _ _ _ = inl refl
   which_intrinsic (Intrinsic.atomic_load _ _) _ _ _ _ _ = inr tt
   which_intrinsic (Intrinsic.atomic_store _ _) _ _ _ _ _ = inr tt
   which_intrinsic (Intrinsic.swap _ _) _ _ _ _ _ = inr tt
@@ -358,10 +358,6 @@ mod _ {linked : Linked} (this : Activation linked)
             ready = ready;
           }))
 
-  is_bool : (it : Value) (b : Bool) → as_bool it ≡ some b → it ≡ bool b
-  is_bool (bool own) b same = ap bool (some-injective own b same)
-  is_bool _ _ never = absurd (cc only never)
-
   cond_correct : (condition : Operand) (on_true on_false : Body)
       → CorrectBody on_true
       → CorrectBody on_false
@@ -440,7 +436,7 @@ mod _ {linked : Linked} (this : Activation linked)
             } in
             correct here bits.0 bits.1 n from position code rest after continues locals h s
               well_formed.has_bytes ready
-              (bits_found (view_of now) source bits it n is_found is_read as_n))
+              (bits_found (reads (view_of now)) source bits it n is_found is_read as_n))
 
   arm_correct : (keys : List ℕ) (body : Body) (others : Arms)
       → CorrectBody body
@@ -495,7 +491,7 @@ mod _ {linked : Linked} (this : Activation linked)
   storage_correct pointer ty body correct here from position spans rest after continues locals h s
         ready =
       by_start
-        (begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
+        (begin_storage (command_code this.host.places) this.context this.plan pointer ty
           here.scope.top)
         refl spans
     where
@@ -505,8 +501,9 @@ mod _ {linked : Linked} (this : Activation linked)
             position
 
       by_start : (found : Option (Code × ℕ))
-          → begin_storage this.host.places this.context this.plan this.site.result_type pointer ty
-              here.scope.top
+          → begin_storage
+              (command_code this.host.places)
+              this.context this.plan pointer ty here.scope.top
             ≡ found
           → Spans this here
               (elim found [ some it ↦ it.0 ++ inner_code it.1 | none ↦ invalid ])

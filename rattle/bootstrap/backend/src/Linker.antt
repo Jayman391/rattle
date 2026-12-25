@@ -22,7 +22,7 @@ from RattleMini.Linker.Directory use
     Batch, Hints, batches_before, entries_of, in_pages, offset_of, places, same_symbol, start_of
 from RattleMini.Linker.Header use header_page
 from RattleMini.Linker.Quick use lay_code
-from RattleMini.Linker.Slots use is_from_runtime, item_named, lay, pointer_list
+from RattleMini.Linker.Slots use elf, is_from_runtime, item_named, lay, pointer_list
 from native.Bool use eqb, ltb
 from native.List use get_elem?, length, replicate
 from std.Bool use Bool, false, not, true, ◌&&◌
@@ -121,10 +121,10 @@ mod _ (hints : Hints) where
         only_if (is_whole (runtime tt))
           (header_page hints.sizes (offset_of hints (Symbol.Runtime Start)))
     bytes_for (pointers batch) =
-        bind (pointer_list hints runtime define (entries_of batch))
+        bind (pointer_list hints (elf hints) runtime define (entries_of batch))
           λ bytes. only_if (eqb (length bytes) batch.pointers) bytes
     bytes_for (items section batch) =
-        lay hints runtime define section batch.end batch.start (entries_of batch)
+        lay hints (elf hints) runtime define section batch.end batch.start (entries_of batch)
     bytes_for (padding size) = some (replicate (in_pages size - size) 0)
 
     unfoldable pub piece_for : Job → Option (List ℕ)

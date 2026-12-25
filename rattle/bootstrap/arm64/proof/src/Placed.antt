@@ -1,0 +1,467 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- AArch64 code placed in a `RattleFunction.Processor.Image`, reusing `RattleMiniProof.Machine.Placed`.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Width
+from Rattle.assembler.specs.Machine use byte_count
+from Rattle.object.specs.Code use little_endian
+from RattleArm64.Decode use encode
+from RattleArm64.Processor use code_bytes
+from RattleArm64.Step use fetch_word
+from RattleArm64.Syntax use
+    Instr, add_sub_ext, add_sub_imm, branch_cond, branch_imm, load_s64, load_store, load_u,
+    mov_wide, movk, movz, store_m, unsigned_off
+from RattleArm64.Words use Condition, uxtx
+from RattleDarwinProcess.MachO use Destination, MachOFile
+from RattleDarwinProcess.Process use
+    DarwinLaunch, image_of_process, init_process, is_valid_launch, loaded_byte
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use All
+from RattleMini.Code use
+    Code, bytes_before, bytes_of, given, invalid, is_valid, mention, nothing, parts_of, piece,
+    size_of, ◌++◌
+from RattleMini.Item use Item
+from RattleMini.Statements.Calls use or_invalid
+from RattleMiniArm64.Code use
+    add_imm, assemble, emit, invert_cond, jump, jump_back, jump_if, jump_if_size, jump_size,
+    load_at, load_below, mov64, mov64_fixed, scratch0, store_at, store_below, sub_imm, width_size
+from RattleMiniProof.Machine.Placed use
+    At, ends_low, first_of, given_code, has_size, moved_to, not_invalid, past, rest_of,
+    size_of-join, size_of-nothing, split, was_given
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, get_or-drop, get_or-take, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], head-eq_of_cons-eq, map, tail-eq_of_cons-eq, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record AtArm64 (image : Image) (code : Code) (from : ℕ) : Type 0 where
+  pub placed : At (code_bytes image) code from
+  pub aligned : from % 4 ≡ 0
+
+-- The function model supplies entries and data addresses separately. For code
+-- placement only the bytes in the executable segment have to agree.
+pub loaded_code : (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
+    → is_valid_launch dest file launch ≡ true
+    → (image : Image) → code_bytes image ≡ code_bytes (image_of_process (init_process file launch))
+    → (code : Code) (offset : ℕ) → is_valid code ≡ true
+    → offset % 4 ≡ 0
+    → offset + size_of code ≤ file.text.filesize
+    → ((i : ℕ) → i < size_of code → get_or file.bytes (offset + i) 0 ≡ get_or (bytes_of code) i 0)
+    → AtArm64 image code (launch.slide + file.text.vmaddr + offset)
+loaded_code dest file launch valid image same code offset ok aligned fits matches =
+    let start = launch.slide + file.text.vmaddr in
+    let size = has_size code ok in
+    record {
+      aligned = grind_qf only (valid, aligned);
+      placed = record {
+        is_valid = ok;
+        has_text = record {
+          in_user_space = grind_qf only (valid, size, fits);
+          byte = λ i inside.
+              let low : i < size_of code = omega only (inside, size) in
+              let (value, perms, text, _) =
+                loaded_byte dest file launch valid (offset + i) (omega only (low, fits)) in
+              let pos : start + offset + i ≡ start + (offset + i) = omega in
+              ap (λ (read : ℕ → Option ℕ). read (start + offset + i)) same
+              ∙ grind_qf only (pos, text, perms, value, matches i low);
+        };
+      };
+    }
+
+-- Check every body, even those that a particular execution never calls.
+pub loaded_functions : (dest : Destination) (file : MachOFile) (launch : DarwinLaunch)
+    → is_valid_launch dest file launch ≡ true
+    → (bodies : List (ℕ × Code))
+    → all
+        (λ fn. is_valid fn.1 && eqb (fn.0 % 4) 0 && leb (fn.0 + size_of fn.1) file.text.filesize)
+        bodies
+      ≡ true
+    → map (λ fn. take (size_of fn.1) (drop fn.0 file.bytes)) bodies
+      ≡ map (λ fn. bytes_of fn.1) bodies
+    → All
+        (λ fn.
+          AtArm64
+            (image_of_process (init_process file launch))
+            fn.1
+            (launch.slide + file.text.vmaddr + fn.0))
+        bodies
+loaded_functions _ _ _ _ [] _ _ = tt
+loaded_functions dest file launch valid ((offset, code) ∷ rest) ok matches =
+    (loaded_code dest file launch valid (image_of_process (init_process file launch)) refl code
+        offset (grind_qf only ok) (grind_qf only ok) (grind_qf only ok)
+        λ i low.
+          sym (get_or-drop offset file.bytes i 0)
+          ∙ sym (get_or-take (size_of code) (drop offset file.bytes) i 0 low)
+          ∙ ap (λ bytes. get_or bytes i 0) (head-eq_of_cons-eq matches),
+      loaded_functions dest file launch valid rest (grind_qf only ok) (tail-eq_of_cons-eq matches))
+
+-- ---- Size alignment (`size_of code % 4 ≡ 0`)
+
+pub size_of_mention : (item : Item) → size_of (mention item) ≡ 0
+size_of_mention _ = refl
+
+pub size_of_emit_mod4 : (instr : Instr) → size_of (emit instr) % 4 ≡ 0
+unfolding emit
+size_of_emit_mod4 instr =
+    elim (encode instr) as (λ o. size_of (elim o [ some w ↦ piece 4 w | none ↦ invalid ]) % 4 ≡ 0) [
+      | some _ ↦ refl
+      | none ↦ refl
+    ]
+
+pub size_of_emit_some : (instr : Instr) (w : ℕ) → encode instr ≡ some w → size_of (emit instr) ≡ 4
+unfolding emit
+size_of_emit_some _ _ eq = rw eq refl
+
+pub size_of_emit_valid : (instr : Instr) → is_valid (emit instr) ≡ true → size_of (emit instr) ≡ 4
+unfolding emit is_valid
+size_of_emit_valid instr ok = go (encode instr) refl
+  where
+    go : (enc : Option ℕ) → encode instr ≡ enc → size_of (emit instr) ≡ 4
+    go none eq = absurd (cc only (rw eq at ok))
+    go (some w) eq = size_of_emit_some instr w eq
+
+pub size_of_join_mod4 :
+    (a b : Code) → size_of a % 4 ≡ 0 → size_of b % 4 ≡ 0 → size_of (a ++ b) % 4 ≡ 0
+size_of_join_mod4 a b ha hb = omega only (size_of-join a b, ha, hb)
+
+pub size_of_assemble_mod4 : (xs : List Instr) → size_of (assemble xs) % 4 ≡ 0
+size_of_assemble_mod4 [] = omega only size_of-nothing
+size_of_assemble_mod4 (x ∷ xs) =
+    size_of_join_mod4 (emit x) (assemble xs) (size_of_emit_mod4 x) (size_of_assemble_mod4 xs)
+
+pub size_of_mov64_fixed :
+    (rd val : ℕ) → is_valid (mov64_fixed rd val) ≡ true → size_of (mov64_fixed rd val) ≡ 16
+unfolding mov64_fixed is_valid emit ◌++◌ parts_of
+size_of_mov64_fixed rd val ok =
+    let v = val % 2 ^ 64 in
+    omega only (size_of_emit_valid (mov_wide true movz 0 (v % 65536) rd) (grind_qf only ok),
+      size_of_emit_valid (mov_wide true movk 1 (v / 65536 % 65536) rd) (grind_qf only ok),
+      size_of_emit_valid (mov_wide true movk 2 (v / 2 ^ 32 % 65536) rd) (grind_qf only ok),
+      size_of_emit_valid (mov_wide true movk 3 (v / 2 ^ 48 % 65536) rd) (grind_qf only ok))
+
+pub size_of_mov64_mod4 : (rd val : ℕ) → size_of (mov64 rd val) % 4 ≡ 0
+unfolding mov64
+size_of_mov64_mod4 rd val =
+    let cond_mod4 : (b : Bool) (c : Code) → size_of c % 4 ≡ 0 → size_of (cond b nothing c) % 4 ≡ 0 =
+      λ b c hc. elim b as (λ x. size_of (cond x nothing c) % 4 ≡ 0) [
+        | true ↦ omega only size_of-nothing
+        | false ↦ hc
+      ] in
+    let v = val % 2 ^ 64 in
+    omega only (size_of-join _ _, size_of-join _ _, size_of-join _ _,
+      size_of_emit_mod4 (mov_wide true movz 0 (v % 65536) rd),
+      cond_mod4 _ (emit (mov_wide true movk 1 (v / 65536 % 65536) rd))
+        (size_of_emit_mod4 (mov_wide true movk 1 (v / 65536 % 65536) rd)),
+      cond_mod4 _ (emit (mov_wide true movk 2 (v / 2 ^ 32 % 65536) rd))
+        (size_of_emit_mod4 (mov_wide true movk 2 (v / 2 ^ 32 % 65536) rd)),
+      cond_mod4 _ (emit (mov_wide true movk 3 (v / 2 ^ 48 % 65536) rd))
+        (size_of_emit_mod4 (mov_wide true movk 3 (v / 2 ^ 48 % 65536) rd)))
+
+pub size_of_add_imm_mod4 : (rd rn offset tmp : ℕ) → size_of (add_imm rd rn offset tmp) % 4 ≡ 0
+unfolding add_imm
+size_of_add_imm_mod4 rd rn offset tmp =
+    let c1 : (b : Bool)
+        → size_of (elim b [ true ↦ nothing | false ↦ emit (add_sub_imm 1 0 0 0 offset rn rd) ]) % 4
+          ≡ 0 =
+      λ b.
+        elim b
+          as (λ x.
+            size_of (elim x [ true ↦ nothing | false ↦ emit (add_sub_imm 1 0 0 0 offset rn rd) ])
+              % 4
+            ≡ 0) [ true ↦ omega only size_of-nothing | false ↦ size_of_emit_mod4 _ ] in
+    let c2 : (b : Bool)
+        → size_of (elim b [
+          | true ↦ emit (add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+          | false ↦ mov64 tmp offset ++ emit (add_sub_ext true false false tmp uxtx 0 rn rd)
+        ])
+            % 4
+          ≡ 0 =
+      λ b.
+        elim b
+          as (λ x.
+            size_of (elim x [
+              | true ↦ emit (add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+              | false ↦ mov64 tmp offset ++ emit (add_sub_ext true false false tmp uxtx 0 rn rd)
+            ])
+              % 4
+            ≡ 0) [
+              | true ↦ size_of_emit_mod4 _
+              | false ↦ size_of_join_mod4 _ _ (size_of_mov64_mod4 tmp offset) (size_of_emit_mod4 _)
+            ] in
+    elim (ltb offset 4096)
+      as (λ b.
+        size_of (elim b [
+          | true ↦ elim (eqb offset 0 && eqb rd rn) [
+            | true ↦ nothing
+            | false ↦ emit (add_sub_imm 1 0 0 0 offset rn rd)
+          ]
+          | false ↦ elim (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) [
+            | true ↦ emit (add_sub_imm 1 0 0 1 (offset / 4096) rn rd)
+            | false ↦ mov64 tmp offset ++ emit (add_sub_ext true false false tmp uxtx 0 rn rd)
+          ]
+        ])
+          % 4
+        ≡ 0) [ true ↦ c1 _ | false ↦ c2 _ ]
+
+pub size_of_sub_imm_mod4 : (rd rn offset tmp : ℕ) → size_of (sub_imm rd rn offset tmp) % 4 ≡ 0
+unfolding sub_imm
+size_of_sub_imm_mod4 rd rn offset tmp =
+    let c1 : (b : Bool)
+        → size_of (elim b [ true ↦ nothing | false ↦ emit (add_sub_imm 1 1 0 0 offset rn rd) ]) % 4
+          ≡ 0 =
+      λ b.
+        elim b
+          as (λ x.
+            size_of (elim x [ true ↦ nothing | false ↦ emit (add_sub_imm 1 1 0 0 offset rn rd) ])
+              % 4
+            ≡ 0) [ true ↦ omega only size_of-nothing | false ↦ size_of_emit_mod4 _ ] in
+    let c2 : (b : Bool)
+        → size_of (elim b [
+          | true ↦ emit (add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+          | false ↦ mov64 tmp offset ++ emit (add_sub_ext true true false tmp uxtx 0 rn rd)
+        ])
+            % 4
+          ≡ 0 =
+      λ b.
+        elim b
+          as (λ x.
+            size_of (elim x [
+              | true ↦ emit (add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+              | false ↦ mov64 tmp offset ++ emit (add_sub_ext true true false tmp uxtx 0 rn rd)
+            ])
+              % 4
+            ≡ 0) [
+              | true ↦ size_of_emit_mod4 _
+              | false ↦ size_of_join_mod4 _ _ (size_of_mov64_mod4 tmp offset) (size_of_emit_mod4 _)
+            ] in
+    elim (ltb offset 4096)
+      as (λ b.
+        size_of (elim b [
+          | true ↦ elim (eqb offset 0 && eqb rd rn) [
+            | true ↦ nothing
+            | false ↦ emit (add_sub_imm 1 1 0 0 offset rn rd)
+          ]
+          | false ↦ elim (ltb offset (4096 * 4096) && eqb (offset % 4096) 0) [
+            | true ↦ emit (add_sub_imm 1 1 0 1 (offset / 4096) rn rd)
+            | false ↦ mov64 tmp offset ++ emit (add_sub_ext true true false tmp uxtx 0 rn rd)
+          ]
+        ])
+          % 4
+        ≡ 0) [ true ↦ c1 _ | false ↦ c2 _ ]
+
+pub size_of_load_below_mod4 :
+    (w : Width) (base depth rd : ℕ) → size_of (load_below w base depth rd) % 4 ≡ 0
+unfolding load_below
+size_of_load_below_mod4 _ base depth _ =
+    size_of_join_mod4 _ _ (size_of_sub_imm_mod4 _ base depth _) (size_of_emit_mod4 _)
+
+pub size_of_store_below_mod4 :
+    (w : Width) (base depth rs : ℕ) → size_of (store_below w base depth rs) % 4 ≡ 0
+unfolding store_below
+size_of_store_below_mod4 _ base depth _ =
+    size_of_join_mod4 _ _ (size_of_sub_imm_mod4 _ base depth _) (size_of_emit_mod4 _)
+
+pub size_of_load_at_mod4 : (w : Width) (signed : Bool) (base offset rd : ℕ)
+    → size_of (load_at w signed base offset rd) % 4 ≡ 0
+unfolding load_at
+size_of_load_at_mod4 w signed base offset rd =
+    let sz = width_size w in
+    let bytes = byte_count w in
+    let kind = cond signed load_s64 load_u in
+    elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096)
+      as (λ b.
+        size_of (elim b [
+          | true ↦ emit (load_store sz kind (unsigned_off (offset / bytes)) base rd)
+          | false ↦
+              add_imm scratch0 base offset scratch0
+              ++ emit (load_store sz kind (unsigned_off 0) scratch0 rd)
+        ])
+          % 4
+        ≡ 0) [
+          | true ↦ size_of_emit_mod4 _
+          | false ↦
+              size_of_join_mod4 _ _ (size_of_add_imm_mod4 _ base offset _) (size_of_emit_mod4 _)
+        ]
+
+pub size_of_store_at_mod4 :
+    (w : Width) (base offset rs : ℕ) → size_of (store_at w base offset rs) % 4 ≡ 0
+unfolding store_at
+size_of_store_at_mod4 w base offset rs =
+    let sz = width_size w in
+    let bytes = byte_count w in
+    elim (eqb (offset % bytes) 0 && ltb (offset / bytes) 4096)
+      as (λ b.
+        size_of (elim b [
+          | true ↦ emit (load_store sz store_m (unsigned_off (offset / bytes)) base rs)
+          | false ↦
+              add_imm scratch0 base offset scratch0
+              ++ emit (load_store sz store_m (unsigned_off 0) scratch0 rs)
+        ])
+          % 4
+        ≡ 0) [
+          | true ↦ size_of_emit_mod4 _
+          | false ↦
+              size_of_join_mod4 _ _ (size_of_add_imm_mod4 _ base offset _) (size_of_emit_mod4 _)
+        ]
+
+-- ---- Combinators delegating to `RattleMiniProof.Machine.Placed`
+
+pub moved_arm64 : {image : Image} {code : Code} {from other : ℕ}
+    → from ≡ other
+    → AtArm64 image code from
+    → AtArm64 image code other
+moved_arm64 {image} {code} {from} eq at = record {
+  placed = moved_to {text = code_bytes image} {from = from} {code = code} eq at.placed;
+  aligned = subst (λ a. a % 4 ≡ 0) eq at.aligned;
+}
+
+mod _ {image : Image} {from : ℕ} where
+  pub split_arm64 : (a b : Code)
+      → size_of a % 4 ≡ 0
+      → AtArm64 image (a ++ b) from
+      → AtArm64 image a from × AtArm64 image b (past a from)
+  split_arm64 a b a_mod4 at =
+      let (first, second) = split a b at.placed in
+      (record { placed = first; aligned = at.aligned },
+        record { placed = second; aligned = omega only (at.aligned, a_mod4) })
+
+  pub first_arm64 : {a b : Code} → AtArm64 image (a ++ b) from → AtArm64 image a from
+  first_arm64 at = record { placed = first_of at.placed; aligned = at.aligned }
+
+  pub rest_arm64 :
+      {a b : Code} → size_of a % 4 ≡ 0 → AtArm64 image (a ++ b) from → AtArm64 image b (past a from)
+  rest_arm64 a_mod4 at = record {
+    placed = rest_of at.placed;
+    aligned = omega only (at.aligned, a_mod4);
+  }
+
+  pub not_invalid_arm64 : ¬ AtArm64 image invalid from
+  not_invalid_arm64 at = not_invalid at.placed
+
+  pub valid_code : (found : Option Code)
+      → AtArm64 image (or_invalid found) from
+      → (code : Code) × (found ≡ some code) × AtArm64 image code from
+  valid_code none never = absurd (not_invalid_arm64 never)
+  valid_code (some code) at = (code, refl, at)
+
+  pub was_given_arm64 : (test : Bool) (code : Code)
+      → AtArm64 image (given test code) from
+      → (test ≡ true) × (given test code ≡ code)
+  was_given_arm64 test code at = was_given test code at.placed
+
+  pub given_arm64 :
+      (test : Bool) (code : Code) → AtArm64 image (given test code) from → AtArm64 image code from
+  given_arm64 test code at = record {
+    placed = given_code test code at.placed;
+    aligned = at.aligned;
+  }
+
+  pub ends_low_arm64 : {code : Code} → AtArm64 image code from → past code from < 2 ^ 47
+  ends_low_arm64 at = ends_low at.placed
+
+  code_byte_is : (addr b : ℕ)
+      → code_bytes image addr ≡ some b
+      → (in_range image.code addr ≡ true) × (image.bytes addr ≡ some b)
+  code_byte_is addr b eq =
+      elim (in_range image.code addr)
+          as (λ r.
+            cond r (image.bytes addr) none ≡ some b → (r ≡ true) × (image.bytes addr ≡ some b)) [
+              | true ↦ λ h. (refl, h)
+              | false ↦ λ never. absurd (cc only never)
+            ]
+        eq
+
+  pub emit_at : (instr : Instr)
+      → AtArm64 image (emit instr) from
+      → (w : ℕ) × (encode instr ≡ some w) × (fetch_word image from ≡ some (w % 2 ^ 32))
+  unfolding emit bytes_before little_endian
+  emit_at instr at = go (encode instr) refl
+    where
+      go : (enc : Option ℕ)
+          → encode instr ≡ enc
+          → (w : ℕ) × (encode instr ≡ some w) × (fetch_word image from ≡ some (w % 2 ^ 32))
+      go none eq = absurd (not_invalid_arm64 (
+            subst (λ o. AtArm64 image (elim o [ some w ↦ piece 4 w | none ↦ invalid ]) from) eq at))
+      go (some w) eq =
+          let p4 : AtArm64 image (piece 4 w) from =
+            subst (λ o. AtArm64 image (elim o [ some v ↦ piece 4 v | none ↦ invalid ]) from) eq
+              at in
+          let ht = p4.placed.has_text in
+          let b0 = code_byte_is (from + 0) (w % 256) (ht.byte 0 omega) in
+          let b1 = code_byte_is (from + 1) (w / 256 % 256) (ht.byte 1 omega) in
+          let b2 = code_byte_is (from + 2) (w / 256 / 256 % 256) (ht.byte 2 omega) in
+          let b3 = code_byte_is (from + 3) (w / 256 / 256 / 256 % 256) (ht.byte 3 omega) in
+          let a0 : image.bytes from ≡ some (w % 256) =
+            subst (λ x. image.bytes x ≡ some (w % 256)) omega b0.1 in
+          let r0 : in_range image.code from ≡ true =
+            subst (λ x. in_range image.code x ≡ true) omega b0.0 in
+          let pack : (w % 256)
+                + 256
+                  * ((w / 256 % 256)
+                      + 256 * ((w / 256 / 256 % 256) + 256 * (w / 256 / 256 / 256 % 256)))
+              ≡ w % 2 ^ 32 =
+            omega in
+          let fetched : fetch_word image from ≡ some (w % 2 ^ 32) =
+            grind_qf only (at.aligned, r0, a0, b1.0, b1.1, b2.0, b2.1, b3.0, b3.1, pack) in
+          (w, eq, fetched)
+
+pub jump_at : {image : Image} {from : ℕ} (distance : ℕ)
+    → AtArm64 image (jump distance) from
+    → (distance % 4 ≡ 0)
+      × (distance + 4 < 2 ^ 27)
+      × (size_of (jump distance) ≡ jump_size)
+      × AtArm64 image (emit (branch_imm false ((distance + 4) / 4))) from
+unfolding jump
+jump_at distance at =
+    let (ok, eq) = was_given_arm64 _ _ at in
+    let own = given_arm64 _ _ at in
+    (grind_qf only ok, grind_qf only ok, ap size_of eq ∙ size_of_emit_valid _ own.placed.is_valid,
+      own)
+
+mod _ {image : Image} {from : ℕ} where
+  pub jump_if_at : (c : Condition) (distance : ℕ)
+      → AtArm64 image (jump_if c distance) from
+      → (distance % 4 ≡ 0)
+        × (distance + 4 < 2 ^ 27)
+        × (size_of (jump_if c distance) ≡ jump_if_size)
+        × AtArm64 image (emit (branch_cond 2 (invert_cond c))) from
+        × AtArm64 image (jump distance) (from + 4)
+  unfolding jump_if
+  jump_if_at c distance at =
+      let (ok, eq) = was_given_arm64 _ _ at in
+      let own = given_arm64 _ _ at in
+      let (br_at, j_at) = split_arm64 _ _ (size_of_emit_mod4 _) own in
+      let br_sz = size_of_emit_valid _ br_at.placed.is_valid in
+      let j_moved = moved_arm64 {other = from + 4} (ap (from +◌) br_sz) j_at in
+      (grind_qf only ok, grind_qf only ok,
+        ap size_of eq ∙ size_of-join _ _ ∙ omega only (br_sz, (jump_at distance j_moved).2), br_at,
+        j_moved)
+
+  -- A placed backward jump constrains the size of the code before it.
+  pub loop_back : (body : Code)
+      → AtArm64 image (body ++ jump_back (size_of body + jump_size)) from
+      → AtArm64 image (jump_back (size_of body + jump_size)) (past body from)
+  unfolding jump_back
+  loop_back body at =
+      let back = rest_of at.placed in
+      let ok = (was_given _ _ back).0 in
+      record { placed = back; aligned = grind_qf only (at.aligned, ok) }
+
+  pub jump_back_at : (distance : ℕ)
+      → AtArm64 image (jump_back distance) from
+      → (4 ≤ distance)
+        × (distance % 4 ≡ 0)
+        × (distance < 2 ^ 27)
+        × (size_of (jump_back distance) ≡ jump_size)
+        × AtArm64 image (emit (branch_imm false ((2 ^ 64 - (distance - 4) / 4) % 2 ^ 64))) from
+  unfolding jump_back
+  jump_back_at distance at =
+      let (ok, eq) = was_given_arm64 _ _ at in
+      let own = given_arm64 _ _ at in
+      (grind_qf only ok, grind_qf only ok, grind_qf only ok,
+        ap size_of eq ∙ size_of_emit_valid _ own.placed.is_valid, own)

@@ -19,16 +19,35 @@ bazel_dep(name = "rules_shell", version = "0.8.0")
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
 rust.toolchain(
     edition = "2024",
-    # Bazel may pick gold, which the toolchain warns against.
-    extra_exec_rustc_flags = ["-Clink-arg=-fuse-ld=bfd"],
+    # On Linux, Bazel may pick gold, which the toolchain warns against.
+    extra_exec_rustc_flags_triples = {
+        "aarch64-apple-darwin": [],
+        "aarch64-unknown-linux-gnu": ["-Clink-arg=-fuse-ld=bfd"],
+        "x86_64-unknown-linux-gnu": ["-Clink-arg=-fuse-ld=bfd"],
+    },
     # antt overflows its stack if it isn't optimized, and its cache tells builds apart by their ids.
-    extra_rustc_flags = [
-        "-Copt-level=3",
-        "-Clink-arg=-fuse-ld=bfd",
-        "-Clink-arg=-Wl,--build-id=sha1",
-    ],
+    # Apple's linker always writes an id.
+    extra_rustc_flags_triples = {
+        "aarch64-apple-darwin": ["-Copt-level=3"],
+        "aarch64-unknown-linux-gnu": [
+            "-Copt-level=3",
+            "-Clink-arg=-fuse-ld=bfd",
+            "-Clink-arg=-Wl,--build-id=sha1",
+        ],
+        "x86_64-unknown-linux-gnu": [
+            "-Copt-level=3",
+            "-Clink-arg=-fuse-ld=bfd",
+            "-Clink-arg=-Wl,--build-id=sha1",
+        ],
+    },
     rustfmt_version = "nightly/2026-08-15",
     sha256s = {
+        "2026-08-15/cargo-nightly-aarch64-apple-darwin.tar.gz": "4af2f70bf15286e12fa73b0804352afe8fe0ae18b0a0cb1ff29e3b85cee0a386",
+        "2026-08-15/clippy-nightly-aarch64-apple-darwin.tar.gz": "2275dc1e77968f9d11bc6526dd4838c238c11cfc4bc7a739cd36fab7723f3838",
+        "2026-08-15/llvm-tools-nightly-aarch64-apple-darwin.tar.gz": "c229505f3c2b8c4fb5dcf5a9f62ccc4ada421b2b4eb839fd85524bb9f886435a",
+        "2026-08-15/rust-std-nightly-aarch64-apple-darwin.tar.gz": "e38c95a97249b2b6f50cc8cfdcc23230fd503e23c6100a2e57fde4b129bff478",
+        "2026-08-15/rustc-nightly-aarch64-apple-darwin.tar.gz": "acec4881f9b5b01b0ec400ccdd93a4c24152ec36be48f87a4ce3914937aa0d0f",
+        "2026-08-15/rustfmt-nightly-aarch64-apple-darwin.tar.gz": "03aa0c27319789b13bb7f6594c91de27ad2b6a7dfbb8e7a2fcd02f285f70f484",
         "2026-08-15/cargo-nightly-aarch64-unknown-linux-gnu.tar.gz": "645290692749fd9b09ea5c6be3075a30cca5bf3d215d5a970b7296437b1fd429",
         "2026-08-15/cargo-nightly-x86_64-unknown-linux-gnu.tar.gz": "a00f701da31271c4fd1e1f1beb4a5b1fce24d734a7533cefacb347772ccfcf40",
         "2026-08-15/clippy-nightly-aarch64-unknown-linux-gnu.tar.gz": "ce51f8595dd5c1d402d186584c2900931103d6e62368f0f8dfa9e2a0df6c815e",

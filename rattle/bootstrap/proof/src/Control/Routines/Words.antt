@@ -10,6 +10,7 @@ from Rattle.assembler.specs.Loaded use Linked
 from Rattle.assembler.specs.Machine use Core, register_number, set_register
 from Rattle.assembler.specs.Running use From, Goal
 from Rattle.x64_refinement.specs.Convention use word_register
+from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use Locals, read
 use RattleFunction.Frames as Stack
 from RattleLanguage.Options use traverse
@@ -18,6 +19,7 @@ from RattleLanguage.Syntax use Operand
 from RattleLanguage.Value use Value
 from RattleMachine.Thread use Thread
 from RattleMemory.Memory use Memory
+from RattleMini.Frames use Plan
 from RattleMini.Statements.Calls use Passed, as_word, pass, pass_all, put
 from RattleMiniProof.Activation.Trees use world_on
 from RattleMiniProof.Control.Claims use IsAt
@@ -30,7 +32,7 @@ from RattleMiniProof.Machine.Processor use KeepsSaved
 from native.Bool use eqb, ltb
 from native.List use length, take
 from std.Bool use cond, false, true
-from std.List use List, [], ◌++◌ as append, ◌∷◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, some, some-injective
 from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
 
@@ -75,6 +77,29 @@ pub record SetFrom (index : ℕ) (s t : Core) : Type 0 where
   pub bytes : t.bytes ≡ s.bytes
   pub earlier : (j : ℕ) → j < index → t.register (word_register j) ≡ s.register (word_register j)
 
+-- The two traversals see the same operand at each position.
+mod _ (context : Context) (plan : Plan) (locals : Locals)
+    (Supplies : List Passed → List Value → Type 0) (empty : Supplies [] [])
+    (cons : (a : Operand) (it : Passed) (v : Value) (other : List Passed) (vs : List Value)
+      → as_word context plan a ≡ some it
+      → read context locals a ≡ some v
+      → Supplies other vs
+      → Supplies (it ∷ other) (v ∷ vs)) where
+  pub words_from : (operands : List Operand) (passed : List Passed) (values : List Value)
+      → traverse (as_word context plan) operands ≡ some passed
+      → traverse (read context locals) operands ≡ some values
+      → Supplies passed values
+  words_from [] passed values found are_read =
+      rw (← some-injective [] passed found, ← some-injective [] values are_read) empty
+  words_from (first ∷ rest) passed values found are_read =
+      let (it, is_it, more) = bind_found (as_word context plan first) _ found in
+      let (others, are_others, same) = bind_found (traverse (as_word context plan) rest) _ more in
+      let (v, is_read, later) = bind_found (read context locals first) _ are_read in
+      let (last, are_last, equal) = bind_found (traverse (read context locals) rest) _ later in
+      rw (← some-injective (it ∷ others) passed same, ← some-injective (v ∷ last) values equal)
+        (cons first it v others last is_it is_read
+          (words_from rest others last are_others are_last))
+
 mod _ {linked : Linked} (this : Activation linked) (memory : Memory) where
   abbrev pub AreWords : (bytes : ℕ → ℕ) → List Passed → List Value → Type 0
   AreWords _ [] [] = Unit
@@ -97,27 +122,11 @@ mod _ {linked : Linked} (this : Activation linked) (memory : Memory) where
       → IsFrame this scope locals memory bytes
       → ((address : ℕ) → bytes address < 256)
       → AreWords bytes passed values
-  words_found [] passed values found are_read _ _ =
-      rw (← some-injective [] passed found, ← some-injective [] values are_read) tt
-  words_found {locals} (first ∷ rest) passed values found are_read frame are_bytes =
-      let (it, is_it, more) = bind_found (as_word this.context this.plan first) _ found in
-      let (others, are_others, same) =
-        bind_found (traverse (as_word this.context this.plan) rest) _ more in
-      let (value, is_read, later) = bind_found (read this.context locals first) _ are_read in
-      let (last, are_last, equal) = bind_found (traverse (read this.context locals) rest) _ later in
-      rw (← some-injective (it ∷ others) passed same, ← some-injective (value ∷ last) values equal)
-        (word_found this first it value is_it is_read frame are_bytes,
-          words_found rest others last are_others are_last frame are_bytes)
-
-  pub with_more : {bytes : ℕ → ℕ} (passed more : List Passed) (values extra : List Value)
-      → AreWords bytes passed values
-      → AreWords bytes more extra
-      → AreWords bytes (append passed more) (append values extra)
-  with_more [] _ [] _ _ later = later
-  with_more (_ ∷ others) more (_ ∷ rest) extra first later =
-      (first.0, with_more others more rest extra first.1 later)
-  with_more [] _ (_ ∷ _) _ never _ = absurd never
-  with_more (_ ∷ _) _ [] _ never _ = absurd never
+  words_found {locals} {bytes} operands passed values found are_read frame are_bytes =
+      words_from this.context this.plan locals (AreWords bytes) tt
+        (λ a it v _ _ is_it is_read rest.
+          (word_found this a it v is_it is_read frame are_bytes, rest))
+        operands passed values found are_read
 
 mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
     {scope : Scope this} {h : Heap} {frames : List Stack.Frame} {thread : Thread} {bytes : ℕ → ℕ}

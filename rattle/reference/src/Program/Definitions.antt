@@ -10,7 +10,6 @@ from Rattle.body.specs.Lowering use lower_function
 use Rattle.body.specs.Syntax as Code
 from Rattle.syntax.specs.Literals use Value, literal_value
 use RattleLanguage.Syntax as Mir
-from RattleLanguage.Target use x86_64
 from RattleLanguage.Value use from_bits, width
 from RattleReference.Checks.Constants use check_constant
 from RattleReference.Checks.Impls use check_item
@@ -31,14 +30,14 @@ from RattleReference.Names.Items use
 from RattleReference.Names.Queries use has_written_body, member, trait_of
 from RattleReference.Prelude use
     Bool, List, Option, Result, String, Text, [], any, count_from, false, filter, filter_map, find,
-    flat_map, internal_error, is_empty, length, map, max, none, pure, skip, some, spells,
+    flat_map, internal_error, is_empty, length, map, max, none, numbered, pure, skip, some, spells,
     starting_from, take, true, try_flat_map, try_map, unwrap, unwrap_or, when, ℕ, if◌then◌else◌,
-    ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌
+    ◌%◌, ◌&&◌, ◌++◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌||◌, ◌∷◌
 from RattleReference.Traits use Closure, ParamEnv, param_env
 from RattleReference.Types use Bound, Ty, fuel, has_head, leaf, of_closure, of_scalar, parts
 from RattleReference.Typing.Bodies use type_body
 from RattleReference.Typing.Tree use TypedFunction
-from RattleTypeCheck.Scalars use on_target
+from RattleTypeCheck.Scalars use resolved
 
 abbrev largest_alignment : (attributes : List (Text × Text)) → ℕ
 largest_alignment [] = 1
@@ -49,7 +48,7 @@ largest_alignment ((name, token) ∷ rest) =
     ] in
     max written (largest_alignment rest)
 
-mod _ (env : ParamEnv) (owner : Item) where
+mod _ (env : ParamEnv) (owner : Item) (prefer_registers : Bool) where
   abbrev items : Items
   items = env.items
 
@@ -67,12 +66,33 @@ mod _ (env : ParamEnv) (owner : Item) where
     | false ↦ is_well_formed core f false
   ]
 
-  abbrev lower : Code.Function → Result Mir.Function
-  lower f = lowered (passes f) (lower_function core f)
+  -- Try moving all variables to registers first; otherwise promote one at a time
+  -- so addressable buffers stay on the stack while scalar locals stay in registers.
+  abbrev promote_each : Code.Function → List ℕ → Code.Function
+  promote_each f [] = f
+  promote_each f (index ∷ rest) =
+      let vars =
+        map (λ (i, v). if i == index then record v { home = Code.in_local } else v)
+          (numbered f.variables) in
+      let candidate = record f { variables = vars } in
+      promote_each (if passes candidate then candidate else f) rest
+
+  abbrev lower : Bool → Code.Function → Result Mir.Function
+  lower registers f = do
+    let all_local = record f {
+      variables = map (λ (v : Code.Declaration). record v { home = Code.in_local }) f.variables;
+    }
+    let chosen =
+        if registers
+        then if passes all_local
+          then all_local
+          else promote_each f (count_from 0 (length f.variables))
+        else f
+    lowered (passes chosen) (lower_function core chosen)
 
   abbrev lower_closure : List Closure → Ty × Code.Function → Result (List Definition)
   lower_closure known (τ, f) = do
-    code ← lower f
+    code ← lower false f
     own ←
         unwrap "not a closure" (find (λ (other : Closure). has_head (of_closure other.id) τ) known)
     pure (
@@ -83,7 +103,8 @@ mod _ (env : ParamEnv) (owner : Item) where
 
   -- An `async fn` only builds a frame, whose type has the function's id.
   abbrev lower_own : Elaborated → Result (List Definition)
-  lower_own (plain f) = do pure [ of_code (← defined_by items owner).id (← lower f) ]
+  lower_own (plain f) = do
+    pure [ of_code (← defined_by items owner).id (← lower prefer_registers f) ]
   lower_own (asynchronous body) = do
     machine ← lowered (is_well_formed_coroutine core body) (lower_coroutine core body)
     let implement = λ (trait : String). impl_by owner.id (lang items trait) machine.poll.generics
@@ -144,7 +165,7 @@ mod _ (env : ParamEnv) (owner : Item) where
       let is_asked = λ (name : String).
         any (λ (it : Text × Text). spells "repr" it.0 && spells name it.1) owner.attributes in
       let tag : Mir.Ty = elim (find (λ it. is_asked it.0) primitive_types) [
-        | some (_, leaf (of_scalar it)) ↦ on_target x86_64 it
+        | some (_, leaf (of_scalar it)) ↦ resolved true it
         | _ ↦ Mir.unit
       ] in
       let is_never_zero = any (λ (it : Text × Text). spells "never_zero" it.0) owner.attributes in
@@ -202,21 +223,23 @@ mod _ (env : ParamEnv) (owner : Item) where
     | _ ↦ pure []
   ]
 
-abbrev with_body :
-    (looks_for_rivals is_known_valid : Bool) → Items → Item → Result (List Definition)
-with_body looks_for_rivals is_known_valid outer owner = do
+abbrev with_body : (looks_for_rivals is_known_valid prefer_registers : Bool)
+    → Items
+    → Item
+    → Result (List Definition)
+with_body looks_for_rivals is_known_valid prefer_registers outer owner = do
   (items, inner) ← add_body outer owner
   try_flat_map (owner ∷ inner) λ it. do
     env ← param_env items it.generics
     define_in (record env { looks_for_rivals = looks_for_rivals; is_known_valid = is_known_valid })
-        it
+        it prefer_registers
 
 abbrev pub translate : Items → Item → Result (List Definition)
-translate = with_body false true
+translate = with_body false true false
 
 -- This is `translate` with the checks that only refuse. Core relies on its assumptions winning.
-abbrev pub define : Items → Item → Result (List Definition)
-define items owner = do
+abbrev pub define : Bool → Items → Item → Result (List Definition)
+define prefer_registers items owner = do
   check_item items owner
   when (is_constant owner && has_written_body owner) (check_constant items fuel [] owner)
-  with_body (0 < owner.crate) false items owner
+  with_body (0 < owner.crate) false prefer_registers items owner

@@ -1,0 +1,292 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A with_storage block lives below the current scope and above command scratch space.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64
+from Rattle.x64_refinement.specs.Lemmas.Values use own_layout
+from RattleArm64.Step use Registers
+from RattleDenotation.Context use performs, type_layout
+from RattleDenotation.Denotation use Flow, or_fault, run_action, run_body, run_statement, write
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsPublic, IsWellFormed, is_real
+from RattleFunction.Frames use storage_frame
+from RattleFunction.Operations use touched_after
+from RattleFunction.Processor use Cpu
+from RattleFunction.Proofs.Blocks use free_is_possible
+from RattleFunction.Proofs.Frame use InFrame, own_view, with_slot, with_slot_here
+from RattleFunction.Proofs.Moves use
+    frame_after_allocation, frame_after_free, from_done, mapped_done, may_follow_slot
+from RattleFunction.Simulation use assumes
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use end_of, range
+from RattleLanguage.Layout use Layout
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Syntax use Body, Local, Ty, local_types, with_storage
+from RattleLanguage.Value use Pointer, Value, ptr, uninit, unit
+from RattleMachine.Thread use Computation
+from RattleMachine.World use plain_access
+from RattleMemory.Memory use Memory, deallocate, is_stack, new_block, pointer_into, stack
+from RattleMemory.Result use done
+from RattleMini.Code use Code
+from RattleMini.Control use begin_storage
+from RattleMini.Numbers use of_word
+from RattleMini.Objects use set, store_integer
+from RattleMini.Words use below, store
+from RattleMiniArm64.Commands use command_code
+from RattleMiniArm64Proof.Addressing use memory_step
+from RattleMiniArm64Proof.Commands use size_of_command_code_mod4
+from RattleMiniArm64Proof.Invariant use
+    Activation, At, Described, GoalArm64, Ready, Scope, command_finishes, frame_pointer, is_ordered,
+    the_frame, the_start
+from RattleMiniArm64Proof.Placed use AtArm64
+from RattleMiniArm64Proof.Simple use faulted, owed, refreshed, scene, set_local
+from RattleMiniArm64Proof.TargetBridge use as_x86
+from RattleMiniProof.Activation.Assigning use object_of
+from RattleMiniProof.Control.Inside use Inside, ending
+from RattleMiniProof.Control.Storage use
+    are_apart, in_slots, is_on, no_slot, storage_found, without_slot
+from RattleMiniProof.Invariant use Heap
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Objects.Typing use encoding_of
+from RattleMiniProof.Operands.Places use by_option
+from RattleMiniProof.Simple.Memory.Steps use gives_word
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.List use drop
+from std.Bool use true
+from std.List use ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {base : ℕ} (this : Activation base) (scope : Scope this) (goal : GoalArm64 this)
+    (locals : Locals) (h : Heap) (pc : ℕ) (cpu : Cpu Registers) where
+  allocate : (ty : Ty) (layout : Layout) (address depth : ℕ) (next : Pointer → Computation)
+      → type_layout this.prepared.context ty ≡ some layout
+      → address % layout.align ≡ 0
+      → (frame_pointer this ≤ address + depth)
+        × (address + layout.size + scope.top ≤ frame_pointer this)
+      → (scope.top ≤ depth) × (depth ≤ this.prepared.plan.limit)
+      → Ready this scope locals h.memory cpu
+      → ((it : Inside this.prepared.context scope ty) (later : Heap)
+          → it.inner.top ≡ depth
+          → it.address ≡ address
+          → IsPublic (Described this) later.memory (pointer_into it.id it.address).provenance
+          → Ready this it.inner locals later.memory cpu
+          → At this goal it.inner.frames (next (pointer_into it.id it.address)) later pc cpu)
+      → At this goal scope.frames
+          (node (op (inl (on_memory (allocate_stack layout.size layout.align))) next))
+          h pc cpu
+  allocate ty layout address depth next typed aligned location room ready then cur thread mem frames
+        touched current at =
+      assumes λ valid.
+        let wf : IsWellFormed this.host.setting h.memory cpu.bytes = rw (mem, current) at valid.0 in
+        let order = is_ordered this in
+        let first = the_start this in
+        let frame = ready.frame.is_laid_out.in_frame in
+        let part = new_block stack (range address layout.size) λ _. uninit in
+        let inside : (this.host.setting.stack.start < address)
+            × (address + layout.size ≤ first.top)
+            × (address < 2 ^ 47) =
+          omega only (location, room, order.has_reserve, order.has_frame, order.has_return,
+            order.has_plan, order.is_low) in
+        let made = λ (skipped : ℕ).
+          frame_after_allocation frame wf address layout.size layout.align skipped
+            (omega only inside) aligned order.is_inside
+            (is_on _ first.top address layout.size (omega only inside))
+            λ id block found.
+              are_apart block.addresses (range address layout.size)
+                (omega only (location, scope.has_blocks id block found)) in
+        let alloc = allocate_stack layout.size layout.align in
+        memory_step this {scope = scope} h alloc next address
+          (grind_qf only (inside, order.is_inside))
+          (λ skipped fails. cc only (fails, (made skipped).2))
+          (λ skipped answer memory gives.
+            let (id, later, result, fresh, changes, grows, kept) = made skipped in
+            let same =
+              from_done (pointer_into id address, later) (answer, memory) (sym result ∙ gives) in
+            let history = touched_after (plain_access alloc answer) h.touched in
+            let inner : Scope this = record {
+              top = depth;
+              blocks = with_slot scope.blocks id (some part);
+              frames = storage_frame layout.size layout.align ∷ scope.frames;
+              has_top = (omega only (scope.has_top, room), room.1);
+              has_blocks = λ other block found.
+                  elim (in_slots scope.blocks id other part block found) [
+                    | inl equal ↦ rw (← equal) (omega only (location, scope.has_top))
+                    | inr old ↦ omega only (scope.has_blocks other block old, room)
+                  ];
+            } in
+            let allocated : Inside this.prepared.context scope ty = record {
+              id = id;
+              address = address;
+              layout = layout;
+              has_layout = typed;
+              block = part;
+              has_addresses = refl;
+              inner = inner;
+              has_frames = refl;
+              has_blocks = refl;
+              is_new = no_slot _ _ (ap (own_view this.host.setting) (sym fresh) ∙ frame.blocks id);
+            } in
+            let real : is_real part ≡ true = grind_qf only inside in
+            subst
+              (λ (pair : Pointer × Memory).
+                At this goal inner.frames (next pair.0)
+                  (record { memory = pair.1; touched = history }) pc cpu)
+              same
+              (then allocated (record { memory = later; touched = history }) refl refl
+                (rw changes.here real)
+                (record {
+                  registers = ready.registers;
+                  frame = refreshed this ready.frame grows kept λ _ _. refl;
+                })))
+          cur thread mem frames touched current at
+
+  pub release :
+      {ty : Ty} (it : Inside this.prepared.context scope ty) (rest : Flow → Computation)
+      (flow : Flow)
+      → Ready this it.inner locals h.memory cpu
+      → ((later : Heap)
+          → Ready this scope locals later.memory cpu
+          → At this goal scope.frames (rest flow) later pc cpu)
+      → At this goal it.inner.frames (ending this.prepared.context it rest flow) h pc cpu
+  release {ty} it rest flow ready then =
+      let order = is_ordered this in
+      let p = pointer_into it.id it.address in
+      let frame = ready.frame.is_laid_out.in_frame in
+      let slot : it.inner.blocks it.id ≡ some it.block =
+        (λ i. it.has_blocks i it.id) ∙ with_slot_here scope.blocks it.id (some it.block) in
+      let place = rw it.has_addresses at (it.inner.has_blocks it.id it.block slot) in
+      let inside : (this.host.setting.stack.start ≤ it.address)
+          × (it.address + it.layout.size ≤ end_of this.host.setting.stack) =
+        omega only (place, it.inner.has_top, order.has_reserve, order.has_frame, order.has_return,
+          order.is_inside, order.has_plan) in
+      let last : Value → Computation = λ _. pure flow >>= rest in
+      let next : Unit {0} → Computation = λ _. pure unit >>= last in
+      let free = free_stack p it.layout.size in
+      let action : Mir.end_storage this.prepared.context ty (ptr p)
+          ≡ performs (on_memory free) λ _. some unit =
+        rw it.has_layout in
+      rw (bind_assoc _ _ rest, action, node-bind _ last)
+        (memory_step this {scope = it.inner} h free next tt
+          (may_follow_slot frame it.id it.block slot it.address it.layout.size,
+            grind_qf only inside)
+          (λ _. free_is_possible h.memory p it.layout.size)
+          λ _ answer memory gives.
+            let (_, frees, result) =
+              mapped_done (deallocate h.memory p it.layout.size is_stack) _ _ gives in
+            let (freed, grows) =
+              frame_after_free frame it.id it.block slot it.address it.layout.size memory
+                (frees ∙ ap (λ (both : Unit {0} × Memory). done both.1) result) in
+            let outer =
+              ap (λ blocks. with_slot blocks it.id none) it.has_blocks
+              ∙ without_slot scope.blocks it.id (some it.block) it.is_new in
+            let restored =
+              subst (λ slots. InFrame (the_start this) (Described this) slots memory cpu.bytes)
+                outer freed in
+            rw (ap (drop 1) it.has_frames, pure-bind unit last, pure-bind flow rest)
+              (then
+                (record {
+                  memory = memory;
+                  touched = touched_after (plain_access free answer) h.touched;
+                })
+                (record {
+                  registers = ready.registers;
+                  frame = refreshed this ready.frame grows restored λ _ _. refl;
+                })))
+
+  pub begin :
+      (target : Local) (ty : Ty) (body : Body) (code : Code) (depth : ℕ) (rest : Flow → Computation)
+      → begin_storage
+          (command_code this.host.places)
+          this.prepared.context this.prepared.plan target ty scope.top
+        ≡ some (code, depth)
+      → AtArm64 this.host.setting.image code pc
+      → Ready this scope locals h.memory cpu
+      → ((it : Inside this.prepared.context scope ty) (changed : Locals) (later : Heap)
+            (t : Cpu Registers)
+          → it.inner.top ≡ depth
+          → past code pc % 4 ≡ 0
+          → Ready this it.inner changed later.memory t
+          → At this goal it.inner.frames
+              (run_body this.prepared.context (local_types this.prepared.f) body changed
+                >>= ending this.prepared.context it rest)
+              later
+              (past code pc)
+              t)
+      → At this goal scope.frames
+          (run_statement this.prepared.context
+              (local_types this.prepared.f)
+              (with_storage target ty body)
+              locals
+            >>= rest)
+          h pc cpu
+  unfolding set store_integer
+  begin target ty body code depth rest compiled placed ready then =
+      let context = this.prepared.context in
+      let types = local_types this.prepared.f in
+      let plan = this.prepared.plan in
+      let d = context.declarations in
+      let order = is_ordered this in
+      let (home, word, layout, listed, is_code, typed, action, fits, place) =
+        storage_found (command_code this.host.places) context plan (the_frame this) target ty
+          scope.top depth code compiled
+          (omega only (order.has_frame, order.stack_aligned, this.prepared.is_planned.is_ordered))
+          (omega only order.is_low) (omega only (order.has_frame, order.has_plan)) in
+      let command = store Bits64 (below home.depth) word in
+      let next : Value → Computation = λ made.
+        (or_fault (write context types locals target made) >>= λ inner.
+        run_body context types body inner >>= λ (flow : Flow).
+        run_action (Mir.end_storage context ty made) >>= λ _. pure flow)
+        >>= rest in
+      rw (bind_assoc _ _ rest, action, node-bind _ next)
+        (allocate ty layout place.address depth (λ p. pure (ptr p) >>= next) typed place.is_aligned
+          place.is_inside (place.is_deeper, fits) ready
+          λ it later top address public now.
+            let p = pointer_into it.id it.address in
+            let write_pointer = write context types locals target (ptr p) in
+            rw (pure-bind (ptr p) next, bind_assoc _ _ rest)
+              (by_option write_pointer
+                (λ missing. rw (missing, fault-bind _) (faulted this it.inner goal later pc cpu))
+                λ changed written.
+                  rw (written, pure-bind changed _,
+                      bind_assoc (run_body context types body changed) _ rest)
+                    λ cur thread mem frames touched current at_pc. assumes λ valid.
+                      let wf : IsWellFormed this.host.setting later.memory cpu.bytes =
+                        rw (mem, current) at valid.0 in
+                      let state = scene this {h = later} now wf in
+                      let gives =
+                        gives_word state 8 word p.address (place.can_compute state.rights cpu.bytes)
+                          (ap (λ addr. addr % 256 ^ 8) (place.has_value cpu.bytes ∙ sym address)) in
+                      let done =
+                        owed this {h = later} now wf target home listed command (ptr p) changed
+                          written
+                          λ typed.
+                            let bridge = as_x86 d in
+                            let (layout, encoded, has, encodes) =
+                              encoding_of bridge (ptr p) home.type typed in
+                            let stores : set (object_of home) (of_word word) ≡ some command =
+                              elim (own_layout bridge home.type layout 0 (ptr p) encoded has
+                                encodes).4 [
+                                  | inl same ↦ rw (← same) refl
+                                  | inr (_, nonnull) ↦ rw nonnull refl
+                                ] in
+                            set_local this {h = later} now wf target home listed command (ptr p)
+                              (of_word word) (pos p.address) stores refl public gives typed in
+                      command_finishes this {scope = it.inner} {command = command} {h = later} cur
+                        mem touched current at_pc valid now.frame.is_laid_out now.registers
+                        done.has_image done.can_run (rw (← is_code) at placed)
+                        λ last meta done_pc regs agree.
+                          then it changed later last.cpu top
+                            (rw (← is_code) (
+                              omega only (placed.aligned,
+                                size_of_command_code_mod4 this.host.places command)))
+                            (record { registers = regs; frame = done.gives last.cpu.bytes agree })
+                            last (meta.thread ∙ thread) (meta.memory ∙ mem) (meta.frames ∙ frames)
+                            (meta.touched ∙ touched) refl (rw is_code at done_pc)))

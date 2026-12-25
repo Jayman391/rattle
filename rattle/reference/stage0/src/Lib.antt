@@ -6,14 +6,13 @@
 from Rattle.syntax.specs.Ast use Ast
 from RattleLanguage.Limits use CompilationConfig
 use RattleLanguage.Syntax as Mir
-from RattleLanguage.Target use x86_64
 from RattleMini.Source use Source
 from RattleReference.Encoding.BuiltIn use
     Definition, built_ins_at, of_code, of_impl, of_static, of_thread_local, of_type
 from RattleReference.Macros.Expansion use derive_input, static_input
 from RattleReference.Names.Crates use Crate, add_headers, main_of, resolve_all, root_of
 from RattleReference.Names.Declarations use
-    Files, Pending, Written, declare_file, derive_macros, parse_items
+    Files, Pending, Platform, Written, declare_file, derive_macros, parse_items
 from RattleReference.Names.Externs use defined_by
 from RattleReference.Names.Headers use with_header
 from RattleReference.Names.Items use
@@ -28,6 +27,7 @@ from RattleReference.Prelude use
     ◌∷◌
 from RattleReference.Prelude.Failures use Failure
 from RattleReference.Program.Definitions use translate
+from RattleReference.Program.Linking use target_for
 from RattleReference.Tries use Trie, at, empty
 from RattleReference.Types use Ty, node, of_named, same, u8
 
@@ -107,28 +107,28 @@ restored earlier crate parts = do
 abbrev has_file : Item → Bool
 has_file it = elim it.syntax [ Ast.module_item _ Ast.none ↦ true | _ ↦ false ]
 
-abbrev read_until : Files → (modules : ℕ) (last : Id) → Naming → Result Naming
-read_until files (suc modules) last (some id, pending, items) =
+abbrev read_until : Platform → Files → (modules : ℕ) (last : Id) → Naming → Result Naming
+read_until platform files (suc modules) last (some id, pending, items) =
     if last < items.count then pure (some id, pending, items) else do
       let here = item items id
       let is_own = same_list same_text (map (λ it. (item items it).name) (skip 1 here.address))
       let only_own : Files =
           map (λ (path, contents). (path, if is_own path then contents else pure ([], none))) files
-      (more, after) ← starting_from items (declare_file only_own here)
+      (more, after) ← starting_from items (declare_file only_own platform here)
       let next : Option Id = elim (find has_file (since (id + 1) after)) [
         | some it ↦ some it.id
         | none ↦ none
       ]
-      read_until files modules last (next, pending ++ more, after)
-read_until _ _ _ state = pure state
+      read_until platform files modules last (next, pending ++ more, after)
+read_until _ _ _ _ state = pure state
 
 -- Reads files until it has added this many items.
-abbrev pub read_part : (count : ℕ) → Items → Crate → Files → List Part → Part
-read_part count earlier crate files parts =
+abbrev pub read_part : Platform → (count : ℕ) → Items → Crate → Files → List Part → Part
+read_part platform count earlier crate files parts =
     let read : Result Part = (do
       (start, _, before) ← restored earlier crate parts
       (unread, pending, after) ←
-          read_until files (length files) (before.count + count) (start, [], before)
+          read_until platform files (length files) (before.count + count) (start, [], before)
       pure (record {
         failures = [];
         unread = unread;
@@ -178,20 +178,22 @@ header_if_any items it = elim (it.is_rust && not (is_function it)) [
         (with_header items it))
 ]
 
-abbrev with_imports : Items → Crate → Files → List Part → Result Items
-with_imports earlier crate files parts = do
-  (_, pending, declared) ← restored earlier crate parts >>= read_until files (length files) (2 ^ 32)
+abbrev with_imports : Platform → Items → Crate → Files → List Part → Result Items
+with_imports platform earlier crate files parts = do
+  (_, pending, declared) ←
+      restored earlier crate parts >>= read_until platform files (length files) (2 ^ 32)
   resolve_all files (suc earlier.effort.max_macro_depth) (pending, declared)
 
 -- This is `add_crate`, except that a module's file is read after the whole of its parent's.
-abbrev pub name_crate : Items → Crate → Files → List Part → Named
-name_crate earlier crate files parts =
-    saved earlier
-      (with_imports earlier crate files parts >>= add_headers header_if_any earlier earlier.count)
+abbrev pub name_crate : Platform → Items → Crate → Files → List Part → Named
+name_crate platform earlier crate files parts = saved earlier (
+    with_imports platform earlier crate files parts
+    >>= add_headers header_if_any earlier earlier.count)
 
 -- The same in two steps, for a large crate.
-abbrev pub import_crate : Items → Crate → Files → List Part → Named
-import_crate earlier crate files parts = saved earlier (with_imports earlier crate files parts)
+abbrev pub import_crate : Platform → Items → Crate → Files → List Part → Named
+import_crate platform earlier crate files parts =
+    saved earlier (with_imports platform earlier crate files parts)
 
 abbrev pub finish_crate : Items → (imported : Named) → Named
 finish_crate earlier it = saved earlier (
@@ -349,11 +351,12 @@ entry_for main f =
     }
 
 abbrev pub program_of :
-    CompilationConfig
+    Platform
+    → CompilationConfig
     → (traits : List (Text × Id)) (defined : List (Id × Id)) (main : Id)
       (batch_of : Id → Translated)
     → Source
-program_of limits traits defined main batch_of =
+program_of platform limits traits defined main batch_of =
     let definer : Id → Id =
       λ id. elim (find (λ it. it.0 == id) defined) [ some it ↦ it.1 | none ↦ id ] in
     let near : Id → List Definition = λ id. elim (owner_of 4 id) [
@@ -365,7 +368,7 @@ program_of limits traits defined main batch_of =
         (near (definer id)) in
     record {
       declarations = record {
-        target = x86_64;
+        target = target_for platform;
         limits = limits;
         types = λ id.
             first_found (elim [ of_type own it ↦ only_if (own == id) it | _ ↦ none ]) (near id);
