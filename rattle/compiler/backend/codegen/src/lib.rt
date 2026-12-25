@@ -37,6 +37,7 @@ mod system_calls;
 mod unit;
 mod unlinked;
 mod unneeded;
+pub mod without_theorem;
 
 pub use callees::Neighbors;
 pub use code::optimize::{NoBackend, ProvedBackend};

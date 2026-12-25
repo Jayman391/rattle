@@ -184,7 +184,7 @@ pub fn shims(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
 pub fn imports(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
     let (_, objects) = read_objects(arguments, pool)?;
     let boundary = boundary_of(arguments, &objects)?;
-    disk::write(arguments.output, &hosted::imports(&boundary))
+    disk::write(arguments.output, &hosted::imports(&boundary, false))
 }
 
 #[unconfined]
@@ -273,13 +273,13 @@ fn link_hosted(
     disk::write_executable(arguments.output, &executable)
 }
 
-fn boundary_of(arguments: &Arguments<'_>, objects: &[Object]) -> Result<Boundary, String> {
+pub fn boundary_of(arguments: &Arguments<'_>, objects: &[Object]) -> Result<Boundary, String> {
     Boundary::of(objects, arguments.crate_name).map_err(
         |error| format!("error: {}", messages::export_error(&error)),
     )
 }
 
-fn pruned(objects: Vec<Object>, roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> {
+pub fn pruned(objects: Vec<Object>, roots: Vec<ItemId>, pool: &Pool) -> Vec<Object> {
     let needed = link_prune::without_pointees(&link_prune::prune(&objects, roots, pool), pool);
     // As in `interface`.
     std::mem::forget(objects);
@@ -317,7 +317,7 @@ fn check_name(earlier: Option<&Name>, name: &Name) -> Result<(), String> {
 }
 
 #[unconfined]
-fn read_objects(
+pub fn read_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Object>), String> {
@@ -333,7 +333,7 @@ fn read_objects(
 }
 
 #[unconfined]
-fn open_objects(
+pub fn open_objects(
     arguments: &Arguments<'_>,
     pool: &Pool,
 ) -> Result<(Vec<Versions>, Vec<Input>), String> {
@@ -443,6 +443,7 @@ fn load(
     session.set_features(arguments.features_of(arguments.crate_name));
     session.set_debug_assertions(arguments.has_debug_assertions(arguments.crate_name));
     session.set_edition(arguments.edition_of(arguments.crate_name));
+    session.set_target_os(arguments.target_os, arguments.checks_targets);
     session.set_variables(arguments.variables_of(arguments.crate_name));
     session.set_may_be_library(has_name(&arguments.library_crates, arguments.crate_name));
     let mut outcome = session.load(&Disk, root, pool);

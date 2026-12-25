@@ -1,0 +1,85 @@
+// Copyright 2026 Qubitpage
+// SPDX-License-Identifier: Apache-2.0
+
+//! Compiles the MIR that `verdict --mir` wrote, for any target.
+//!
+//! The verdict is about just this MIR: the program meets its contract and has no undefined behavior, on any run of the
+//! language's model. The proved backend builds it here for x86-64 Linux as `verdict` would, with the same bytes, so `Builds` holds of
+//! its code. For another target, that same code gets that target's runtime, and for ARM64 it is translated. No theorem covers
+//! those, or the second link. It is trusted that the file is the one that a verdict wrote, as with an executable.
+
+use crate::proved::worded;
+use crate::{config, notes};
+use backend::Program;
+use base::ItemId;
+use cli::arguments::Arguments;
+use cli::mir_file::MirFile;
+use cli::{disk, messages};
+use driver::TargetOs;
+use mir_library::Bodies;
+use pool::Pool;
+
+#[never_panics]
+#[unconfined]
+pub fn compile(arguments: &Arguments<'_>, pool: &Pool) -> Result<(), String> {
+    let [path] = arguments.inputs.as_slice() else {
+        return Err(String::from("error: `compile` takes one file, which `verdict --mir` wrote"));
+    };
+    let Ok(file) = encoding::from_bytes::<MirFile>(&disk::read(path)?) else {
+        return Err(format!("error: `{path}` isn't a file of MIR that this compiler's `verdict --mir` wrote"));
+    };
+    let ((limits, main), (crates, hints)) = file;
+    if main != ItemId::root(arguments.crate_name).child("main") {
+        return Err(format!("error: the verdict is for another program than `{}`", arguments.crate_name));
+    }
+    if !limits.is_same(arguments.limits) {
+        return Err(String::from("error: the verdict is for other limits, so give `compile` the same `--max-..` options"));
+    }
+    if !arguments.dlls.is_empty() || arguments.image.is_some() {
+        return Err(String::from("error: a file of MIR calls no foreign code, so `compile` takes no `--dll` and no `--image`"));
+    }
+    let Ok(hints) = encoding::list_from_bytes::<Bodies>(hints.to_vec().as_slice()) else {
+        return Err(format!("error: the hints in `{path}` are damaged"));
+    };
+
+    let program = Program {
+        crates: crates.as_slice(),
+        hints: &hints,
+        assembly: &[],
+        main,
+        limits,
+        runtime: arguments.runtime(),
+    };
+    let config = config::of_whole_build(arguments);
+    let mut workers = config::workers(arguments, config, pool)?;
+    if arguments.is_arm64 {
+        // The translator takes no wider vectors.
+        for worker in workers.iter_mut() {
+            worker.keep_to_128_bits();
+        }
+    }
+    let built = worded(arguments, backend::build(program, config, &mut workers, pool))?;
+    if arguments.refuses_fallback
+        && let Some(retry) = built.retries.first()
+    {
+        return Err(format!("error: {}", messages::build_error(&retry.error, "main")));
+    }
+    notes::of_build(&built, arguments.wants_notes())?;
+
+    if arguments.target_os == TargetOs::Linux && !arguments.is_arm64 {
+        disk::write_executable(arguments.output, &built.bytes)?;
+        return disk::note(
+            "if `verdict` wrote this file, its proof covers this executable: these are the bytes that it would have written itself",
+        );
+    }
+    if let Some(path) = arguments.x86_64_output {
+        disk::write_executable(path, &built.bytes)?;
+    }
+    target_steps::link_proved(arguments, built.unlinked, pool)?;
+    disk::note(if arguments.is_arm64 {
+        "if `verdict` wrote this file, its proof covers the program and the x86-64 code that this was translated from; no theorem covers \
+         the translation, the runtime and the linker"
+    } else {
+        "if `verdict` wrote this file, its proof covers the program and its code; no theorem covers this target's runtime and linker"
+    })
+}
