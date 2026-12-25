@@ -41,7 +41,7 @@ Such a library can't share a name with one that our logic uses, which [`bazel/BU
 
 A build proves a crate afresh after any edit. While you work on a large one, `bazel run //PACKAGE:NAME.dev` rechecks only what changed. It gives no verdict. Add `-- --only PREFIX` to check just some functions, and run `NAME.tests.dev` for its tests.
 
-A crate's root may list the targets that it supports, as in `#![targets("x86_64-linux")]`, and each of its dependencies has to support those too. Bazel builds for `x86_64-linux`. Without the attribute the crate's goals have to hold for a 32-bit `usize` too. The [Apple bootstrap](../README.md#apple-bootstrap) also recognizes `aarch64-macos` and `aarch64-ios`.
+A crate's root may list the targets that it supports, as in `#![targets("x86_64-linux")]`, and each of its dependencies has to support those too. Bazel builds for `x86_64-linux`. The `rattle` command also takes `--target x86_64-windows`, which a crate has to list, and `--target aarch64-linux`, which builds crates for `x86_64-linux`. No theorem covers what either writes. Without the attribute the crate's goals have to hold for a 32-bit `usize` too. The [Apple bootstrap](../README.md#apple-bootstrap) also recognizes `aarch64-macos` and `aarch64-ios`.
 
 A constant or a static that calls the library, such as `AtomicUsize::new(0)` or `size_of`, needs `const_eval = True` in its crate's rule. So does a `thread_local!`.
 

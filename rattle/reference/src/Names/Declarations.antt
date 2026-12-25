@@ -196,6 +196,7 @@ targets_of
     only_if (spells "targets" name) (value, arguments)
 targets_of _ = none
 
+-- The self-hosted compiler also builds for `x86_64-windows`, so a crate may list it here too.
 abbrev check_targets : Platform → List Written → Result Unit
 check_targets platform contents = elim (filter_map targets_of contents) [
   | [] ↦ done
@@ -203,7 +204,7 @@ check_targets platform contents = elim (filter_map targets_of contents) [
     names ←
         try_map (list_of arguments)
           (elim [ Ast.literal token ↦ pure token | _ ↦ invalid "a target must be a string" ])
-    let known = map target_token [ linux, macos, ios ]
+    let known = text "\"x86_64-windows\"" ∷ map target_token [ linux, macos, ios ]
     require (all (λ name. any (same_text name) known) names) "an unknown target"
     require (any (same_text (target_token platform)) names) "the crate excludes this target"
   | _ ↦ invalid "a malformed or repeated targets attribute"
