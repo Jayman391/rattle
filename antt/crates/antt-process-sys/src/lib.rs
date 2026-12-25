@@ -3,8 +3,9 @@
 
 //! The process-level system calls that std does not offer safely: an exit status in place of an abort where memory runs out
 //! ([`exit_where_memory_ran_out`]), no huge pages ([`no_huge_pages`]), an exit that runs nothing more ([`exit_now`]), two
-//! questions about processes, and on macOS the header of the running executable ([`loaded_mach_header`]). Each unsafe block
-//! carries its safety argument; nothing here touches antt's own data.
+//! questions about processes, and on macOS the header of the running executable ([`loaded_mach_header`]) and what it says
+//! about memory ([`memory`]), where Linux has `/proc`. Each unsafe block carries its safety argument; nothing here touches
+//! antt's own data.
 #![allow(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks)]
 
@@ -165,4 +166,83 @@ pub fn loaded_mach_header() -> Option<&'static [u8]> {
     // SAFETY: as above. The load commands follow the header in the same segment, and the header gives their size, by
     // which the system has read them to start this process.
     Some(unsafe { std::slice::from_raw_parts(image, HEADER + commands) })
+}
+
+/// What Linux's `/proc` says about memory, asked of macOS. None of these allocates or takes a lock.
+#[cfg(target_os = "macos")]
+pub mod memory {
+    use std::mem::{MaybeUninit, size_of};
+
+    /// The bytes that this process holds: its footprint, which is what the system itself goes by.
+    /// It counts pages that were compressed or swapped out, which a resident size leaves out.
+    pub fn footprint() -> Option<u64> {
+        let mut usage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: the buffer is a whole `rusage_info_v4`, the type that this flavor fills in. Each of
+        // its fields is a plain number, so zeros are a value of it too.
+        let usage = unsafe {
+            let status = libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                usage.as_mut_ptr().cast(),
+            );
+            (status == 0).then(|| usage.assume_init())
+        }?;
+        Some(usage.ri_phys_footprint)
+    }
+
+    /// How many bytes of memory the machine has.
+    pub fn of_the_machine() -> Option<u64> {
+        let (mut bytes, mut size) = (0u64, size_of::<u64>());
+        // SAFETY: `hw.memsize` is a 64-bit number, and `size` says that there is room for one.
+        let status = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut bytes).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (status == 0 && size == size_of::<u64>()).then_some(bytes)
+    }
+
+    /// How many bytes the machine could give out without swapping: pages that are free, and those
+    /// of files that it can read again.
+    #[allow(deprecated)] // (libc names another crate for `mach_host_self`, which is this same call)
+    pub fn available() -> Option<u64> {
+        let mut pages = MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `count` is the buffer's size in the call's units, and the call writes no more than
+        // that. Each field is a plain number, so zeros are a value of it too.
+        let pages = unsafe {
+            let status = libc::host_statistics64(
+                libc::mach_host_self(),
+                libc::HOST_VM_INFO64,
+                pages.as_mut_ptr().cast(),
+                &raw mut count,
+            );
+            (status == libc::KERN_SUCCESS).then(|| pages.assume_init())
+        }?;
+        // SAFETY: the call takes and returns plain numbers.
+        let size = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        // (`free_count` has the speculative pages too)
+        Some((u64::from(pages.free_count) + u64::from(pages.external_page_count)) * size)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn what_is_touched_is_seen() {
+            let before = footprint().expect("macOS says");
+            let held = vec![1u8; 64 << 20];
+            let after = footprint().expect("macOS says");
+            assert!(after >= before + (48 << 20), "{before} {after}");
+            drop(held);
+            let machine = of_the_machine().expect("macOS says");
+            assert!(after < machine);
+            assert!(available().is_some_and(|it| 0 < it && it < machine));
+        }
+    }
 }
