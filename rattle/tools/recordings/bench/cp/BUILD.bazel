@@ -1,0 +1,18 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//tests:defs.bzl", "program_test")
+
+# For planted/, which is this crate with one recorded run changed.
+exports_files(glob(["src/**", "specs/**", "proofs/**"]))
+
+# With one operand it refuses its arguments: it makes no call, writes nothing and exits with 2. The test has
+# no folder that the program could copy into at each level, and the interpreter has no files.
+program_test(
+    name = "cp",
+    arguments = ["only-one-operand"],
+    interpret = False,
+    optimize_too = True,
+    status = 2,
+    deps = ["//library/std"],
+)

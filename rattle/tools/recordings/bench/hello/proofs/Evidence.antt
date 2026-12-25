@@ -1,0 +1,35 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The recording in `Runs` meets the spec: its calls meet `Saying` after each call, as `main`'s
+-- `always io` claims, and its status and calls meet `Exits`, as `main`'s `ensures io` claims.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+use Rattle.hello.crate.proofs.Runs as Runs
+use Rattle.hello.specs as specs
+from Rattle.std.specs.System.Io use Exchange
+from RattleIntegers.Integer use pos
+from native.List use get_or
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- `Claim` holds of every prefix of `calls`, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall _ [] = Unit {0}
+AtEachCall Claim (call ∷ rest) = Claim [ call ] × AtEachCall (λ later. Claim (call ∷ later)) rest
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+-- hello: one write of "hello\n" to descriptor 1, which took all 6 bytes, and status 0.
+pub hello-ends : specs.Exits Runs.hello-status Runs.hello-calls
+hello-ends = (get_or Runs.hello-calls 0 nothing, refl, (refl, refl, refl), refl)
+
+pub hello-always : AtEachCall specs.Saying Runs.hello-calls
+hello-always = ((get_or Runs.hello-calls 0 nothing, refl, (refl, refl, refl)), tt)

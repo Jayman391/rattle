@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `cp A B` claims of its system calls: `openat`, `read`, `write` and `close`.
+--
+-- It opens the source that its first argument names, and then the target that its second names: as a new file,
+-- or as one that is there, which is cut to no bytes. Then it only reads the source and writes to the target.
+-- Each write sends just the bytes that the last read gave and that no write has taken yet, and the next read
+-- comes only when none of them are left. So what the target has taken is always a start of what the source has
+-- given, in order, and all of it when the status is 0. It writes to no other descriptor, but that after a read
+-- or a write has failed it may write to descriptor 2. It closes the target, the source, and descriptors 0, 1
+-- and 2.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+pub from Rattle.std.specs.System.Fs.Clauses use IsPath
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange
+pub from Rattle.std.specs.System.Linux use is_string
+from Rattle.std.specs.System.Linux use request
+from RattleDenotation.Platform use SystemRequest
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- How far the copy has got. `from` is the source's descriptor and `to` the target's.
+pub data State : Type 0 where
+  -- No call yet.
+  start : State
+  -- The source is open, and the target has not been asked for.
+  opened : (from : ℕ) → State
+  -- The target could not be made as a new file.
+  tried : (from : ℕ) → State
+  -- Both are open. `waiting` is what the last read gave and no write has taken.
+  copying : (from to : ℕ) (waiting : List ℕ) → State
+  -- No more is read, and no more is written to the target, which is to be closed next. It is `complete` if a
+  -- read gave 0 bytes when nothing was waiting, and not if a read or a write failed.
+  done : (from to : ℕ) (complete : Bool) → State
+  -- The source is to be closed next.
+  half : (from : ℕ) (complete : Bool) → State
+  -- Only the closes of descriptors 0, 1 and 2 are left.
+  ending : (complete : Bool) → State
+  -- Only those of 1 and 2.
+  output : (complete : Bool) → State
+  -- Only that of 2.
+  errors : (complete : Bool) → State
+  -- No call follows.
+  stopped : (complete : Bool) → State
+
+abbrev pub ok : ℤ → Bool
+ok (pos _) = true
+ok (negsuc _) = false
+
+-- If the source can't be opened, nothing else is, and only the three last closes follow.
+abbrev pub source_gives : (answer : ℤ) → State
+source_gives (pos from) = opened from
+source_gives (negsuc _) = ending false
+
+abbrev pub create_gives : (from : ℕ) (answer : ℤ) → State
+create_gives from (pos to) = copying from to []
+create_gives from (negsuc _) = tried from
+
+-- If the target can be opened neither way, the source is closed.
+abbrev pub retry_gives : (from : ℕ) (answer : ℤ) → State
+retry_gives from (pos to) = copying from to []
+retry_gives from (negsuc _) = half from false
+
+-- A read of 0 bytes is the end of the source.
+abbrev pub read_gives : (from to : ℕ) (received : List ℕ) (answer : ℤ) → State
+read_gives from to _ (pos zero) = done from to true
+read_gives from to received (pos (suc count)) = copying from to (take (suc count) received)
+read_gives from to _ (negsuc _) = done from to false
+
+-- A write may take only some of the bytes.
+abbrev pub write_gives : (from to : ℕ) (waiting : List ℕ) (answer : ℤ) → State
+write_gives from to waiting (pos count) = copying from to (drop count waiting)
+write_gives from to _ (negsuc _) = done from to false
+
+-- GNU cp opens the source with no flag (O_RDONLY). `linux::openat` also needs O_NOCTTY (0x100), which changes
+-- nothing unless the path names a terminal. So each open may have that flag or not.
+abbrev pub ReadsOnly : (flags : ℕ) → Type 0
+ReadsOnly flags = (flags ≡ 0) ⊎ (flags ≡ 0x100)
+
+-- O_WRONLY, O_CREAT and O_EXCL: the target must be new, and a link with no file behind it is not followed.
+abbrev pub Creates : (flags : ℕ) → Type 0
+Creates flags = (flags ≡ 0xc1) ⊎ (flags ≡ 0x1c1)
+
+-- O_WRONLY and O_TRUNC: the target must be there, and loses what it holds.
+abbrev pub Replaces : (flags : ℕ) → Type 0
+Replaces flags = (flags ≡ 0x201) ⊎ (flags ≡ 0x301)
+
+-- The call after `before` asked for just this, and `after` is the calls with it.
+pub record Asks (asked : SystemRequest) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub asks : call.request ≡ asked
+
+-- An empty read would pass for the end of the file.
+pub record Reading (file size : ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "read"
+  pub arguments : call.request.arguments ≡ [ file, size ]
+  pub not_empty : 0 < size
+
+pub record Writing (file : ℕ) (bytes : List ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "write"
+  pub arguments : call.request.arguments ≡ [ file, length bytes ]
+  pub not_empty : 0 < length bytes
+  pub sent : call.request.sent ≡ [ bytes ]
+
+-- These calls, in this order, are all that the program has made, and they leave the copy in this state.
+-- `source` and `target` are the program's two arguments, without a zero byte. An open's `path` is one of them
+-- with its zero byte.
+pub data Reaches (source target : List ℕ) : (calls : List Exchange) → State → Type 0 where
+  at_start : Reaches source target [] start
+  source_opened : (before after : List Exchange) (flags : ℕ) (path : List ℕ)
+      → Reaches source target before start
+      → ReadsOnly flags
+      → path ≡ source ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 0 ] [ path ]) before after)
+      → Reaches source target after (source_gives it.call.result)
+  -- The new file's mode is 0644, less the process's mask.
+  target_created : (before after : List Exchange) (from flags : ℕ) (path : List ℕ)
+      → Reaches source target before (opened from)
+      → Creates flags
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 420 ] [ path ]) before after)
+      → Reaches source target after (create_gives from it.call.result)
+  -- GNU cp looks first, and opens a target that is there this way at once. That is allowed only when the open
+  -- gives a descriptor: nothing here lets a copy stop because this first open failed.
+  target_replaced : (before after : List Exchange) (from to flags : ℕ) (path : List ℕ)
+      → Reaches source target before (opened from)
+      → Replaces flags
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 0 ] [ path ]) before after)
+      → it.call.result ≡ pos to
+      → Reaches source target after (copying from to [])
+  -- After the target could not be made as a new file, it is opened as one that is there.
+  target_retried : (before after : List Exchange) (from flags : ℕ) (path : List ℕ)
+      → Reaches source target before (tried from)
+      → Replaces flags
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 0 ] [ path ]) before after)
+      → Reaches source target after (retry_gives from it.call.result)
+  read : (before after : List Exchange) (from to size : ℕ)
+      → Reaches source target before (copying from to [])
+      → (it : Reading from size before after)
+      → Reaches source target after (read_gives from to (get_or it.call.received 0 []) it.call.result)
+  wrote : (before after : List Exchange) (from to : ℕ) (waiting : List ℕ)
+      → Reaches source target before (copying from to waiting)
+      → (it : Writing to waiting before after)
+      → Reaches source target after (write_gives from to waiting it.call.result)
+  -- After a read or a write has failed, GNU cp writes a message to descriptor 2. Its text is not said here.
+  complained : (before after : List Exchange) (from to : ℕ) (text : List ℕ)
+      → Reaches source target before (done from to false)
+      → (it : Writing 2 text before after)
+      → Reaches source target after (done from to false)
+  target_closed : (before after : List Exchange) (from to : ℕ) (complete : Bool)
+      → Reaches source target before (done from to complete)
+      → (it : Asks (request "close" [ to ] []) before after)
+      → Reaches source target after (half from (complete && ok it.call.result))
+  source_closed : (before after : List Exchange) (from : ℕ) (complete : Bool)
+      → Reaches source target before (half from complete)
+      → (it : Asks (request "close" [ from ] []) before after)
+      → Reaches source target after (ending (complete && ok it.call.result))
+  -- What the last three closes answer does not change the status.
+  input_closed : (before after : List Exchange) (complete : Bool)
+      → Reaches source target before (ending complete)
+      → (it : Asks (request "close" [ 0 ] []) before after)
+      → Reaches source target after (output complete)
+  output_closed : (before after : List Exchange) (complete : Bool)
+      → Reaches source target before (output complete)
+      → (it : Asks (request "close" [ 1 ] []) before after)
+      → Reaches source target after (errors complete)
+  errors_closed : (before after : List Exchange) (complete : Bool)
+      → Reaches source target before (errors complete)
+      → (it : Asks (request "close" [ 2 ] []) before after)
+      → Reaches source target after (stopped complete)
+
+-- What holds after each call.
+abbrev pub Copying : (source target : List ℕ) → List Exchange → Type 0
+Copying source target calls = (state : State) × Reaches source target calls state
+
+-- What holds at the end: the status is 0 just when the source was read to its end, all of it was written, and
+-- the closes of the target and of the source did not fail.
+abbrev pub Exits : (source target : List ℕ) (status : ℕ) → List Exchange → Type 0
+Exits source target status calls =
+    (complete : Bool) × Reaches source target calls (stopped complete) × (status ≡ cond complete 0 1)
+
+-- ---- The program's arguments
+
+pub data Operands : Type 0 where
+  two : (source target : List ℕ) → Operands
+  other : Operands
+
+-- `cp A B` has the program's own name and then just the two arguments.
+abbrev pub operands : (arguments : List (List ℕ)) → Operands
+operands (_ ∷ source ∷ target ∷ []) = two source target
+operands _ = other
+
+-- With any other arguments it makes no call.
+abbrev pub Copies : Operands → List Exchange → Type 0
+Copies (two source target) calls = Copying source target calls
+Copies other calls = calls ≡ []
+
+abbrev pub Finishes : Operands → (status : ℕ) → List Exchange → Type 0
+Finishes (two source target) status calls = Exits source target status calls
+Finishes other _ _ = ⊥
+
+-- It may refuse its arguments, with status 2 and no call. Otherwise it ends as `Exits` says.
+abbrev pub Ends : Operands → (status : ℕ) → List Exchange → Type 0
+Ends given status calls = ((status ≡ 2) × (calls ≡ [])) ⊎ Finishes given status calls

@@ -1,0 +1,36 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.cp.crate.given use is_path-given, transfer-given, write_all-given
+from Rattle.cp.specs use Reaches, copying
+from RattleLanguage.Options use all
+from native.Bool use ltb
+from native.List use length
+from std.Bool use true
+from std.List use []
+from std.Path use ◌≡◌
+
+abbrev pub is_path {𝓁} : is_path-given {𝓁, _}
+is_path = record {
+  loop-rest = λ now. all (ltb 0) now.rest.now ≡ true → all (ltb 0) now.args.text.now ≡ true;
+}
+
+-- All that the last read gave has been written, but these bytes.
+abbrev pub write_all {𝓁} : write_all-given {𝓁, _}
+write_all = record {
+  loop-bytes = λ now.
+      Reaches now.args.source.now now.args.target.now now.io.now
+        (copying now.args.from now.args.to now.bytes.now);
+}
+
+-- All that was read has been written, and the buffer keeps its size.
+abbrev pub transfer {𝓁} : transfer-given {𝓁, _}
+transfer = record {
+  loop-from = λ now.
+      Reaches now.args.source.now now.args.target.now now.io.now (copying now.args.from now.args.to [])
+      × (length now.buffer ≡ 131072);
+}

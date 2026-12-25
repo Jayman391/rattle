@@ -1,0 +1,7 @@
+rung	name	agent_tokens	agent_seconds	outcome	build_attempts	src_lines	specs_lines	proofs_lines	dev_build_seconds	o3_build	orig_speed	dev_speed	o3_speed	orig_bytes	note
+1	hello	211814	331	finished	2	36	39	52	278	ok	0.944 s per 1000 runs	0.638 s per 1000 runs	0.637 s per 1000 runs	15960	written from nothing
+2	cat-stdin	146616	173	finished	1	50	55	332	290	ok	6883.0 MB/s	7669.6 MB/s	7669.6 MB/s	35280	started from the worked example, which built unchanged
+3	cat-file	265117	819	finished	3	164	161	1233	367	ok	6391.3 MB/s	6710.9 MB/s	6710.9 MB/s	35280	profiled first (14 runs recorded, 8 kept: 3 left out for a failed openat, 2 for needing a permissive rule, 1 refused by the converter); adapted from the earlier bench/cp crate, which was in the tree
+4	wc-l	314558	1133	finished	2	99	92	517	602	ok	4400.6 MB/s	2255.8 MB/s	5478.3 MB/s	43432	written from nothing
+5	cp	253977	820	finished	2	195	217	2077	293	ok	2147.5 MB/s	2097.2 MB/s	2182.4 MB/s	141824	profiled first (24 runs recorded, 13 kept: 5 left out for a failed openat, 6 for needing a permissive rule); overwrites an existing target; adapted from the rerun bench/cat_file crate
+6	ls	339423	1208	finished	2	244	126	447	285	ok	4.993 s per 1000 runs	3.449 s per 1000 runs	3.090 s per 1000 runs	138208	getdents64 not kept; written from nothing, with the skill's addition from rung 1

@@ -1,0 +1,603 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each recording in `Runs` meets the spec: its kept calls meet `Copies` after each call, as `main`'s
+-- `always io` claims, and its status and calls meet `Ends`, as `main`'s `ensures io` claims.
+--
+-- A recording doesn't hold the program's arguments. They are written here from the command that was run in
+-- `runs/` (`runs/record.sh`), and the `openat` of the recording has to send the same path.
+--
+-- Written by `runs/evidence.py` from the recordings, and checked by the build.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+use Rattle.cat_file.crate.proofs.Runs as Runs
+use Rattle.cat_file.specs as specs
+from Rattle.cat_file.specs use
+    Reaches, State, at_start, closed_errors, closed_file, closed_output, copying, done, ending, last, opened,
+    read, start, stopped, wrote
+from Rattle.std.specs.System.Io use Exchange, bytes_read
+from RattleIntegers.Integer use pos
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use get_or, take
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- `Claim` holds of every prefix of `calls`, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall _ [] = Unit {0}
+AtEachCall Claim (call ∷ rest) = Claim [ call ] × AtEachCall (λ later. Claim (call ∷ later)) rest
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+abbrev call : (calls : List Exchange) (index : ℕ) → Exchange
+call calls index = get_or calls index nothing
+
+-- So that an order of two numbers is checked by computing: pass `refl`.
+below : (low high : ℕ) → ltb low high ≡ true → low < high
+below low high is = (ltb-eq-true_iff low high).0 is
+
+-- The program's own name is not in a recording, and `operand` ignores it.
+abbrev cat : List ℕ
+cat = [ 99, 97, 116 ]
+
+-- ---- empty: `cat in/empty`, an empty file: a read of 0 bytes.
+
+abbrev empty-file : List ℕ
+empty-file = [ 105, 110, 47, 101, 109, 112, 116, 121 ]
+
+abbrev empty-arguments : List (List ℕ)
+empty-arguments = [ cat, empty-file ]
+
+abbrev empty-path : List ℕ
+empty-path = [ 105, 110, 47, 101, 109, 112, 116, 121, 0 ]
+
+empty-1 : Reaches empty-file (take 1 Runs.empty-calls) (copying 3 [])
+empty-1 =
+    opened (take 0 Runs.empty-calls) (take 1 Runs.empty-calls) empty-path 0 at_start (inl refl)
+      (record { call = call Runs.empty-calls 0; is_next = refl; asks = refl })
+
+empty-2 : Reaches empty-file (take 2 Runs.empty-calls) (done 3 true)
+empty-2 =
+    read (take 1 Runs.empty-calls) (take 2 Runs.empty-calls) 3 131072 empty-1
+      (record {
+        call = call Runs.empty-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+empty-3 : Reaches empty-file (take 3 Runs.empty-calls) (ending true)
+empty-3 =
+    closed_file (take 2 Runs.empty-calls) (take 3 Runs.empty-calls) 3 true empty-2
+      (record { call = call Runs.empty-calls 2; is_next = refl; asks = refl })
+
+empty-4 : Reaches empty-file (take 4 Runs.empty-calls) (last true)
+empty-4 =
+    closed_output (take 3 Runs.empty-calls) (take 4 Runs.empty-calls) true empty-3
+      (record { call = call Runs.empty-calls 3; is_next = refl; asks = refl })
+
+empty-5 : Reaches empty-file (take 5 Runs.empty-calls) (stopped true)
+empty-5 =
+    closed_errors (take 4 Runs.empty-calls) (take 5 Runs.empty-calls) true empty-4
+      (record { call = call Runs.empty-calls 4; is_next = refl; asks = refl })
+
+pub empty-ends : specs.Ends (specs.operand empty-arguments) Runs.empty-status Runs.empty-calls
+empty-ends = inr (true, empty-5, refl)
+
+pub empty-always : AtEachCall (specs.Copies (specs.operand empty-arguments)) Runs.empty-calls
+empty-always =
+    ((copying 3 [], empty-1), ((done 3 true, empty-2), ((ending true, empty-3), ((last true, empty-4), ((stopped true, empty-5), tt)))))
+
+-- ---- one: `cat in/one`, one byte.
+
+abbrev one-file : List ℕ
+one-file = [ 105, 110, 47, 111, 110, 101 ]
+
+abbrev one-arguments : List (List ℕ)
+one-arguments = [ cat, one-file ]
+
+abbrev one-path : List ℕ
+one-path = [ 105, 110, 47, 111, 110, 101, 0 ]
+
+one-1 : Reaches one-file (take 1 Runs.one-calls) (copying 3 [])
+one-1 =
+    opened (take 0 Runs.one-calls) (take 1 Runs.one-calls) one-path 0 at_start (inl refl)
+      (record { call = call Runs.one-calls 0; is_next = refl; asks = refl })
+
+one-2 : Reaches one-file (take 2 Runs.one-calls) (copying 3 (bytes_read (call Runs.one-calls 1)))
+one-2 =
+    read (take 1 Runs.one-calls) (take 2 Runs.one-calls) 3 131072 one-1
+      (record {
+        call = call Runs.one-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+one-3 : Reaches one-file (take 3 Runs.one-calls) (copying 3 [])
+one-3 =
+    wrote (take 2 Runs.one-calls) (take 3 Runs.one-calls) 3 (bytes_read (call Runs.one-calls 1)) one-2
+      (record {
+        call = call Runs.one-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 1 refl;
+        sent = refl;
+      })
+
+one-4 : Reaches one-file (take 4 Runs.one-calls) (done 3 true)
+one-4 =
+    read (take 3 Runs.one-calls) (take 4 Runs.one-calls) 3 131072 one-3
+      (record {
+        call = call Runs.one-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+one-5 : Reaches one-file (take 5 Runs.one-calls) (ending true)
+one-5 =
+    closed_file (take 4 Runs.one-calls) (take 5 Runs.one-calls) 3 true one-4
+      (record { call = call Runs.one-calls 4; is_next = refl; asks = refl })
+
+one-6 : Reaches one-file (take 6 Runs.one-calls) (last true)
+one-6 =
+    closed_output (take 5 Runs.one-calls) (take 6 Runs.one-calls) true one-5
+      (record { call = call Runs.one-calls 5; is_next = refl; asks = refl })
+
+one-7 : Reaches one-file (take 7 Runs.one-calls) (stopped true)
+one-7 =
+    closed_errors (take 6 Runs.one-calls) (take 7 Runs.one-calls) true one-6
+      (record { call = call Runs.one-calls 6; is_next = refl; asks = refl })
+
+pub one-ends : specs.Ends (specs.operand one-arguments) Runs.one-status Runs.one-calls
+one-ends = inr (true, one-7, refl)
+
+pub one-always : AtEachCall (specs.Copies (specs.operand one-arguments)) Runs.one-calls
+one-always =
+    ((copying 3 [], one-1), ((copying 3 (bytes_read (call Runs.one-calls 1)), one-2), ((copying 3 [], one-3), ((done 3 true, one-4), ((ending true, one-5), ((last true, one-6), ((stopped true, one-7), tt)))))))
+
+-- ---- small: `cat in/small`, the six bytes of "hello" and a newline.
+
+abbrev small-file : List ℕ
+small-file = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev small-arguments : List (List ℕ)
+small-arguments = [ cat, small-file ]
+
+abbrev small-path : List ℕ
+small-path = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+small-1 : Reaches small-file (take 1 Runs.small-calls) (copying 3 [])
+small-1 =
+    opened (take 0 Runs.small-calls) (take 1 Runs.small-calls) small-path 0 at_start (inl refl)
+      (record { call = call Runs.small-calls 0; is_next = refl; asks = refl })
+
+small-2 : Reaches small-file (take 2 Runs.small-calls) (copying 3 (bytes_read (call Runs.small-calls 1)))
+small-2 =
+    read (take 1 Runs.small-calls) (take 2 Runs.small-calls) 3 131072 small-1
+      (record {
+        call = call Runs.small-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+small-3 : Reaches small-file (take 3 Runs.small-calls) (copying 3 [])
+small-3 =
+    wrote (take 2 Runs.small-calls) (take 3 Runs.small-calls) 3 (bytes_read (call Runs.small-calls 1)) small-2
+      (record {
+        call = call Runs.small-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+small-4 : Reaches small-file (take 4 Runs.small-calls) (done 3 true)
+small-4 =
+    read (take 3 Runs.small-calls) (take 4 Runs.small-calls) 3 131072 small-3
+      (record {
+        call = call Runs.small-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+small-5 : Reaches small-file (take 5 Runs.small-calls) (ending true)
+small-5 =
+    closed_file (take 4 Runs.small-calls) (take 5 Runs.small-calls) 3 true small-4
+      (record { call = call Runs.small-calls 4; is_next = refl; asks = refl })
+
+small-6 : Reaches small-file (take 6 Runs.small-calls) (last true)
+small-6 =
+    closed_output (take 5 Runs.small-calls) (take 6 Runs.small-calls) true small-5
+      (record { call = call Runs.small-calls 5; is_next = refl; asks = refl })
+
+small-7 : Reaches small-file (take 7 Runs.small-calls) (stopped true)
+small-7 =
+    closed_errors (take 6 Runs.small-calls) (take 7 Runs.small-calls) true small-6
+      (record { call = call Runs.small-calls 6; is_next = refl; asks = refl })
+
+pub small-ends : specs.Ends (specs.operand small-arguments) Runs.small-status Runs.small-calls
+small-ends = inr (true, small-7, refl)
+
+pub small-always : AtEachCall (specs.Copies (specs.operand small-arguments)) Runs.small-calls
+small-always =
+    ((copying 3 [], small-1), ((copying 3 (bytes_read (call Runs.small-calls 1)), small-2), ((copying 3 [], small-3), ((done 3 true, small-4), ((ending true, small-5), ((last true, small-6), ((stopped true, small-7), tt)))))))
+
+-- ---- full: `cat in/full`, 131,072 bytes, which fill the buffer once.
+
+abbrev full-file : List ℕ
+full-file = [ 105, 110, 47, 102, 117, 108, 108 ]
+
+abbrev full-arguments : List (List ℕ)
+full-arguments = [ cat, full-file ]
+
+abbrev full-path : List ℕ
+full-path = [ 105, 110, 47, 102, 117, 108, 108, 0 ]
+
+full-1 : Reaches full-file (take 1 Runs.full-calls) (copying 3 [])
+full-1 =
+    opened (take 0 Runs.full-calls) (take 1 Runs.full-calls) full-path 0 at_start (inl refl)
+      (record { call = call Runs.full-calls 0; is_next = refl; asks = refl })
+
+full-2 : Reaches full-file (take 2 Runs.full-calls) (copying 3 (bytes_read (call Runs.full-calls 1)))
+full-2 =
+    read (take 1 Runs.full-calls) (take 2 Runs.full-calls) 3 131072 full-1
+      (record {
+        call = call Runs.full-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+full-3 : Reaches full-file (take 3 Runs.full-calls) (copying 3 [])
+full-3 =
+    wrote (take 2 Runs.full-calls) (take 3 Runs.full-calls) 3 (bytes_read (call Runs.full-calls 1)) full-2
+      (record {
+        call = call Runs.full-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+        sent = refl;
+      })
+
+full-4 : Reaches full-file (take 4 Runs.full-calls) (done 3 true)
+full-4 =
+    read (take 3 Runs.full-calls) (take 4 Runs.full-calls) 3 131072 full-3
+      (record {
+        call = call Runs.full-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+full-5 : Reaches full-file (take 5 Runs.full-calls) (ending true)
+full-5 =
+    closed_file (take 4 Runs.full-calls) (take 5 Runs.full-calls) 3 true full-4
+      (record { call = call Runs.full-calls 4; is_next = refl; asks = refl })
+
+full-6 : Reaches full-file (take 6 Runs.full-calls) (last true)
+full-6 =
+    closed_output (take 5 Runs.full-calls) (take 6 Runs.full-calls) true full-5
+      (record { call = call Runs.full-calls 5; is_next = refl; asks = refl })
+
+full-7 : Reaches full-file (take 7 Runs.full-calls) (stopped true)
+full-7 =
+    closed_errors (take 6 Runs.full-calls) (take 7 Runs.full-calls) true full-6
+      (record { call = call Runs.full-calls 6; is_next = refl; asks = refl })
+
+pub full-ends : specs.Ends (specs.operand full-arguments) Runs.full-status Runs.full-calls
+full-ends = inr (true, full-7, refl)
+
+pub full-always : AtEachCall (specs.Copies (specs.operand full-arguments)) Runs.full-calls
+full-always =
+    ((copying 3 [], full-1), ((copying 3 (bytes_read (call Runs.full-calls 1)), full-2), ((copying 3 [], full-3), ((done 3 true, full-4), ((ending true, full-5), ((last true, full-6), ((stopped true, full-7), tt)))))))
+
+-- ---- over: `cat in/over`, 131,073 bytes: a full read, a read of one byte, and a read of 0 bytes.
+
+abbrev over-file : List ℕ
+over-file = [ 105, 110, 47, 111, 118, 101, 114 ]
+
+abbrev over-arguments : List (List ℕ)
+over-arguments = [ cat, over-file ]
+
+abbrev over-path : List ℕ
+over-path = [ 105, 110, 47, 111, 118, 101, 114, 0 ]
+
+over-1 : Reaches over-file (take 1 Runs.over-calls) (copying 3 [])
+over-1 =
+    opened (take 0 Runs.over-calls) (take 1 Runs.over-calls) over-path 0 at_start (inl refl)
+      (record { call = call Runs.over-calls 0; is_next = refl; asks = refl })
+
+over-2 : Reaches over-file (take 2 Runs.over-calls) (copying 3 (bytes_read (call Runs.over-calls 1)))
+over-2 =
+    read (take 1 Runs.over-calls) (take 2 Runs.over-calls) 3 131072 over-1
+      (record {
+        call = call Runs.over-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+over-3 : Reaches over-file (take 3 Runs.over-calls) (copying 3 [])
+over-3 =
+    wrote (take 2 Runs.over-calls) (take 3 Runs.over-calls) 3 (bytes_read (call Runs.over-calls 1)) over-2
+      (record {
+        call = call Runs.over-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+        sent = refl;
+      })
+
+over-4 : Reaches over-file (take 4 Runs.over-calls) (copying 3 (bytes_read (call Runs.over-calls 3)))
+over-4 =
+    read (take 3 Runs.over-calls) (take 4 Runs.over-calls) 3 131072 over-3
+      (record {
+        call = call Runs.over-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+over-5 : Reaches over-file (take 5 Runs.over-calls) (copying 3 [])
+over-5 =
+    wrote (take 4 Runs.over-calls) (take 5 Runs.over-calls) 3 (bytes_read (call Runs.over-calls 3)) over-4
+      (record {
+        call = call Runs.over-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 1 refl;
+        sent = refl;
+      })
+
+over-6 : Reaches over-file (take 6 Runs.over-calls) (done 3 true)
+over-6 =
+    read (take 5 Runs.over-calls) (take 6 Runs.over-calls) 3 131072 over-5
+      (record {
+        call = call Runs.over-calls 5;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+over-7 : Reaches over-file (take 7 Runs.over-calls) (ending true)
+over-7 =
+    closed_file (take 6 Runs.over-calls) (take 7 Runs.over-calls) 3 true over-6
+      (record { call = call Runs.over-calls 6; is_next = refl; asks = refl })
+
+over-8 : Reaches over-file (take 8 Runs.over-calls) (last true)
+over-8 =
+    closed_output (take 7 Runs.over-calls) (take 8 Runs.over-calls) true over-7
+      (record { call = call Runs.over-calls 7; is_next = refl; asks = refl })
+
+over-9 : Reaches over-file (take 9 Runs.over-calls) (stopped true)
+over-9 =
+    closed_errors (take 8 Runs.over-calls) (take 9 Runs.over-calls) true over-8
+      (record { call = call Runs.over-calls 8; is_next = refl; asks = refl })
+
+pub over-ends : specs.Ends (specs.operand over-arguments) Runs.over-status Runs.over-calls
+over-ends = inr (true, over-9, refl)
+
+pub over-always : AtEachCall (specs.Copies (specs.operand over-arguments)) Runs.over-calls
+over-always =
+    ((copying 3 [], over-1), ((copying 3 (bytes_read (call Runs.over-calls 1)), over-2), ((copying 3 [], over-3), ((copying 3 (bytes_read (call Runs.over-calls 3)), over-4), ((copying 3 [], over-5), ((done 3 true, over-6), ((ending true, over-7), ((last true, over-8), ((stopped true, over-9), tt)))))))))
+
+-- ---- devfull: `cat in/small > /dev/full`, the write fails, and the file is left open.
+
+abbrev devfull-file : List ℕ
+devfull-file = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev devfull-arguments : List (List ℕ)
+devfull-arguments = [ cat, devfull-file ]
+
+abbrev devfull-path : List ℕ
+devfull-path = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+devfull-1 : Reaches devfull-file (take 1 Runs.devfull-calls) (copying 3 [])
+devfull-1 =
+    opened (take 0 Runs.devfull-calls) (take 1 Runs.devfull-calls) devfull-path 0 at_start (inl refl)
+      (record { call = call Runs.devfull-calls 0; is_next = refl; asks = refl })
+
+devfull-2 : Reaches devfull-file (take 2 Runs.devfull-calls) (copying 3 (bytes_read (call Runs.devfull-calls 1)))
+devfull-2 =
+    read (take 1 Runs.devfull-calls) (take 2 Runs.devfull-calls) 3 131072 devfull-1
+      (record {
+        call = call Runs.devfull-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+devfull-3 : Reaches devfull-file (take 3 Runs.devfull-calls) (ending false)
+devfull-3 =
+    wrote (take 2 Runs.devfull-calls) (take 3 Runs.devfull-calls) 3 (bytes_read (call Runs.devfull-calls 1)) devfull-2
+      (record {
+        call = call Runs.devfull-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+devfull-4 : Reaches devfull-file (take 4 Runs.devfull-calls) (last false)
+devfull-4 =
+    closed_output (take 3 Runs.devfull-calls) (take 4 Runs.devfull-calls) false devfull-3
+      (record { call = call Runs.devfull-calls 3; is_next = refl; asks = refl })
+
+devfull-5 : Reaches devfull-file (take 5 Runs.devfull-calls) (stopped false)
+devfull-5 =
+    closed_errors (take 4 Runs.devfull-calls) (take 5 Runs.devfull-calls) false devfull-4
+      (record { call = call Runs.devfull-calls 4; is_next = refl; asks = refl })
+
+pub devfull-ends : specs.Ends (specs.operand devfull-arguments) Runs.devfull-status Runs.devfull-calls
+devfull-ends = inr (false, devfull-5, refl)
+
+pub devfull-always : AtEachCall (specs.Copies (specs.operand devfull-arguments)) Runs.devfull-calls
+devfull-always =
+    ((copying 3 [], devfull-1), ((copying 3 (bytes_read (call Runs.devfull-calls 1)), devfull-2), ((ending false, devfull-3), ((last false, devfull-4), ((stopped false, devfull-5), tt)))))
+
+-- ---- dash: `cat - < in/small`, standard input, which is read, and closed at the end.
+
+abbrev dash-file : List ℕ
+dash-file = [ 45 ]
+
+abbrev dash-arguments : List (List ℕ)
+dash-arguments = [ cat, dash-file ]
+
+dash-1 : Reaches dash-file (take 1 Runs.dash-calls) (copying 0 (bytes_read (call Runs.dash-calls 0)))
+dash-1 =
+    read (take 0 Runs.dash-calls) (take 1 Runs.dash-calls) 0 131072 at_start
+      (record {
+        call = call Runs.dash-calls 0;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+dash-2 : Reaches dash-file (take 2 Runs.dash-calls) (copying 0 [])
+dash-2 =
+    wrote (take 1 Runs.dash-calls) (take 2 Runs.dash-calls) 0 (bytes_read (call Runs.dash-calls 0)) dash-1
+      (record {
+        call = call Runs.dash-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+dash-3 : Reaches dash-file (take 3 Runs.dash-calls) (done 0 true)
+dash-3 =
+    read (take 2 Runs.dash-calls) (take 3 Runs.dash-calls) 0 131072 dash-2
+      (record {
+        call = call Runs.dash-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+dash-4 : Reaches dash-file (take 4 Runs.dash-calls) (ending true)
+dash-4 =
+    closed_file (take 3 Runs.dash-calls) (take 4 Runs.dash-calls) 0 true dash-3
+      (record { call = call Runs.dash-calls 3; is_next = refl; asks = refl })
+
+dash-5 : Reaches dash-file (take 5 Runs.dash-calls) (last true)
+dash-5 =
+    closed_output (take 4 Runs.dash-calls) (take 5 Runs.dash-calls) true dash-4
+      (record { call = call Runs.dash-calls 4; is_next = refl; asks = refl })
+
+dash-6 : Reaches dash-file (take 6 Runs.dash-calls) (stopped true)
+dash-6 =
+    closed_errors (take 5 Runs.dash-calls) (take 6 Runs.dash-calls) true dash-5
+      (record { call = call Runs.dash-calls 5; is_next = refl; asks = refl })
+
+pub dash-ends : specs.Ends (specs.operand dash-arguments) Runs.dash-status Runs.dash-calls
+dash-ends = inr (true, dash-6, refl)
+
+pub dash-always : AtEachCall (specs.Copies (specs.operand dash-arguments)) Runs.dash-calls
+dash-always =
+    ((copying 0 (bytes_read (call Runs.dash-calls 0)), dash-1), ((copying 0 [], dash-2), ((done 0 true, dash-3), ((ending true, dash-4), ((last true, dash-5), ((stopped true, dash-6), tt))))))
+
+-- ---- pipe: `cat in/small | cat`, as `small`, into a pipe.
+
+abbrev pipe-file : List ℕ
+pipe-file = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev pipe-arguments : List (List ℕ)
+pipe-arguments = [ cat, pipe-file ]
+
+abbrev pipe-path : List ℕ
+pipe-path = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+pipe-1 : Reaches pipe-file (take 1 Runs.pipe-calls) (copying 3 [])
+pipe-1 =
+    opened (take 0 Runs.pipe-calls) (take 1 Runs.pipe-calls) pipe-path 0 at_start (inl refl)
+      (record { call = call Runs.pipe-calls 0; is_next = refl; asks = refl })
+
+pipe-2 : Reaches pipe-file (take 2 Runs.pipe-calls) (copying 3 (bytes_read (call Runs.pipe-calls 1)))
+pipe-2 =
+    read (take 1 Runs.pipe-calls) (take 2 Runs.pipe-calls) 3 131072 pipe-1
+      (record {
+        call = call Runs.pipe-calls 1;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+pipe-3 : Reaches pipe-file (take 3 Runs.pipe-calls) (copying 3 [])
+pipe-3 =
+    wrote (take 2 Runs.pipe-calls) (take 3 Runs.pipe-calls) 3 (bytes_read (call Runs.pipe-calls 1)) pipe-2
+      (record {
+        call = call Runs.pipe-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+pipe-4 : Reaches pipe-file (take 4 Runs.pipe-calls) (done 3 true)
+pipe-4 =
+    read (take 3 Runs.pipe-calls) (take 4 Runs.pipe-calls) 3 131072 pipe-3
+      (record {
+        call = call Runs.pipe-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+pipe-5 : Reaches pipe-file (take 5 Runs.pipe-calls) (ending true)
+pipe-5 =
+    closed_file (take 4 Runs.pipe-calls) (take 5 Runs.pipe-calls) 3 true pipe-4
+      (record { call = call Runs.pipe-calls 4; is_next = refl; asks = refl })
+
+pipe-6 : Reaches pipe-file (take 6 Runs.pipe-calls) (last true)
+pipe-6 =
+    closed_output (take 5 Runs.pipe-calls) (take 6 Runs.pipe-calls) true pipe-5
+      (record { call = call Runs.pipe-calls 5; is_next = refl; asks = refl })
+
+pipe-7 : Reaches pipe-file (take 7 Runs.pipe-calls) (stopped true)
+pipe-7 =
+    closed_errors (take 6 Runs.pipe-calls) (take 7 Runs.pipe-calls) true pipe-6
+      (record { call = call Runs.pipe-calls 6; is_next = refl; asks = refl })
+
+pub pipe-ends : specs.Ends (specs.operand pipe-arguments) Runs.pipe-status Runs.pipe-calls
+pipe-ends = inr (true, pipe-7, refl)
+
+pub pipe-always : AtEachCall (specs.Copies (specs.operand pipe-arguments)) Runs.pipe-calls
+pipe-always =
+    ((copying 3 [], pipe-1), ((copying 3 (bytes_read (call Runs.pipe-calls 1)), pipe-2), ((copying 3 [], pipe-3), ((done 3 true, pipe-4), ((ending true, pipe-5), ((last true, pipe-6), ((stopped true, pipe-7), tt)))))))

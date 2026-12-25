@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `cat FILE` claims of its system calls: `openat`, `read`, `write` and `close`.
+--
+-- It opens the file that its one argument names, or takes standard input if the argument is `-`. Then it only
+-- reads that descriptor and writes to descriptor 1. Each write sends just the bytes that the last read gave and
+-- that no write has taken yet, and the next read comes only when none of them are left. So what descriptor 1
+-- has taken is always a start of what the file has given, in order, and all of it when the status is 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+pub from Rattle.std.specs.System.Fs.Clauses use IsPath
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange
+pub from Rattle.std.specs.System.Linux use is_string
+from Rattle.std.specs.System.Linux use request
+from RattleDenotation.Platform use SystemRequest
+from RattleGenerated.Prelude use None, Option, Some
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use eqb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+-- How far the copy has got. `from` is the descriptor that is read.
+pub data State : Type 0 where
+  -- No call yet, and the file with this path (which has its zero byte) is to be opened.
+  start : (path : List ℕ) → State
+  -- The file is open. `waiting` is what the last read gave and no write has taken.
+  copying : (from : ℕ) (waiting : List ℕ) → State
+  -- No more is read or written, and the file is still to be closed. It is `complete` if a read gave 0 bytes
+  -- when nothing was waiting, and not if a read failed.
+  done : (from : ℕ) (complete : Bool) → State
+  -- Only the closes of descriptors 1 and 2 are left.
+  ending : (complete : Bool) → State
+  -- Only the close of descriptor 2 is left.
+  last : (complete : Bool) → State
+  -- No call follows. It is `complete` only if no call has failed.
+  stopped : (complete : Bool) → State
+
+abbrev pub ok : ℤ → Bool
+ok (pos _) = true
+ok (negsuc _) = false
+
+-- The argument `-` names standard input.
+abbrev pub is_dash : List ℕ → Bool
+is_dash (first ∷ []) = eqb first 45
+is_dash _ = false
+
+-- Where the copy starts, for the argument `file`: standard input is open already, as descriptor 0.
+abbrev pub first : (file : List ℕ) → State
+first file = cond (is_dash file) (copying 0 []) (start (file ++ [ 0 ]))
+
+-- GNU cat does not close the file when it could not be opened.
+abbrev pub open_gives : (answer : ℤ) → State
+open_gives (pos from) = copying from []
+open_gives (negsuc _) = ending false
+
+-- A read of 0 bytes is the end of the file.
+abbrev pub read_gives : (from : ℕ) (received : List ℕ) (answer : ℤ) → State
+read_gives from _ (pos zero) = done from true
+read_gives from received (pos (suc count)) = copying from (take (suc count) received)
+read_gives from _ (negsuc _) = done from false
+
+-- A write may take only some of the bytes. After one that fails, GNU cat leaves the file open.
+abbrev pub write_gives : (from : ℕ) (waiting : List ℕ) (answer : ℤ) → State
+write_gives from waiting (pos count) = copying from (drop count waiting)
+write_gives from _ (negsuc _) = ending false
+
+-- What the program's `transfer` returns: whether the file was read to its end, or nothing if a write failed.
+abbrev pub transferred : (from : ℕ) → Option Bool → State
+transferred from (Some complete) = done from complete
+transferred _ None = ending false
+
+-- GNU cat opens the file with no flag (O_RDONLY). `linux::openat` also needs O_NOCTTY (0x100), which changes
+-- nothing unless the path names a terminal.
+abbrev pub ReadsOnly : (flags : ℕ) → Type 0
+ReadsOnly flags = (flags ≡ 0) ⊎ (flags ≡ 0x100)
+
+-- The call after `before` asked for just this, and `after` is the calls with it.
+pub record Asks (asked : SystemRequest) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub asks : call.request ≡ asked
+
+-- An empty read would pass for the end of the file.
+pub record Reading (file size : ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "read"
+  pub arguments : call.request.arguments ≡ [ file, size ]
+  pub not_empty : 0 < size
+
+pub record Writing (file : ℕ) (bytes : List ℕ) (before after : List Exchange) : Type 0 where
+  pub call : Exchange
+  pub is_next : before ++ [ call ] ≡ after
+  pub name : call.request.name ≡ "write"
+  pub arguments : call.request.arguments ≡ [ file, length bytes ]
+  pub not_empty : 0 < length bytes
+  pub sent : call.request.sent ≡ [ bytes ]
+
+-- These calls, in this order, are all that the program has made, and they leave the copy in this state.
+-- `file` is the program's one argument, without a zero byte.
+pub data Reaches (file : List ℕ) : (calls : List Exchange) → State → Type 0 where
+  at_start : Reaches file [] (first file)
+  opened : (before after : List Exchange) (path : List ℕ) (flags : ℕ)
+      → Reaches file before (start path)
+      → ReadsOnly flags
+      → (it : Asks (request "openat" [ 0xffffff9c, flags, 0 ] [ path ]) before after)
+      → Reaches file after (open_gives it.call.result)
+  read : (before after : List Exchange) (from size : ℕ)
+      → Reaches file before (copying from [])
+      → (it : Reading from size before after)
+      → Reaches file after (read_gives from (get_or it.call.received 0 []) it.call.result)
+  wrote : (before after : List Exchange) (from : ℕ) (waiting : List ℕ)
+      → Reaches file before (copying from waiting)
+      → (it : Writing 1 waiting before after)
+      → Reaches file after (write_gives from waiting it.call.result)
+  closed_file : (before after : List Exchange) (from : ℕ) (complete : Bool)
+      → Reaches file before (done from complete)
+      → (it : Asks (request "close" [ from ] []) before after)
+      → Reaches file after (ending (complete && ok it.call.result))
+  closed_output : (before after : List Exchange) (complete : Bool)
+      → Reaches file before (ending complete)
+      → (it : Asks (request "close" [ 1 ] []) before after)
+      → Reaches file after (last (complete && ok it.call.result))
+  closed_errors : (before after : List Exchange) (complete : Bool)
+      → Reaches file before (last complete)
+      → (it : Asks (request "close" [ 2 ] []) before after)
+      → Reaches file after (stopped (complete && ok it.call.result))
+
+-- What holds after each call.
+abbrev pub Copying : (file : List ℕ) → List Exchange → Type 0
+Copying file calls = (state : State) × Reaches file calls state
+
+-- What holds at the end: descriptors 1 and 2 are closed, and the status is 0 just when the file was read to
+-- its end, all of it was written and no call has failed.
+abbrev pub Exits : (file : List ℕ) (status : ℕ) → List Exchange → Type 0
+Exits file status calls = (complete : Bool) × Reaches file calls (stopped complete) × (status ≡ cond complete 0 1)
+
+-- ---- The program's arguments
+
+-- `cat FILE` has the program's own name and then just the one argument.
+abbrev pub operand : (arguments : List (List ℕ)) → Option (List ℕ)
+operand (_ ∷ file ∷ []) = Some file
+operand _ = None
+
+-- With any other arguments it makes no call.
+abbrev pub Copies : Option (List ℕ) → List Exchange → Type 0
+Copies (Some file) calls = Copying file calls
+Copies None calls = calls ≡ []
+
+abbrev pub Finishes : Option (List ℕ) → (status : ℕ) → List Exchange → Type 0
+Finishes (Some file) status calls = Exits file status calls
+Finishes None _ _ = ⊥
+
+-- It may refuse its arguments, with status 2 and no call. Otherwise it ends as `Exits` says.
+abbrev pub Ends : Option (List ℕ) → (status : ℕ) → List Exchange → Type 0
+Ends file status calls = ((status ≡ 2) × (calls ≡ [])) ⊎ Finishes file status calls

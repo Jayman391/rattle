@@ -1,0 +1,386 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one more call does to the claim, said of the values that the program has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.cp.specs use
+    Asks, Exits, Reaches, Reading, State, Writing, at_start, copying, create_gives, done, ending, half, ok,
+    opened, read, read_gives, retry_gives, source_gives, source_opened, target_created, target_retried, tried,
+    start, stopped, write_gives, wrote
+from Rattle.std.specs.Lemmas.Io use count_is, length_joined
+from Rattle.std.specs.System.Fs.Clauses use IsPath
+from Rattle.std.specs.System.Io use Exchange, Reads, StartsWith, Writes, decode
+from Rattle.std.specs.System.Linux use Appends, ends_at_first_zero, is_string, request
+from Rattle.std.types use io-Errno
+from RattleDenotation.Platform use SystemRequest
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleIntegers.Integer use negsuc, pos, positive_part, ℤ, ◌<ℤ◌, ◌≤ℤ◌
+from RattleLanguage.Options use all
+from native.Bool use leb, leb-eq-true_iff, ltb, ltb-eq-true_iff
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Paths
+
+halves : (a b : Bool) → (a && b) ≡ true → (a ≡ true) × (b ≡ true)
+halves true _ both = (refl, both)
+halves false _ both = absurd (cc only both)
+
+ends_right : (text : List ℕ) → all (ltb 0) text ≡ true → ends_at_first_zero (text ++ [ 0 ]) ≡ true
+ends_right [] _ = refl
+ends_right (zero ∷ rest) positive =
+    let first : ltb 0 zero ≡ true = (halves (ltb 0 zero) (all (ltb 0) rest) positive).0 in
+    absurd (omega only ((ltb-eq-true_iff 0 zero).0 first))
+ends_right (suc byte ∷ rest) positive =
+    ends_right rest (halves (ltb 0 (suc byte)) (all (ltb 0) rest) positive).1
+
+-- A path with a zero after it is a string that Linux takes.
+pub is_a_string : (text : List ℕ) → IsPath text → is_string (text ++ [ 0 ]) ≡ true
+is_a_string text (positive, short) =
+    let fits : leb (length (text ++ [ 0 ])) 4096 ≡ true =
+      (leb-eq-true_iff (length (text ++ [ 0 ])) 4096).1 (omega only (short, length_joined text [ 0 ])) in
+    λ i. ends_right text positive i && fits i
+
+-- ---- Answers
+
+abbrev pub as_error : ℕ → Result ℕ io-Errno
+as_error error = Err (record { field-0 = error })
+
+-- What `io::read` and `io::write` return for Linux's answer.
+abbrev pub as_result : ℤ → Result ℕ io-Errno
+as_result = decode Ok as_error
+
+-- ---- The library's calls, as the claim has them
+
+abbrev pub as_reading : {file size : ℕ} {before after : List Exchange}
+    → Reads file size before after
+    → Reading file size before after
+as_reading it = record {
+  call = it.call;
+  is_next = it.is_next;
+  name = it.name;
+  arguments = it.arguments;
+  not_empty = it.not_empty;
+}
+
+abbrev pub as_writing : {file : ℕ} {bytes : List ℕ} {before after : List Exchange}
+    → Writes file bytes before after
+    → Writing file bytes before after
+as_writing it = record {
+  call = it.call;
+  is_next = it.is_next;
+  name = it.name;
+  arguments = it.arguments;
+  not_empty = it.not_empty;
+  sent = it.sent;
+}
+
+abbrev pub as_asking : {asked : SystemRequest} {before after : List Exchange}
+    → Appends asked before after
+    → Asks asked before after
+as_asking it = record { call = it.call; is_next = it.is_next; asks = it.is_call.0 }
+
+-- ---- Reads and writes
+
+-- `read_gives`, as a function of what `io::read` returned and of the buffer that it filled.
+abbrev pub read_result : (from to : ℕ) (buffer : List ℕ) → Result ℕ io-Errno → State
+read_result from to _ (Ok zero) = done from to true
+read_result from to buffer (Ok (suc count)) = copying from to (take (suc count) buffer)
+read_result from to _ (Err _) = done from to false
+
+abbrev pub write_result : (from to : ℕ) (waiting : List ℕ) → Result ℕ io-Errno → State
+write_result from to waiting (Ok count) = copying from to (drop count waiting)
+write_result from to _ (Err _) = done from to false
+
+written_same : (from to : ℕ) (waiting : List ℕ) (answer : ℤ)
+    → write_gives from to waiting answer ≡ write_result from to waiting (as_result answer)
+written_same _ _ _ (pos _) = refl
+written_same _ _ _ (negsuc _) = refl
+
+read_same : (from to : ℕ) (buffer : List ℕ) (call : Exchange) (answer : ℤ)
+    → call.result ≡ answer
+    → StartsWith buffer call
+    → read_gives from to (get_or call.received 0 []) answer ≡ read_result from to buffer (as_result answer)
+read_same _ _ _ _ (pos zero) _ _ = refl
+read_same from to buffer call (pos (suc count)) is starts =
+    let counted = count_is call (suc count) is in
+    ap (λ (bytes : List ℕ). copying from to bytes)
+      (ap (λ (n : ℕ). take n (get_or call.received 0 [])) (sym counted)
+        ∙ sym starts
+        ∙ ap (λ (n : ℕ). take n buffer) counted)
+read_same _ _ _ _ (negsuc _) _ _ = refl
+
+pub after_write :
+    {source target : List ℕ} {before after : List Exchange} {from to : ℕ} (waiting : List ℕ)
+    (result : Result ℕ io-Errno)
+    → Reaches source target before (copying from to waiting)
+    → ((it : Writes to waiting before after) × (result ≡ as_result it.call.result))
+    → Reaches source target after (write_result from to waiting result)
+after_write {source} {target} {before} {after} {from} {to} waiting result reached (it, is) =
+    subst (Reaches source target after)
+      (written_same from to waiting it.call.result ∙ ap (write_result from to waiting) (sym is))
+      (wrote before after from to waiting reached (as_writing it))
+
+pub after_read :
+    {source target : List ℕ} {before after : List Exchange} {from to size : ℕ} (buffer : List ℕ)
+    (result : Result ℕ io-Errno)
+    → Reaches source target before (copying from to [])
+    → ((it : Reads from size before after) × StartsWith buffer it.call
+      × (result ≡ as_result it.call.result))
+    → Reaches source target after (read_result from to buffer result)
+after_read {source} {target} {before} {after} {from} {to} {size} buffer result reached (it, starts, is) =
+    subst (Reaches source target after)
+      (read_same from to buffer it.call it.call.result refl starts
+        ∙ ap (read_result from to buffer) (sym is))
+      (read before after from to size reached (as_reading it))
+
+pub at_end :
+    {source target : List ℕ} {calls : List Exchange} {from to : ℕ} (count : ℕ) (buffer : List ℕ)
+    → count ≡ 0
+    → Reaches source target calls (read_result from to buffer (Ok count))
+    → Reaches source target calls (done from to true)
+at_end {source} {target} {calls} {from} {to} count buffer is =
+    subst (λ (n : ℕ). Reaches source target calls (read_result from to buffer (Ok n))) is
+
+pub goes_on :
+    {source target : List ℕ} {calls : List Exchange} {from to : ℕ} (count : ℕ) (buffer : List ℕ)
+    → 0 < count
+    → Reaches source target calls (read_result from to buffer (Ok count))
+    → Reaches source target calls (copying from to (take count buffer))
+goes_on zero _ positive _ = absurd (omega only positive)
+goes_on (suc _) _ _ reached = reached
+
+pub with_bytes :
+    {source target : List ℕ} {calls : List Exchange} {from to : ℕ} {old new : List ℕ}
+    → old ≡ new
+    → Reaches source target calls (copying from to old)
+    → Reaches source target calls (copying from to new)
+with_bytes {source} {target} {calls} {from} {to} is =
+    subst (λ (bytes : List ℕ). Reaches source target calls (copying from to bytes)) is
+
+pub empty_if_no_length : (bytes : List ℕ) → length bytes ≡ 0 → bytes ≡ []
+empty_if_no_length [] _ = refl
+empty_if_no_length (_ ∷ _) empty = absurd omega
+
+-- ---- Opening and closing
+
+pub begins : {source target : List ℕ} {calls : List Exchange}
+    → [] ≡ calls
+    → Reaches source target calls start
+begins {source} {target} is =
+    subst (λ (calls : List Exchange). Reaches source target calls start) is at_start
+
+negative_not_ok : (answer : ℤ) → answer <ℤ pos 0 → ok answer ≡ false
+negative_not_ok (pos _) below = absurd omega
+negative_not_ok (negsuc _) _ = refl
+
+count_is_ok : (answer : ℤ) → pos 0 ≤ℤ answer → ok answer ≡ true
+count_is_ok (pos _) _ = refl
+count_is_ok (negsuc _) at_least = absurd omega
+
+-- `result` is what the program has, and `answer` what the call's exchange has.
+pub not_ok : (result answer : ℤ) → result ≡ answer → result <ℤ pos 0 → ok answer ≡ false
+not_ok _ answer is below = negative_not_ok answer (subst (λ (it : ℤ). it <ℤ pos 0) is below)
+
+pub is_ok : (result answer : ℤ) → result ≡ answer → pos 0 ≤ℤ result → ok answer ≡ true
+is_ok _ answer is at_least = count_is_ok answer (subst (λ (it : ℤ). pos 0 ≤ℤ it) is at_least)
+
+first_false : (complete other : Bool) → ((complete && false) && other) ≡ false
+first_false true true = refl
+first_false true false = refl
+first_false false true = refl
+first_false false false = refl
+
+second_false : (complete other : Bool) → ((complete && other) && false) ≡ false
+second_false true true = refl
+second_false true false = refl
+second_false false true = refl
+second_false false false = refl
+
+both_true : (complete : Bool) → ((complete && true) && true) ≡ complete
+both_true true = refl
+both_true false = refl
+
+false_and : (other : Bool) → (false && other) ≡ false
+false_and true = refl
+false_and false = refl
+
+mod _ {source target : List ℕ} where
+  fails : {calls : List Exchange} (gives : ℤ → State) (bad : State)
+      → ((error : ℕ) → gives (negsuc error) ≡ bad)
+      → (answer : ℤ)
+      → answer <ℤ pos 0
+      → Reaches source target calls (gives answer)
+      → Reaches source target calls bad
+  fails _ _ _ (pos _) below _ = absurd omega
+  fails {calls} _ _ same (negsuc error) _ reached =
+      subst (Reaches source target calls) (same error) reached
+
+  works : {calls : List Exchange} (gives : ℤ → State) (good : ℕ → State)
+      → ((number : ℕ) → gives (pos number) ≡ good number)
+      → (answer : ℤ)
+      → pos 0 ≤ℤ answer
+      → Reaches source target calls (gives answer)
+      → Reaches source target calls (good (positive_part answer))
+  works {calls} _ _ same (pos number) _ reached =
+      subst (Reaches source target calls) (same number) reached
+  works _ _ _ (negsuc _) at_least _ = absurd omega
+
+  -- An open that failed: `gives` is the rule's state for each answer, and `bad` what it is for an error.
+  -- `result` is what the program has, and `answer` what the call's exchange has.
+  not_given : {calls : List Exchange} (gives : ℤ → State) (bad : State)
+      → ((error : ℕ) → gives (negsuc error) ≡ bad)
+      → (result answer : ℤ)
+      → result ≡ answer
+      → result <ℤ pos 0
+      → Reaches source target calls (gives answer)
+      → Reaches source target calls bad
+  not_given gives bad same _ answer is below =
+      fails gives bad same answer (subst (λ (it : ℤ). it <ℤ pos 0) is below)
+
+  -- An open that gave the descriptor `number`.
+  given : {calls : List Exchange} (gives : ℤ → State) (good : ℕ → State)
+      → ((number : ℕ) → gives (pos number) ≡ good number)
+      → (result answer : ℤ) (number : ℕ)
+      → result ≡ answer
+      → pos 0 ≤ℤ result
+      → number ≡ positive_part result
+      → Reaches source target calls (gives answer)
+      → Reaches source target calls (good number)
+  given {calls} gives good same _ answer number is at_least is_part reached =
+      subst (λ (it : ℕ). Reaches source target calls (good it)) (sym (is_part ∙ ap positive_part is))
+        (works gives good same answer (subst (λ (it : ℤ). pos 0 ≤ℤ it) is at_least) reached)
+
+  -- The source's open, as the program makes it.
+  pub source_none : {before after : List Exchange} {path : List ℕ}
+      → Reaches source target before start
+      → path ≡ source ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, 0x100, 0 ] [ path ]) before after)
+      → (result : ℤ)
+      → result ≡ it.call.result
+      → result <ℤ pos 0
+      → Reaches source target after (ending false)
+  source_none {before} {after} {path} reached same it result is below =
+      not_given source_gives (ending false) (λ _. refl) result it.call.result is below
+        (source_opened before after 0x100 path reached (inr refl) same it)
+
+  pub source_some : {before after : List Exchange} {path : List ℕ}
+      → Reaches source target before start
+      → path ≡ source ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, 0x100, 0 ] [ path ]) before after)
+      → (result : ℤ) (from : ℕ)
+      → result ≡ it.call.result
+      → pos 0 ≤ℤ result
+      → from ≡ positive_part result
+      → Reaches source target after (opened from)
+  source_some {before} {after} {path} reached same it result from is at_least is_part =
+      given source_gives opened (λ _. refl) result it.call.result from is at_least is_part
+        (source_opened before after 0x100 path reached (inr refl) same it)
+
+  -- The target's open as a new file.
+  pub created_none : {before after : List Exchange} {path : List ℕ} {from : ℕ}
+      → Reaches source target before (opened from)
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, 0x1c1, 420 ] [ path ]) before after)
+      → (result : ℤ)
+      → result ≡ it.call.result
+      → result <ℤ pos 0
+      → Reaches source target after (tried from)
+  created_none {before} {after} {path} {from} reached same it result is below =
+      not_given (create_gives from) (tried from) (λ _. refl) result it.call.result is below
+        (target_created before after from 0x1c1 path reached (inr refl) same it)
+
+  pub created_some : {before after : List Exchange} {path : List ℕ} {from : ℕ}
+      → Reaches source target before (opened from)
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, 0x1c1, 420 ] [ path ]) before after)
+      → (result : ℤ) (to : ℕ)
+      → result ≡ it.call.result
+      → pos 0 ≤ℤ result
+      → to ≡ positive_part result
+      → Reaches source target after (copying from to [])
+  created_some {before} {after} {path} {from} reached same it result to is at_least is_part =
+      given (create_gives from) (λ (number : ℕ). copying from number []) (λ _. refl) result
+        it.call.result to is at_least is_part
+        (target_created before after from 0x1c1 path reached (inr refl) same it)
+
+  -- The target's open as a file that is there, after the other failed.
+  pub retried_none : {before after : List Exchange} {path : List ℕ} {from : ℕ}
+      → Reaches source target before (tried from)
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, 0x301, 0 ] [ path ]) before after)
+      → (result : ℤ)
+      → result ≡ it.call.result
+      → result <ℤ pos 0
+      → Reaches source target after (half from false)
+  retried_none {before} {after} {path} {from} reached same it result is below =
+      not_given (retry_gives from) (half from false) (λ _. refl) result it.call.result is below
+        (target_retried before after from 0x301 path reached (inr refl) same it)
+
+  pub retried_some : {before after : List Exchange} {path : List ℕ} {from : ℕ}
+      → Reaches source target before (tried from)
+      → path ≡ target ++ [ 0 ]
+      → (it : Asks (request "openat" [ 0xffffff9c, 0x301, 0 ] [ path ]) before after)
+      → (result : ℤ) (to : ℕ)
+      → result ≡ it.call.result
+      → pos 0 ≤ℤ result
+      → to ≡ positive_part result
+      → Reaches source target after (copying from to [])
+  retried_some {before} {after} {path} {from} reached same it result to is at_least is_part =
+      given (retry_gives from) (λ (number : ℕ). copying from number []) (λ _. refl) result
+        it.call.result to is at_least is_part
+        (target_retried before after from 0x301 path reached (inr refl) same it)
+
+  -- After the closes of the target and of the source, by which of them failed.
+  pub first_not_closed : {calls : List Exchange} (complete : Bool) (result first second : ℤ)
+      → result ≡ first
+      → result <ℤ pos 0
+      → Reaches source target calls (ending ((complete && ok first) && ok second))
+      → Reaches source target calls (ending false)
+  first_not_closed {calls} complete result first second is below =
+      subst (λ (it : Bool). Reaches source target calls (ending it))
+        (ap (λ (it : Bool). (complete && it) && ok second) (not_ok result first is below)
+          ∙ first_false complete (ok second))
+
+  pub second_not_closed : {calls : List Exchange} (complete : Bool) (result first second : ℤ)
+      → result ≡ second
+      → result <ℤ pos 0
+      → Reaches source target calls (ending ((complete && ok first) && ok second))
+      → Reaches source target calls (ending false)
+  second_not_closed {calls} complete result first second is below =
+      subst (λ (it : Bool). Reaches source target calls (ending it))
+        (ap (λ (it : Bool). (complete && ok first) && it) (not_ok result second is below)
+          ∙ second_false complete (ok first))
+
+  pub both_closed : {calls : List Exchange} (complete : Bool) (one other first second : ℤ)
+      → one ≡ first
+      → pos 0 ≤ℤ one
+      → other ≡ second
+      → pos 0 ≤ℤ other
+      → Reaches source target calls (ending ((complete && ok first) && ok second))
+      → Reaches source target calls (ending complete)
+  both_closed {calls} complete one other first second is_first at_least is_second also =
+      subst (λ (it : Bool). Reaches source target calls (ending it))
+        (ap (λ (it : Bool). (complete && it) && ok second) (is_ok one first is_first at_least)
+          ∙ ap (λ (it : Bool). (complete && true) && it) (is_ok other second is_second also)
+          ∙ both_true complete)
+
+  -- The source's close after the target could not be opened.
+  pub gave_up : {calls : List Exchange} (answer : ℤ)
+      → Reaches source target calls (ending (false && ok answer))
+      → Reaches source target calls (ending false)
+  gave_up {calls} answer =
+      subst (λ (it : Bool). Reaches source target calls (ending it)) (false_and (ok answer))
+
+  -- The status is 0 just when the copy is complete.
+  pub exits_with : {calls : List Exchange} {complete : Bool} (expected : Bool) (status : ℕ)
+      → Reaches source target calls (stopped complete)
+      → complete ≡ expected
+      → status ≡ cond expected 0 1
+      → Exits source target status calls
+  exits_with {calls} {complete} expected status reached is same =
+      (complete, reached, same ∙ sym (ap (λ (it : Bool). cond it 0 1) is))

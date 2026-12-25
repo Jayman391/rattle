@@ -1,0 +1,19 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//tests:defs.bzl", "program_test")
+
+# For planted/, which is this crate with one recorded run changed.
+exports_files(glob(["src/**", "specs/**", "proofs/**"]))
+
+# With the argument `-` it copies standard input, which the test gives it, and exits with 0. The interpreter
+# has no files.
+program_test(
+    name = "cat_file",
+    arguments = ["-"],
+    input = "src/main.rt",
+    interpret = False,
+    optimize_too = True,
+    output = "src/main.rt",
+    deps = ["//library/std"],
+)

@@ -1,0 +1,1263 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each recording in `Runs` meets the spec: its kept calls meet `Copies` after each call, as `main`'s
+-- `always io` claims, and its status and calls meet `Ends`, as `main`'s `ensures io` claims.
+--
+-- A recording doesn't hold the program's arguments. They are written here from the command that was run in
+-- `runs/` (`runs/record.sh`), and each `openat` of the recording has to send the same path. Two runs are
+-- checked with another target than the command's, and say so.
+--
+-- Written by `runs/evidence.py` from the recordings, and checked by the build.
+from RattleGenerated.Prelude use ThisTarget
+mod Evidence ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+use Rattle.cp.crate.proofs.Runs as Runs
+use Rattle.cp.specs as specs
+from Rattle.cp.specs use
+    Reaches, State, at_start, complained, copying, done, ending, errors, errors_closed, half, input_closed,
+    opened, output, output_closed, read, source_closed, source_opened, start, stopped, target_closed,
+    target_created, target_replaced, wrote
+from Rattle.std.specs.System.Io use Exchange, bytes_read
+from RattleIntegers.Integer use pos
+from native.Bool use ltb, ltb-eq-true_iff
+from native.List use get_or, take
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, ◌≡◌
+
+-- `Claim` holds of every prefix of `calls`, as an `always io` clause requires.
+abbrev pub AtEachCall : (List Exchange → Type 0) → List Exchange → Type 0
+AtEachCall _ [] = Unit {0}
+AtEachCall Claim (call ∷ rest) = Claim [ call ] × AtEachCall (λ later. Claim (call ∷ later)) rest
+
+-- Only for `get_or`, at an index that is in range.
+abbrev nothing : Exchange
+nothing = record {
+  request = record { name = "none"; arguments = []; sent = [] };
+  received = [];
+  result = pos 0;
+}
+
+abbrev call : (calls : List Exchange) (index : ℕ) → Exchange
+call calls index = get_or calls index nothing
+
+-- So that an order of two numbers is checked by computing: pass `refl`.
+below : (low high : ℕ) → ltb low high ≡ true → low < high
+below low high is = (ltb-eq-true_iff low high).0 is
+
+-- The program's own name is not in a recording, and `operands` ignores it.
+abbrev cp : List ℕ
+cp = [ 99, 112 ]
+
+-- ---- empty: `cp in/empty copy`, an empty source and no target: a read of 0 bytes.
+
+abbrev empty-source : List ℕ
+empty-source = [ 105, 110, 47, 101, 109, 112, 116, 121 ]
+
+abbrev empty-target : List ℕ
+empty-target = [ 99, 111, 112, 121 ]
+
+abbrev empty-arguments : List (List ℕ)
+empty-arguments = [ cp, empty-source, empty-target ]
+
+abbrev empty-from : List ℕ
+empty-from = [ 105, 110, 47, 101, 109, 112, 116, 121, 0 ]
+
+abbrev empty-to : List ℕ
+empty-to = [ 99, 111, 112, 121, 0 ]
+
+empty-1 : Reaches empty-source empty-target (take 1 Runs.empty-calls) (opened 3)
+empty-1 =
+    source_opened (take 0 Runs.empty-calls) (take 1 Runs.empty-calls) 0 empty-from at_start (inl refl) refl
+      (record { call = call Runs.empty-calls 0; is_next = refl; asks = refl })
+
+empty-2 : Reaches empty-source empty-target (take 2 Runs.empty-calls) (copying 3 4 [])
+empty-2 =
+    target_created (take 1 Runs.empty-calls) (take 2 Runs.empty-calls) 3 193 empty-to empty-1 (inl refl) refl
+      (record { call = call Runs.empty-calls 1; is_next = refl; asks = refl })
+
+empty-3 : Reaches empty-source empty-target (take 3 Runs.empty-calls) (done 3 4 true)
+empty-3 =
+    read (take 2 Runs.empty-calls) (take 3 Runs.empty-calls) 3 4 131072 empty-2
+      (record {
+        call = call Runs.empty-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+empty-4 : Reaches empty-source empty-target (take 4 Runs.empty-calls) (half 3 true)
+empty-4 =
+    target_closed (take 3 Runs.empty-calls) (take 4 Runs.empty-calls) 3 4 true empty-3
+      (record { call = call Runs.empty-calls 3; is_next = refl; asks = refl })
+
+empty-5 : Reaches empty-source empty-target (take 5 Runs.empty-calls) (ending true)
+empty-5 =
+    source_closed (take 4 Runs.empty-calls) (take 5 Runs.empty-calls) 3 true empty-4
+      (record { call = call Runs.empty-calls 4; is_next = refl; asks = refl })
+
+empty-6 : Reaches empty-source empty-target (take 6 Runs.empty-calls) (output true)
+empty-6 =
+    input_closed (take 5 Runs.empty-calls) (take 6 Runs.empty-calls) true empty-5
+      (record { call = call Runs.empty-calls 5; is_next = refl; asks = refl })
+
+empty-7 : Reaches empty-source empty-target (take 7 Runs.empty-calls) (errors true)
+empty-7 =
+    output_closed (take 6 Runs.empty-calls) (take 7 Runs.empty-calls) true empty-6
+      (record { call = call Runs.empty-calls 6; is_next = refl; asks = refl })
+
+empty-8 : Reaches empty-source empty-target (take 8 Runs.empty-calls) (stopped true)
+empty-8 =
+    errors_closed (take 7 Runs.empty-calls) (take 8 Runs.empty-calls) true empty-7
+      (record { call = call Runs.empty-calls 7; is_next = refl; asks = refl })
+
+pub empty-ends : specs.Ends (specs.operands empty-arguments) Runs.empty-status Runs.empty-calls
+empty-ends = inr (true, empty-8, refl)
+
+pub empty-always : AtEachCall (specs.Copies (specs.operands empty-arguments)) Runs.empty-calls
+empty-always =
+    ((opened 3, empty-1), ((copying 3 4 [], empty-2), ((done 3 4 true, empty-3), ((half 3 true, empty-4), ((ending true, empty-5), ((output true, empty-6), ((errors true, empty-7), ((stopped true, empty-8), tt))))))))
+
+-- ---- one: `cp in/one copy`, one byte.
+
+abbrev one-source : List ℕ
+one-source = [ 105, 110, 47, 111, 110, 101 ]
+
+abbrev one-target : List ℕ
+one-target = [ 99, 111, 112, 121 ]
+
+abbrev one-arguments : List (List ℕ)
+one-arguments = [ cp, one-source, one-target ]
+
+abbrev one-from : List ℕ
+one-from = [ 105, 110, 47, 111, 110, 101, 0 ]
+
+abbrev one-to : List ℕ
+one-to = [ 99, 111, 112, 121, 0 ]
+
+one-1 : Reaches one-source one-target (take 1 Runs.one-calls) (opened 3)
+one-1 =
+    source_opened (take 0 Runs.one-calls) (take 1 Runs.one-calls) 0 one-from at_start (inl refl) refl
+      (record { call = call Runs.one-calls 0; is_next = refl; asks = refl })
+
+one-2 : Reaches one-source one-target (take 2 Runs.one-calls) (copying 3 4 [])
+one-2 =
+    target_created (take 1 Runs.one-calls) (take 2 Runs.one-calls) 3 193 one-to one-1 (inl refl) refl
+      (record { call = call Runs.one-calls 1; is_next = refl; asks = refl })
+
+one-3 : Reaches one-source one-target (take 3 Runs.one-calls) (copying 3 4 (bytes_read (call Runs.one-calls 2)))
+one-3 =
+    read (take 2 Runs.one-calls) (take 3 Runs.one-calls) 3 4 131072 one-2
+      (record {
+        call = call Runs.one-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+one-4 : Reaches one-source one-target (take 4 Runs.one-calls) (copying 3 4 [])
+one-4 =
+    wrote (take 3 Runs.one-calls) (take 4 Runs.one-calls) 3 4 (bytes_read (call Runs.one-calls 2)) one-3
+      (record {
+        call = call Runs.one-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 1 refl;
+        sent = refl;
+      })
+
+one-5 : Reaches one-source one-target (take 5 Runs.one-calls) (done 3 4 true)
+one-5 =
+    read (take 4 Runs.one-calls) (take 5 Runs.one-calls) 3 4 131072 one-4
+      (record {
+        call = call Runs.one-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+one-6 : Reaches one-source one-target (take 6 Runs.one-calls) (half 3 true)
+one-6 =
+    target_closed (take 5 Runs.one-calls) (take 6 Runs.one-calls) 3 4 true one-5
+      (record { call = call Runs.one-calls 5; is_next = refl; asks = refl })
+
+one-7 : Reaches one-source one-target (take 7 Runs.one-calls) (ending true)
+one-7 =
+    source_closed (take 6 Runs.one-calls) (take 7 Runs.one-calls) 3 true one-6
+      (record { call = call Runs.one-calls 6; is_next = refl; asks = refl })
+
+one-8 : Reaches one-source one-target (take 8 Runs.one-calls) (output true)
+one-8 =
+    input_closed (take 7 Runs.one-calls) (take 8 Runs.one-calls) true one-7
+      (record { call = call Runs.one-calls 7; is_next = refl; asks = refl })
+
+one-9 : Reaches one-source one-target (take 9 Runs.one-calls) (errors true)
+one-9 =
+    output_closed (take 8 Runs.one-calls) (take 9 Runs.one-calls) true one-8
+      (record { call = call Runs.one-calls 8; is_next = refl; asks = refl })
+
+one-10 : Reaches one-source one-target (take 10 Runs.one-calls) (stopped true)
+one-10 =
+    errors_closed (take 9 Runs.one-calls) (take 10 Runs.one-calls) true one-9
+      (record { call = call Runs.one-calls 9; is_next = refl; asks = refl })
+
+pub one-ends : specs.Ends (specs.operands one-arguments) Runs.one-status Runs.one-calls
+one-ends = inr (true, one-10, refl)
+
+pub one-always : AtEachCall (specs.Copies (specs.operands one-arguments)) Runs.one-calls
+one-always =
+    ((opened 3, one-1), ((copying 3 4 [], one-2), ((copying 3 4 (bytes_read (call Runs.one-calls 2)), one-3), ((copying 3 4 [], one-4), ((done 3 4 true, one-5), ((half 3 true, one-6), ((ending true, one-7), ((output true, one-8), ((errors true, one-9), ((stopped true, one-10), tt))))))))))
+
+-- ---- small: `cp in/small copy`, the six bytes of "hello" and a newline.
+
+abbrev small-source : List ℕ
+small-source = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev small-target : List ℕ
+small-target = [ 99, 111, 112, 121 ]
+
+abbrev small-arguments : List (List ℕ)
+small-arguments = [ cp, small-source, small-target ]
+
+abbrev small-from : List ℕ
+small-from = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+abbrev small-to : List ℕ
+small-to = [ 99, 111, 112, 121, 0 ]
+
+small-1 : Reaches small-source small-target (take 1 Runs.small-calls) (opened 3)
+small-1 =
+    source_opened (take 0 Runs.small-calls) (take 1 Runs.small-calls) 0 small-from at_start (inl refl) refl
+      (record { call = call Runs.small-calls 0; is_next = refl; asks = refl })
+
+small-2 : Reaches small-source small-target (take 2 Runs.small-calls) (copying 3 4 [])
+small-2 =
+    target_created (take 1 Runs.small-calls) (take 2 Runs.small-calls) 3 193 small-to small-1 (inl refl) refl
+      (record { call = call Runs.small-calls 1; is_next = refl; asks = refl })
+
+small-3 : Reaches small-source small-target (take 3 Runs.small-calls) (copying 3 4 (bytes_read (call Runs.small-calls 2)))
+small-3 =
+    read (take 2 Runs.small-calls) (take 3 Runs.small-calls) 3 4 131072 small-2
+      (record {
+        call = call Runs.small-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+small-4 : Reaches small-source small-target (take 4 Runs.small-calls) (copying 3 4 [])
+small-4 =
+    wrote (take 3 Runs.small-calls) (take 4 Runs.small-calls) 3 4 (bytes_read (call Runs.small-calls 2)) small-3
+      (record {
+        call = call Runs.small-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+small-5 : Reaches small-source small-target (take 5 Runs.small-calls) (done 3 4 true)
+small-5 =
+    read (take 4 Runs.small-calls) (take 5 Runs.small-calls) 3 4 131072 small-4
+      (record {
+        call = call Runs.small-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+small-6 : Reaches small-source small-target (take 6 Runs.small-calls) (half 3 true)
+small-6 =
+    target_closed (take 5 Runs.small-calls) (take 6 Runs.small-calls) 3 4 true small-5
+      (record { call = call Runs.small-calls 5; is_next = refl; asks = refl })
+
+small-7 : Reaches small-source small-target (take 7 Runs.small-calls) (ending true)
+small-7 =
+    source_closed (take 6 Runs.small-calls) (take 7 Runs.small-calls) 3 true small-6
+      (record { call = call Runs.small-calls 6; is_next = refl; asks = refl })
+
+small-8 : Reaches small-source small-target (take 8 Runs.small-calls) (output true)
+small-8 =
+    input_closed (take 7 Runs.small-calls) (take 8 Runs.small-calls) true small-7
+      (record { call = call Runs.small-calls 7; is_next = refl; asks = refl })
+
+small-9 : Reaches small-source small-target (take 9 Runs.small-calls) (errors true)
+small-9 =
+    output_closed (take 8 Runs.small-calls) (take 9 Runs.small-calls) true small-8
+      (record { call = call Runs.small-calls 8; is_next = refl; asks = refl })
+
+small-10 : Reaches small-source small-target (take 10 Runs.small-calls) (stopped true)
+small-10 =
+    errors_closed (take 9 Runs.small-calls) (take 10 Runs.small-calls) true small-9
+      (record { call = call Runs.small-calls 9; is_next = refl; asks = refl })
+
+pub small-ends : specs.Ends (specs.operands small-arguments) Runs.small-status Runs.small-calls
+small-ends = inr (true, small-10, refl)
+
+pub small-always : AtEachCall (specs.Copies (specs.operands small-arguments)) Runs.small-calls
+small-always =
+    ((opened 3, small-1), ((copying 3 4 [], small-2), ((copying 3 4 (bytes_read (call Runs.small-calls 2)), small-3), ((copying 3 4 [], small-4), ((done 3 4 true, small-5), ((half 3 true, small-6), ((ending true, small-7), ((output true, small-8), ((errors true, small-9), ((stopped true, small-10), tt))))))))))
+
+-- ---- full: `cp in/full copy`, 131,072 bytes, which fill the buffer once.
+
+abbrev full-source : List ℕ
+full-source = [ 105, 110, 47, 102, 117, 108, 108 ]
+
+abbrev full-target : List ℕ
+full-target = [ 99, 111, 112, 121 ]
+
+abbrev full-arguments : List (List ℕ)
+full-arguments = [ cp, full-source, full-target ]
+
+abbrev full-from : List ℕ
+full-from = [ 105, 110, 47, 102, 117, 108, 108, 0 ]
+
+abbrev full-to : List ℕ
+full-to = [ 99, 111, 112, 121, 0 ]
+
+full-1 : Reaches full-source full-target (take 1 Runs.full-calls) (opened 3)
+full-1 =
+    source_opened (take 0 Runs.full-calls) (take 1 Runs.full-calls) 0 full-from at_start (inl refl) refl
+      (record { call = call Runs.full-calls 0; is_next = refl; asks = refl })
+
+full-2 : Reaches full-source full-target (take 2 Runs.full-calls) (copying 3 4 [])
+full-2 =
+    target_created (take 1 Runs.full-calls) (take 2 Runs.full-calls) 3 193 full-to full-1 (inl refl) refl
+      (record { call = call Runs.full-calls 1; is_next = refl; asks = refl })
+
+full-3 : Reaches full-source full-target (take 3 Runs.full-calls) (copying 3 4 (bytes_read (call Runs.full-calls 2)))
+full-3 =
+    read (take 2 Runs.full-calls) (take 3 Runs.full-calls) 3 4 131072 full-2
+      (record {
+        call = call Runs.full-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+full-4 : Reaches full-source full-target (take 4 Runs.full-calls) (copying 3 4 [])
+full-4 =
+    wrote (take 3 Runs.full-calls) (take 4 Runs.full-calls) 3 4 (bytes_read (call Runs.full-calls 2)) full-3
+      (record {
+        call = call Runs.full-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+        sent = refl;
+      })
+
+full-5 : Reaches full-source full-target (take 5 Runs.full-calls) (done 3 4 true)
+full-5 =
+    read (take 4 Runs.full-calls) (take 5 Runs.full-calls) 3 4 131072 full-4
+      (record {
+        call = call Runs.full-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+full-6 : Reaches full-source full-target (take 6 Runs.full-calls) (half 3 true)
+full-6 =
+    target_closed (take 5 Runs.full-calls) (take 6 Runs.full-calls) 3 4 true full-5
+      (record { call = call Runs.full-calls 5; is_next = refl; asks = refl })
+
+full-7 : Reaches full-source full-target (take 7 Runs.full-calls) (ending true)
+full-7 =
+    source_closed (take 6 Runs.full-calls) (take 7 Runs.full-calls) 3 true full-6
+      (record { call = call Runs.full-calls 6; is_next = refl; asks = refl })
+
+full-8 : Reaches full-source full-target (take 8 Runs.full-calls) (output true)
+full-8 =
+    input_closed (take 7 Runs.full-calls) (take 8 Runs.full-calls) true full-7
+      (record { call = call Runs.full-calls 7; is_next = refl; asks = refl })
+
+full-9 : Reaches full-source full-target (take 9 Runs.full-calls) (errors true)
+full-9 =
+    output_closed (take 8 Runs.full-calls) (take 9 Runs.full-calls) true full-8
+      (record { call = call Runs.full-calls 8; is_next = refl; asks = refl })
+
+full-10 : Reaches full-source full-target (take 10 Runs.full-calls) (stopped true)
+full-10 =
+    errors_closed (take 9 Runs.full-calls) (take 10 Runs.full-calls) true full-9
+      (record { call = call Runs.full-calls 9; is_next = refl; asks = refl })
+
+pub full-ends : specs.Ends (specs.operands full-arguments) Runs.full-status Runs.full-calls
+full-ends = inr (true, full-10, refl)
+
+pub full-always : AtEachCall (specs.Copies (specs.operands full-arguments)) Runs.full-calls
+full-always =
+    ((opened 3, full-1), ((copying 3 4 [], full-2), ((copying 3 4 (bytes_read (call Runs.full-calls 2)), full-3), ((copying 3 4 [], full-4), ((done 3 4 true, full-5), ((half 3 true, full-6), ((ending true, full-7), ((output true, full-8), ((errors true, full-9), ((stopped true, full-10), tt))))))))))
+
+-- ---- over: `cp in/over copy`, 131,073 bytes: a full read, a read of one byte, and a read of 0 bytes.
+
+abbrev over-source : List ℕ
+over-source = [ 105, 110, 47, 111, 118, 101, 114 ]
+
+abbrev over-target : List ℕ
+over-target = [ 99, 111, 112, 121 ]
+
+abbrev over-arguments : List (List ℕ)
+over-arguments = [ cp, over-source, over-target ]
+
+abbrev over-from : List ℕ
+over-from = [ 105, 110, 47, 111, 118, 101, 114, 0 ]
+
+abbrev over-to : List ℕ
+over-to = [ 99, 111, 112, 121, 0 ]
+
+over-1 : Reaches over-source over-target (take 1 Runs.over-calls) (opened 3)
+over-1 =
+    source_opened (take 0 Runs.over-calls) (take 1 Runs.over-calls) 0 over-from at_start (inl refl) refl
+      (record { call = call Runs.over-calls 0; is_next = refl; asks = refl })
+
+over-2 : Reaches over-source over-target (take 2 Runs.over-calls) (copying 3 4 [])
+over-2 =
+    target_created (take 1 Runs.over-calls) (take 2 Runs.over-calls) 3 193 over-to over-1 (inl refl) refl
+      (record { call = call Runs.over-calls 1; is_next = refl; asks = refl })
+
+over-3 : Reaches over-source over-target (take 3 Runs.over-calls) (copying 3 4 (bytes_read (call Runs.over-calls 2)))
+over-3 =
+    read (take 2 Runs.over-calls) (take 3 Runs.over-calls) 3 4 131072 over-2
+      (record {
+        call = call Runs.over-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+over-4 : Reaches over-source over-target (take 4 Runs.over-calls) (copying 3 4 [])
+over-4 =
+    wrote (take 3 Runs.over-calls) (take 4 Runs.over-calls) 3 4 (bytes_read (call Runs.over-calls 2)) over-3
+      (record {
+        call = call Runs.over-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+        sent = refl;
+      })
+
+over-5 : Reaches over-source over-target (take 5 Runs.over-calls) (copying 3 4 (bytes_read (call Runs.over-calls 4)))
+over-5 =
+    read (take 4 Runs.over-calls) (take 5 Runs.over-calls) 3 4 131072 over-4
+      (record {
+        call = call Runs.over-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+over-6 : Reaches over-source over-target (take 6 Runs.over-calls) (copying 3 4 [])
+over-6 =
+    wrote (take 5 Runs.over-calls) (take 6 Runs.over-calls) 3 4 (bytes_read (call Runs.over-calls 4)) over-5
+      (record {
+        call = call Runs.over-calls 5;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 1 refl;
+        sent = refl;
+      })
+
+over-7 : Reaches over-source over-target (take 7 Runs.over-calls) (done 3 4 true)
+over-7 =
+    read (take 6 Runs.over-calls) (take 7 Runs.over-calls) 3 4 131072 over-6
+      (record {
+        call = call Runs.over-calls 6;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+over-8 : Reaches over-source over-target (take 8 Runs.over-calls) (half 3 true)
+over-8 =
+    target_closed (take 7 Runs.over-calls) (take 8 Runs.over-calls) 3 4 true over-7
+      (record { call = call Runs.over-calls 7; is_next = refl; asks = refl })
+
+over-9 : Reaches over-source over-target (take 9 Runs.over-calls) (ending true)
+over-9 =
+    source_closed (take 8 Runs.over-calls) (take 9 Runs.over-calls) 3 true over-8
+      (record { call = call Runs.over-calls 8; is_next = refl; asks = refl })
+
+over-10 : Reaches over-source over-target (take 10 Runs.over-calls) (output true)
+over-10 =
+    input_closed (take 9 Runs.over-calls) (take 10 Runs.over-calls) true over-9
+      (record { call = call Runs.over-calls 9; is_next = refl; asks = refl })
+
+over-11 : Reaches over-source over-target (take 11 Runs.over-calls) (errors true)
+over-11 =
+    output_closed (take 10 Runs.over-calls) (take 11 Runs.over-calls) true over-10
+      (record { call = call Runs.over-calls 10; is_next = refl; asks = refl })
+
+over-12 : Reaches over-source over-target (take 12 Runs.over-calls) (stopped true)
+over-12 =
+    errors_closed (take 11 Runs.over-calls) (take 12 Runs.over-calls) true over-11
+      (record { call = call Runs.over-calls 11; is_next = refl; asks = refl })
+
+pub over-ends : specs.Ends (specs.operands over-arguments) Runs.over-status Runs.over-calls
+over-ends = inr (true, over-12, refl)
+
+pub over-always : AtEachCall (specs.Copies (specs.operands over-arguments)) Runs.over-calls
+over-always =
+    ((opened 3, over-1), ((copying 3 4 [], over-2), ((copying 3 4 (bytes_read (call Runs.over-calls 2)), over-3), ((copying 3 4 [], over-4), ((copying 3 4 (bytes_read (call Runs.over-calls 4)), over-5), ((copying 3 4 [], over-6), ((done 3 4 true, over-7), ((half 3 true, over-8), ((ending true, over-9), ((output true, over-10), ((errors true, over-11), ((stopped true, over-12), tt))))))))))))
+
+-- ---- exist: `cp in/one copy`, the target is there, with six bytes: it is opened with O_TRUNC and no O_CREAT.
+
+abbrev exist-source : List ℕ
+exist-source = [ 105, 110, 47, 111, 110, 101 ]
+
+abbrev exist-target : List ℕ
+exist-target = [ 99, 111, 112, 121 ]
+
+abbrev exist-arguments : List (List ℕ)
+exist-arguments = [ cp, exist-source, exist-target ]
+
+abbrev exist-from : List ℕ
+exist-from = [ 105, 110, 47, 111, 110, 101, 0 ]
+
+abbrev exist-to : List ℕ
+exist-to = [ 99, 111, 112, 121, 0 ]
+
+exist-1 : Reaches exist-source exist-target (take 1 Runs.exist-calls) (opened 3)
+exist-1 =
+    source_opened (take 0 Runs.exist-calls) (take 1 Runs.exist-calls) 0 exist-from at_start (inl refl) refl
+      (record { call = call Runs.exist-calls 0; is_next = refl; asks = refl })
+
+exist-2 : Reaches exist-source exist-target (take 2 Runs.exist-calls) (copying 3 4 [])
+exist-2 =
+    target_replaced (take 1 Runs.exist-calls) (take 2 Runs.exist-calls) 3 4 513 exist-to exist-1 (inl refl) refl
+      (record { call = call Runs.exist-calls 1; is_next = refl; asks = refl })
+      refl
+
+exist-3 : Reaches exist-source exist-target (take 3 Runs.exist-calls) (copying 3 4 (bytes_read (call Runs.exist-calls 2)))
+exist-3 =
+    read (take 2 Runs.exist-calls) (take 3 Runs.exist-calls) 3 4 131072 exist-2
+      (record {
+        call = call Runs.exist-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+exist-4 : Reaches exist-source exist-target (take 4 Runs.exist-calls) (copying 3 4 [])
+exist-4 =
+    wrote (take 3 Runs.exist-calls) (take 4 Runs.exist-calls) 3 4 (bytes_read (call Runs.exist-calls 2)) exist-3
+      (record {
+        call = call Runs.exist-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 1 refl;
+        sent = refl;
+      })
+
+exist-5 : Reaches exist-source exist-target (take 5 Runs.exist-calls) (done 3 4 true)
+exist-5 =
+    read (take 4 Runs.exist-calls) (take 5 Runs.exist-calls) 3 4 131072 exist-4
+      (record {
+        call = call Runs.exist-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+exist-6 : Reaches exist-source exist-target (take 6 Runs.exist-calls) (half 3 true)
+exist-6 =
+    target_closed (take 5 Runs.exist-calls) (take 6 Runs.exist-calls) 3 4 true exist-5
+      (record { call = call Runs.exist-calls 5; is_next = refl; asks = refl })
+
+exist-7 : Reaches exist-source exist-target (take 7 Runs.exist-calls) (ending true)
+exist-7 =
+    source_closed (take 6 Runs.exist-calls) (take 7 Runs.exist-calls) 3 true exist-6
+      (record { call = call Runs.exist-calls 6; is_next = refl; asks = refl })
+
+exist-8 : Reaches exist-source exist-target (take 8 Runs.exist-calls) (output true)
+exist-8 =
+    input_closed (take 7 Runs.exist-calls) (take 8 Runs.exist-calls) true exist-7
+      (record { call = call Runs.exist-calls 7; is_next = refl; asks = refl })
+
+exist-9 : Reaches exist-source exist-target (take 9 Runs.exist-calls) (errors true)
+exist-9 =
+    output_closed (take 8 Runs.exist-calls) (take 9 Runs.exist-calls) true exist-8
+      (record { call = call Runs.exist-calls 8; is_next = refl; asks = refl })
+
+exist-10 : Reaches exist-source exist-target (take 10 Runs.exist-calls) (stopped true)
+exist-10 =
+    errors_closed (take 9 Runs.exist-calls) (take 10 Runs.exist-calls) true exist-9
+      (record { call = call Runs.exist-calls 9; is_next = refl; asks = refl })
+
+pub exist-ends : specs.Ends (specs.operands exist-arguments) Runs.exist-status Runs.exist-calls
+exist-ends = inr (true, exist-10, refl)
+
+pub exist-always : AtEachCall (specs.Copies (specs.operands exist-arguments)) Runs.exist-calls
+exist-always =
+    ((opened 3, exist-1), ((copying 3 4 [], exist-2), ((copying 3 4 (bytes_read (call Runs.exist-calls 2)), exist-3), ((copying 3 4 [], exist-4), ((done 3 4 true, exist-5), ((half 3 true, exist-6), ((ending true, exist-7), ((output true, exist-8), ((errors true, exist-9), ((stopped true, exist-10), tt))))))))))
+
+-- ---- existlong: `cp in/small copy`, the target is there, with sixteen bytes, more than the source has.
+
+abbrev existlong-source : List ℕ
+existlong-source = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev existlong-target : List ℕ
+existlong-target = [ 99, 111, 112, 121 ]
+
+abbrev existlong-arguments : List (List ℕ)
+existlong-arguments = [ cp, existlong-source, existlong-target ]
+
+abbrev existlong-from : List ℕ
+existlong-from = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+abbrev existlong-to : List ℕ
+existlong-to = [ 99, 111, 112, 121, 0 ]
+
+existlong-1 : Reaches existlong-source existlong-target (take 1 Runs.existlong-calls) (opened 3)
+existlong-1 =
+    source_opened (take 0 Runs.existlong-calls) (take 1 Runs.existlong-calls) 0 existlong-from at_start (inl refl) refl
+      (record { call = call Runs.existlong-calls 0; is_next = refl; asks = refl })
+
+existlong-2 : Reaches existlong-source existlong-target (take 2 Runs.existlong-calls) (copying 3 4 [])
+existlong-2 =
+    target_replaced (take 1 Runs.existlong-calls) (take 2 Runs.existlong-calls) 3 4 513 existlong-to existlong-1 (inl refl) refl
+      (record { call = call Runs.existlong-calls 1; is_next = refl; asks = refl })
+      refl
+
+existlong-3 : Reaches existlong-source existlong-target (take 3 Runs.existlong-calls) (copying 3 4 (bytes_read (call Runs.existlong-calls 2)))
+existlong-3 =
+    read (take 2 Runs.existlong-calls) (take 3 Runs.existlong-calls) 3 4 131072 existlong-2
+      (record {
+        call = call Runs.existlong-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+existlong-4 : Reaches existlong-source existlong-target (take 4 Runs.existlong-calls) (copying 3 4 [])
+existlong-4 =
+    wrote (take 3 Runs.existlong-calls) (take 4 Runs.existlong-calls) 3 4 (bytes_read (call Runs.existlong-calls 2)) existlong-3
+      (record {
+        call = call Runs.existlong-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+existlong-5 : Reaches existlong-source existlong-target (take 5 Runs.existlong-calls) (done 3 4 true)
+existlong-5 =
+    read (take 4 Runs.existlong-calls) (take 5 Runs.existlong-calls) 3 4 131072 existlong-4
+      (record {
+        call = call Runs.existlong-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+existlong-6 : Reaches existlong-source existlong-target (take 6 Runs.existlong-calls) (half 3 true)
+existlong-6 =
+    target_closed (take 5 Runs.existlong-calls) (take 6 Runs.existlong-calls) 3 4 true existlong-5
+      (record { call = call Runs.existlong-calls 5; is_next = refl; asks = refl })
+
+existlong-7 : Reaches existlong-source existlong-target (take 7 Runs.existlong-calls) (ending true)
+existlong-7 =
+    source_closed (take 6 Runs.existlong-calls) (take 7 Runs.existlong-calls) 3 true existlong-6
+      (record { call = call Runs.existlong-calls 6; is_next = refl; asks = refl })
+
+existlong-8 : Reaches existlong-source existlong-target (take 8 Runs.existlong-calls) (output true)
+existlong-8 =
+    input_closed (take 7 Runs.existlong-calls) (take 8 Runs.existlong-calls) true existlong-7
+      (record { call = call Runs.existlong-calls 7; is_next = refl; asks = refl })
+
+existlong-9 : Reaches existlong-source existlong-target (take 9 Runs.existlong-calls) (errors true)
+existlong-9 =
+    output_closed (take 8 Runs.existlong-calls) (take 9 Runs.existlong-calls) true existlong-8
+      (record { call = call Runs.existlong-calls 8; is_next = refl; asks = refl })
+
+existlong-10 : Reaches existlong-source existlong-target (take 10 Runs.existlong-calls) (stopped true)
+existlong-10 =
+    errors_closed (take 9 Runs.existlong-calls) (take 10 Runs.existlong-calls) true existlong-9
+      (record { call = call Runs.existlong-calls 9; is_next = refl; asks = refl })
+
+pub existlong-ends : specs.Ends (specs.operands existlong-arguments) Runs.existlong-status Runs.existlong-calls
+existlong-ends = inr (true, existlong-10, refl)
+
+pub existlong-always : AtEachCall (specs.Copies (specs.operands existlong-arguments)) Runs.existlong-calls
+existlong-always =
+    ((opened 3, existlong-1), ((copying 3 4 [], existlong-2), ((copying 3 4 (bytes_read (call Runs.existlong-calls 2)), existlong-3), ((copying 3 4 [], existlong-4), ((done 3 4 true, existlong-5), ((half 3 true, existlong-6), ((ending true, existlong-7), ((output true, existlong-8), ((errors true, existlong-9), ((stopped true, existlong-10), tt))))))))))
+
+-- ---- existempty: `cp in/empty copy`, the target is there, with sixteen bytes, and the source is empty: no write.
+
+abbrev existempty-source : List ℕ
+existempty-source = [ 105, 110, 47, 101, 109, 112, 116, 121 ]
+
+abbrev existempty-target : List ℕ
+existempty-target = [ 99, 111, 112, 121 ]
+
+abbrev existempty-arguments : List (List ℕ)
+existempty-arguments = [ cp, existempty-source, existempty-target ]
+
+abbrev existempty-from : List ℕ
+existempty-from = [ 105, 110, 47, 101, 109, 112, 116, 121, 0 ]
+
+abbrev existempty-to : List ℕ
+existempty-to = [ 99, 111, 112, 121, 0 ]
+
+existempty-1 : Reaches existempty-source existempty-target (take 1 Runs.existempty-calls) (opened 3)
+existempty-1 =
+    source_opened (take 0 Runs.existempty-calls) (take 1 Runs.existempty-calls) 0 existempty-from at_start (inl refl) refl
+      (record { call = call Runs.existempty-calls 0; is_next = refl; asks = refl })
+
+existempty-2 : Reaches existempty-source existempty-target (take 2 Runs.existempty-calls) (copying 3 4 [])
+existempty-2 =
+    target_replaced (take 1 Runs.existempty-calls) (take 2 Runs.existempty-calls) 3 4 513 existempty-to existempty-1 (inl refl) refl
+      (record { call = call Runs.existempty-calls 1; is_next = refl; asks = refl })
+      refl
+
+existempty-3 : Reaches existempty-source existempty-target (take 3 Runs.existempty-calls) (done 3 4 true)
+existempty-3 =
+    read (take 2 Runs.existempty-calls) (take 3 Runs.existempty-calls) 3 4 131072 existempty-2
+      (record {
+        call = call Runs.existempty-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+existempty-4 : Reaches existempty-source existempty-target (take 4 Runs.existempty-calls) (half 3 true)
+existempty-4 =
+    target_closed (take 3 Runs.existempty-calls) (take 4 Runs.existempty-calls) 3 4 true existempty-3
+      (record { call = call Runs.existempty-calls 3; is_next = refl; asks = refl })
+
+existempty-5 : Reaches existempty-source existempty-target (take 5 Runs.existempty-calls) (ending true)
+existempty-5 =
+    source_closed (take 4 Runs.existempty-calls) (take 5 Runs.existempty-calls) 3 true existempty-4
+      (record { call = call Runs.existempty-calls 4; is_next = refl; asks = refl })
+
+existempty-6 : Reaches existempty-source existempty-target (take 6 Runs.existempty-calls) (output true)
+existempty-6 =
+    input_closed (take 5 Runs.existempty-calls) (take 6 Runs.existempty-calls) true existempty-5
+      (record { call = call Runs.existempty-calls 5; is_next = refl; asks = refl })
+
+existempty-7 : Reaches existempty-source existempty-target (take 7 Runs.existempty-calls) (errors true)
+existempty-7 =
+    output_closed (take 6 Runs.existempty-calls) (take 7 Runs.existempty-calls) true existempty-6
+      (record { call = call Runs.existempty-calls 6; is_next = refl; asks = refl })
+
+existempty-8 : Reaches existempty-source existempty-target (take 8 Runs.existempty-calls) (stopped true)
+existempty-8 =
+    errors_closed (take 7 Runs.existempty-calls) (take 8 Runs.existempty-calls) true existempty-7
+      (record { call = call Runs.existempty-calls 7; is_next = refl; asks = refl })
+
+pub existempty-ends : specs.Ends (specs.operands existempty-arguments) Runs.existempty-status Runs.existempty-calls
+existempty-ends = inr (true, existempty-8, refl)
+
+pub existempty-always : AtEachCall (specs.Copies (specs.operands existempty-arguments)) Runs.existempty-calls
+existempty-always =
+    ((opened 3, existempty-1), ((copying 3 4 [], existempty-2), ((done 3 4 true, existempty-3), ((half 3 true, existempty-4), ((ending true, existempty-5), ((output true, existempty-6), ((errors true, existempty-7), ((stopped true, existempty-8), tt))))))))
+
+-- ---- tgtdir: `cp in/small in/dir`, the target is a directory. GNU cp opens `in/dir/small`, and this run is checked
+-- as that of `cp in/small in/dir/small`, which is what its opens show.
+
+abbrev tgtdir-source : List ℕ
+tgtdir-source = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev tgtdir-target : List ℕ
+tgtdir-target = [ 105, 110, 47, 100, 105, 114, 47, 115, 109, 97, 108, 108 ]
+
+abbrev tgtdir-arguments : List (List ℕ)
+tgtdir-arguments = [ cp, tgtdir-source, tgtdir-target ]
+
+abbrev tgtdir-from : List ℕ
+tgtdir-from = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+abbrev tgtdir-to : List ℕ
+tgtdir-to = [ 105, 110, 47, 100, 105, 114, 47, 115, 109, 97, 108, 108, 0 ]
+
+tgtdir-1 : Reaches tgtdir-source tgtdir-target (take 1 Runs.tgtdir-calls) (opened 3)
+tgtdir-1 =
+    source_opened (take 0 Runs.tgtdir-calls) (take 1 Runs.tgtdir-calls) 0 tgtdir-from at_start (inl refl) refl
+      (record { call = call Runs.tgtdir-calls 0; is_next = refl; asks = refl })
+
+tgtdir-2 : Reaches tgtdir-source tgtdir-target (take 2 Runs.tgtdir-calls) (copying 3 4 [])
+tgtdir-2 =
+    target_created (take 1 Runs.tgtdir-calls) (take 2 Runs.tgtdir-calls) 3 193 tgtdir-to tgtdir-1 (inl refl) refl
+      (record { call = call Runs.tgtdir-calls 1; is_next = refl; asks = refl })
+
+tgtdir-3 : Reaches tgtdir-source tgtdir-target (take 3 Runs.tgtdir-calls) (copying 3 4 (bytes_read (call Runs.tgtdir-calls 2)))
+tgtdir-3 =
+    read (take 2 Runs.tgtdir-calls) (take 3 Runs.tgtdir-calls) 3 4 131072 tgtdir-2
+      (record {
+        call = call Runs.tgtdir-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+tgtdir-4 : Reaches tgtdir-source tgtdir-target (take 4 Runs.tgtdir-calls) (copying 3 4 [])
+tgtdir-4 =
+    wrote (take 3 Runs.tgtdir-calls) (take 4 Runs.tgtdir-calls) 3 4 (bytes_read (call Runs.tgtdir-calls 2)) tgtdir-3
+      (record {
+        call = call Runs.tgtdir-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+tgtdir-5 : Reaches tgtdir-source tgtdir-target (take 5 Runs.tgtdir-calls) (done 3 4 true)
+tgtdir-5 =
+    read (take 4 Runs.tgtdir-calls) (take 5 Runs.tgtdir-calls) 3 4 131072 tgtdir-4
+      (record {
+        call = call Runs.tgtdir-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+tgtdir-6 : Reaches tgtdir-source tgtdir-target (take 6 Runs.tgtdir-calls) (half 3 true)
+tgtdir-6 =
+    target_closed (take 5 Runs.tgtdir-calls) (take 6 Runs.tgtdir-calls) 3 4 true tgtdir-5
+      (record { call = call Runs.tgtdir-calls 5; is_next = refl; asks = refl })
+
+tgtdir-7 : Reaches tgtdir-source tgtdir-target (take 7 Runs.tgtdir-calls) (ending true)
+tgtdir-7 =
+    source_closed (take 6 Runs.tgtdir-calls) (take 7 Runs.tgtdir-calls) 3 true tgtdir-6
+      (record { call = call Runs.tgtdir-calls 6; is_next = refl; asks = refl })
+
+tgtdir-8 : Reaches tgtdir-source tgtdir-target (take 8 Runs.tgtdir-calls) (output true)
+tgtdir-8 =
+    input_closed (take 7 Runs.tgtdir-calls) (take 8 Runs.tgtdir-calls) true tgtdir-7
+      (record { call = call Runs.tgtdir-calls 7; is_next = refl; asks = refl })
+
+tgtdir-9 : Reaches tgtdir-source tgtdir-target (take 9 Runs.tgtdir-calls) (errors true)
+tgtdir-9 =
+    output_closed (take 8 Runs.tgtdir-calls) (take 9 Runs.tgtdir-calls) true tgtdir-8
+      (record { call = call Runs.tgtdir-calls 8; is_next = refl; asks = refl })
+
+tgtdir-10 : Reaches tgtdir-source tgtdir-target (take 10 Runs.tgtdir-calls) (stopped true)
+tgtdir-10 =
+    errors_closed (take 9 Runs.tgtdir-calls) (take 10 Runs.tgtdir-calls) true tgtdir-9
+      (record { call = call Runs.tgtdir-calls 9; is_next = refl; asks = refl })
+
+pub tgtdir-ends : specs.Ends (specs.operands tgtdir-arguments) Runs.tgtdir-status Runs.tgtdir-calls
+tgtdir-ends = inr (true, tgtdir-10, refl)
+
+pub tgtdir-always : AtEachCall (specs.Copies (specs.operands tgtdir-arguments)) Runs.tgtdir-calls
+tgtdir-always =
+    ((opened 3, tgtdir-1), ((copying 3 4 [], tgtdir-2), ((copying 3 4 (bytes_read (call Runs.tgtdir-calls 2)), tgtdir-3), ((copying 3 4 [], tgtdir-4), ((done 3 4 true, tgtdir-5), ((half 3 true, tgtdir-6), ((ending true, tgtdir-7), ((output true, tgtdir-8), ((errors true, tgtdir-9), ((stopped true, tgtdir-10), tt))))))))))
+
+-- ---- tgtdirexist: `cp in/small in/dir`, the target is a directory that has a file `small`. As for `tgtdir`, it is
+-- checked as the run of `cp in/small in/dir/small`.
+
+abbrev tgtdirexist-source : List ℕ
+tgtdirexist-source = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev tgtdirexist-target : List ℕ
+tgtdirexist-target = [ 105, 110, 47, 100, 105, 114, 47, 115, 109, 97, 108, 108 ]
+
+abbrev tgtdirexist-arguments : List (List ℕ)
+tgtdirexist-arguments = [ cp, tgtdirexist-source, tgtdirexist-target ]
+
+abbrev tgtdirexist-from : List ℕ
+tgtdirexist-from = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+abbrev tgtdirexist-to : List ℕ
+tgtdirexist-to = [ 105, 110, 47, 100, 105, 114, 47, 115, 109, 97, 108, 108, 0 ]
+
+tgtdirexist-1 : Reaches tgtdirexist-source tgtdirexist-target (take 1 Runs.tgtdirexist-calls) (opened 3)
+tgtdirexist-1 =
+    source_opened (take 0 Runs.tgtdirexist-calls) (take 1 Runs.tgtdirexist-calls) 0 tgtdirexist-from at_start (inl refl) refl
+      (record { call = call Runs.tgtdirexist-calls 0; is_next = refl; asks = refl })
+
+tgtdirexist-2 : Reaches tgtdirexist-source tgtdirexist-target (take 2 Runs.tgtdirexist-calls) (copying 3 4 [])
+tgtdirexist-2 =
+    target_replaced (take 1 Runs.tgtdirexist-calls) (take 2 Runs.tgtdirexist-calls) 3 4 513 tgtdirexist-to tgtdirexist-1 (inl refl) refl
+      (record { call = call Runs.tgtdirexist-calls 1; is_next = refl; asks = refl })
+      refl
+
+tgtdirexist-3 : Reaches tgtdirexist-source tgtdirexist-target (take 3 Runs.tgtdirexist-calls) (copying 3 4 (bytes_read (call Runs.tgtdirexist-calls 2)))
+tgtdirexist-3 =
+    read (take 2 Runs.tgtdirexist-calls) (take 3 Runs.tgtdirexist-calls) 3 4 131072 tgtdirexist-2
+      (record {
+        call = call Runs.tgtdirexist-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+tgtdirexist-4 : Reaches tgtdirexist-source tgtdirexist-target (take 4 Runs.tgtdirexist-calls) (copying 3 4 [])
+tgtdirexist-4 =
+    wrote (take 3 Runs.tgtdirexist-calls) (take 4 Runs.tgtdirexist-calls) 3 4 (bytes_read (call Runs.tgtdirexist-calls 2)) tgtdirexist-3
+      (record {
+        call = call Runs.tgtdirexist-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+tgtdirexist-5 : Reaches tgtdirexist-source tgtdirexist-target (take 5 Runs.tgtdirexist-calls) (done 3 4 true)
+tgtdirexist-5 =
+    read (take 4 Runs.tgtdirexist-calls) (take 5 Runs.tgtdirexist-calls) 3 4 131072 tgtdirexist-4
+      (record {
+        call = call Runs.tgtdirexist-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+tgtdirexist-6 : Reaches tgtdirexist-source tgtdirexist-target (take 6 Runs.tgtdirexist-calls) (half 3 true)
+tgtdirexist-6 =
+    target_closed (take 5 Runs.tgtdirexist-calls) (take 6 Runs.tgtdirexist-calls) 3 4 true tgtdirexist-5
+      (record { call = call Runs.tgtdirexist-calls 5; is_next = refl; asks = refl })
+
+tgtdirexist-7 : Reaches tgtdirexist-source tgtdirexist-target (take 7 Runs.tgtdirexist-calls) (ending true)
+tgtdirexist-7 =
+    source_closed (take 6 Runs.tgtdirexist-calls) (take 7 Runs.tgtdirexist-calls) 3 true tgtdirexist-6
+      (record { call = call Runs.tgtdirexist-calls 6; is_next = refl; asks = refl })
+
+tgtdirexist-8 : Reaches tgtdirexist-source tgtdirexist-target (take 8 Runs.tgtdirexist-calls) (output true)
+tgtdirexist-8 =
+    input_closed (take 7 Runs.tgtdirexist-calls) (take 8 Runs.tgtdirexist-calls) true tgtdirexist-7
+      (record { call = call Runs.tgtdirexist-calls 7; is_next = refl; asks = refl })
+
+tgtdirexist-9 : Reaches tgtdirexist-source tgtdirexist-target (take 9 Runs.tgtdirexist-calls) (errors true)
+tgtdirexist-9 =
+    output_closed (take 8 Runs.tgtdirexist-calls) (take 9 Runs.tgtdirexist-calls) true tgtdirexist-8
+      (record { call = call Runs.tgtdirexist-calls 8; is_next = refl; asks = refl })
+
+tgtdirexist-10 : Reaches tgtdirexist-source tgtdirexist-target (take 10 Runs.tgtdirexist-calls) (stopped true)
+tgtdirexist-10 =
+    errors_closed (take 9 Runs.tgtdirexist-calls) (take 10 Runs.tgtdirexist-calls) true tgtdirexist-9
+      (record { call = call Runs.tgtdirexist-calls 9; is_next = refl; asks = refl })
+
+pub tgtdirexist-ends : specs.Ends (specs.operands tgtdirexist-arguments) Runs.tgtdirexist-status Runs.tgtdirexist-calls
+tgtdirexist-ends = inr (true, tgtdirexist-10, refl)
+
+pub tgtdirexist-always : AtEachCall (specs.Copies (specs.operands tgtdirexist-arguments)) Runs.tgtdirexist-calls
+tgtdirexist-always =
+    ((opened 3, tgtdirexist-1), ((copying 3 4 [], tgtdirexist-2), ((copying 3 4 (bytes_read (call Runs.tgtdirexist-calls 2)), tgtdirexist-3), ((copying 3 4 [], tgtdirexist-4), ((done 3 4 true, tgtdirexist-5), ((half 3 true, tgtdirexist-6), ((ending true, tgtdirexist-7), ((output true, tgtdirexist-8), ((errors true, tgtdirexist-9), ((stopped true, tgtdirexist-10), tt))))))))))
+
+-- ---- devnull: `cp in/small /dev/null`, the target is a device.
+
+abbrev devnull-source : List ℕ
+devnull-source = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev devnull-target : List ℕ
+devnull-target = [ 47, 100, 101, 118, 47, 110, 117, 108, 108 ]
+
+abbrev devnull-arguments : List (List ℕ)
+devnull-arguments = [ cp, devnull-source, devnull-target ]
+
+abbrev devnull-from : List ℕ
+devnull-from = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+abbrev devnull-to : List ℕ
+devnull-to = [ 47, 100, 101, 118, 47, 110, 117, 108, 108, 0 ]
+
+devnull-1 : Reaches devnull-source devnull-target (take 1 Runs.devnull-calls) (opened 3)
+devnull-1 =
+    source_opened (take 0 Runs.devnull-calls) (take 1 Runs.devnull-calls) 0 devnull-from at_start (inl refl) refl
+      (record { call = call Runs.devnull-calls 0; is_next = refl; asks = refl })
+
+devnull-2 : Reaches devnull-source devnull-target (take 2 Runs.devnull-calls) (copying 3 4 [])
+devnull-2 =
+    target_replaced (take 1 Runs.devnull-calls) (take 2 Runs.devnull-calls) 3 4 513 devnull-to devnull-1 (inl refl) refl
+      (record { call = call Runs.devnull-calls 1; is_next = refl; asks = refl })
+      refl
+
+devnull-3 : Reaches devnull-source devnull-target (take 3 Runs.devnull-calls) (copying 3 4 (bytes_read (call Runs.devnull-calls 2)))
+devnull-3 =
+    read (take 2 Runs.devnull-calls) (take 3 Runs.devnull-calls) 3 4 131072 devnull-2
+      (record {
+        call = call Runs.devnull-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+devnull-4 : Reaches devnull-source devnull-target (take 4 Runs.devnull-calls) (copying 3 4 [])
+devnull-4 =
+    wrote (take 3 Runs.devnull-calls) (take 4 Runs.devnull-calls) 3 4 (bytes_read (call Runs.devnull-calls 2)) devnull-3
+      (record {
+        call = call Runs.devnull-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+devnull-5 : Reaches devnull-source devnull-target (take 5 Runs.devnull-calls) (done 3 4 true)
+devnull-5 =
+    read (take 4 Runs.devnull-calls) (take 5 Runs.devnull-calls) 3 4 131072 devnull-4
+      (record {
+        call = call Runs.devnull-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+devnull-6 : Reaches devnull-source devnull-target (take 6 Runs.devnull-calls) (half 3 true)
+devnull-6 =
+    target_closed (take 5 Runs.devnull-calls) (take 6 Runs.devnull-calls) 3 4 true devnull-5
+      (record { call = call Runs.devnull-calls 5; is_next = refl; asks = refl })
+
+devnull-7 : Reaches devnull-source devnull-target (take 7 Runs.devnull-calls) (ending true)
+devnull-7 =
+    source_closed (take 6 Runs.devnull-calls) (take 7 Runs.devnull-calls) 3 true devnull-6
+      (record { call = call Runs.devnull-calls 6; is_next = refl; asks = refl })
+
+devnull-8 : Reaches devnull-source devnull-target (take 8 Runs.devnull-calls) (output true)
+devnull-8 =
+    input_closed (take 7 Runs.devnull-calls) (take 8 Runs.devnull-calls) true devnull-7
+      (record { call = call Runs.devnull-calls 7; is_next = refl; asks = refl })
+
+devnull-9 : Reaches devnull-source devnull-target (take 9 Runs.devnull-calls) (errors true)
+devnull-9 =
+    output_closed (take 8 Runs.devnull-calls) (take 9 Runs.devnull-calls) true devnull-8
+      (record { call = call Runs.devnull-calls 8; is_next = refl; asks = refl })
+
+devnull-10 : Reaches devnull-source devnull-target (take 10 Runs.devnull-calls) (stopped true)
+devnull-10 =
+    errors_closed (take 9 Runs.devnull-calls) (take 10 Runs.devnull-calls) true devnull-9
+      (record { call = call Runs.devnull-calls 9; is_next = refl; asks = refl })
+
+pub devnull-ends : specs.Ends (specs.operands devnull-arguments) Runs.devnull-status Runs.devnull-calls
+devnull-ends = inr (true, devnull-10, refl)
+
+pub devnull-always : AtEachCall (specs.Copies (specs.operands devnull-arguments)) Runs.devnull-calls
+devnull-always =
+    ((opened 3, devnull-1), ((copying 3 4 [], devnull-2), ((copying 3 4 (bytes_read (call Runs.devnull-calls 2)), devnull-3), ((copying 3 4 [], devnull-4), ((done 3 4 true, devnull-5), ((half 3 true, devnull-6), ((ending true, devnull-7), ((output true, devnull-8), ((errors true, devnull-9), ((stopped true, devnull-10), tt))))))))))
+
+-- ---- devfullempty: `cp in/empty /dev/full`, the target takes no byte, and none is written.
+
+abbrev devfullempty-source : List ℕ
+devfullempty-source = [ 105, 110, 47, 101, 109, 112, 116, 121 ]
+
+abbrev devfullempty-target : List ℕ
+devfullempty-target = [ 47, 100, 101, 118, 47, 102, 117, 108, 108 ]
+
+abbrev devfullempty-arguments : List (List ℕ)
+devfullempty-arguments = [ cp, devfullempty-source, devfullempty-target ]
+
+abbrev devfullempty-from : List ℕ
+devfullempty-from = [ 105, 110, 47, 101, 109, 112, 116, 121, 0 ]
+
+abbrev devfullempty-to : List ℕ
+devfullempty-to = [ 47, 100, 101, 118, 47, 102, 117, 108, 108, 0 ]
+
+devfullempty-1 : Reaches devfullempty-source devfullempty-target (take 1 Runs.devfullempty-calls) (opened 3)
+devfullempty-1 =
+    source_opened (take 0 Runs.devfullempty-calls) (take 1 Runs.devfullempty-calls) 0 devfullempty-from at_start (inl refl) refl
+      (record { call = call Runs.devfullempty-calls 0; is_next = refl; asks = refl })
+
+devfullempty-2 : Reaches devfullempty-source devfullempty-target (take 2 Runs.devfullempty-calls) (copying 3 4 [])
+devfullempty-2 =
+    target_replaced (take 1 Runs.devfullempty-calls) (take 2 Runs.devfullempty-calls) 3 4 513 devfullempty-to devfullempty-1 (inl refl) refl
+      (record { call = call Runs.devfullempty-calls 1; is_next = refl; asks = refl })
+      refl
+
+devfullempty-3 : Reaches devfullempty-source devfullempty-target (take 3 Runs.devfullempty-calls) (done 3 4 true)
+devfullempty-3 =
+    read (take 2 Runs.devfullempty-calls) (take 3 Runs.devfullempty-calls) 3 4 131072 devfullempty-2
+      (record {
+        call = call Runs.devfullempty-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+devfullempty-4 : Reaches devfullempty-source devfullempty-target (take 4 Runs.devfullempty-calls) (half 3 true)
+devfullempty-4 =
+    target_closed (take 3 Runs.devfullempty-calls) (take 4 Runs.devfullempty-calls) 3 4 true devfullempty-3
+      (record { call = call Runs.devfullempty-calls 3; is_next = refl; asks = refl })
+
+devfullempty-5 : Reaches devfullempty-source devfullempty-target (take 5 Runs.devfullempty-calls) (ending true)
+devfullempty-5 =
+    source_closed (take 4 Runs.devfullempty-calls) (take 5 Runs.devfullempty-calls) 3 true devfullempty-4
+      (record { call = call Runs.devfullempty-calls 4; is_next = refl; asks = refl })
+
+devfullempty-6 : Reaches devfullempty-source devfullempty-target (take 6 Runs.devfullempty-calls) (output true)
+devfullempty-6 =
+    input_closed (take 5 Runs.devfullempty-calls) (take 6 Runs.devfullempty-calls) true devfullempty-5
+      (record { call = call Runs.devfullempty-calls 5; is_next = refl; asks = refl })
+
+devfullempty-7 : Reaches devfullempty-source devfullempty-target (take 7 Runs.devfullempty-calls) (errors true)
+devfullempty-7 =
+    output_closed (take 6 Runs.devfullempty-calls) (take 7 Runs.devfullempty-calls) true devfullempty-6
+      (record { call = call Runs.devfullempty-calls 6; is_next = refl; asks = refl })
+
+devfullempty-8 : Reaches devfullempty-source devfullempty-target (take 8 Runs.devfullempty-calls) (stopped true)
+devfullempty-8 =
+    errors_closed (take 7 Runs.devfullempty-calls) (take 8 Runs.devfullempty-calls) true devfullempty-7
+      (record { call = call Runs.devfullempty-calls 7; is_next = refl; asks = refl })
+
+pub devfullempty-ends : specs.Ends (specs.operands devfullempty-arguments) Runs.devfullempty-status Runs.devfullempty-calls
+devfullempty-ends = inr (true, devfullempty-8, refl)
+
+pub devfullempty-always : AtEachCall (specs.Copies (specs.operands devfullempty-arguments)) Runs.devfullempty-calls
+devfullempty-always =
+    ((opened 3, devfullempty-1), ((copying 3 4 [], devfullempty-2), ((done 3 4 true, devfullempty-3), ((half 3 true, devfullempty-4), ((ending true, devfullempty-5), ((output true, devfullempty-6), ((errors true, devfullempty-7), ((stopped true, devfullempty-8), tt))))))))
+
+-- ---- devfull: `cp in/small /dev/full`, the write fails (ENOSPC). Four writes to descriptor 2 follow, which are the message,
+-- and then the closes.
+
+abbrev devfull-source : List ℕ
+devfull-source = [ 105, 110, 47, 115, 109, 97, 108, 108 ]
+
+abbrev devfull-target : List ℕ
+devfull-target = [ 47, 100, 101, 118, 47, 102, 117, 108, 108 ]
+
+abbrev devfull-arguments : List (List ℕ)
+devfull-arguments = [ cp, devfull-source, devfull-target ]
+
+abbrev devfull-from : List ℕ
+devfull-from = [ 105, 110, 47, 115, 109, 97, 108, 108, 0 ]
+
+abbrev devfull-to : List ℕ
+devfull-to = [ 47, 100, 101, 118, 47, 102, 117, 108, 108, 0 ]
+
+devfull-1 : Reaches devfull-source devfull-target (take 1 Runs.devfull-calls) (opened 3)
+devfull-1 =
+    source_opened (take 0 Runs.devfull-calls) (take 1 Runs.devfull-calls) 0 devfull-from at_start (inl refl) refl
+      (record { call = call Runs.devfull-calls 0; is_next = refl; asks = refl })
+
+devfull-2 : Reaches devfull-source devfull-target (take 2 Runs.devfull-calls) (copying 3 4 [])
+devfull-2 =
+    target_replaced (take 1 Runs.devfull-calls) (take 2 Runs.devfull-calls) 3 4 513 devfull-to devfull-1 (inl refl) refl
+      (record { call = call Runs.devfull-calls 1; is_next = refl; asks = refl })
+      refl
+
+devfull-3 : Reaches devfull-source devfull-target (take 3 Runs.devfull-calls) (copying 3 4 (bytes_read (call Runs.devfull-calls 2)))
+devfull-3 =
+    read (take 2 Runs.devfull-calls) (take 3 Runs.devfull-calls) 3 4 131072 devfull-2
+      (record {
+        call = call Runs.devfull-calls 2;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 131072 refl;
+      })
+
+devfull-4 : Reaches devfull-source devfull-target (take 4 Runs.devfull-calls) (done 3 4 false)
+devfull-4 =
+    wrote (take 3 Runs.devfull-calls) (take 4 Runs.devfull-calls) 3 4 (bytes_read (call Runs.devfull-calls 2)) devfull-3
+      (record {
+        call = call Runs.devfull-calls 3;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 6 refl;
+        sent = refl;
+      })
+
+devfull-5 : Reaches devfull-source devfull-target (take 5 Runs.devfull-calls) (done 3 4 false)
+devfull-5 =
+    complained (take 4 Runs.devfull-calls) (take 5 Runs.devfull-calls) 3 4 [ 46, 47, 114, 101, 99, 111, 114, 100, 101, 100, 58, 32 ] devfull-4
+      (record {
+        call = call Runs.devfull-calls 4;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 12 refl;
+        sent = refl;
+      })
+
+devfull-6 : Reaches devfull-source devfull-target (take 6 Runs.devfull-calls) (done 3 4 false)
+devfull-6 =
+    complained (take 5 Runs.devfull-calls) (take 6 Runs.devfull-calls) 3 4 [ 101, 114, 114, 111, 114, 32, 119, 114, 105, 116, 105, 110, 103, 32, 39, 47, 100, 101, 118, 47, 102, 117, 108, 108, 39 ] devfull-5
+      (record {
+        call = call Runs.devfull-calls 5;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 25 refl;
+        sent = refl;
+      })
+
+devfull-7 : Reaches devfull-source devfull-target (take 7 Runs.devfull-calls) (done 3 4 false)
+devfull-7 =
+    complained (take 6 Runs.devfull-calls) (take 7 Runs.devfull-calls) 3 4 [ 58, 32, 78, 111, 32, 115, 112, 97, 99, 101, 32, 108, 101, 102, 116, 32, 111, 110, 32, 100, 101, 118, 105, 99, 101 ] devfull-6
+      (record {
+        call = call Runs.devfull-calls 6;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 25 refl;
+        sent = refl;
+      })
+
+devfull-8 : Reaches devfull-source devfull-target (take 8 Runs.devfull-calls) (done 3 4 false)
+devfull-8 =
+    complained (take 7 Runs.devfull-calls) (take 8 Runs.devfull-calls) 3 4 [ 10 ] devfull-7
+      (record {
+        call = call Runs.devfull-calls 7;
+        is_next = refl;
+        name = refl;
+        arguments = refl;
+        not_empty = below 0 1 refl;
+        sent = refl;
+      })
+
+devfull-9 : Reaches devfull-source devfull-target (take 9 Runs.devfull-calls) (half 3 false)
+devfull-9 =
+    target_closed (take 8 Runs.devfull-calls) (take 9 Runs.devfull-calls) 3 4 false devfull-8
+      (record { call = call Runs.devfull-calls 8; is_next = refl; asks = refl })
+
+devfull-10 : Reaches devfull-source devfull-target (take 10 Runs.devfull-calls) (ending false)
+devfull-10 =
+    source_closed (take 9 Runs.devfull-calls) (take 10 Runs.devfull-calls) 3 false devfull-9
+      (record { call = call Runs.devfull-calls 9; is_next = refl; asks = refl })
+
+devfull-11 : Reaches devfull-source devfull-target (take 11 Runs.devfull-calls) (output false)
+devfull-11 =
+    input_closed (take 10 Runs.devfull-calls) (take 11 Runs.devfull-calls) false devfull-10
+      (record { call = call Runs.devfull-calls 10; is_next = refl; asks = refl })
+
+devfull-12 : Reaches devfull-source devfull-target (take 12 Runs.devfull-calls) (errors false)
+devfull-12 =
+    output_closed (take 11 Runs.devfull-calls) (take 12 Runs.devfull-calls) false devfull-11
+      (record { call = call Runs.devfull-calls 11; is_next = refl; asks = refl })
+
+devfull-13 : Reaches devfull-source devfull-target (take 13 Runs.devfull-calls) (stopped false)
+devfull-13 =
+    errors_closed (take 12 Runs.devfull-calls) (take 13 Runs.devfull-calls) false devfull-12
+      (record { call = call Runs.devfull-calls 12; is_next = refl; asks = refl })
+
+pub devfull-ends : specs.Ends (specs.operands devfull-arguments) Runs.devfull-status Runs.devfull-calls
+devfull-ends = inr (false, devfull-13, refl)
+
+pub devfull-always : AtEachCall (specs.Copies (specs.operands devfull-arguments)) Runs.devfull-calls
+devfull-always =
+    ((opened 3, devfull-1), ((copying 3 4 [], devfull-2), ((copying 3 4 (bytes_read (call Runs.devfull-calls 2)), devfull-3), ((done 3 4 false, devfull-4), ((done 3 4 false, devfull-5), ((done 3 4 false, devfull-6), ((done 3 4 false, devfull-7), ((done 3 4 false, devfull-8), ((half 3 false, devfull-9), ((ending false, devfull-10), ((output false, devfull-11), ((errors false, devfull-12), ((stopped false, devfull-13), tt)))))))))))))

@@ -1,0 +1,15 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("//tests:defs.bzl", "program_test")
+
+# For planted, which is this crate with one recorded run changed.
+exports_files(glob(["src/**", "specs/**", "proofs/**"]))
+
+program_test(
+    name = "wc_l",
+    input = "runs/in/small",
+    optimize_too = True,
+    output = "runs/out/small",
+    deps = ["//library/std"],
+)

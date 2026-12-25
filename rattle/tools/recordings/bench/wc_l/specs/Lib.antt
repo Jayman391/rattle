@@ -1,0 +1,92 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What `wc -l` claims of its system calls, when its input is standard input.
+
+from Prim.Native.Nat use suc, zero
+pub from Rattle.std.specs.System.Io use Own, all_calls
+from Rattle.std.specs.System.Io use Exchange, bytes_in, bytes_out, is_transfer
+from RattleGenerated.Prelude use
+    Bool, List, [], cond, eqb, false, ltb, true, ℕ, ◌%◌, ◌++◌, ◌+◌, ◌/◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Options use all
+
+-- It only reads standard input and writes standard output.
+abbrev pub is_counting : Exchange → Bool
+is_counting call = is_transfer "read" 0 call || is_transfer "write" 1 call
+
+-- How many of the bytes are newlines.
+abbrev pub newlines : List ℕ → ℕ
+newlines [] = 0
+newlines (byte ∷ rest) = cond (eqb byte 10) 1 0 + newlines rest
+
+-- How many newlines the calls have read from standard input. It is shut, so that no check counts a
+-- long input unless a proof opens it.
+unfoldable pub lines_in : List Exchange → ℕ
+lines_in calls = newlines (bytes_in 0 calls)
+
+-- The decimal digits of a number, as bytes, most significant first. The fuel only ends the recursion:
+-- any fuel above the number gives the same digits.
+abbrev pub digits : (fuel number : ℕ) → List ℕ
+digits zero _ = []
+digits (suc fuel) number =
+    cond (ltb number 10) [] (digits fuel (number / 10)) ++ [ 48 + (number % 10) ]
+
+abbrev pub decimal : ℕ → List ℕ
+decimal number = digits (suc number) number
+
+-- What `wc -l` prints for that many newlines: the number and a newline.
+abbrev pub line : ℕ → List ℕ
+line count = decimal count ++ [ 10 ]
+
+-- After each call: it has done nothing but count, and its output so far starts the line for the
+-- newlines read so far.
+abbrev pub Counting : List Exchange → Type 0
+Counting calls =
+    (all is_counting calls ≡ true)
+    × (waiting : List ℕ) × (bytes_out 1 calls ++ waiting ≡ line (lines_in calls))
+
+abbrev pub has_succeeded : Exchange → Bool
+has_succeeded call = elim call.result [ pos _ ↦ true | negsuc _ ↦ false ]
+
+-- Nothing is written yet, no call has failed, and `count` newlines are read.
+abbrev pub Reading : List Exchange → (count : ℕ) → Type 0
+Reading calls count =
+    (all is_counting calls ≡ true) × (all has_succeeded calls ≡ true)
+    × (bytes_out 1 calls ≡ []) × (lines_in calls ≡ count)
+
+-- A read found the end of the input, and each call since then was a write to standard output.
+abbrev pub Ended : List Exchange → Type 0
+Ended calls =
+    (before : List Exchange) × (last : Exchange) × (since : List Exchange)
+    × (before ++ (last ∷ since) ≡ calls)
+    × (is_transfer "read" 0 last ≡ true) × (last.result ≡ pos 0)
+    × (all (is_transfer "write" 1) since ≡ true)
+
+-- The input has ended, no call has failed, and all of the line is written but `waiting`.
+abbrev pub Writing : List Exchange → (waiting : List ℕ) → Type 0
+Writing calls waiting =
+    Ended calls × (all is_counting calls ≡ true) × (all has_succeeded calls ≡ true)
+    × (bytes_out 1 calls ++ waiting ≡ line (lines_in calls))
+
+-- The output is the count of the newlines in all of the input, and a newline.
+abbrev pub Done : List Exchange → Type 0
+Done calls = Writing calls []
+
+abbrev pub EndsWith : List Exchange → (Exchange → Type 0) → Type 0
+EndsWith calls Holds =
+    (earlier : List Exchange) × (last : Exchange) × (earlier ++ [ last ] ≡ calls) × Holds last
+
+abbrev pub HasFailed : List Exchange → Type 0
+HasFailed calls =
+    EndsWith calls λ last. (is_counting last ≡ true) × (error : ℕ) × (last.result ≡ negsuc error)
+
+-- The count does not fit in 64 bits, and nothing is written.
+abbrev pub TooMany : List Exchange → Type 0
+TooMany calls = (bytes_out 1 calls ≡ []) × (18446744073709551616 ≤ lines_in calls)
+
+abbrev pub Stopped : List Exchange → Type 0
+Stopped calls = HasFailed calls ⊎ TooMany calls
+
+abbrev pub Exits : (status : ℕ) → List Exchange → Type 0
+Exits status calls = ((status ≡ 0) × Done calls) ⊎ ((status ≡ 1) × Stopped calls)

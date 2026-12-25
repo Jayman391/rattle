@@ -1,0 +1,244 @@
+//! Lists the names in the directory that its argument names, one per line, in byte order.
+//! Names that start with a dot are left out, as GNU `ls` leaves them out, and so `.` and `..` are.
+//! It exits with 0, or with 2 after any failure.
+
+#![never_panics]
+
+use std::env;
+use std::io;
+use std::os::linux;
+
+ghost { from Rattle.std.specs.System.Linux use is_string };
+
+/// The path with a zero after it, as Linux takes it, unless it has a zero already or is too long.
+fn terminated(path: &[u8]) -> Option<Vec<u8>>
+    ensures { (string : List ℕ) → result ≡ Some string → (string ≡ path.now ++ [ 0 ]) × (is_string string ≡ true) }
+{
+    if path.len() >= 4096 {
+        return None;
+    }
+    for &byte in path {
+        if byte == 0 {
+            return None;
+        }
+    }
+    let mut string = Vec::new();
+    string.extend_from_slice(path);
+    string.push(0);
+    Some(string)
+}
+
+/// A descriptor, if the answer is one.
+fn descriptor(answer: isize) -> Option<u32>
+    ensures { (file : ℕ) → result ≡ Some file → answer ≡ pos file }
+{
+    if answer < 0 {
+        return None;
+    }
+    if answer > 0x7fff_ffff {
+        return None;
+    }
+    Some(answer as u32)
+}
+
+/// How many bytes a call filled, if its answer is a count that fits the buffer.
+fn filled(answer: isize) -> usize
+    ensures { result ≤ 32768 }
+{
+    if answer < 0 {
+        return 0;
+    }
+    if answer > 32768 {
+        return 0;
+    }
+    answer as usize
+}
+
+/// Whether the name is `.` or `..`.
+fn is_dot(name: &[u8]) -> bool
+    ensures { result ≡ false → specs.is_dot name.now ≡ false }
+{
+    if name.len() == 1 {
+        return name[0] == 46;
+    }
+    if name.len() == 2 {
+        if name[0] != 46 {
+            return false;
+        }
+        return name[1] == 46;
+    }
+    false
+}
+
+/// Whether `ls` leaves the name out: it starts with a dot, as `.` and `..` do, or is empty.
+fn is_hidden(name: &[u8]) -> bool {
+    if name.len() == 0 {
+        return true;
+    }
+    name[0] == 46
+}
+
+/// Whether `a` comes before `b` in byte order.
+fn less(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → specs.less a.now b.now ≡ true }
+{
+    let mut i: usize = 0;
+    for &x in a {
+        if i >= b.len() {
+            return false;
+        }
+        let y = b[i];
+        if x != y {
+            return x < y;
+        }
+        i += 1;
+    }
+    if i < b.len() {
+        let _next = b[i];
+        return true;
+    }
+    false
+}
+
+/// Whether each name comes after the one before it, and none is `.`, `..` or empty.
+fn check(names: &[Vec<u8>]) -> bool
+    ensures { result ≡ true → specs.ascends [] names.now ≡ true }
+{
+    let mut previous: &[u8] = &[];
+    for name in names {
+        if is_dot(name.as_slice()) {
+            return false;
+        }
+        if !less(previous, name.as_slice()) {
+            return false;
+        }
+        previous = name.as_slice();
+    }
+    true
+}
+
+/// Each name with a newline after it.
+fn lines(names: &[Vec<u8>]) -> Vec<u8>
+    ensures { result ≡ specs.lines names.now }
+{
+    let mut text = Vec::new();
+    for name in names {
+        text.extend_from_slice(name.as_slice());
+        text.push(b'\n');
+    }
+    text
+}
+
+/// Appends the names in the records that `getdents64` filled, but for those that start with a dot.
+/// A record is an inode and an offset of 8 bytes each, its own size in 2 bytes, a type in 1 byte,
+/// and the name, which ends at a zero.
+fn parse(records: &[u8], names: &mut Vec<Vec<u8>>)
+    requires { length records.now ≤ 32768 }
+{
+    let count = records.len();
+    let mut at: usize = 0;
+    while at + 19 < count {
+        let size = records[at + 16] as usize + records[at + 17] as usize * 256;
+        if size < 20 {
+            return;
+        }
+        if size > count - at {
+            return;
+        }
+        let end = at + size;
+        let mut name = Vec::new();
+        let mut stop = at + 19;
+        while stop < end {
+            let byte = records[stop];
+            if byte == 0 {
+                break;
+            }
+            name.push(byte);
+            stop += 1;
+        }
+        if !is_hidden(name.as_slice()) {
+            names.push(name);
+        }
+        at = end;
+    }
+}
+
+/// Reads every record of the directory. Returns whether it came to the end.
+fn read_all(path: &[u8], file: u32, names: &mut Vec<Vec<u8>>) -> bool
+    requires io { specs.Steps path.now io.old (specs.reading file) }
+    always io { specs.Own (specs.Listing path.now) io.log }
+    ensures io { specs.Steps path.now io.new (specs.reading file) }
+{
+    let mut buffer = [0; 32768];
+    loop {
+        let answer = linux::getdents64(file, &mut buffer, 32768);
+        if answer < 0 {
+            return false;
+        }
+        let count = filled(answer);
+        if count == 0 {
+            return true;
+        }
+        parse(buffer.split_at(count).0, names);
+    }
+}
+
+/// A write may take only some of the bytes. Returns whether all of them were written.
+fn print(path: &[u8], text: &[u8]) -> bool
+    requires io { specs.Steps path.now io.old (specs.printing text.now) }
+    always io { specs.Own (specs.Listing path.now) io.log }
+    ensures io { result ≡ true → specs.Steps path.now io.new (specs.printing []) }
+{
+    let mut bytes = text;
+    while bytes.len() > 0 {
+        match io::write(1, bytes) {
+            Ok(written) => bytes = bytes.split_at(written).1,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// The names are sorted by the library, and `check` then tests the order, so the claim does not
+/// rest on the sort.
+fn list(path: &[u8]) -> u8
+    requires io { [] ≡ io.old }
+    always io { specs.Own (specs.Listing path.now) io.log }
+    ensures io { specs.Exits path.now result io.new }
+{
+    let Some(string) = terminated(path) else { return 2 };
+    // O_RDONLY, O_NOCTTY, O_NONBLOCK, O_DIRECTORY and O_CLOEXEC, in the working directory.
+    let answer = linux::openat(0xffff_ff9c, string.as_slice(), 0x90900, 0);
+    let Some(file) = descriptor(answer) else { return 2 };
+    let mut names = Vec::new();
+    if !read_all(path, file, &mut names) {
+        return 2;
+    }
+    names.as_mut_slice().sort_unstable();
+    if !check(names.as_slice()) {
+        return 2;
+    }
+    let text = lines(names.as_slice());
+    unsafe { linux::close(file) };
+    if !print(path, text.as_slice()) {
+        return 2;
+    }
+    if unsafe { linux::close(1) } < 0 {
+        return 2;
+    }
+    if unsafe { linux::close(2) } < 0 {
+        return 2;
+    }
+    0
+}
+
+#[never_panics]
+fn main() -> u8
+    always io { specs.Own (specs.Listing (specs.path_of this-call.inputs.arguments)) io.log }
+    ensures io { specs.Exits (specs.path_of this-call.inputs.arguments) result (specs.all_calls io.log) }
+{
+    let mut arguments = env::args();
+    let _program = arguments.next_bytes();
+    let Some(path) = arguments.next_bytes() else { return 2 };
+    list(path)
+}

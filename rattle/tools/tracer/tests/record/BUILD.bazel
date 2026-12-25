@@ -1,0 +1,26 @@
+# Copyright 2026 Anthropic PBC
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+sh_test(
+    name = "record_test",
+    size = "small",
+    srcs = ["record_test.sh"],
+    args = ["$(rootpath //tools/tracer)"],
+    data = ["//tools/tracer"],
+    tags = [
+        "runs_program",
+    ],
+)
+
+sh_test(
+    name = "calls_test",
+    size = "small",
+    srcs = ["calls_test.sh"],
+    args = ["$(rootpath //tools/tracer)"],
+    data = ["//tools/tracer"],
+    tags = [
+        "runs_program",
+    ],
+)

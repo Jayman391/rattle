@@ -1,0 +1,19 @@
+load("//bazel:rules.bzl", "rattle_binary")
+
+# The crate above with proofs/Runs.antt planted: one byte that `three` wrote is changed, from "a" to
+# "d". So it must not build, and the checker has to refuse Evidence.antt.
+# It is named `ls` so that the modules keep the names (Rattle.ls...) that the crate's proofs use.
+rattle_binary(
+    name = "ls",
+    proofs = ["proofs/Runs.antt"] + ["//tools/recordings/bench/ls:proofs/%s.antt" % it for it in [
+        "Evidence",
+        "Invariants",
+        "Lemmas",
+        "Lib",
+    ]],
+    root = "//tools/recordings/bench/ls:src/main.rt",
+    specs = ["//tools/recordings/bench/ls:specs/Lib.antt"],
+    srcs = ["//tools/recordings/bench/ls:src/main.rt"],
+    tags = ["manual"],
+    deps = ["//library/std"],
+)

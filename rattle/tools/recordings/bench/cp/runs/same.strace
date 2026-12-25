@@ -1,0 +1,15 @@
+751 geteuid(0x6d36eea96c508934, 0x7f92c8e1bf00, 0x7f92c8e9b2c8, 0x7f92c8eaf908, 0x7f92c8e1bf30, 0x0) = 1000
+751 newfstatat(0xffffff9c, 0x7ffd8c77581d, 0x7ffd8c774470, 0x0, 0x7ffd8c774570, 0x55c8868adaf0) = 0
+751 newfstatat(0xffffff9c, 0x7ffd8c775818, 0x7ffd8c774160, 0x0, 0x0, 0x7ffd8c774570) = 0
+751 newfstatat(0xffffff9c, 0x7ffd8c77581d, 0x7ffd8c7741f0, 0x0, 0x0, 0x7ffd8c774570) = 0
+751 newfstatat(0xffffff9c, 0x7ffd8c77581d, 0x7ffd8c774280, 0x100, 0x0, 0x7ffd8c774570) = 0
+751 newfstatat(0xffffff9c, 0x7ffd8c775818, 0x7ffd8c774310, 0x100, 0x7ffd8c774310, 0x7ffd8c774570) = 0
+751 write(2, "\x2e\x2f\x72\x65\x63\x6f\x72\x64\x65\x64\x3a\x20", 12) = 12
+751 write(2, "\x27\x63\x6f\x70\x79\x27\x20\x61\x6e\x64\x20\x27\x63\x6f\x70\x79\x27\x20\x61\x72\x65\x20\x74\x68\x65\x20\x73\x61\x6d\x65\x20\x66\x69\x6c\x65", 35) = 35
+751 write(2, "\x0a", 1) = 1
+751 lseek(0x0, 0x0, 0x1, 0x0, 0x1, 0x7fffffff) = -29
+751 close(0) = 0
+751 close(1) = 0
+751 close(2) = 0
+751 exit_group(1) = ?
+751 +++ exited with 1 +++
