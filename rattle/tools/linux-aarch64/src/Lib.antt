@@ -1,0 +1,53 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+pub mod Scalar
+from Aarch64.Scalar use emit
+from Rattle.limits.specs.TheConstants use
+    DEFAULT_MACRO_DEPTH, DEFAULT_SEARCH_DEPTH, DEFAULT_TYPE_DEPTH
+from Rattle.syntax.specs.Ast use Ast
+from RattleReference.Encoding.BuiltIn use of_code
+from RattleReference.Names.Items use Item, item
+from RattleReference.Prelude use
+    Bool, List, Outcome, Result, Text, [], accepted, false, invalid, is_empty, none, not, pure,
+    refused, require, text, ℕ, ◌&&◌, ◌+◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from RattleReference.Program.Crates use compile_crate
+from RattleReference.Program.Linking use no_crates
+
+-- The reference does not verify contracts. Only accept a plain public
+-- function without clauses, an explicit ABI, or target attributes.
+abbrev plain : Item → Bool
+plain it = elim it.syntax [
+  | Ast.function_item none _ Ast.nil _ _ Ast.nil Ast.nil _ ↦
+      is_empty it.visibility
+      && is_empty it.attributes
+      && not it.is_async
+      && not it.is_unsafe
+      && not it.is_rust
+      && not it.is_const
+  | _ ↦ false
+]
+
+abbrev lower : Text → Result (Text × List ℕ)
+lower source = do
+  let empty =
+      no_crates (record { max_type_depth = DEFAULT_TYPE_DEPTH })
+        (record { search_depth = DEFAULT_SEARCH_DEPTH; max_macro_depth = DEFAULT_MACRO_DEPTH })
+  -- The first crate must be core. Plain integer operators need no library.
+  base ←
+      compile_crate empty (record { name = text "core"; dependencies = []; files = [ ([], []) ] })
+  app ←
+      compile_crate base (record { name = text "app"; dependencies = []; files = [ ([], source) ] })
+  require (app.items.count == base.items.count + 2) "expected a single function"
+  elim app.definitions [
+    | [ of_code id f ] ↦ do
+      let it = item app.items id
+      require (plain it) "expected a plain pub fn without contracts or attributes"
+      pure (it.name, (← emit f))
+    | _ ↦ invalid "expected one function body"
+  ]
+
+pub compile : Text → Outcome (Text × List ℕ)
+compile source = elim (lower source tt) [
+  | accepted (output, _) ↦ accepted output
+  | refused why ↦ refused why
+]
