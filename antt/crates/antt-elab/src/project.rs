@@ -271,11 +271,18 @@ impl Looked {
         it
     }
 
-    /// Whether anything stands at the place of the file of the module `name`. `None`: it has no such place.
-    pub(crate) fn a_file_of(&self, name: &str, project: &Project) -> Option<bool> {
+    /// Whether anything stands at the place of the file of the module `name`. `None`: it has no such place. `Err`: nothing
+    /// was seen, but the system can't say what stands at one of its two places ([`Project::unseen_place`]), so a file
+    /// may be there.
+    pub(crate) fn a_file_of(&self, name: &str, project: &Project) -> Result<Option<bool>, String> {
         let look = &mut |at: &Path| self.at(name, at);
-        let path = project.path_by(&project.module_named(name)?, look)?;
-        Some(look(&path).is_some())
+        let Some(m) = project.module_named(name) else {
+            return Ok(None);
+        };
+        match project.path_by(&m, look).map(|path| look(&path).is_some()) {
+            Some(false) => project.unseen_place(&m).map_or(Ok(Some(false)), Err),
+            there => Ok(there),
+        }
     }
 
     /// Notes what `other` has noted.
@@ -769,6 +776,25 @@ impl Project {
         [folder.with_extension("antt"), inside]
     }
 
+    /// A place of `m`'s file at which the system can't say what stands, and why: a path that is too long, that goes
+    /// through too many links, or that lies below a folder closed to the reader. A file may stand there, which
+    /// [`what_is_at`] would take for nothing. `None`: the system can look at each place.
+    pub(crate) fn unseen_place(&self, m: &ModuleRef) -> Option<String> {
+        let src = self.libraries[m.library].src()?;
+        let places = match m.name.is_empty() {
+            true => vec![src.join(format!("{ROOT_FILE}.antt"))],
+            false => Self::places_below(src, &m.name).to_vec(),
+        };
+        places
+            .iter()
+            .find_map(|place| match place.symlink_metadata() {
+                Err(e) if !nothing_is_there(&e) => {
+                    Some(format!("can't look at {}: {e}", place.display()))
+                }
+                _ => None,
+            })
+    }
+
     /// That both places have a file for `m`, if they do. (One behind a link to a folder is none.)
     pub(crate) fn has_two_files(&self, m: &ModuleRef, look: &mut Look<'_>) -> Option<String> {
         let src = self.libraries[m.library]
@@ -1240,6 +1266,59 @@ mod tests {
             mounts: Vec::new(),
             unread: Vec::new(),
         }
+    }
+
+    /// A file may stand where the system can't look, as below a path longer than it takes: there `a_file_of` says that
+    /// it can't tell, and does not take the place for empty. (Taken for empty, it let an interface that was left there
+    /// stand for the text: E291. The tests run as root on some machines, for whom no folder is closed, so the place is
+    /// deep: `src/K.antt` is short enough to look at, and `src/K/Lib.antt` is not.)
+    #[test]
+    fn a_place_that_cannot_be_looked_at_is_not_taken_for_empty() {
+        let room = std::env::temp_dir().join(format!("antt-unseen-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&room);
+        std::fs::create_dir_all(room.join("s")).expect("made");
+        std::fs::write(room.join("s/K.antt"), "").expect("written");
+        let room = std::fs::canonicalize(&room).expect("a real path");
+        // (folders down to `src`, whose path has 4,086 bytes; each takes one more for its slash)
+        let left = 4086_usize.saturating_sub(room.as_os_str().len());
+        let many = left.div_ceil(201);
+        let folders: Vec<String> = (0..many)
+            .map(|k| "d".repeat((left - many) / many + usize::from(k < (left - many) % many)))
+            .collect();
+        // (each step goes down by a short relative name, which the system takes at any depth)
+        let made = std::process::Command::new("sh")
+            .current_dir(&room)
+            .args([
+                "-c",
+                r#"for d; do mkdir "$d" && cd "$d" || exit 1; done && mkdir K && : > K/Lib.antt"#,
+            ])
+            .arg("sh")
+            .args(&folders)
+            .status()
+            .expect("sh runs");
+        assert!(made.success());
+        let src = folders.iter().fold(room.clone(), |at, it| at.join(it));
+        let inside = src.join("K/Lib.antt");
+        let unseen = inside
+            .symlink_metadata()
+            .is_err_and(|e| !nothing_is_there(&e));
+        assert!(unseen, "{} can be looked at", inside.as_os_str().len());
+        let shallow = room.join("s");
+        let project = of(&[
+            ("q", src.to_str().expect("a text"), &[]),
+            ("s", shallow.to_str().expect("a text"), &[]),
+        ]);
+        let looked = Looked::default();
+        let said = looked.a_file_of("q.K", &project);
+        assert!(
+            said.as_ref().is_err_and(|why| why.contains("K/Lib.antt")),
+            "{said:?}"
+        );
+        // (where it can look, it says what stands there)
+        assert_eq!(looked.a_file_of("s.K", &project), Ok(Some(true)));
+        assert_eq!(looked.a_file_of("s.Gone", &project), Ok(Some(false)));
+        assert_eq!(looked.a_file_of("nobody.K", &project), Ok(None));
+        std::fs::remove_dir_all(&room).expect("removed");
     }
 
     /// [`Indexed`] answers each question as [`Project`] does. The projects: a library that declares more than a short list
