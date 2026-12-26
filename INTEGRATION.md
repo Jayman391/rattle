@@ -1,6 +1,6 @@
 # The combined branch
 
-`integration/os-ports-and-compiler-perf` is `anthropics/rattle` at `3237c1496` with 25 of its open pull requests merged. Each has a merge commit of its own, so `git log --first-parent` lists them and `git revert -m 1` takes one out. Their authors' commits are unchanged.
+`integration/os-ports-and-compiler-perf` is `anthropics/rattle` at `3237c1496` with 27 of its open pull requests merged. Each has a merge commit of its own, so `git log --first-parent` lists them and `git revert -m 1` takes one out. Their authors' commits are unchanged.
 
 ## What is in it
 
@@ -18,6 +18,7 @@
 | [259](https://github.com/anthropics/rattle/pull/259), [1165](https://github.com/anthropics/rattle/pull/1165) | woahwhattheheck | The driver on large crates and large crate graphs |
 | [52](https://github.com/anthropics/rattle/pull/52), [61](https://github.com/anthropics/rattle/pull/61) | vincentkoc | Incremental builds and `--watch` |
 | [382](https://github.com/anthropics/rattle/pull/382), [1605](https://github.com/anthropics/rattle/pull/1605) | woahwhattheheck, Fernand0Devel0per | Bootstrap planning, and a bootstrap that needs less memory |
+| [1440](https://github.com/anthropics/rattle/pull/1440), [1616](https://github.com/anthropics/rattle/pull/1616) | Yassir-aykhlf, alok-108 | Two soundness fixes in AnTT's handling of files: it refuses a check if it can't remove an earlier check's parts, and lets no interface stand for a text that it can't look at |
 | [391](https://github.com/anthropics/rattle/pull/391) | Jayman391 | Rebuilding Linux binaries from recorded runs. It includes 390. |
 
 ## What was reconciled
@@ -32,10 +33,10 @@
 
 On x86-64 Linux, with 4 cores and 15 GiB of memory:
 
-- The whole bootstrap, at `6fbb08ee6`: all 214 crates of the compiler build, and stages 4 and 5 are equal. It took about five hours with `JOBS=3 JOB_MEMORY=2 ./bootstrap.sh`.
+- The whole bootstrap, at `6fbb08ee6`: all 214 crates of the compiler build, and stages 4 and 5 are equal. It took about five hours with `JOBS=3 JOB_MEMORY=2 ./bootstrap.sh`. That was before 1440 and 1616, which change `antt-elab`, and the bootstrap has not been run since.
 - 494 of the programs under `rattle/tests`, built by that compiler at `-O3` for x86-64 and ARM64 Linux and without `-O3` for x86-64. The 466 that need only `std` print the same and end with the same status in all three, with ARM64 under QEMU. The other 28 need crates or options that this run didn't give, so they weren't built.
-- 148 AnTT libraries under `rattle/` and `arm64-model/`, among them the proofs of the bootstrap's backends. Results in AnTT's cache were trusted.
-- The tests of the AnTT crates that the merges change, but for `antt-cli` and `antt-export`: 7,218 pass. Four in `antt-elab` fail, and fail in the same way at `3237c1496`.
+- 148 AnTT libraries under `rattle/` and `arm64-model/`, among them the proofs of the bootstrap's backends. They were checked again with 1440 and 1616 in. Results in AnTT's cache were trusted.
+- The tests of the AnTT crates that the merges change, but for `antt-cli` and `antt-export`: 7,250 pass. Four in `antt-elab` fail, and the same four fail at `3237c1496`. The tests of `antt-elab` and of the command line (five of its files, `cli_interface` among them) ran with 1440 and 1616 in. The other crates' ran before.
 - The tests of the ARM64 Linux emitter, under QEMU.
 
 Not checked:
