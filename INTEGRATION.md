@@ -28,6 +28,23 @@
 - 83 and 317: `antt-process-sys` has both the Mach-O header and the memory queries.
 - 3 and 1659: the README describes both.
 
+## What was checked
+
+On x86-64 Linux, with 4 cores and 15 GiB of memory:
+
+- The whole bootstrap, at `6fbb08ee6`: all 214 crates of the compiler build, and stages 4 and 5 are equal. It took about five hours with `JOBS=3 JOB_MEMORY=2 ./bootstrap.sh`.
+- 494 of the programs under `rattle/tests`, built by that compiler at `-O3` for x86-64 and ARM64 Linux and without `-O3` for x86-64. The 466 that need only `std` print the same and end with the same status in all three, with ARM64 under QEMU. The other 28 need crates or options that this run didn't give, so they weren't built.
+- 148 AnTT libraries under `rattle/` and `arm64-model/`, among them the proofs of the bootstrap's backends. Results in AnTT's cache were trusted.
+- The tests of the AnTT crates that the merges change, but for `antt-cli` and `antt-export`: 7,218 pass. Four in `antt-elab` fail, and fail in the same way at `3237c1496`.
+- The tests of the ARM64 Linux emitter, under QEMU.
+
+Not checked:
+
+- **The compiler's own proofs**, `//compiler:proved` and `//compiler:verdicts`. The O3 and layout changes in 220, 1547, 1548 and 1628 need them, so the claim that the O3 backend is verified is open on this branch until they pass.
+- The proofs of the library and the examples, and the recordings of 391.
+- Any program on Windows, macOS, iOS or Android. A Windows executable was built, but not run.
+- The authors' performance figures.
+
 ## What no theorem covers
 
 The proved path is still x86-64 Linux only. Treat all of these as unproved, whatever their own documents prove about parts of them:
